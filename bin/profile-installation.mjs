@@ -23,6 +23,7 @@ import { patchChatToolReplyStream } from './chat-tool-reply-stream-patch.mjs'
 import { patchDeepSeekStreamOption } from './deepseek-stream-option-patch.mjs'
 import { patchDeepSeekStreamTimeout, patchPiAiStreamTimeout } from './llm-stream-timeout-patch.mjs'
 import { patchPiAiNonStream } from './pi-ai-nonstream-patch.mjs'
+import { patchPiAiDeveloperRole } from './pi-ai-developer-role-patch.mjs'
 import { patchPiAiVertexStream, resolveVertexProject } from './pi-ai-vertex-stream-patch.mjs'
 import { patchWebViewportMeta } from './web-viewport-patch.mjs'
 import { installPluginDependencies, resolveHostAnchor, resolveHostDependencies } from './plugin-dependencies.mjs'
@@ -508,6 +509,9 @@ async function installProfileOwned(host, { attemptId, runInstall, runDsh, guiRoo
         if (vertexPatched !== null && vertexProject === null) {
           console.log('pi-ai Vertex 目录未写入 global 端点：配置里没有可读的 project。Gemini 3/4 只在 locations/global 上线，请把 google-vertex 的 baseURL 设为 https://aiplatform.googleapis.com/v1/projects/<project>/locations/global，或设置 GOOGLE_CLOUD_PROJECT。')
         }
+        const devRolePatched = patchPiAiDeveloperRole({ sdkDirectory: piAi.sdkDirectory })
+        if (devRolePatched === null) console.log('当前 DSH 的 pi-ai OpenAI 兼容层与 system 角色补丁不符，已跳过。')
+        else if (devRolePatched) console.log('已将 pi-ai 自定义 OpenAI 兼容端点的默认系统角色固定为 system。')
       }
       if (bridge) {
         // The ordinary installer publishes the bridge reversibly before validation.

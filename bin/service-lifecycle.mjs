@@ -7,6 +7,7 @@ import net from 'node:net'
 import { isAsarPath } from './desktop-host-paths.mjs'
 import { discoverVertexProject, patchPiAiVertexStream, repairVertexRouteBaseUrl, resolveVertexProject, vertexApiKeyFrom } from './pi-ai-vertex-stream-patch.mjs'
 import { patchPiAiNonStream } from './pi-ai-nonstream-patch.mjs'
+import { patchPiAiDeveloperRole } from './pi-ai-developer-role-patch.mjs'
 import { patchDeepSeekStreamTimeout, patchPiAiStreamTimeout } from './llm-stream-timeout-patch.mjs'
 import { patchChatAnswerStep } from './chat-answer-step-patch.mjs'
 import { patchChatReasoningFold } from './chat-reasoning-fold-patch.mjs'
@@ -407,6 +408,9 @@ async function ensureRuntimePatches(dsh, host) {
         // object instead of a streamed argument list.
         if (existsSync(path.join(adapterDirectory, 'package.json')) && patchPiAiNonStream({ adapterDirectory, sdkDirectory })) {
           console.log('已为 pi-ai 适配器打开流式开关与 toolChoice 透传。')
+        }
+        if (patchPiAiDeveloperRole({ sdkDirectory })) {
+          console.log('已将 pi-ai 自定义 OpenAI 兼容端点的默认系统角色固定为 system。')
         }
       }
     }

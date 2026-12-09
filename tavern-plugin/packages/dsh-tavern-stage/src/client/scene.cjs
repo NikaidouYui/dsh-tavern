@@ -54,13 +54,17 @@ const {FIGURE_DISPLAY,figureSceneFrame,figureSceneUpdate,figureMixedWarning,reso
 const {stageLighting,stageApplyLight}=lighting;
 const {GAL_LOOKS_EMPTY,galLookRegistry,galLookResolve}=lookMath;
 const {foreground:forkForeground,lipSync:forkLipSync,loadPixi:loadPixiRuntime,resolution:galResolution,subscribeResolution:galResolutionSubscribe}=services;
-const {urls:layeredSpriteUrls}=services.layered || {};
+const {urls:layeredSpriteUrls,voice:layeredSpriteVoice}=services.layered || {};
 const {paint:stagePaintEmpty,palette:stageEmptyPalette}=services.canvas || {};
 const {Image,MessageChannel,MutationObserver,ResizeObserver,performance}=window;
 const getComputedStyle=(...args)=>window.getComputedStyle(...args),setTimeout=(...args)=>window.setTimeout(...args);
 const galFigureSources=new WeakMap(),instances=new Set();let disposed=false;
 // A full-stage cover (desc.covered) stops the frame loop once its opening has settled; the scene still ticks this often.
-const GAL_COVER_SETTLE_MS = 600, GAL_COVERED_FPS = 10;
+const GAL_COVER_SETTLE_MS = 600, GAL_COVERED_FPS = 10, GAL_SETTLE_MS = 4000;
+// Parts of the description that change no picture: media handles and tables, and per page the presentation revision (a
+// receipt, onPresented) and each figure's voice key (the mouth follows the voice itself, "voice" in unsettled()). A page
+// turn that changes nobody's look therefore does not wake a settled scene.
+const GAL_SIGNATURE_SKIP = new Set(["audio", "effectTables", "safety", "tapMedia", "tapGate", "preload", "presentationRevision", "spriteVoiceKey"]);
 // Every figure kind beyond static pictures (Spine, Live2D) draws through a registered renderer. Register before creating
 // scenes; a scene snapshots the factories and owns their instances. Per scene factory(scene) returns
 //   load(entry)                         start loading entry.figure; once ready set entry.model (or entry.sprite) and call scene.commit(entry)
@@ -115,27 +119,34 @@ function galCreateScene(host, options, own) {
     const PIXI = window.PIXI;
     const onError = options.onError || function () {};
     const onDebug = options.onDebug || function () {};
-    let quality = options.quality === "low" ? "low" : "high";
+    // The 画质 tier in force (device.cjs galDeviceQuality) and the effects level it draws: saver takes the light
+    // effects ("low": fewer particles, no grain, bloom or depth of field); medium keeps high's effects at a lower pixel
+    // ratio, single-sampled, without depth of field, and drops to its settled rate when only idle motion is left.
+    const galTier = value => value === "low" ? "saver" : ["high", "medium", "saver"].includes(value) ? value : "high";
+    let tier = galTier(options.quality), quality = tier === "saver" ? "low" : "high";
     const refreshRate = options.refreshRate || window.screen && window.screen.refreshRate;
     // A handheld phone (options.handheld, device.cjs galDeviceHandheld) draws lighter: 30 fps unless the reader chose a cap, DPR 2 at most.
     const isHandheld = options.handheld || (() => false);
     let handheld = isHandheld();
     const app = new PIXI.Application({ resizeTo: host, backgroundColor: 0x0b0812, backgroundAlpha: 1, antialias: true, autoDensity: true,
-        resolution: galResolution(quality, undefined, handheld), powerPreference: "high-performance" });
+        resolution: galResolution(tier, undefined, handheld), powerPreference: "high-performance" });
     own(app,value=>value.destroy(true,{children:true}));
     host.appendChild(app.view);
     // Pixi's InteractionManager re-tests a resting pointer against the whole scene on the shared system ticker every frame
     // (hover). Nothing in the scene is Pixi-interactive (taps are DOM handlers on the stage), so that second 60 Hz loop only
     // cost power; pointer events still reach the manager.
     app.renderer.plugins.interaction.useSystemTicker = false;
+    // Its default preventDefault on touchstart cancels the browser's click after a touch: a tap on the scene (background,
+    // a figure) would never reach the stage's page turn or the figure tap, so only the text box turned pages on a phone.
+    app.renderer.plugins.interaction.autoPreventDefault = false;
     const gl = app.renderer.gl;
 
     // resizeTo resizes - and so clears - the canvas in its own animation frame; the paced
     // ticker may skip that vsync, which then shows an empty scene for a frame (leaving full screen flashed). Redraw now.
     app.renderer.on("resize", () => { if (!state.destroyed && state.desc) app.render(); });
     // A rotated phone can change profile (desktop <-> handheld at the breakpoints): retune at once.
-    app.renderer.on("resize", () => { if (!state.destroyed && isHandheld() !== handheld) applyQuality(quality); });
-    app.ticker.maxFPS = galFrameRate(quality, true, refreshRate, stageReading.get().frameCap, handheld);
+    app.renderer.on("resize", () => { if (!state.destroyed && isHandheld() !== handheld) applyQuality(tier); });
+    app.ticker.maxFPS = galFrameRate(tier, true, refreshRate, stageReading.get().frameCap, handheld);
     const tickerUpdate = app.ticker.update;
     const pace = { last: 0, next: 0, fps: 0, vsync: 0 };
     const generated = stageViews.sceneGraphics.textures(PIXI, host);
@@ -174,17 +185,20 @@ function galCreateScene(host, options, own) {
     const call=stageViews.callViews.create({PIXI,renderer:app.renderer,screen:app.screen,canvas:app.view,tune});
     own(call,value=>value.dispose());
     app.stage.addChild(world, bust.sprite, overlay, call.container);
-    // Filter attachment points (render order within each chain).
+    // Filter attachment points (render order within each chain). Everything under the world (backgrounds, figures,
+    // particles) takes its edges from texture alpha, so those chains draw single-sampled: MSAA there changed no pixel but
+    // made every full-screen pass four times the memory plus a resolve. Only the overlay draws polygons (blink lids, slash
+    // bars) and keeps MSAA on high.
     const filters = {
-        world: stageViews.sceneGraphics.filters(world, app.screen, ["timeGrade", "grade", "soften", "screen", "film", "beatBlur", "glitch", "shock"]), backdrop: stageViews.sceneGraphics.filters(backdrop, app.screen, ["blur", "bloom"]),
-        backFx: stageViews.sceneGraphics.filters(backFx), figures: stageViews.sceneGraphics.filters(figuresBox), frontFx: stageViews.sceneGraphics.filters(frontFx), overlay: stageViews.sceneGraphics.filters(overlay, app.screen)
+        world: stageViews.sceneGraphics.filters(world, app.screen, ["timeGrade", "grade", "soften", "screen", "film", "beatBlur", "glitch", "shock"], true), backdrop: stageViews.sceneGraphics.filters(backdrop, app.screen, ["blur", "bloom"], true),
+        backFx: stageViews.sceneGraphics.filters(backFx, null, null, true), figures: stageViews.sceneGraphics.filters(figuresBox, null, null, true), frontFx: stageViews.sceneGraphics.filters(frontFx, null, null, true), overlay: stageViews.sceneGraphics.filters(overlay, app.screen)
     };
     function tune(filter) {
         filter.resolution = filter.forkLowRes ? 1 : app.renderer.resolution;
         // A figure's filters (shade, rim, warp, depth of field) draw single-sampled: its pictures and Live2D meshes take
         // their edges from texture alpha, so MSAA there changed no pixel, but once a figure
         // is taller than 2048 device px (4K at 200% / 225%) its pooled 4096 px MSAA targets cost ~35 ms a frame.
-        filter.multisample = quality === "low" || filter.forkSingleSample ? PIXI.MSAA_QUALITY.NONE : PIXI.MSAA_QUALITY.MEDIUM;
+        filter.multisample = tier !== "high" || filter.forkSingleSample ? PIXI.MSAA_QUALITY.NONE : PIXI.MSAA_QUALITY.MEDIUM;
         return filter;
     }
     // pixi-filters (post effects) load in the background; until then grading and particles still work.
@@ -203,7 +217,9 @@ function galCreateScene(host, options, own) {
         camera: cameraMotion.snapshot(),
         dof: galSpringValue(0),
 
-        frames: [], lastPrune: 0, clock: performance.now(), timeScale: 1, preview: null, previewCount: 0,
+        // videoBlend: 动态立绘 frame blending, the share of each video frame spent crossfading into the next
+        // (owner 11-26: always on over the whole frame, no setting; 0 off through forkGalDebug.videoBlend).
+        frames: [], lastPrune: 0, clock: performance.now(), timeScale: 1, preview: null, previewCount: 0, videoBlend: 1,
         offstage: new Map()            // call view figures not on stage: key → entry
     };
     // A debug light override of day or a time look (dusk, night …) drives the time-of-day grade, as the
@@ -227,7 +243,7 @@ function galCreateScene(host, options, own) {
         const base = state.desc && state.desc.looks || GAL_LOOKS_EMPTY;
         if (!state.preview) return base;
         if (state.preview.base !== base) {
-            const list = base.list.filter(entry => entry.id !== "preview").concat([{ id: "preview", label: "预览", meaning: "", time: false, params: state.preview.params, source: "debug" }]);
+            const list = base.list.filter(entry => entry.id !== "preview").concat([{ id: "preview", label: (globalThis.__dshTavernT?.("skills.de61aa8e") ?? "预览"), meaning: "", time: false, params: state.preview.params, source: "debug" }]);
             state.preview.base = base; state.preview.registry = galLookRegistry(list, base.version * 1000 + (++state.previewCount));
         }
         return state.preview.registry;
@@ -239,6 +255,8 @@ function galCreateScene(host, options, own) {
     own(textures,value=>value.dispose());
     const figureAssets=stageViews.figureAssets.create({PIXI,renderer:app.renderer,screen:app.screen,textures,document,centred:math.galCentredAnatomy});
     own(figureAssets,value=>value.dispose());
+    const figureVideos=stageViews.figureVideos.create({PIXI,blend:()=>state.videoBlend});
+    own(figureVideos,value=>value.dispose());
     const renderers=new Map();
     for(const [kind,factory] of figureRenderers)renderers.set(kind,own(factory({PIXI,app,state,emotes:emotesBox,figures:figuresBox,onError,commit:commitFigureReplacement,lifeOn:figureLifeOn,tune,spine:createSpineRenderer}),value=>value.dispose()));
     const loadTexture=textures.load;
@@ -333,9 +351,10 @@ function galCreateScene(host, options, own) {
         release(()=>entry.appearance.dispose());
         if(entry.contact){const contact=entry.contact;entry.contact=null;release(()=>contact.destroy());}
         release(()=>entry.pose.dispose());
+        if(entry.video){const video=entry.video;entry.video=null;release(()=>video.destroy());}
         release(()=>entry.figureAsset?.destroy());
         entry.figureAsset=null;entry.spineFigure=null;
-        for(const item of entry.fading)release(()=>item.asset?.destroy());
+        for(const item of entry.fading){if(item.video)release(()=>item.video.destroy());release(()=>item.asset?.destroy());}
         entry.fading=[];
         release(()=>entry.container.destroy({children:true}));
         state.lastPrune=0;
@@ -367,7 +386,7 @@ function galCreateScene(host, options, own) {
             }catch(error){asset.destroy();throw error;}
         }).catch(function(error){
             entry.loading=false;entry.failed=true;
-            if(!entry.dead)onError("Spine 模型加载失败："+String(error&&error.message||error));
+            if(!entry.dead)onError((globalThis.__dshTavernT ? globalThis.__dshTavernT("stageScene.923245e1", { p0: String(error&&error.message||error) }) : ("Spine 模型加载失败："+String(error&&error.message||error))));
         });
     }
     // Emotion → track 0, audible voice → track 1; the skeleton only advances while visible.
@@ -406,7 +425,7 @@ function galCreateScene(host, options, own) {
     // scheduler runs on (foreground-paused) timers and only flips child visibility.
     function clearBlink(entry) { entry.blink.reset(); }
     function blinkAllowed(entry) {
-        return !state.destroyed && !entry.dead && !entry.leaving && entry.container.visible && world.visible && !document.hidden && !galBlinkCalm();
+        return !state.destroyed && !entry.dead && !entry.leaving && entry.container.visible && world.visible && !document.hidden && !galBlinkCalm() && !entry.videoShown;
     }
     // A replace blink only sets the phase: layeredSpriteTickScene repaints the eyes on the layered canvas. An over-blend
     // blink is two child sprites whose visibility the scheduler flips.
@@ -414,30 +433,96 @@ function galCreateScene(host, options, own) {
         entry.blink.update({bundle:entry.figure.blinkBundle,sprite:entry.sprite,baseTexture:entry.baseTexture,
             ready:entry.loadedIdentity===entry.figure.identity,rhythm:entry.idle.jitter.blink});
     }
+    // 动态立绘 (figure-video.cjs): the loaded still's looping videos play over it while the figure stands on a visible stage
+    // with motion allowed - its talking loop while its voice is heard, read through the same mouth gear as the still's mouths -
+    // and the still shows otherwise: a tap reaction's still, a skip,
+    // reduced motion, or a line spoken through the still's mouths because no talking loop can play. One set of videos per
+    // loaded picture. A new picture's videos take over from the old one's, which play on under the old picture's fade-out
+    // and go with it. When the old picture's videos were showing, settled on it (not themselves entering), and name a
+    // transition into the new picture (video.into[image]), the new picture enters through it: the old picture stays whole
+    // while the transition is awaited (the new still does not draw meanwhile), then gives way to it within a frame or two (ENTER_SWITCH_MS: a longer fade shows the two poses at once, a ghost arm); a
+    // transition that does not come leaves the usual crossfade. Speech meanwhile: the transition plays out with its own
+    // closed mouth (the still's mouths stay shut under it), then the talking loop takes over if the voice is still heard.
+    const ENTER_SWITCH_MS = 40;
+    function tickFigureVideo(entry, figure, desc, dt) {
+        // While the next picture loads, the shown one's videos play on with it.
+        const video = entry.loadedIdentity === figure.identity ? figure.video : entry.videoSprite === entry.sprite ? entry.videoMotion : null;
+        const key = video ? JSON.stringify([video.source.packId, video.source.bundleKey, video.source.hash, video.talk?.bundleKey, video.talk?.hash, video.rect]) : '';
+        if (entry.videoKey !== key || entry.videoSprite !== entry.sprite) {
+            const old = entry.video, shown = entry.videoShown, before = entry.videoMotion;
+            entry.video = null; entry.videoShown = false;
+            const leaving = old && entry.videoSprite !== entry.sprite ? entry.fading.find(item => item.sprite === entry.videoSprite) : null;
+            const into = leaving && shown && video && before?.outfit === video.outfit && !old.entering() ? before.into?.[video.image] : null;
+            if (leaving) leaving.video = old; else old?.destroy();
+            entry.video = key && entry.sprite ? figureVideos.attach(entry.sprite, into ? {...video, enter: {...into, clip: old.lend(video.image)}} : video) : null;
+            if (into && entry.video) leaving.held = entry.video;
+            entry.videoKey = key; entry.videoSprite = entry.sprite;
+        }
+        entry.videoMotion = video;
+        const speaks = Boolean(figure.speaking && !desc.skipping);
+        const mouth = speaks ? layeredSpriteVoice('video:' + figure.spriteVoiceKey, figure.audio, true) : 'closed';
+        const talking = mouth !== 'initial' && mouth !== 'closed';
+        const moving = !entry.leaving && entry.container.visible && world.visible && !desc.reducedMotion && !desc.skipping;
+        for (const item of entry.fading) {
+            if (item.video) { item.video.update({on: moving, talking}); item.video.tick(dt); }
+            // A held picture stays whole until the transition into the new one covers it, then fades out over it.
+            if (!item.held) continue;
+            const entering = item.held.entering();
+            item.start = state.clock;
+            if (entering !== 'pending') { item.held = null; if (entering === 'on') item.ms = ENTER_SWITCH_MS; }
+        }
+        if (!entry.video) return;
+        const tapped = Boolean(entry.tapTexture && entry.sprite.texture === entry.tapTexture.texture);
+        // (not while the picture enters through a transition: its own closed mouth covers the speech, and the talking loop
+        // still loading then is usually ready by its end)
+        const stillSpeaks = speaks && Boolean(figure.spriteBundle) && !entry.video.talks() && !entry.video.entering();
+        entry.video.update({on: moving && !tapped && !stillSpeaks, talking});
+        entry.videoShown = entry.video.tick(dt);
+    }
     const GAL_NO_FIGURES = [];
     // the viewport layout of the directed cast (galFigureLayout), recomputed only
     // when the stage size, text box, ruler, cast or priority change. The fit eases like the face rest (700 ms).
-    let castMeasure=null;
+    // widthSeen: each present figure's measured pictures so far (by picture), the widest of them standing for it, so the cast
+    // does not shift whenever one of them changes expression or pose; forgotten when the figure leaves.
+    let castMeasure=null;const widthSeen=new Map();
     function figureLayout(desc,W,H,now) {
         // Missing lower-body artwork contributes to the shared viewport fit; each figure's height and ground stand the ruler
         // on the drawn cast. Measured when the descriptors or the loads change, not per frame.
         if(!castMeasure||castMeasure.figures!==desc.figures||castMeasure.loads!==state.figureLoads)castMeasure=measureCast(desc);
-        const {crops,sizes}=castMeasure;
+        const {crops,sizes,widths}=castMeasure;
         const result=sceneLayout.update({plan:desc.figureLayout,figures:desc.figures,W,H,now,
-            top:faceEnvironment(desc,W,H).layoutTop,ruler:state.figureScale,loaded:state.figureLoads,crops,sizes,instant:desc.snap||desc.skipping});
+            top:faceEnvironment(desc,W,H).layoutTop,ruler:state.figureScale,loaded:state.figureLoads,crops,sizes,widths,instant:desc.snap||desc.skipping});
         if(result.report&&options.onLayout){state.layoutReport=result.report;reportLayout();}
         return result.layout;
     }
     function measureCast(desc) {
-        const crops={},sizes={};
+        const crops={},sizes={},widths={};
         for(const figure of desc.figures||[]){
             const entry=figure&&state.figures.get(figure.key);
             const input=(entry?.model?entry.figureSizing:entry?.sprite?.figureInput)||figure?.figureSizing,anatomy=input?.anatomy||figure?.figureSizing?.anatomy;
             if(anatomy&&anatomy.feet>anatomy.visibleBottom)crops[figure.alias]=(anatomy.feet-anatomy.visibleBottom)/(anatomy.feet-(anatomy.headTop??anatomy.figureTop));
             const size=input&&resolveFigureSizing({...input,canvas:input.metrics?.canvas,W:1,H:1});
             if(size?.mode==='physical')sizes[figure.alias]={cm:size.heightCm,ground:size.restHead?(size.support.y-size.restHead.top)/size.displayPx:1};
+            // How far the picture's ink reaches either side of where it stands (its farthest ink and its body's mass), and its
+            // face's half width, per displayed body: the layout keeps every face clear of its neighbours' pictures and
+            // spaces the bodies (galFigureLayout widths).
+            // Heights are above the ground, per displayed body; bands keep each row's farthest ink for the faces at its height.
+            const ink=!entry?.model&&entry?.sprite?.forkInkX;
+            if(size?.mode==='physical'&&ink&&size.restHead&&size.displayPx>0){
+                const per=size.scale/size.displayPx,X=size.supportX,up=y=>(size.groundY-y)/size.displayPx,at=c=>up(size.y+c*size.scale);
+                const pictures=widthSeen.get(figure.alias)||new Map();
+                pictures.set(ink,{left:(X-ink.x[0])*per,right:(ink.x[1]-X)*per,bodyLeft:Math.max(0,X-ink.body[0])*per,bodyRight:Math.max(0,ink.body[1]-X)*per,
+                    face:size.restHead.width/2/size.displayPx,faceTop:up(size.restHead.top),faceChin:up(size.restHead.chin),
+                    bands:ink.bands.map(([top,bottom,l,r])=>[at(top),at(bottom),(X-l)*per,(r-X)*per])});
+                widthSeen.set(figure.alias,pictures);
+            }
+            const pictures=[...(widthSeen.get(figure.alias)?.values()||[])];
+            if(pictures.length)widths[figure.alias]={...Object.fromEntries(['left','right','bodyLeft','bodyRight','face','faceTop','faceChin'].map(k=>[k,Math.max(...pictures.map(p=>p[k]))])),
+                bands:pictures.flatMap(p=>p.bands)};
         }
-        return {figures:desc.figures,loads:state.figureLoads,crops,sizes};
+        const present=new Set((desc.figures||[]).map(figure=>figure?.alias));
+        for(const alias of widthSeen.keys())if(!present.has(alias))widthSeen.delete(alias);
+        return {figures:desc.figures,loads:state.figureLoads,crops,sizes,widths};
     }
     // One report for the stage: the layout plus where the camera settles (its goal, sampled when the shot or the stage size
     // changes, never per frame), so the speaker anchor can place a figure under a close-up: screen x = (x - fx) * zoom + ax.
@@ -535,7 +620,7 @@ function galCreateScene(host, options, own) {
     function tickFigureLook(entry,desc,now,dt,dofTarget) {
         const figure=entry.figure;
         return entry.appearance.tick({mode:(desc.figureLight&&figure.alias&&desc.figureLight[figure.alias])||figure.light||'',
-            defocused:Boolean(dofTarget&&dofTarget!==entry),quality,
+            defocused:Boolean(dofTarget&&dofTarget!==entry),quality:tier === "high" ? "high" : "low",
             armedOn:stageViews.figureTap.galTapArmed(tapArm,entry.key,performance.now())?1:0,
             reduced:galBlinkCalm(),color:figure.color,now,dt});
     }
@@ -545,7 +630,8 @@ function galCreateScene(host, options, own) {
     function staticIdle(entry, desc, dt, now) {
         const reduced = galBlinkCalm(), tap = stageViews.figureTap.galTapFrame(entry.tapReaction, now, reduced);
         const out = { on: false, scaleY: 1, scaleX: tap.scaleX, rotation: tap.tilt * 0.5 * Math.PI / 180, dx: tap.dx, tapY: tap.scaleY };
-        const warp = !reduced && entry.kind === "static" && stageViews.figureGeometry.galStaticWarps(entry.figure);
+        // A playing 动态立绘 moves its own body, so the warp (a full-figure pass every frame) waits for the still.
+        const warp = !reduced && entry.kind === "static" && !entry.videoShown && stageViews.figureGeometry.galStaticWarps(entry.figure);
         const active = figureLifeOn(desc) && !reduced && entry.kind === "static" && entry.sprite && entry.container.visible && figuresBox.visible;
         if (active) {
             const frame = stageViews.figureIdle.galStaticIdleStep(entry.idle, dt, warp);
@@ -651,16 +737,21 @@ function galCreateScene(host, options, own) {
     }
     // (arming, stageViews.figureTap.galTapArm): a deliberate tap (stageViews.figureTap.galTapDeliberate) on a figure's visible body is a page
     // turn, except the second tap of a double tap on it or any tap on an armed figure: those react and stop here, before
-    // the stage's page-turn handler. Everything else (drags, long presses, a second finger, transparent pixels, empty
-    // scene, the text box and every control) passes through untouched. The stage's tapGate says when a click must keep
+    // the stage's page-turn handler. A drag, swipe or pinch on the bare scene (galTapGesture) stops here too: it is no
+    // click. Everything else (long presses, transparent pixels, empty scene, the text box and every control) passes through
+    // untouched. The stage's tapGate says when a click must keep
     // its stage meaning (box hidden, a click that stops SKIP, a text card, menus, phone, CG).
     const tapTracker = stageViews.figureTap.galTapTracker(), tapArm = stageViews.figureTap.galTapArmState();
     function onStagePointer(event) { stageViews.figureTap.galTapPointer(tapTracker, event); }
     function onStageTap(event) {
+        const bare = stageViews.figureTap.galTapBareTarget(event.target, app.view, host);
+        // A drag or swipe across the bare scene ends here: it is no click, so it turns no page.
+        if (bare && stageViews.figureTap.galTapGesture(tapTracker)) { tapTracker.down = null; tapArm.first = null; event.stopPropagation(); return; }
         const desc = state.desc, deliberate = stageViews.figureTap.galTapDeliberate(tapTracker, event), at = event.timeStamp, x = event.clientX, y = event.clientY;
-        const eligible = deliberate && figureLifeOn(desc) && typeof desc.tapGate === "function" && desc.tapGate() && figuresBox.visible && world.visible &&
-            !desc.hideFigures && !desc.figuresAway && stageViews.figureTap.galTapBareTarget(event.target, app.view, host);
+        const eligible = deliberate && bare && figureLifeOn(desc) && typeof desc.tapGate === "function" && desc.tapGate() && figuresBox.visible && world.visible &&
+            !desc.hideFigures && !desc.figuresAway;
         if (!eligible) { tapArm.first = null; return; }
+        wake();
         // Hit-test now only when this tap could be claimed; a plain page turn never waits for it.
         const found = stageViews.figureTap.galTapNeedsHit(tapArm, x, y, at) ? figureAt(x, y) : undefined;
         const plan = stageViews.figureTap.galTapArm(tapArm, found === undefined ? undefined : found && found.entry.key, x, y, at);
@@ -727,9 +818,12 @@ function galCreateScene(host, options, own) {
                 renderer.tick(entry,figure,desc,{now,dt,W,H,framing,reducedHop});
                 if(!renderer.spriteBased)return;
             }else {
-                if (!layeredSpriteTickScene(entry, textures, PIXI, !desc.skipping && figure.speaking)) entry.sprite.texture = entry.baseTexture;
+                // A talking loop on screen speaks with its own mouth: the still under its crossfade keeps its mouth shut.
+                const videoTalks = Boolean(entry.videoShown && entry.video?.talks());
+                if (!layeredSpriteTickScene(entry, textures, PIXI, !desc.skipping && figure.speaking && !videoTalks)) entry.sprite.texture = entry.baseTexture;
                 tickBlink(entry);
                 tapTextureStatic(entry, now);
+                tickFigureVideo(entry, figure, desc, dt * 1000);
             }
             const pose=entry.pose.update({sprite:entry.sprite,fading:entry.fading,now,reduced:reducedHop,
                 command:figure.act,idle:staticIdle(entry,desc,dt,now),framing,W,H,x:entry.cx.v,flip:entry.flip.v,lift:entry.lift.v,size:figure.size,ground:figure.ground});
@@ -737,7 +831,7 @@ function galCreateScene(host, options, own) {
                 entry.restHead=pose.restHead;entry.restBody=pose.restBody;entry.localHead=pose.localHead;
                 if(pose.resolved)entry.figureResolved=pose.resolved;
                 entry.fading=pose.remaining;
-                for(const item of pose.retired){item.asset.destroy();state.lastPrune=0;}
+                for(const item of pose.retired){item.video?.destroy();item.asset.destroy();state.lastPrune=0;}
             }
             tickContactShadow(entry,H);
         };
@@ -966,10 +1060,10 @@ function galCreateScene(host, options, own) {
     }
 
     function applyQuality(next) {
-        quality = next === "low" ? "low" : "high";
+        tier = galTier(next); quality = tier === "saver" ? "low" : "high";
         handheld = isHandheld();
-        const resolution = galResolution(quality, undefined, handheld);
-        app.ticker.maxFPS = galFrameRate(quality, true, refreshRate, stageReading.get().frameCap, handheld);
+        const resolution = galResolution(tier, undefined, handheld);
+        app.ticker.maxFPS = galFrameRate(tier, true, refreshRate, stageReading.get().frameCap, handheld);
         if (app.renderer.resolution !== resolution) { app.renderer.resolution = resolution; app.resize(); }
         const all = [].concat(...Object.values(filters).map(chain => chain.all()));
         state.figures.forEach(entry => all.push(...entry.filters.all()));
@@ -989,7 +1083,7 @@ function galCreateScene(host, options, own) {
         const newVisit = desc.snap && desc.visit !== state.visit;
         if (newVisit) { state.visit = desc.visit; state.camera = cameraMotion.reset(); }
         const W = app.screen.width, H = app.screen.height;
-        if ((desc.quality === "low" ? "low" : "high") !== quality) applyQuality(desc.quality);
+        if (galTier(desc.quality) !== tier) applyQuality(desc.quality);
         for(const renderer of renderers.values())renderer.set(desc);
         // CG gates the whole figure layer, including pending Live2D arrivals and exit fades.
         // Keep directed state/resources current so clearing CG reveals the latest outfit and cast.
@@ -1037,7 +1131,7 @@ function galCreateScene(host, options, own) {
         tickBust(desc, now, W, H);
         thinking.tick(desc, dt, W, H);
         tickCallView(desc, dt, W, H);
-        galSpring(state.dof, dofTarget && quality === "high" ? 1 : 0, 6, dt);
+        galSpring(state.dof, dofTarget && tier === "high" ? 1 : 0, 6, dt);
         effects.tick(desc, now, dt, state.dof.v);
         // accepted groups reveal independently, including historical entry.
         // The resource runner already gates each element; a slow model must not hide the backdrop.
@@ -1071,16 +1165,47 @@ function galCreateScene(host, options, own) {
         if (state.coverOn) return GAL_COVERED_FPS;
         const desc = describe(), plan = effects.looks.plan();
         const neutral = plan && !plan.grade && !plan.soften && !plan.frame && !plan.bloom && !plan.screen && !plan.film && !plan.backBlur && !plan.motes.length && !plan.vignette && !plan.haze && !plan.leaks.length && !plan.flare;
-        const idle = !state.figures.size && !(desc.figures || []).length && !desc.animatedUi && !desc.thinking && !(thinking.alpha > 0) && !desc.weather && !(desc.effects || []).length && !state.debugEffects.length && !state.override && !state.preview && neutral && backgrounds.layers.length <= 1 && !backgrounds.pending && performance.now() - state.changedAt > 4000 && state.clock >= state.camera.start + state.camera.ms;
-        return galFrameRate(quality, !idle, refreshRate, stageReading.get().frameCap, handheld);
+        const idle = !state.figures.size && !(desc.figures || []).length && !desc.animatedUi && !desc.thinking && !(thinking.alpha > 0) && !galWeathering(desc) && !(desc.effects || []).length && !state.debugEffects.length && !state.override && !state.preview && neutral && backgrounds.layers.length <= 1 && !backgrounds.pending && performance.now() - state.changedAt > 4000 && state.clock >= state.camera.start + state.camera.ms;
+        state.unsettled = idle ? "" : unsettled(desc, plan);
+        state.settled = !state.unsettled;
+        return galFrameRate(tier, !idle, refreshRate, stageReading.get().frameCap, handheld, state.settled);
+    }
+    // A scene where nothing moves but the figures' idle breathing and sway draws at its tier's settled rate
+    // (scene-math.cjs GAL_SETTLED_FPS): 4 s after the last change, the camera at rest, no effect, weather, moving look
+    // part (grain, wobble, pulse, motes), transition or override, and no figure arriving, leaving, changing, reacting to a
+    // tap, blinking or speaking a voice (the mouth follows it).
+    // The controller names no weather "none".
+    function galWeathering(desc) { return Boolean(desc.weather) && desc.weather !== "none"; }
+    function unsettled(desc, plan) {
+        if (performance.now() - state.changedAt < GAL_SETTLE_MS) return "changed";
+        if (state.clock < state.camera.start + state.camera.ms) return "camera";
+        if (galWeathering(desc)) return "weather";
+        if ((desc.effects || []).length || state.debugEffects.length) return "effects";
+        if (state.override || state.preview || desc.skipping) return "override";
+        if (backgrounds.layers.length > 1 || backgrounds.pending) return "background";
+        if (desc.thinking ? thinking.alpha < 1 : thinking.alpha > 0) return "thinking";
+        if (plan && (plan.film || plan.motes.length || plan.screen)) return "look";
+        for (const entry of state.figures.values()) {
+            const figure = entry.figure;
+            if (entry.leaving || entry.loading || entry.pendingSrc || entry.replacement || entry.fading.length || !(entry.model || entry.sprite)) return "figure:" + entry.key;
+            if (entry.tapReaction && state.clock - entry.tapReaction.start < 2000) return "tap";
+            if (entry.blink.active && entry.blink.phase() !== "open") return "blink";
+            if (figure.speaking && figure.audio && !figure.audio.paused) return "voice";
+            // a blended video crossfades on every screen refresh; the settled rate would undo it
+            if (state.videoBlend > 0 && entry.videoShown) return "blend";
+        }
+        return "";
     }
     // The wrapper restores the requested cap after Pixi dispatches its listeners.
     app.ticker.update = function (now) {
         if(state.destroyed || state.tickError)return;
         try{
             now = now == null ? performance.now() : now;
-            const fps = frameRate();
-            if (!galFrameDue(pace, now, fps)) return;
+            const fps = frameRate(), timed = Boolean(state.settledTimer);
+            if (!state.coverOn) setSettled(state.settled, fps);
+            // A settled timer tick is the pace itself.
+            if (!timed && !galFrameDue(pace, now, fps)) return;
+            if (timed) pace.last = pace.next = now;
             this.maxFPS = 0;
             try { tickerUpdate.call(this, now); } finally { this.maxFPS = fps; }
         }catch(error){failFrame(error);}
@@ -1094,10 +1219,24 @@ function galCreateScene(host, options, own) {
     const renderUncovered = app.renderer.render;
     app.renderer.render = function (...args) { if (!state.coverOn) return renderUncovered.apply(this, args); };
     function restart() { app.ticker.lastTime = performance.now(); app.start(); }
+    // Settled (frameRate), the scene leaves the display's frame loop for a plain timer at the settled rate:
+    // no wake-up every vsync for frames it would skip. A change (set, a tap) puts it straight back on the frame loop.
+    function setSettled(on, fps) {
+        if (on && state.settledTimer && state.settledFps === fps) return;
+        if (!on && !state.settledTimer) return;
+        forkForeground.clearInterval(state.settledTimer); state.settledTimer = null;
+        if (on) { app.stop(); state.settledFps = fps; state.settledTimer = forkForeground.setInterval(() => app.ticker.update(performance.now()), 1000 / fps); return; }
+        if (!state.coverOn && forkForeground.isForeground()) restart(); else if (!state.coverOn) state.coverRestart = true;
+    }
+    // What the description shows, without the media elements, tables and functions that are new objects every render.
+    function galSceneSignature(desc) {
+        return JSON.stringify(desc, (key, value) => GAL_SIGNATURE_SKIP.has(key) || typeof value === "function" ? undefined : value);
+    }
+    function wake() { state.changedAt = performance.now(); if (state.settledTimer) setSettled(false); }
     function setCovered(on) {
         if (on === Boolean(state.coverOn)) return;
         state.coverOn = on;
-        if (on) { app.stop(); state.coverTimer = forkForeground.setInterval(() => app.ticker.update(performance.now()), 1000 / GAL_COVERED_FPS); return; }
+        if (on) { forkForeground.clearInterval(state.settledTimer); state.settledTimer = null; app.stop(); state.coverTimer = forkForeground.setInterval(() => app.ticker.update(performance.now()), 1000 / GAL_COVERED_FPS); return; }
         forkForeground.clearInterval(state.coverTimer); state.coverTimer = null;
         // Hidden now: the foreground starts it again on return (it only restarts a ticker that was running when it left).
         if (forkForeground.isForeground()) restart(); else state.coverRestart = true;
@@ -1105,7 +1244,7 @@ function galCreateScene(host, options, own) {
     const releaseCoverForeground = forkForeground.subscribe(active => { if (active && state.coverRestart) { state.coverRestart = false; if (!state.coverOn) restart(); } });
     own(releaseCoverForeground,release=>release());
     // A new pixel ratio (another monitor, the zoom) re-renders at it, with the filters retuned, without a reload.
-    const releaseResolution = galResolutionSubscribe(() => applyQuality(quality));
+    const releaseResolution = galResolutionSubscribe(() => applyQuality(tier));
     own(releaseResolution,release=>release());
 
     // Verification hook, present only while the stage is open.
@@ -1140,7 +1279,9 @@ function galCreateScene(host, options, own) {
         transition(kind, url) { const base = state.desc && state.desc.background || {}; state.override = galSceneMerge(state.override || {}, { background: Object.assign({}, base, { url: url || base.url || "", transition: kind }) }); },
         error() { return state.tickError || ""; },
         probe() { let render = "ok"; try { app.render(); } catch (error) { render = String(error && error.stack || error); } let step = "ok"; try { tick(); } catch (error) { step = String(error && error.stack || error); } return { started: app.ticker.started, count: app.ticker.count, desc: Boolean(state.desc), render, step }; },
-        fps() { return { measured: state.frames.length, ticker: Math.round(app.ticker.FPS * 10) / 10, maxFPS: app.ticker.maxFPS, resolution: app.renderer.resolution, quality }; },
+        // videoBlend(share): 动态立绘 frame blending for this stage (0 off, 1 a crossfade over each whole frame); returns it.
+        videoBlend(share) { if (share !== undefined) state.videoBlend = Math.min(1, Math.max(0, Number(share) || 0)); return state.videoBlend; },
+        fps() { return { measured: state.frames.length, ticker: Math.round(app.ticker.FPS * 10) / 10, maxFPS: app.ticker.maxFPS, resolution: app.renderer.resolution, quality, tier, settled: Boolean(state.settled), unsettled: state.unsettled || "" }; },
         // each figure's idle rhythm and its current idle signals, for phase traces.
         idlePhase() {
             return Array.from(state.figures.values()).map(entry => {
@@ -1167,6 +1308,7 @@ function galCreateScene(host, options, own) {
                     glow: round(entry.appearance.snapshot().glow, 2), shadow: round(entry.appearance.snapshot().shadow, 2), blur: round(entry.appearance.snapshot().blur, 2), filters: entry.filters.all().length,
                     light: entry.light ? { strength: round(entry.light[11], 2), side: round(entry.light[9], 2), contact: Boolean(entry.contact?.visible) } : null,
                     ...(entry.spineFigure ? { spine: entry.spineFigure.debug() } : {}),
+                    ...(entry.video ? { video: { ...entry.video.state(), shown: Boolean(entry.videoShown), entering: entry.video.entering(), fading: entry.fading.length, held: entry.fading.some(item => item.held) } } : {}),
                     // figure-life: warp on, the last tap reaction, the reaction still (size, on screen) and the emotions a tap can borrow.
                     life: { armed: round(entry.appearance.snapshot().armed, 2), warp: Boolean(entry.warp), tap: entry.tapReaction ? entry.tapReaction.kind : null, still: entry.tapTexture ? { size: [entry.tapTexture.texture.width, entry.tapTexture.texture.height], shown: Boolean(entry.sprite && entry.sprite.texture === entry.tapTexture.texture) } : entry.tapStills ? entry.tapStills.size : null, stillError: entry.tapStillError || null, reactions: Object.keys(entry.figure.reactions || {}) } })),
                 lastTap: state.lastTap || null,
@@ -1245,7 +1387,10 @@ function galCreateScene(host, options, own) {
         debug,
         set(desc) {
             const was = state.desc?.covered === true;
-            state.desc = desc; state.changedAt = performance.now();
+            state.desc = desc;
+            // The component hands its description over on every render; only a different picture is a change.
+            const signature = galSceneSignature(desc);
+            if (signature !== state.signature) { state.signature = signature; wake(); }
             if (desc.covered && !was) state.coverSettle = forkForeground.setTimeout(() => { state.coverSettle = null; setCovered(true); }, GAL_COVER_SETTLE_MS);
             else if (!desc.covered && was) { forkForeground.clearTimeout(state.coverSettle); state.coverSettle = null; setCovered(false); }
         },
@@ -1263,7 +1408,7 @@ function galCreateScene(host, options, own) {
             const clean=fn=>{try{fn();}catch(error){errors.push(error);}};
             clean(()=>app.ticker.stop());
             clean(releaseForeground);clean(releaseResolution);clean(releaseCoverForeground);
-            clean(()=>{forkForeground.clearTimeout(state.coverSettle);forkForeground.clearInterval(state.coverTimer);});
+            clean(()=>{forkForeground.clearTimeout(state.coverSettle);forkForeground.clearInterval(state.coverTimer);forkForeground.clearInterval(state.settledTimer);});
             clean(()=>faceBoxObserver?.disconnect());clean(()=>emptyThemeObserver.disconnect());
             if(stageHost){
                 for(const type of ['pointerdown','pointermove','pointerup','pointercancel'])clean(()=>stageHost.removeEventListener(type,onStagePointer,{capture:true}));

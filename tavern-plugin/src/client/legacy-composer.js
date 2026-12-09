@@ -26,7 +26,7 @@ function installLegacyTavernComposer() {
       submit: text => {
         if (typeof window.submitTavernInput === 'function') return window.submitTavernInput(text);
         if (typeof window.triggerSlash === 'function') return window.triggerSlash('/send ' + text + '|/trigger');
-        throw new Error('当前对话发送入口尚未就绪');
+        throw new Error((globalThis.__dshTavernT?.("common.813577fe") ?? "当前对话发送入口尚未就绪"));
       }
     });
     releaseSender = sender.dispose;
@@ -34,16 +34,16 @@ function installLegacyTavernComposer() {
       if (typeof window.submitTavernInput === 'function') return;
       Promise.resolve().then(() => {
         if (owner.isConnected === false) return;
-        if (typeof window.triggerSlash !== 'function') throw new Error('当前对话输入框尚未就绪');
+        if (typeof window.triggerSlash !== 'function') throw new Error((globalThis.__dshTavernT?.("legacyComposer.93ee8a29") ?? "当前对话输入框尚未就绪"));
         return window.triggerSlash('/setinput ' + String(area.value || ''));
-      }).catch(error => report('开场文字填入失败：', error));
+      }).catch(error => report((globalThis.__dshTavernT?.("legacyComposer.730255a5") ?? "开场文字填入失败："), error));
     }
     area.addEventListener('input', fillInput);
     area.addEventListener('change', fillInput);
     button.addEventListener('click', function () {
       const text = String(area.value || '').trim();
       if (!text || button.disabled) return;
-      sender.send(text).then(() => { if (area.value.trim() === text) area.value = ''; }, error => report('开局消息发送失败：', error));
+      sender.send(text).then(() => { if (area.value.trim() === text) area.value = ''; }, error => report((globalThis.__dshTavernT?.("legacyComposer.f1c7bfbf") ?? "开局消息发送失败："), error));
     });
     resolveReady();
   }, rejectReady);
@@ -82,38 +82,43 @@ function installFrameHostComposer(doc, ownsFrame, submit, report, fill, read) {
   let state = tavernHostComposers.get(doc);
   function resolveOwner(allowFallback) {
     const owners = Array.from(state.owners);
-    if (!owners.length) throw new Error('卡片页面尚未就绪，请稍后再试');
+    if (!owners.length) throw new Error((globalThis.__dshTavernT?.("legacyComposer.0e403f84") ?? "卡片页面尚未就绪，请稍后再试"));
     const focused = owners.filter(function (owner) { return owner.ownsFrame(doc.activeElement); });
     if (focused.length === 1) { state.lastOwner = focused[0]; return focused[0]; }
     if (state.lastOwner && state.owners.has(state.lastOwner)) return state.lastOwner;
-    if (owners.length === 1) { state.lastOwner = owners[0]; return owners[0]; }
+    if (owners.length === 1) return owners[0];
     if (allowFallback) {
       // Native regexes focus the offscreen textarea before the host observes the
       // iframe focus. Draft sync is conversation-wide, so any mounted owner can
       // read or fill it; sending still requires an unambiguous focused frame.
-      state.lastOwner = owners[owners.length - 1];
-      return state.lastOwner;
+      return owners[owners.length - 1];
     }
-    throw new Error('无法确定输入框所属的卡片，请重新点击卡片内的选项');
+    throw new Error((globalThis.__dshTavernT?.("legacyComposer.f22b80f1") ?? "无法确定输入框所属的卡片，请重新点击卡片内的选项"));
   }
   function sync() {
-    if (!state.area) return;
+    const current = state.valueAccessor.get.call(state.area);
+    // Keep native writes visible until their input event reaches the real draft.
+    if (state.pendingFills || current !== (state.observedValue ?? '')) return current;
     let owner;
-    try { owner = resolveOwner(true); } catch (_) { return; }
-    if (typeof owner.read !== 'function') return;
+    try { owner = resolveOwner(true); } catch (_) { return current; }
     try {
-      const value = owner.read();
+      const value = owner.read?.();
       if (typeof value === 'string') {
-        state.committedValue = value;
-        if (state.area.value !== value) state.area.value = value;
+        if (current !== value) state.valueAccessor.set.call(state.area, value);
+        // Use the textarea's normalized line endings for later comparisons.
+        state.observedValue = state.valueAccessor.get.call(state.area);
+        state.fillFailed = false;
+        return state.observedValue;
       }
     } catch (_) {}
+    return current;
   }
   function commit() {
-    if (!state.area) return;
-    const value = String(state.area.value || '');
-    if (state.committedValue === value) return;
-    state.committedValue = value;
+    const value = state.valueAccessor.get.call(state.area);
+    if (state.observedValue === value && !state.fillFailed) return;
+    state.observedValue = value;
+    state.fillFailed = false;
+    state.pendingFills++;
     let owner;
     // Native option handlers commonly dispatch input and change together. Start
     // in a microtask so the pair shares one commit, including synchronous errors.
@@ -121,9 +126,11 @@ function installFrameHostComposer(doc, ownsFrame, submit, report, fill, read) {
       owner = resolveOwner(true);
       if (typeof owner.fill === 'function') return owner.fill(value);
     }).catch(function (error) {
-      if (state.committedValue === value) state.committedValue = null;
+      // Allow explicit retries while keeping the last observed DOM value so
+      // the next read can refresh from the host draft once pending fills settle.
+      if (state.observedValue === value) state.fillFailed = true;
       if (owner) owner.report(error); else report(error);
-    });
+    }).finally(function () { state.pendingFills--; });
   }
   if (!state) {
     if (doc.getElementById('send_textarea') || doc.getElementById('send_but')) return function () {};
@@ -139,11 +146,11 @@ function installFrameHostComposer(doc, ownsFrame, submit, report, fill, read) {
     // the soft keyboard for an invisible box, so ask for no virtual keyboard.
     area.id = 'send_textarea'; area.tabIndex = -1; area.setAttribute('inputmode', 'none'); button.id = 'send_but'; button.type = 'button';
     controls.append(area, button); doc.body.append(controls);
-    state = { controls, area, owners: new Set(), lastOwner: null, committedValue: null };
+    const valueAccessor = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLTextAreaElement.prototype, 'value');
+    state = { controls, area, owners: new Set(), lastOwner: null, observedValue: null, fillFailed: false, pendingFills: 0, valueAccessor };
     tavernHostComposers.set(doc, state);
-    // Native tavern regexes focus #send_textarea, read its value, append their
-    // option text and fire input. Mirror the live draft on focus so append mode
-    // keeps whatever the player already typed; input writes it back.
+    // Some legacy option panels read and append directly, without focusing the textarea.
+    Object.defineProperty(area, 'value', { configurable: true, get: sync, set: valueAccessor.set });
     area.addEventListener('focus', sync);
     area.addEventListener('input', commit);
     area.addEventListener('change', commit);
@@ -162,7 +169,13 @@ function installFrameHostComposer(doc, ownsFrame, submit, report, fill, read) {
       try { owner = resolveOwner(); } catch (error) { report(error); return; }
       const text = String(area.value || '').trim();
       if (!text) return;
-      owner.sender.send(text).then(function () { if (area.value === text) area.value = ''; }, owner.report);
+      owner.sender.send(text).then(function () {
+        if (valueAccessor.get.call(area) === text) {
+          valueAccessor.set.call(area, '');
+          state.observedValue = '';
+          state.fillFailed = false;
+        }
+      }, owner.report);
     });
   }
   const owner = { ownsFrame, report, fill, read };
@@ -223,6 +236,7 @@ function installTavernNodeCompatibility(window) {
 // Give each module a view of the host DOM whose standard ST composer controls
 // belong to that module's sandbox. Never install a shared, focus-routed sender.
 function createTavernComposerWindow(frame, host = frame.parent) {
+  const artifacts = frame.frameElement?.__dshTavernHostArtifacts;
   const ids = new Set(['send_textarea', 'send_but']);
   const HOST_NODE = Symbol.for('dsh-tavern.hostNode');
   const documents = new WeakMap(), windows = new WeakMap();
@@ -239,15 +253,14 @@ function createTavernComposerWindow(frame, host = frame.parent) {
         const value = Reflect.get(target, key, target);
         if (typeof value !== 'function') return value;
         return function (...args) {
-          const run = () => value.apply(target, args.map(unwrap));
-          const artifacts = frame.frameElement?.__dshTavernHostArtifacts;
-          return mutations.has(key) && artifacts ? artifacts.mutateRoot(target, run) : run();
+          const nodes = args.map(unwrap);
+          const run = () => value.apply(target, nodes);
+          return mutations.has(key) && artifacts ? artifacts.mutateRoot(target, key, nodes, run) : run();
         };
       },
       set(target, key, value) {
         const run = () => Reflect.set(target, key, value, target);
-        const artifacts = frame.frameElement?.__dshTavernHostArtifacts;
-        return key === 'innerHTML' && artifacts ? artifacts.mutateRoot(target, run) : run();
+        return key === 'innerHTML' && artifacts ? artifacts.mutateRoot(target, key, [], run) : run();
       }
     });
     roots.set(root, proxy); nativeRoots.set(proxy, root);
@@ -359,7 +372,6 @@ function createTavernComposerWindow(frame, host = frame.parent) {
   const frameIdQuery = id => '#' + String(id).replace(/([^\w-])/g, '\\$1');
   function lookup(doc, id) {
     if (ids.has(id)) return frame.document.getElementById(id);
-    const artifacts = frame.frameElement?.__dshTavernHostArtifacts;
     const found = artifacts ? artifacts.findElementById(id) : doc.getElementById(id);
     if (found) return found;
     const [inFrame] = frameQuery(frameIdQuery(id));
@@ -372,7 +384,7 @@ function createTavernComposerWindow(frame, host = frame.parent) {
       if (key === 'body' || key === 'head') return rootView(doc[key]);
       if (key === 'createElement' || key === 'createElementNS') return function (...args) {
         const node = doc[key](...args);
-        frame.frameElement?.__dshTavernHostArtifacts?.trackNode(node);
+        artifacts?.trackNode(node);
         return node;
       };
       if (key === 'getElementById') return id => lookup(doc, id);

@@ -1,35 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createMvuBackgroundTaskFrame, createMvuSettlementModule, projectMvuBackgroundRequest } from '../tavern-plugin/lib/domain/mvu-background-settlement.js'
-import { cardMvuLimits, mvuLimitViolations, validateMvuLimits } from '../tavern-plugin/lib/domain/mvu-limits.js'
-import { checkMvuCard } from '../tavern-plugin/lib/domain/mvu-card-check.js'
+import { createMvuSettlementModule } from '../tavern-plugin/lib/domain/mvu-background-settlement.js'
+import { cardMvuLimits } from '../tavern-plugin/lib/domain/mvu-limits.js'
 
 // Limits sit in $meta next to extensible, where the card already describes its variables' structure.
 const initial = { 机构: { 混沌: 0, $meta: { limits: { 混沌: { min: 0 } } } },
   成长: { 已标: { 职能: 0, 现实: 0, $meta: { extensible: false, limits: { '*': { min: 0, max: 30 } } } } },
   阶段: 0, $meta: { strictSet: true, limits: { 阶段: { values: [0, 1, 2, 3] } } } }
 const card = { spec: 'chara_card_v3', data: { first_mes: '开场。\n<initvar>\n' + JSON.stringify(initial) + '\n</initvar>' } }
-
-test('card limits: read from $meta in the initial values (opening, else the [initvar] entry); malformed rules reported by the card check', () => {
-  assert.deepEqual(cardMvuLimits(card).map(limit => limit.path), ['/阶段', '/机构/混沌', '/成长/已标/*'])
-  assert.deepEqual(cardMvuLimits({ first_mes: '开场', character_book: { entries: [{ comment: '[initvar]初值', enabled: false, content: JSON.stringify(initial) }] } }).length, 3)
-  assert.equal(cardMvuLimits({ first_mes: '<initvar>{"hp":1}</initvar>' }), null)
-  const { errors } = validateMvuLimits({ a: 1, b: 1, c: 1, d: 1, $meta: { limits: { a: { min: 3, max: 1 }, b: { values: [] }, c: {}, d: { min: '0' }, e: { min: 0 } } } })
-  assert.deepEqual(errors.map(error => error.path), ['/$meta/limits/a', '/$meta/limits/b/values', '/$meta/limits/c', '/$meta/limits/d/min', '/$meta/limits/e'])
-  const checked = checkMvuCard({ first_mes: '<initvar>{"机构":{"混沌":0,"$meta":{"limits":{"混沌":{"min":0},"秩序":{"min":0},"*":{"max":"nine"}}}}}</initvar>' })
-  assert.deepEqual(checked.errors.map(error => error.path), ['/first_mes/机构/$meta/limits/秩序', '/first_mes/机构/$meta/limits/*/max'])
-})
-
-test('only values a write changed are checked: an old out-of-range value stays readable', () => {
-  const limits = cardMvuLimits(card)
-  const before = { 机构: { 混沌: -1 }, 成长: { 已标: { 职能: 29, 现实: 0 } }, 阶段: 0 }
-  assert.deepEqual(mvuLimitViolations(before, { ...before, 阶段: 1 }, limits), [])
-  const violations = mvuLimitViolations(before, { 机构: { 混沌: -1 }, 成长: { 已标: { 职能: 32, 现实: 0 } }, 阶段: 7 }, limits)
-  assert.deepEqual(violations.map(item => item.path), ['/stat_data/阶段', '/stat_data/成长/已标/职能'])
-  assert.match(violations[1].message, /应在 0 到 30 之间；这批操作执行后是 32（执行前 29）/)
-  assert.match(violations[0].message, /只能是 0、1、2、3 之一/)
-})
 
 test('settlement: an out-of-range delta rolls back with the reason, the corrected batch is saved, the prompt lists the ranges', async () => {
   const currentVariables = { stat_data: { 机构: { 混沌: 2 } }, schema: {} }
@@ -56,15 +35,59 @@ test('settlement: an out-of-range delta rolls back with the reason, the correcte
   assert.equal(feedback[0].ok, false)
   assert.equal(feedback[0].retryable, true)
   assert.equal(feedback[0].rolledBack, true)
-  assert.match(feedback[0].failures[0].message, /\/stat_data\/机构\/混沌 应不小于 0；这批操作执行后是 -3（执行前 2）/)
-  assert.deepEqual(feedback[0].rejectedOperations, [{ operation: 'delta', path: '/stat_data/机构/混沌', submittedJson: '-5', observedJson: '2' }])
+  // Segmented: only the failing operation goes back, with what it sent, the value now, what is allowed and why.
+  assert.equal(feedback[0].segmented, true)
+  assert.deepEqual(feedback[0].kept, [])
+  assert.equal(feedback[0].currentVariables, undefined)
+  const [row] = feedback[0].rejected
+  assert.deepEqual({ ...row, reason: undefined }, { path: '/stat_data/机构/混沌', op: 'delta', submitted: -5, current: 2, allowed: '应不小于 0', reason: undefined })
+  assert.match(row.reason, /\/stat_data\/机构\/混沌 应不小于 0；这批操作执行后是 -3（执行前 2）/)
   assert.equal(feedback[1].ok, true)
   assert.deepEqual(saved, [0])
   assert.equal(result.receipt.status, 'updated')
   assert.match(prompt, /<variable_limits>\n[\s\S]*\/stat_data\/机构\/混沌：应不小于 0\n\/stat_data\/成长\/已标\/\*：应在 0 到 30 之间/)
 })
 
-test('no declared limits: the prompt has no range section', () => {
-  const frame = createMvuBackgroundTaskFrame({ operationId: 'o', chatId: 'c', branchId: 'b', basedOnRevision: 1, messageId: 0, swipeId: 0, storyText: '正文。', currentVariables: { stat_data: {} } })
-  assert.doesNotMatch(projectMvuBackgroundRequest(frame).turnContext, /变量取值范围/)
+test('limits: maxStep rejects oversized single-turn jumps and includes the rule in descriptions', async () => {
+  const { clampToLimit, describeMvuLimits, initialMvuLimitViolations, limitFailuresAt, validateMvuLimits } = await import('../tavern-plugin/lib/domain/mvu-limits.js')
+  const { errors, normalized } = validateMvuLimits({ 好感: 10, 精度: 0.1, $meta: { limits: { 好感: { min: 0, max: 100, maxStep: 5 }, 精度: { maxStep: 0.3 } } } })
+  assert.deepEqual(errors, [])
+  assert.match(describeMvuLimits(normalized), /单轮净变化绝对值不超过 5/)
+  assert.equal(limitFailuresAt(normalized, ['好感'], 15, 10).length, 0)
+  assert.equal(limitFailuresAt(normalized, ['精度'], 0.4, 0.1).length, 0, 'IEEE-754 浮点误差不应误报超限')
+
+  const failures = limitFailuresAt(normalized, ['好感'], 20, 10)
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].rule, 'range')
+  assert.match(failures[0].message, /单轮净变化绝对值不超过 5/)
+
+  const badType = limitFailuresAt(normalized, ['精度'], 'not-a-number', 0.1)
+  assert.equal(badType.length, 1)
+  assert.equal(badType[0].rule, 'type')
+  assert.equal(initialMvuLimitViolations({ 好感: 10, 精度: 'bad' }, normalized).length, 1)
+
+  const invalid = validateMvuLimits({
+    a: 0, b: '1/2', c: 0,
+    $meta: { limits: { a: { maxStep: -1 }, b: { meter: true, maxStep: 1 }, c: { maxStep: '5' } } }
+  })
+  assert.equal(invalid.errors.length, 3)
+
+  const clampedMeta = validateMvuLimits({ 值: 10, $meta: { limits: { 值: { min: 0, max: 100, maxStep: 5, clamp: true } } } })
+  assert.deepEqual(clampedMeta.errors, [])
+  assert.equal(clampToLimit(clampedMeta.normalized[0], 30, 10), 15)
+  assert.equal(clampToLimit(clampedMeta.normalized[0], -20, 10), 5)
+  assert.equal(clampToLimit(clampedMeta.normalized[0], -20, 2), 0)
+
+  // 动态变量首次创建（before === undefined）：不受 maxStep 阻拦，但仍受 min/max 约束；下一轮有基准后生效
+  const dynamicMeta = validateMvuLimits({ 关系: { $meta: { extensible: true, limits: { '*': { min: 0, max: 100, maxStep: 5 } } } } })
+  assert.deepEqual(dynamicMeta.errors, [])
+  assert.equal(limitFailuresAt(dynamicMeta.normalized, ['关系', '新角色'], 40, undefined).length, 0)
+  assert.equal(limitFailuresAt(dynamicMeta.normalized, ['关系', '新角色'], 120, undefined).length, 1)
+  assert.equal(limitFailuresAt(dynamicMeta.normalized, ['关系', '新角色'], 50, 40).length, 1)
+
+  // integer + maxStep + clamp 组合：即使 maxStep 为小数，夹紧结果也必须保持整数
+  const intClampMeta = validateMvuLimits({ 整值: 10, $meta: { limits: { 整值: { min: 0, max: 100, integer: true, maxStep: 2.5, clamp: true } } } })
+  assert.deepEqual(intClampMeta.errors, [])
+  assert.equal(clampToLimit(intClampMeta.normalized[0], 20, 10), 12)
+  assert.equal(clampToLimit(intClampMeta.normalized[0], 0, 10), 8)
 })

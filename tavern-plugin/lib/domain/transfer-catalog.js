@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { safeTransferFileName, transferItem } from './transfer-bundle.js'
+import { isPng, pngCardTextChunk, pngWithTextChunks } from './card-assets.js'
 
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
@@ -23,9 +24,9 @@ function uniqueEntry(used, entry) {
 // Settings worth carrying to another machine. API keys, accounts and host configuration stay out:
 // they belong to this install, and a copied key is the easiest way to leak one.
 export const TRANSFER_SETTINGS_KEYS = Object.freeze([
-  'headerItems', 'viewTabs', 'candidateDismissMode', 'candidateAutoGenerate',
-  'polishPrereview', 'storyGenerationMode', 'storyGenerationProvider', 'storyPluginOutputRegex', 'storyInputToolCall', 'storyOutputToolCall', 'storyToolThinking', 'storyToolHistoryMode', 'autoOpenStatusPanel',
-  'contextCompaction', 'defaultPlaySettings', 'retryOnFailure', 'recentReplyFirst'
+  'headerItems', 'viewTabs', 'candidatePickMode', 'candidateDismissMode', 'candidateAutoGenerate',
+  'polishEnabled', 'polishPrereview', 'storyGenerationMode', 'storyGenerationProvider', 'storyPluginOutputRegex', 'storyInputToolCall', 'storyOutputToolCall', 'storyToolThinking', 'storyToolHistoryMode', 'autoOpenStatusPanel',
+  'contextCompaction', 'defaultPlaySettings', 'retryOnFailure', 'recentReplyFirst', 'cleanHistoryToolTraces'
 ])
 
 const PART_DEFS = [
@@ -44,14 +45,11 @@ const PART_DEFS = [
   { kind: 'settings', group: 'style', label: '酒馆设置', unit: '份', supported: true, privacy: '不含密钥',
     note: '显示偏好、候选策略、舞台开关等白名单字段；不含 API Key 与账号' },
   { kind: 'chats', group: 'story', label: '对话与存档', unit: '局', supported: true, privacy: '含剧情',
-    note: '一局一个 .dshsave；导出时才生成，体积看剧情长度' },
-  // 配图没有单独的存储入口：它们随 .dshsave 的 scene/files 与附件一起走，页面上由「含对话配图」控制。
-  { kind: 'scene', group: 'story', label: '场景配图', unit: '张', supported: false,
-    note: '配图随「对话与存档」一起打包，勾选下面的「含对话配图」即可，不单独成项' },
+    note: '一局一个 .dshsave（含场景配图与本局插件媒体，可在下方控制「含对话配图」）；导出时才生成，体积看剧情长度' },
   { kind: 'memory', group: 'story', label: '游玩记忆', unit: '局', supported: true, privacy: '含私人剧情',
     note: '每局最近十轮的世界书召回记录；导入随同包的存档并进同一局，操作 id 相同的跳过。卡记忆暂不搬' },
   { kind: 'plugins', group: 'ext', label: '插件', unit: '个', supported: true, privacy: '可执行代码',
-    note: '插件文件夹原样打包；导入只复制，不启用、不执行' },
+    note: '仅包含独立插件（卡内插件随人物卡 .dshcard 一起打包）；导入只复制，不启用、不执行' },
   { kind: 'plugin-data', group: 'ext', label: '插件数据', unit: '个', supported: true, privacy: '可能含 token',
     note: '导出时剥离疑似凭据；导入会覆盖对应插件的数据' },
   { kind: 'assets', group: 'ext', label: '素材包与皮肤', unit: '包', supported: true,
@@ -76,7 +74,7 @@ export const TRANSFER_GROUPS = Object.freeze([
  */
 export function createTransferCatalog(deps) {
   const { fileResources, cardPreparation, readCardWorkspace, worldBooks, presetLibrary, promptDocuments,
-    userPreferenceProfile, regexManager, readTavernSettings, fileSize, tavernVersion, chats, plugins, materials, fonts, pluginData, skills, logs, assets, memory } = deps
+    userPreferenceProfile, regexManager, readTavernSettings, fileSize, tavernVersion, cardArchives, chats, plugins, materials, fonts, pluginData, skills, logs, assets, memory } = deps
 
   async function sizeOf(relative) {
     try { return await fileSize(relative) } catch { return 0 }
@@ -266,11 +264,23 @@ export function createTransferCatalog(deps) {
         report('cards', '人物卡', 'item', stemOf(cardPath))
         const workspace = await readCardWorkspace(cardPath)
         if (workspace === undefined) { finishedItems += 1; continue }
+        const stem = safeTransferFileName(stemOf(cardPath), 'card')
+        const archive = await cardArchives?.packBytes(cardPath, { purpose: 'migration' })
+        if (archive) {
+          const title = str(cardPreparation.project(workspace).name) || stemOf(cardPath)
+          add('cards', '人物卡', { key: cardPath, title }, stem + '.dshcard', archive)
+          finishedItems += 1
+          report('cards', '人物卡', 'item', title)
+          continue
+        }
         const characterBook = await worldBooks.characterBookForCard(cardPath).catch(() => null)
         const document = cardPreparation.present({ card: workspace, as: 'sillytavern-v3', characterBook })
         const title = str(document.name) || stemOf(cardPath)
-        add('cards', '人物卡', { key: cardPath, title }, safeTransferFileName(stemOf(cardPath), 'card') + '.json',
-          JSON.stringify(document, null, 2) + '\n')
+        const text = JSON.stringify(document, null, 2) + '\n'
+        // A card with a cover travels as a card PNG (its cover carrying the card), so the cover arrives with it.
+        const cover = typeof fileResources.readCardImage === 'function' ? await fileResources.readCardImage(cardPath).catch(() => undefined) : undefined
+        if (isPng(cover)) add('cards', '人物卡', { key: cardPath, title }, stem + '.png', pngWithTextChunks(cover, [pngCardTextChunk('chara', text), pngCardTextChunk('ccv3', text)]))
+        else add('cards', '人物卡', { key: cardPath, title }, stem + '.json', text)
         finishedItems += 1
         report('cards', '人物卡', 'item', title)
       }
@@ -370,8 +380,12 @@ export function createTransferCatalog(deps) {
     if (chats && chatKeys.length) {
       // 同一个包里已经带上世界书时，局里的开局世界书副本就是重复：每局各存一份整本 JSON，
       // 11 局能占掉几十兆。导入后这局跟随刚装回来的那本书（卡绑定的世界书）。
-      const embedWorldbook = selected(selection, 'worldbooks').length === 0
-      const embedPreset = selected(selection, 'presets').length === 0
+      const embedWorldbook = typeof options.embedWorldbook === 'boolean'
+        ? options.embedWorldbook
+        : selected(selection, 'worldbooks').length === 0
+      const embedPreset = typeof options.embedPreset === 'boolean'
+        ? options.embedPreset
+        : selected(selection, 'presets').length === 0
       const exports = await collectSubItems('chats', '对话与存档', chatKeys, onItem =>
         chats.collect(chatKeys, { images: options.images !== false, embedWorldbook, embedPreset, ...(onProgress ? { onItem } : {}) })
       )

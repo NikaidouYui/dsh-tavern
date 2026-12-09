@@ -34,11 +34,11 @@ function newEmotionId(taken, random) {
 function emotionLabelError(label, emotions, editingId) {
     const text = String(label || "").trim();
     const length = Array.from(text).length;
-    if (!length) return "请填写名称";
-    if (length > EMOTION_LABEL_MAX) return "名称最多 " + EMOTION_LABEL_MAX + " 个字";
-    if (/[|｜\[\]@\s]/.test(text)) return "名称不能含空格或 | [ ] @";
-    if ((emotions || []).some(item => item.id !== editingId && item.id === text.toLowerCase())) return "不能和差分编号重名";
-    if ((emotions || []).some(item => item.id !== editingId && item.label.toLowerCase() === text.toLowerCase())) return "已有同名差分";
+    if (!length) return tavernT("common.1502ce6c");
+    if (length > EMOTION_LABEL_MAX) return tavernT("stageBubbleModes.6a49ddc3", { p0: EMOTION_LABEL_MAX });
+    if (/[|｜\[\]@\s]/.test(text)) return tavernT("stageBubbleModes.4fba8ad3");
+    if ((emotions || []).some(item => item.id !== editingId && item.id === text.toLowerCase())) return tavernT("stageBubbleModes.2051b3e9");
+    if ((emotions || []).some(item => item.id !== editingId && item.label.toLowerCase() === text.toLowerCase())) return tavernT("stageBubbleModes.ad20f3d5");
     return "";
 }
 // Add (no id) or edit one emotion → the new list; throws when the label is invalid or the list is full.
@@ -49,28 +49,10 @@ function emotionUpsert(emotions, value, random) {
     const item = { id: value.id || "", label: String(value.label).trim(), note: Array.from(String(value.note || "").trim()).slice(0, EMOTION_NOTE_MAX).join("") };
     const index = item.id ? list.findIndex(entry => entry.id === item.id) : -1;
     if (index >= 0) { list[index] = {...list[index], ...item}; return list; }
-    if (list.length >= CUSTOM_MOOD_MAX) throw new Error("最多 " + CUSTOM_MOOD_MAX + " 个差分");
+    if (list.length >= CUSTOM_MOOD_MAX) throw new Error(tavernT("stageBubbleModes.ca338a6b", { p0: CUSTOM_MOOD_MAX }));
     item.id = newEmotionId(list.map(entry => entry.id), random);
     return list.concat([item]);
 }
-// Characters that have an image (avatar variant or full-size) for this emotion.
-function emotionUsers(config, id) {
-    return ((config && config.characters) || []).filter(item => item && ((item.moods && item.moods[id]) || (item.full && item.full[id]))).map(characterLabel);
-}
-// Remove an emotion and the characters' images for it.
-function emotionRemove(config, id) {
-    const strip = map => { if (!map || !(id in map)) return map; const next = { ...map }; delete next[id]; return next; };
-    return { ...config, emotions: customEmotions(config).filter(item => item.id !== id),
-        characters: ((config && config.characters) || []).map(item => item && ((item.moods && id in item.moods) || (item.full && id in item.full)) ? { ...item, moods: strip(item.moods), full: strip(item.full) } : item) };
-}
-
-// 简单 → 自动演出: one switch for the director (automatic scene changes) and the music together.
-function autoStageState(stage) {
-    const director = Boolean(stage && stage.director === true), music = Boolean(stage && stage.music === true);
-    return { on: director || music, partial: director !== music };
-}
-function autoStagePatch(on) { return { director: Boolean(on), music: Boolean(on) }; }
-
 // The stage fields the settings panels write. The retired worldview and the derived protagonist are never
 // sent back (characters carry offstage now); the old tag filters went with the asset-library sources.
 // Sources always go out in the new shape.
@@ -86,7 +68,7 @@ function bubbleOutgoing(config) {
     if (next.stage) next.stage = stageOutgoing(next.stage);
     const template = next.injection && typeof next.injection.template === "string" ? next.injection.template : "";
     const injection = next.injection || {};
-    next.injection = { template, extra: typeof injection.extra === "string" ? injection.extra : "", ...(injection.placement ? { placement: { ...injection.placement } } : {}) };
+    next.injection = { template, extra: typeof injection.extra === "string" ? injection.extra : "", ...(typeof injection.format === "string" && injection.format.trim() ? { format: injection.format } : {}), ...(injection.placement ? { placement: { ...injection.placement } } : {}) };
     if (Array.isArray(next.emotions)) next.emotions = customEmotions(next).map(item => item.note ? item : { id: item.id, label: item.label, ...(item.words ? {words:item.words} : {}) });
     return next;
 }
@@ -104,11 +86,11 @@ function characterIssues(character, models, voiceOn) {
     const item = character || {}, issues = [];
     const list = models || [];
     if (item.offstage) return issues;
-    if ((!item.portrait || (list.length && !list.some(model => model.id === item.portrait && !model.retired)))) issues.push("立绘");
-    if (voiceOn && !item.voice) issues.push("配音");
+    if ((!item.portrait || (list.length && !list.some(model => model.id === item.portrait && !model.retired)))) issues.push(tavernT("assetPackFigureUi.3ba83ed2"));
+    if (voiceOn && !item.voice) issues.push(tavernT("common.0f10bb37"));
     return issues;
 }
-function characterLabel(character) { return character && (character.name || character.alias) || "未命名"; }
+function characterLabel(character) { return character && (character.name || character.alias) || tavernT("common.35563060"); }
 
 // ---------- Components ----------
 // the old 简单 / 高级 panels, their rows and switches had no caller and were

@@ -3,6 +3,7 @@ import { foregroundFrameText } from './agent-input-frame.js'
 import { worldbookSnapshot } from './worldbook-snapshot.js'
 import { promptSectionBody } from './prompt-section.js'
 import { liveContextUpdate, cardSystemPromptSnapshot, cardSystemPromptSource } from './card-system-prompt.js'
+import playFeatures from '../../shared/play-features.cjs'
 
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
@@ -38,7 +39,9 @@ export function createForegroundFrameSessionAdapter(options = {}) {
     const fixedRules = frame.contributions.filter(isFixedRule).map(item => item.text).join('\n\n')
     const previousRules = liveContextUpdate(input.session, 'writingRulesSnapshot', input.historyMessages || messages)
     const rulesChanged = fixedRules !== (previousRules?.text || '')
-    const contributions = frame.contributions.filter(item => item.slot !== 'activeWorldbook' && !isFixedRule(item))
+    const contributions = frame.contributions.filter(item => item.slot !== 'activeWorldbook' && !isFixedRule(item)
+      && (playFeatures.storyLedger || item.source?.stage !== 'ledger')
+      && (item.source?.stage !== 'context-plan' || item.source?.sectionKind !== 'posture'))
     const snapshots = snapshot ? [{
       id: makeId() + ':worldbook', role: 'user',
       content: [{ type: 'text', text: snapshot.rendered }],
@@ -46,7 +49,7 @@ export function createForegroundFrameSessionAdapter(options = {}) {
         worldbookSnapshot: snapshot, ...(delta ? { worldbookEntrySnapshots: delta.records } : {}), ...(frame.source?.worldBook?.virtualWorldbook ? { virtualWorldbook: frame.source.worldBook.virtualWorldbook } : {}), trace: { frameId: frame.frameId, turn: frame.turn, operationId: frame.operationId } }
     }] : []
     if (rulesChanged) {
-      const rendered = '【正文固定规则】\n以下规则持续有效，替代此前同名规则；直到另行更新。\n' + (fixedRules || '此前正文固定规则已撤回。')
+      const rendered = '【正文固定规则】\n' + (fixedRules || '此前正文固定规则已撤回。')
       snapshots.push({ id: makeId() + ':writing-rules', role: 'user', content: [{ type: 'text', text: rendered }],
         source: { kind: 'plugin:dsh-tavern', form: 'writing-rules', trace: { frameId: frame.frameId,
           writingRulesSnapshot: { schemaVersion: 1, text: fixedRules, rendered } } } })
@@ -60,6 +63,15 @@ export function createForegroundFrameSessionAdapter(options = {}) {
           trace: { frameId: frame.frameId, turn: frame.turn, operationId: frame.operationId, ...cardSystemPromptSource(update) } }
       })
     }
+    // What changed in the foreground capabilities since the live context told the model (foreground-capabilities.js):
+    // its own message, whose trace record the next turns read back to send only newer changes.
+    const capabilityUpdate = frame.source?.foregroundCapabilityUpdate
+    if (capabilityUpdate?.rendered) snapshots.push({
+      id: makeId() + ':foreground-capability-update', role: 'user',
+      content: [{ type: 'text', text: capabilityUpdate.rendered }],
+      source: { kind: 'plugin:dsh-tavern', form: 'foreground-capability-update',
+        trace: { frameId: frame.frameId, turn: frame.turn, operationId: frame.operationId, foregroundCapabilityUpdate: capabilityUpdate } }
+    })
     const text = foregroundFrameText({ contributions })
     if (text === '') return { messages: messages.concat(snapshots), receipt: { appended: snapshots.length > 0, reason: snapshots.length ? 'appended' : 'empty', frameId: frame.frameId } }
     const sections = contributions.map(function (item, index) {

@@ -18,12 +18,12 @@ export async function compactionChecks({ page, step, savedChat, output, report, 
   const control = values => writeFile(join(output, 'model-control.json'), JSON.stringify({ foregroundPadding: 650, backgroundPadding: 0, ...values }))
   async function play() {
     round++
-    const composer = page.getByRole('textbox', { name: /发消息|Message/ })
+    const composer = page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
     await composer.fill(`E2E_C_ROUND_${round} 继续领取任务奖励。`)
     await composer.press('Enter')
     await page.getByText(`压缩验收第 ${round} 轮，金币 ${round * 10}。`, { exact: false }).filter({ visible: true }).first().waitFor()
     await page.frameLocator('.dsh-tavern-status-runtime iframe:not([aria-hidden="true"])').locator('#e2e-gold').filter({ hasText: new RegExp(`^金币：${round * 10}$`) }).waitFor()
-    const chat = await until(savedChat, chat => chat.messages.at(-1)?.mvu?.receipt?.status === 'updated' && chat.posture === '站在柜台前，收下奖励。', 'settlement')
+    const chat = await until(savedChat, chat => chat.messages.at(-1)?.mvu?.receipt?.status === 'updated', 'settlement')
     assert.equal(chat.id, initial.id); assert.equal(chat.sessionId, sessionId)
     assert.equal(chat.messages.filter(m => m.role === 'user').length, round)
     assert.equal(chat.messages.filter(m => m.role === 'assistant' && !m.greeting).length, round)

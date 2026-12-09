@@ -17,16 +17,18 @@ import { createChatPersistence } from '../../tavern-plugin/lib/domain/chat-persi
 import { createChatJournalStore } from '../../tavern-plugin/lib/domain/chat-journal-store.js'
 import { createProfileDataStore } from '../../tavern-plugin/lib/profile-data-store.js'
 import { createSessionStablePrefixStorage, ensureSessionStablePrefix, sessionStablePrefixSections } from '../../tavern-plugin/lib/domain/session-stable-prefix.js'
+import { markTavernSectionsLiteral } from '../../tavern-plugin/lib/domain/literal-sections.js'
 import { createStoryTimeline } from '../../tavern-plugin/lib/domain/story-timeline.js'
 
-export async function createInitializationNative(bootPath, { preset, contextWindow = 2000, modelStream, cardOverrides, userPreferenceProfile, assembleStablePrefix = true, nativeTools = true } = {}) {
+export async function createInitializationNative(bootPath, { preset, contextWindow = 2000, modelStream, cardOverrides, userPreferenceProfile, settings = {}, assembleStablePrefix = true, nativeTools = true, workbenchTaskForChat } = {}) {
   const bootUrl = pathToFileURL(bootPath)
   const { boot } = await import(bootUrl.href)
   const { LlmAdapter } = await import(new URL('../../dsh-llm/lib/index.js', bootUrl))
   const { Session } = await import(new URL('../../dsh-session/lib/index.js', bootUrl))
   const root = await mkdtemp(join(tmpdir(), 'tavern-initialization-native-'))
   const config = join(root, 'host.yml')
-  const toolExecutor = !nativeTools ? [] : await import(new URL('../../dsh-tool-executor-native/lib/index.js', bootUrl)).then(() => ['dsh-tool-executor-native'], () => [])
+  const toolExecutor = !nativeTools ? [] : await import(new URL('../../dsh-tool-registry-native/lib/index.js', bootUrl)).then(() => ['dsh-tool-registry-native'], () =>
+    import(new URL('../../dsh-tool-executor-native/lib/index.js', bootUrl)).then(() => ['dsh-tool-executor-native'], () => []))
   const packages = ['dsh-system-prompt', 'dsh-tools', ...toolExecutor, 'dsh-agent', 'dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-token-meter', 'dsh-commands', 'dsh-agent-loop']
   await writeFile(config, packages.map(name => '- id: ' + name + '\n  name: ' + new URL('../../' + name + '/lib/index.js', bootUrl).href + '\n').join(''))
   const ctx = await boot('initialization-native-test', config)
@@ -42,10 +44,10 @@ export async function createInitializationNative(bootPath, { preset, contextWind
   if (assembleStablePrefix) ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
     const assembly = await next()
     assembly.sections = sessionStablePrefixSections(context.agent.session)
-    return assembly
+    return markTavernSectionsLiteral(assembly)
   })
   ctx.baseUrl = bootUrl.href
-  const requests = [], state = { failMarker: false, failFlush: false }, handles = new Set()
+  const requests = [], state = { failMarker: false, failFlush: false, extensions: {}, openingPreset: null }, handles = new Set()
   const selection = { provider: 'initialization-fixture', model: 'text' }
   const sessionId = 'opening-session'
   const worldBooks = { bound: async () => ({ view: { entries: [
@@ -94,12 +96,12 @@ export async function createInitializationNative(bootPath, { preset, contextWind
     const snapshots = createPlayCardSnapshots({ worldBooks, planner: createContextPlanner({ prompt: () => '' }), readCard: async () => card, writeChat: write, userPreferenceProfile })
     const timeline = createStoryTimeline({ id: () => randomUUID() })
     const initialization = createConversationInitialization({
-      cards: { read: async () => card, readChat: async () => card, script: async () => undefined, extensions: async () => ({}) },
+      cards: { read: async () => card, readChat: async () => card, script: async () => undefined, extensions: async () => state.extensions },
       chats: { resolve: registry.resolve, publish: registry.publish, write, update: persistence.update, openingSwitchState: registry.resolve },
-      snapshots, timeline, userPreferenceProfile,
-      presets: { fullSnapshot: async () => null }, settings: async () => ({}),
+      snapshots, timeline, userPreferenceProfile, workbenchTaskForChat,
+      presets: { fullSnapshot: async () => state.openingPreset }, settings: async () => settings,
       logger: { warn() {} }, emptyCardWorkspace: () => ({}), id: () => randomUUID(), present: async chat => structuredClone(chat),
-      native: { wait: async () => target, assertReplacementAllowed() {}, selection: () => selection, ensurePrefix: (session, text) => ensureSessionStablePrefix(session, text, storage),
+      native: { wait: async () => target, assertReplacementAllowed() {}, selection: () => selection, ensurePrefix: (session, text, revision) => ensureSessionStablePrefix(session, text, storage, revision),
         flush: session => target.agent ? ctx.sessions.flush(session) : flush(session) }
     })
     importer = createChatHistoryImportService({ initialization, cards: { read: async () => card }, worldBooks, store: data,

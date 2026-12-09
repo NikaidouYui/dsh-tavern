@@ -57,8 +57,10 @@ export function applyStateImageMapping(before, mapping) {
 // Replacement creates a new identity. The old descriptor, paths, avatars and calibration stay reachable.
 export function addStateImage(figure, sprites, {outfitKey,stateId,imageId: requestedImageId,image,assets,renderer = {},avatar,avatarCrop,avatarCropAuto,anatomy,replaceImageId,defaultImage = false}) {
   check(figure.schemaVersion === 2,'$.figure','Migrate this figure before adding pool images')
-  const outfit = figure.outfits.find(row=>row.key===outfitKey), pool = outfit?.sprite?.imagePools?.[stateId]
-  check(pool,'$.stateId','An existing semantic pool is required','MISSING_DEPENDENCY')
+  const outfit = figure.outfits.find(row=>row.key===outfitKey), pools = outfit?.sprite?.imagePools
+  check(pools && (figure.emotions || []).some(state=>state.id===stateId),'$.stateId','A declared 差分 of an image-pool outfit is required','MISSING_DEPENDENCY')
+  // a 差分's first picture in this outfit opens its pool
+  const pool = pools[stateId] || {imageIds:[],defaultImageId:null}
   const sprite = sprites[outfit.sprite.manifestKey], images = imageContract.spriteImageTable(sprite)
   const largest = Math.max(0,...Object.keys(images).map(id=>/^im(\d+)$/.exec(id)?.[1] || 0))
   const imageId = requestedImageId ?? 'im'+String(largest+1).padStart(3,'0')
@@ -94,8 +96,13 @@ export function addStateImage(figure, sprites, {outfitKey,stateId,imageId: reque
     }
   }
   images[imageId] = proposed
+  pools[stateId] = pool
   pool.imageIds = pool.imageIds.filter(id=>id !== replaceImageId).concat(imageId)
-  if (defaultImage || pool.defaultImageId === replaceImageId) pool.defaultImageId = imageId
+  if (defaultImage || pool.defaultImageId === replaceImageId || pool.defaultImageId === null) pool.defaultImageId = imageId
+  // an avatar-only 差分's head shot becomes the head of its first picture
+  if (outfit.avatars?.[stateId] && imageId !== stateId && !Object.hasOwn(images,stateId) && pool.imageIds.length === 1) {
+    outfit.avatars[imageId] ??= outfit.avatars[stateId]; delete outfit.avatars[stateId]
+  }
   if (avatar !== undefined) (outfit.avatars ||= {})[imageId] = avatar
   for (const [key,value] of Object.entries({avatarCrop,avatarCropAuto,anatomy})) if (value !== undefined) (outfit.sprite[key] ||= {})[imageId] = structuredClone(value)
   return imageId
@@ -145,33 +152,10 @@ function validateImageRemovals(before,after,rows) {
 // row may re-cut it in place; the image, its resources and calibration stay immutable. An explicit imageRemovals row
 // withdraws an image no pool offers.
 export function retainPublishedStateImages(before, after, avatarRewrites = new Map(), imageResolutions = [], avatarReplacements = [], imageRemovals = []) {
-  const resolved = validateImageResolutions(before, after, imageResolutions)
-  const avatars = validateAvatarReplacements(before, after, avatarReplacements)
-  const removed = validateImageRemovals(before, after, imageRemovals)
-  if (before?.manifest.schemaVersion !== 2) return
-  for (const [id, figure] of Object.entries(before.figures)) {
-    const next = after.figures[id]
-    if (!next) continue // Explicit figure deletion withdraws the resource, unlike retiring a state/image.
-    for (const outfit of figure.outfits) {
-      if (!outfit.sprite?.imagePools) continue
-      const target = next.outfits.find(row=>row.key===outfit.key)
-      if (!target) continue
-      check(target.sprite?.manifestKey === outfit.sprite.manifestKey,'$.sprite.manifestKey','Published image manifests are immutable; add a new outfit to withdraw an old one')
-      const oldSprite = before.sprites[outfit.sprite.manifestKey], newSprite = after.sprites[target.sprite.manifestKey]
-      for (const imageId of Object.keys(imageContract.spriteImageTable(oldSprite))) {
-        if (resolved.has(id+'/'+outfit.key+'/'+imageId) || removed.has(id+'/'+outfit.key+'/'+imageId)) continue
-        const path = '$.figures.'+id+'.outfits.'+outfit.key+'.images.'+imageId
-        check(Object.hasOwn(imageContract.spriteImageTable(newSprite),imageId),path,'Retired images remain historical roots; remove an image in no pool only by an explicit imageRemovals row')
-        const original=imageClosure(outfit,oldSprite,imageId)
-        // Only the native technical-resolution transaction can supply this map.
-        // Every other image, mouth/eye, crop and anatomy field stays immutable.
-        if(avatarRewrites.has(original.avatar))original.avatar=avatarRewrites.get(original.avatar)
-        if(avatars.has(id+'/'+outfit.key+'/'+imageId))original.avatar=avatars.get(id+'/'+outfit.key+'/'+imageId)
-        const next = imageClosure(target,newSprite,imageId), changed = Object.keys(original).filter(key=>canonicalJson(original[key]) !== canonicalJson(next[key]))
-        check(!changed.length,path+'.'+changed[0],'Published image closure changed ('+changed.join(', ')+'); replace with a new image identity','IMMUTABLE_IMAGE')
-      }
-    }
-  }
+  validateImageResolutions(before, after, imageResolutions)
+  validateAvatarReplacements(before, after, avatarReplacements)
+  validateImageRemovals(before, after, imageRemovals)
+  // A replacement keeps the image identity, so old chats show the current picture.
 }
 
 // Explicit technical replacement: same authored pose, new raster and source-bound geometry.
@@ -180,7 +164,7 @@ export function retainPublishedStateImages(before, after, avatarRewrites = new M
 export function replaceStateImageResolution(figure, sprites, input) {
   const {outfitKey,imageId,image,assets,renderer={},avatar,avatarCrop,avatarCropAuto,anatomy,removeImageId}=input
   const outfit=figure.outfits.find(o=>o.key===outfitKey),sprite=sprites[outfit?.sprite?.manifestKey],table=imageContract.spriteImageTable(sprite),pools=outfit?.sprite?.imagePools
-  check(sprite?.kind==='layered-static-sprites' && table?.[imageId] && (pools ? figure.schemaVersion===2 : !removeImageId && figure.emotions.some(state=>state.id===imageId)),'$.imageId','Resolution replacement requires an existing layered whole image')
+  check(['layered-static-sprites','static-sprites'].includes(sprite?.kind) && table?.[imageId] && (pools ? figure.schemaVersion===2 : !removeImageId && figure.emotions.some(state=>state.id===imageId)),'$.imageId','Resolution replacement requires an existing layered whole image')
   if(pools) {
     const active=Object.values(pools).some(pool=>pool.imageIds.includes(removeImageId||imageId))
     check(active||removeImageId&&!table[removeImageId]&&Object.values(pools).some(pool=>pool.imageIds.includes(imageId)),'$.imageId','Resolution target must be active')
@@ -230,7 +214,7 @@ function validateAvatarReplacements(before,after,rows) {
     const {figureId,outfitKey,imageId,expectedAvatar}=row,key=figureId+'/'+outfitKey+'/'+imageId
     check(!replaced.has(key),'$.avatarReplacements','Duplicate avatar replacement declaration')
     const oldOutfit=before?.figures[figureId]?.outfits.find(o=>o.key===outfitKey),newOutfit=after.figures[figureId]?.outfits.find(o=>o.key===outfitKey)
-    check(oldOutfit?.sprite?.imagePools&&imageContract.spriteImageTable(before.sprites[oldOutfit.sprite.manifestKey])?.[imageId],'$.avatarReplacements','Avatar replacement needs a published pool image','REVISION_CONFLICT')
+    check(oldOutfit?.sprite&&imageContract.spriteImageTable(before.sprites[oldOutfit.sprite.manifestKey])?.[imageId],'$.avatarReplacements','Avatar replacement needs a published image','REVISION_CONFLICT')
     const next=newOutfit?.avatars?.[imageId],current=oldOutfit.avatars?.[imageId]??null
     check(/^[a-f0-9]{64}$/.test(next||'')&&next!==expectedAvatar,'$.avatarReplacements','Declared avatar replacement is missing')
     // A replay of the applied replacement finds the new avatar already published.
@@ -251,18 +235,19 @@ function validateImageResolutions(before,after,rows) {
     const oldSprite=before?.sprites[oldOutfit?.sprite?.manifestKey],newSprite=after.sprites[newOutfit?.sprite?.manifestKey]
     const oldTable=imageContract.spriteImageTable(oldSprite),newTable=imageContract.spriteImageTable(newSprite)
     const old=oldTable?.[imageId],next=newTable?.[imageId]
-    check(old&&next&&oldSprite.kind==='layered-static-sprites'&&newSprite.kind===oldSprite.kind&&oldOutfit.sprite.manifestKey===newOutfit.sprite.manifestKey,'$.imageResolutions','Resolution target changed','REVISION_CONFLICT')
+    check(old&&next&&['layered-static-sprites','static-sprites'].includes(oldSprite.kind)&&newSprite.kind===oldSprite.kind&&oldOutfit.sprite.manifestKey===newOutfit.sprite.manifestKey,'$.imageResolutions','Resolution target changed','REVISION_CONFLICT')
     const original=imageClosure(oldOutfit,oldSprite,imageId),updated=imageClosure(newOutfit,newSprite,imageId)
     if(canonicalJson(original)!==canonicalJson(updated)) {
-      check(oldOutfit.sprite.assets[old.stage?.src]===row.expectedMedia,'$.expectedMedia','Resolution source changed','REVISION_CONFLICT')
-      // Mouth and eye patches are source-bound layers of the raster: their pixels and rects follow it.
+      check(oldOutfit.sprite.assets[old.stage?.src??old.src]===row.expectedMedia,'$.expectedMedia','Resolution source changed','REVISION_CONFLICT')
+      // Mouth and eye patches are source-bound layers of the raster: their pixels and rects follow it (per-frame mouth rects included).
+      // A flat static image is its src alone.
       // Which blink phases exist is pose semantics and stays.
       const shape=image=>{
         const result=structuredClone(image)
-        check(!result.binding&&!result.stage?.mouthByFrame&&!result.stage?.mouthOcclusionMask,'$.image','Unsupported resolution rig or mask')
-        for(const key of ['mouthSet','mouthFrames','closedMouthFrame'])delete result[key]
+        check(!result.binding&&!result.stage?.mouthOcclusionMask,'$.image','Unsupported resolution rig or mask')
+        for(const key of ['src','mouthSet','mouthFrames','closedMouthFrame'])delete result[key]
         for(const view of [result.stage,result.portrait])if(view) {
-          for(const key of ['src','width','height','mouth','mouthFrames'])delete view[key]
+          for(const key of ['src','width','height','mouth','mouthByFrame','mouthFrames'])delete view[key]
           if(view.blink)view.blink=['closed','half'].filter(phase=>view.blink[phase])
         }
         return result

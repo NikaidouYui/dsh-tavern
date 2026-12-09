@@ -1,7 +1,8 @@
 import { bodyGenerationFailure } from './body-generation-failure.js'
 import { getCapturedThoughtSignature } from './tool-protocol-enforcement.js'
 import { randomUUID, createHash } from 'node:crypto'
-import { sessionEvents } from './session-events.js'
+import { sessionEvents, sessionScanState } from './session-events.js'
+import { turnStartIndex } from './session-turn-input.js'
 import { createSessionSurfaceMutator } from './session-surface-mutations.js'
 import { toolResultsOf } from './tool-result-message.js'
 
@@ -32,7 +33,7 @@ export const STORY_SUBMIT_PROMPT_STRICT = [
   '</output_method>'
 ].join('\n')
 
-export const STORY_SUBMIT_THINK_NOTE = '调用 submit_story 时，先在 think 参数中完成充分的剧情构思与细节推演，再在 content 参数中写入完整的正式正文。'
+export const STORY_SUBMIT_THINK_NOTE = '调用 submit_story 时，若参数中包含思考字段（analysis 或 think），先在其中完成充分的剧情构思与细节推演，再在 content 参数中写入完整的正式正文。'
 
 // Input-only: the tool is declared solely so the replayed history's calls name a
 // tool the provider knows about. It is not this turn's output channel.
@@ -43,14 +44,15 @@ export const STORY_INPUT_ONLY_PROMPT = [
   '</output_method>'
 ].join('\n')
 
-export function buildStorySubmitWireSchema({ includeThink = false, extraParts = [] } = {}) {
+export function buildStorySubmitWireSchema({ includeThink = false, thinkField = 'think', extraParts = [] } = {}) {
   const properties = {}
   const order = []
   const required = []
+  const resolvedThinkField = thinkField === 'analysis' ? 'analysis' : 'think'
   if (includeThink) {
-    properties.think = { type: 'string', description: STORY_THINK_DESCRIPTION }
-    order.push('think')
-    required.push('think')
+    properties[resolvedThinkField] = { type: 'string', description: STORY_THINK_DESCRIPTION }
+    order.push(resolvedThinkField)
+    required.push(resolvedThinkField)
   }
   properties.content = { type: 'string', description: STORY_CONTENT_DESCRIPTION }
   order.push('content')
@@ -125,14 +127,12 @@ function extractToolReplayMetadata(message, toolCallId) {
 export function storySubmissionForTurn(session, turn) {
   const events = sessionEvents(session)
   const visible = Array.isArray(session?.surface?.nodes) ? new Set(session.surface.nodes.map(Number)) : null
-  let start = -1
-  for (let index = events.length - 1; index >= 0; index--) {
-    if (events[index]?.type === 'turn/start' && Number(events[index].data?.turn) === Number(turn)) { start = index; break }
-  }
+  const start = turnStartIndex(events, turn)
   const messages = new Map()
   const calls = new Map()
   for (let index = start + 1; index < events.length; index++) {
     const event = events[index]
+    if (start >= 0 && event?.type === 'turn/start' && Number(event.data?.turn) !== Number(turn)) break
     const data = event?.data
     if (Number(data?.turn) !== Number(turn)) continue
     if (event.type === 'assistant/message' && data.message?.source?.kind === 'model' && (!visible || visible.has(Number(event.seq ?? index)))) {
@@ -167,8 +167,11 @@ export function storySubmissionForTurn(session, turn) {
         } else {
           const parsedArgs = JSON.parse(model.block.arguments)
           content = validContent(parsedArgs.content)
-          if (typeof parsedArgs.think === 'string' && parsedArgs.think.trim() !== '') {
-            toolThinkText = parsedArgs.think.trim()
+          const rawThink = typeof parsedArgs.analysis === 'string' && parsedArgs.analysis.trim() !== ''
+            ? parsedArgs.analysis
+            : parsedArgs.think
+          if (typeof rawThink === 'string' && rawThink.trim() !== '') {
+            toolThinkText = rawThink.trim()
           }
         }
       } catch { continue }
@@ -237,12 +240,8 @@ export function foldStorySubmission(session, result, bodyText, messageId) {
 }
 
 export function activeStoryTurn(session) {
-  const events = sessionEvents(session)
-  for (let index = events.length - 1; index >= 0; index--) {
-    if (events[index]?.type === 'turn/end') return null
-    if (events[index]?.type === 'turn/start') return Number(events[index].data?.turn) || null
-  }
-  return null
+  const open = Number(sessionScanState(session).openTurn)
+  return Number.isFinite(open) && open > 0 ? open : null
 }
 
 /** Executed exclusively by the host; the durable tool result is the receipt. */
@@ -253,6 +252,7 @@ export function createStorySubmissionTool({ chatForSession, enabled, isBackgroun
     parameters: {
       // Host schema compiler (dsh-tools) rejects `required` present with a non-true
       // value; omitting the key is how a parameter stays optional.
+      analysis: { type: 'string', description: STORY_THINK_DESCRIPTION },
       think: { type: 'string', description: STORY_THINK_DESCRIPTION },
       content: { type: 'string', required: true, description: STORY_CONTENT_DESCRIPTION }
     },
@@ -265,7 +265,7 @@ export function createStorySubmissionTool({ chatForSession, enabled, isBackgroun
       if (!sessionId || isBackground(sessionId)) throw new Error('正文提交只用于前台游玩回合')
       if (await pluginGeneration(sessionId)) throw new Error('本轮正文必须由插件生成，请调用 tavern_generate_body')
       const chat = await chatForSession(sessionId)
-      if (!storyToolCallEnabled(chat, await enabled())) throw new Error('未开启输入或输出走工具调用')
+      if (!storyToolCallEnabled(chat, await enabled(sessionId))) throw new Error('未开启输入或输出走工具调用')
       const turn = activeStoryTurn(session)
       if (turn === null) throw new Error('当前没有正在生成的游玩回合')
       const content = validContent(args?.content)

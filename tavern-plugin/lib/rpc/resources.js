@@ -1,6 +1,9 @@
 import { normalizeResourcePath } from '../domain/file-resources.js'
+import { scriptChapters } from '../domain/script-chapters.js'
 import { canonicalTavernSkillName } from '../domain/tavern-skills.js'
 import { worldBookViewForWire } from '../domain/worldbook-resource.js'
+
+const SCRIPT_PREVIEW_CHUNKS_PER_PAGE = 10
 
 // Records handed to the client keep only what the panels render: the server-side `rawEntry`
 // and `raw` copies of the source text stay here (they triple a large book's payload).
@@ -12,12 +15,19 @@ function worldBookForClient(record, options) {
 // World books, presets, skills, scripts, regex and guide libraries.
 // `deps` carries the services ../index.js builds; dispatchMethod routes by method name.
 export function createResourceHandlers(deps) {
-  const { agentRegistry, bindScript, chatForSession, chatHeaderForSession, ctx, dataRoot, deletePreset,
+  const { agentRegistry, bindScript, boundScriptActivation, chatForSession, chatHeaderForSession, ctx, dataRoot, deletePreset,
     deleteResource, deleteScript, exportSettingsBundle, fileResources, groupOfMode, guideLibrary,
     importPreset, importScript, importSettingsBundle, importSource, listTavernResources, presetLibrary,
-    previewPreset, readScript, readTavernSettings, renameResource, runtimePresets,
-    scriptContinuity, scriptNavigation, sessionActivity, skillImportFiles, str, tavernSkills, updateChat,
+    previewPreset, readScript, readTavernSettings, renameResource, resourceGraph, runtimePresets,
+    scriptContinuity, scriptNavigation, scriptOrganization, sessionActivity, skillImportFiles, str, tavernSkills, updateChat,
     updateTavernSettings, worldBooks } = deps
+  async function skillsWithWritingDefaults() {
+    const [skills, settings] = await Promise.all([tavernSkills.list(), readTavernSettings()])
+    const disabled = new Set(settings.defaultDisabledWritingSkills)
+    return skills.map(skill => skill.agents.includes('foreground')
+      ? { ...skill, defaultEnabled: !disabled.has(skill.name) }
+      : skill)
+  }
   return {
     async getResourceWorkspace(args) {
       const workspaceId = args?.workspaceId
@@ -35,11 +45,88 @@ export function createResourceHandlers(deps) {
     async listResources(args) {
       return await listTavernResources()
     },
+    async getScriptOrganization() {
+      return { tags: (await scriptOrganization.read()).tags }
+    },
+    async organizeScripts(args) {
+      return { tags: (await resourceGraph.organizeScripts(args || {})).tags }
+    },
     async getResource(args) {
       const resourcePath = normalizeResourcePath(args && args.path, 'source')
+      if (args?.page !== undefined) {
+        if (!Number.isSafeInteger(args.page) || args.page < 1) throw new Error('请输入有效的剧本页码')
+        const script = await readScript(resourcePath)
+        if (!script) throw new Error('剧本不存在: ' + resourcePath)
+        const totalChunks = script.chunks.length
+        const chapters = args?.byChapter === true ? scriptChapters(script) : []
+        if (chapters.length > 0) {
+          const pageCount = chapters.length
+          const page = Math.min(args.page, pageCount)
+          const current = chapters[page - 1]
+          return {
+            path: resourcePath,
+            mode: 'chapter',
+            page,
+            pageCount,
+            chapterTitle: current.title,
+            charCount: current.charCount,
+            totalChunks,
+            startChunk: current.startChunk,
+            endChunk: current.endChunk,
+            text: current.text
+          }
+        }
+        const pageSize = args?.pageSize === undefined
+          ? SCRIPT_PREVIEW_CHUNKS_PER_PAGE
+          : (Number.isSafeInteger(args.pageSize) && args.pageSize >= 1 && args.pageSize <= 20 ? args.pageSize : null)
+        if (!pageSize) throw new Error('每页块数须为 1–20 的整数')
+        const pageCount = Math.max(1, Math.ceil(totalChunks / pageSize))
+        const page = Math.min(args.page, pageCount)
+        const start = (page - 1) * pageSize
+        const slice = script.chunks.slice(start, start + pageSize)
+        const text = slice.map(chunk => chunk.text).join('')
+        const startChunk = slice.length ? start + 1 : 0
+        const endChunk = slice.length ? start + slice.length : 0
+        return {
+          path: resourcePath,
+          mode: 'page',
+          page,
+          pageCount,
+          pageSize,
+          chapterTitle: pageCount > 1 ? '第 ' + page + ' 页' : '',
+          totalChunks,
+          startChunk,
+          endChunk,
+          text
+        }
+      }
       const text = await fileResources.readText(resourcePath)
       if (text === undefined) throw new Error('剧本不存在: ' + resourcePath)
       return { path: resourcePath, text }
+    },
+    async getResourceHeadings(args) {
+      const resourcePath = normalizeResourcePath(args && args.path, 'source')
+      const script = await readScript(resourcePath)
+      if (!script) throw new Error('剧本不存在: ' + resourcePath)
+      const chapters = scriptChapters(script)
+      return {
+        path: resourcePath,
+        mode: chapters.length > 0 ? 'chapter' : 'page',
+        totalChunks: script.chunks.length,
+        chapters: chapters.map(ch => ({
+          index: ch.index,
+          title: ch.title,
+          charCount: ch.charCount,
+          startChunk: ch.startChunk,
+          endChunk: ch.endChunk
+        })),
+        headings: chapters.map(ch => ({
+          index: ch.index,
+          chunk: ch.startChunk,
+          title: ch.title,
+          charCount: ch.charCount
+        }))
+      }
     },
     async setGlobalWorldBook(args) {
       // 快捷面板开关全局生效：只回身份与 revision，视图用客户端的乐观结果。
@@ -80,6 +167,26 @@ export function createResourceHandlers(deps) {
         return Object.assign(worldBookForClient(record, { summaryOnly: true }), { summaryOnly: true })
       }
       return worldBookForClient(record)
+    },
+    async getWorldBookPromptLayout(args) {
+      const sessionId = str(args && args.sessionId)
+      const chat = sessionId
+        ? await chatHeaderForSession(sessionId, ['cardPath', 'cardName', 'mode', 'openingWorldbookSnapshot']).catch(() => null)
+        : null
+      return await worldBooks.promptLayout(str(chat && chat.cardPath), undefined, chat)
+    },
+    async getWorldBookEntryContent(args) {
+      const source = args && args.source
+      const ref = str(args && args.ref)
+      if (!source || !ref) throw new Error('缺少世界书来源或条目引用')
+      const record = await worldBooks.get(source)
+      const entry = (record && record.view && record.view.entries || []).find(item => item.ref === ref)
+      if (!entry) throw new Error('世界书条目不存在: ' + ref)
+      return {
+        ref: entry.ref,
+        title: str(entry.comment || entry.title) || '未命名条目',
+        content: str(entry.content)
+      }
     },
     async getWorldBookBinding(args) {
       return { binding: await worldBooks.binding(args && args.cardPath) }
@@ -165,8 +272,8 @@ export function createResourceHandlers(deps) {
       return await deletePreset(args && args.path)
     },
     async getDefaultWritingSkills(args) {
-      const settings = await readTavernSettings()
-      return { skills: (await tavernSkills.list()).filter(skill => skill.agents.includes('foreground')).map(skill => ({ name: skill.name, description: skill.description, enabled: !settings.defaultDisabledWritingSkills.includes(skill.name) })) }
+      return { skills: (await skillsWithWritingDefaults()).filter(skill => typeof skill.defaultEnabled === 'boolean')
+        .map(({ name, description, defaultEnabled }) => ({ name, description, enabled: defaultEnabled })) }
     },
     async setDefaultWritingSkill(args) {
       const skill = await tavernSkills.read(args?.name)
@@ -189,7 +296,7 @@ export function createResourceHandlers(deps) {
       return { saved: true }
     },
     async listSkills(args) {
-      return { skills: (await tavernSkills.list()).map(({ content, path, ...summary }) => summary) }
+      return { skills: (await skillsWithWritingDefaults()).map(({ content, path, ...summary }) => summary) }
     },
     async editSkill(args) {
       return { skill: await tavernSkills.edit(args) }
@@ -220,6 +327,27 @@ export function createResourceHandlers(deps) {
     async deleteScript(args) {
       return await deleteScript(args && (args.cardPath || args.path))
     },
+    async getStyleReferenceSettings() {
+      return await fileResources.styleReferenceBindings()
+    },
+    async getCardStyleReference(args) {
+      const cardPath = str(args?.cardPath)
+      if (!cardPath) throw new TypeError('请选择人物卡')
+      const [source, bindings] = await Promise.all([
+        fileResources.styleReferenceForCard(cardPath),
+        fileResources.styleReferenceBindings()
+      ])
+      return { cardPath, source, global: bindings.global }
+    },
+    async setGlobalStyleReference(args) {
+      return { global: await fileResources.setGlobalStyleReference(args || {}) }
+    },
+    async setCardStyleReference(args) {
+      return await fileResources.setCardStyleReference(args?.cardPath, args?.source)
+    },
+    async setBookStyleReferenceCards(args) {
+      return await fileResources.setBookStyleReferenceCards(args || {})
+    },
     async importSource(args) {
       return { source: await importSource(args && args.payload) }
     },
@@ -234,6 +362,9 @@ export function createResourceHandlers(deps) {
     },
     async browseScript(args) {
       return await scriptNavigation.browse(args?.sessionId, args?.position)
+    },
+    async joinBoundScript(args) {
+      return await boundScriptActivation.join(args?.sessionId, args || {})
     },
     async setScriptChunkSize(args) {
       return await scriptNavigation.setChunkSize(args?.sessionId, args || {})

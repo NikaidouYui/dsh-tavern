@@ -12,7 +12,6 @@ export const TARGET_FILES = [
   'install.sh',
   'README.md',
   'android/setup.sh',
-  'android/apk/prepare.py',
   'bin/application-update.mjs',
   'bin/install-next-plugin.ps1',
   'bin/launcher-environment.mjs',

@@ -14,8 +14,9 @@ export const SCRIPT_PATH = fileURLToPath(new URL('./dsh-tavern.mjs', import.meta
 export const SOURCE_ROOT = path.resolve(path.dirname(SCRIPT_PATH), '..')
 export const INSTALLATION_FILE = path.join(SOURCE_ROOT, '.dsh-tavern-local.json')
 const installation = readInstallationFile()
-const hostArgument = process.argv.find((arg) => arg.startsWith('--host='))?.slice(7)
-  || (process.argv.includes('--host') ? process.argv[process.argv.indexOf('--host') + 1] : '')
+const launcherOptions = argsBeforeOptionTerminator(process.argv.slice(2))
+const hostArgument = launcherOptions.find((arg) => arg.startsWith('--host='))?.slice(7)
+  || (launcherOptions.includes('--host') ? launcherOptions[launcherOptions.indexOf('--host') + 1] : '')
 export const RUNTIME_HOST = hostArgument || process.env.DSH_TAVERN_RUNTIME_HOST || process.env.DSH_TAVERN_HOST || installation.host || 'cli'
 export const CLI_HOST = RUNTIME_HOST === 'cli' ? resolveBindHost(process.env.DSH_TAVERN_BIND) : DEFAULT_BIND_HOST
 export const LEGACY_DSH_ROOT = process.env.DSH_TAVERN_LEGACY_DSH_HOME || process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
@@ -104,6 +105,11 @@ export const REQUIRED_SOURCE_FILES = [
   path.join('tavern-plugin', 'lib', 'user-tools-bridge.js'),
 ]
 
+export function argsBeforeOptionTerminator(args) {
+  const terminator = args.indexOf('--')
+  return terminator === -1 ? args : args.slice(0, terminator)
+}
+
 export function resolveServicePort(value, fallback = 3081) {
   if (value === undefined || value === null || String(value).trim() === '') return fallback
   const port = Number(value)
@@ -123,7 +129,7 @@ export function commandName(name, platform = process.platform) {
 
 export function run(command, args, options = {}) {
   const nativeNpm = process.platform === 'win32' && command === 'npm'
-  const result = spawnSync(nativeNpm ? process.execPath : commandName(command), nativeNpm ? [resolveNpmCliEntry(), ...args] : args, {
+  const result = spawnSync(nativeNpm ? process.execPath : commandName(command), nativeNpm ? [resolveNpmCliEntry(), ...args] : args, { windowsHide: true,
     cwd: options.cwd,
     env: runtimeEnvironment(),
     encoding: 'utf8',
@@ -142,7 +148,7 @@ export function run(command, args, options = {}) {
 
 export function commandExists(command) {
   const probe = process.platform === 'win32' ? ['where', [command]] : ['sh', ['-c', `command -v ${command}`]]
-  return spawnSync(probe[0], probe[1], { stdio: 'ignore' }).status === 0
+  return spawnSync(probe[0], probe[1], { windowsHide: true, stdio: 'ignore' }).status === 0
 }
 
 export function findDshCommand(host = RUNTIME_HOST) {
@@ -188,13 +194,27 @@ export function pinnedDesktopDsh(host, env = process.env, platform = process.pla
   return { executable, bootstrap }
 }
 
-export function resolveDshInvocation(command, args, host = 'cli', nodePath = process.execPath, env = process.env, platform = process.platform) {
+// 按物理内存给 Android 上的 DSH 主进程分档：标称 12 GB 机型内核/GPU 预留后常见 10.5–11.5 GiB，标称 8 GB 约 7.3–7.6 GiB。
+export function defaultAndroidMaxOldSpaceMb(totalMemBytes = os.totalmem()) {
+  const gib = 1024 ** 3
+  if (totalMemBytes >= 10 * gib) return 1536
+  if (totalMemBytes >= 7 * gib) return 1280
+  return 1024
+}
+
+export function resolveDshInvocation(command, args, host = 'cli', nodePath = process.execPath, env = process.env, platform = process.platform, totalMemBytes = os.totalmem()) {
   const pinned = pinnedDesktopDsh(host, env, platform)
   if (pinned && command === pinned.bootstrap) {
     return { command: pinned.executable, args: ['--expose-internals', pinned.bootstrap, ...args], env: { ELECTRON_RUN_AS_NODE: '1' } }
   }
   if (host !== 'android') return { command, args }
-  return { command: nodePath, args: ['--expose-internals', command, ...args] }
+  // 移动端限制 V8 老生代堆上限，避免 64 位 Android 上延迟触发 Full GC 导致 LMK 强杀。
+  const hasHeapFlag = String(env.NODE_OPTIONS || '').includes('--max-old-space-size')
+  const parsedHeap = Number(env.DSH_TAVERN_MAX_OLD_SPACE_MB || defaultAndroidMaxOldSpaceMb(totalMemBytes))
+  const heapFlag = !hasHeapFlag && Number.isInteger(parsedHeap) && parsedHeap >= 256 && parsedHeap <= 4096
+    ? [`--max-old-space-size=${parsedHeap}`]
+    : []
+  return { command: nodePath, args: [...heapFlag, '--expose-internals', command, ...args] }
 }
 
 export function requireCommand(command, installHint = '') {
@@ -210,7 +230,7 @@ export function runDsh(command, args, options = {}) {
     : resolveDshInvocation(command, args, options.host)
   const spawnOptions = { ...options }
   delete spawnOptions.host
-  const result = spawnSync(invocation.command, invocation.args, {
+  const result = spawnSync(invocation.command, invocation.args, { windowsHide: true,
     encoding: 'utf8', shell: process.platform === 'win32' && !nativeCli && !invocation.env, env: { ...runtimeEnvironment(), ...invocation.env }, ...spawnOptions,
   })
   if (result.error) throw new Error(`无法运行 dsh：${result.error.message}`)

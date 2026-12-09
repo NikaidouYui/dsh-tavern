@@ -1,6 +1,10 @@
 <!-- Generated from the repository root README.md. -->
 
 <p align="center">
+  <strong>中文</strong> | <a href="../../../README.en.md">English</a>
+</p>
+
+<p align="center">
 
 > **桌面版支持官方 DeepSeek Harness 0.2.x 和 DSH NEXT**。各平台的安装步骤见[快速开始](#快速开始)。
   <picture>
@@ -138,19 +142,13 @@
 
 ### 桌面版（Windows / macOS）
 
-先安装官方 [DeepSeek Harness](https://deepseek.com/harness/)，打开并完成初始设置。推荐使用 **0.2.2-rc.1 或更新的 0.2.x** DSH 内核。然后在下方 **任选一种** 安装方式。
+先安装官方 [DeepSeek Harness](https://deepseek.com/harness/)，打开并完成初始设置。推荐使用 **0.2.2-rc.5 或更新的 0.2.x** DSH 内核，宿主自带的 Node.js 须为 **24.9 或更新版本**。然后在下方 **任选一种** 安装方式。
 
 #### 方式一：手动安装（在 DSH 界面操作）
 
-1. **安装酒馆启动器。** 打开左侧的 **插件 → 添加插件**，粘贴下面的地址，点 **安装**，再按提示启用 **dsh-tavern**。
+1. **安装酒馆启动器。** 在原版 DSH 的左侧打开 **插件 → 添加插件**，输入 `@flizzywine/dsh-tavern`，安装并启用。
 
-   ```text
-   https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@launcher-cdn-v1.5.3/dsh-tavern-1.5.3.tgz
-   ```
-
-   已安装旧版启动器时，先在插件页移除旧启动器，再添加新版。
-
-   如果 CDN 地址无法访问，可以粘贴 [GitHub Release 的下载地址](https://github.com/NikaidouYui/dsh-tavern/releases/download/launcher-current/dsh-tavern.tgz)。
+   [备用安装链接](https://github.com/NikaidouYui/dsh-tavern/releases/download/launcher-current/dsh-tavern.tgz)
 
 2. **安装酒馆。** 打开 **设置 → 酒馆启动器**，点 **安装酒馆** 并确认。已有兼容的酒馆安装可直接切换。
 3. **打开酒馆。** 点击 **重启并切换到 DSH 酒馆**。下次启动时打开哪个配置，可以在同一页单独设置。
@@ -175,19 +173,15 @@ curl -fsSL 'https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@runtime-archive-m
 
 ### DSH NEXT（Windows / macOS）
 
-先打开 DSH NEXT 完成初始设置。推荐使用内核为 **0.2.2-rc.1 或更新的 0.2.x** 的版本。酒馆安装在独立的 `tavern` Profile 中，NEXT 使用自己的 Profile 切换功能。
+先打开 DSH NEXT 完成初始设置。推荐使用内核为 **0.2.2-rc.5 或更新的 0.2.x**、宿主自带 Node.js **24.9 或更新版本**的版本。酒馆安装在独立的 `tavern` Profile 中，NEXT 使用自己的 Profile 切换功能。
 
 如果 NEXT 和官方桌面共用同一个 `DSH_HOME`，且官方桌面当前在酒馆中，请先在官方桌面的 **设置 → 酒馆启动器** 切回原版 DSH，再退出官方桌面。这样会恢复真实的 `profiles/desktop` 目录，NEXT 才能切回原版 Profile。
 
 #### 通过插件界面安装
 
-1. 在 NEXT 的 **桌面设置 → Profile** 选择 `desktop`。打开 **插件 → 添加插件**，粘贴下方地址并启用 `dsh-tavern`。如果该 Profile 里装了旧版酒馆启动器，先从插件页移除旧启动器。
+1. 在 NEXT 的 **桌面设置 → Profile** 选择 `desktop`。打开 **插件 → 添加插件**，输入 `@flizzywine/dsh-tavern`，安装并启用。
 
-   ```text
-   https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@launcher-cdn-v1.5.3/dsh-tavern-1.5.3.tgz
-   ```
-
-   CDN 无法访问时，可以使用 [GitHub Release 下载地址](https://github.com/NikaidouYui/dsh-tavern/releases/download/launcher-current/dsh-tavern.tgz)。
+   [备用安装链接](https://github.com/NikaidouYui/dsh-tavern/releases/download/launcher-current/dsh-tavern.tgz)
 
 2. 打开 **设置 → 酒馆启动器**，点 **安装酒馆** 并确认。按提示从应用菜单或托盘退出 NEXT，安装完成后 NEXT 会重新打开。已有兼容安装时可以直接切换。
 3. 点 **重启并切换到 DSH 酒馆**。想回到日常配置时，在同一页点 **重启并切换到原版 DSH**。
@@ -214,20 +208,47 @@ curl -fsSL 'https://raw.githubusercontent.com/NikaidouYui/dsh-tavern/runtime-arc
 
 ### Android
 
-- **独立 APK**（Android 11+ / ARM64）：[下载 APK](https://github.com/flizzywine/dsh-tavern/releases/download/v3.2/dsh-tavern-android-release.apk)，按引导部署，后续在应用内更新。可与旧版 APK、原版 DSHA 并存；旧包数据需导出再导入。[安装说明 →](https://github.com/flizzywine/dsh-tavern/wiki/Android-%E5%AE%89%E8%A3%85%E4%B8%8E%E6%9B%B4%E6%96%B0)
-- **Termux**：占用更低，适合追求性能或自行管理运行环境的用户。
+#### 原生版 APK（Beta，推荐）
 
-**Termux**：不想装 APK、或想自己掌控运行环境，用一条命令装命令行版：
+直接安装即玩：[下载 APK](https://github.com/flizzywine/dsh-tavern/releases/download/v3.4/dsh-tavern-beta-1.0.0-beta.5.apk)（或前往 [最新 Release](https://github.com/flizzywine/dsh-tavern/releases/latest) 获取最新版）。
+
+全新底层重构，**彻底告别 Ubuntu + proot 容器与 Termux 命令行**，用 Android 原生 Node 直接驱动酒馆，**流畅度远超容器方案**：
+
+- **丝滑流畅、响应极快**：摆脱 `proot` 系统调用拦截带来的严重 I/O 拖慢与卡顿，文件读写、模块加载、人物卡打开与 MVU 后台结算全面提速，发热和耗电也明显更低；首次启动约 **20 秒**就绪，日常冷启动仅 **5–6 秒**。
+- **体积更轻**：去掉整个 Ubuntu 镜像，安装包从约 686 MB 降至约 **444 MB**（同时支持 arm64 / x86_64）。
+- **真正离线开箱**：运行依赖、pnpm、元数据缓存及人物卡常用的 20 个 SillyTavern 兼容样式表全部内置，首次启动和打开人物卡无需联网。
+- **无痛两档更新**：日常更新（**哪怕新增或变更了依赖包**）直接在应用内一键增量完成，失败自动回退不坏档；底层运行时升级时整包覆盖安装，存档、人物卡与模型配置全部保留。
+- **原生体验与强保活**：酒馆风格启动页与自适应图标，状态栏随明暗主题自动切换；内置前台服务保活、唤醒锁与异常自动重启，不怕 Android 12+ 杀后台。
+
+应用名 **DSH Tavern Beta**，使用独立包名，可与旧版 DSHA APK、Termux 并存且数据互不影响；从旧方案迁移时，先在旧版导出存档与人物卡再导入。
+
+#### 方案对比
+
+| 对比项 | 原生版 APK（Beta，推荐） | Termux 命令行版 |
+| --- | --- | --- |
+| **流畅度与性能** | ✅ **原生直跑、丝滑流畅**，无 proot 拦截损耗，读写/开卡/结算极快、低发热 | ✅ Termux 原生 Node 直跑，无 proot 损耗 |
+| **运行架构** | ✅ Android 原生 Node，无 Ubuntu 容器 | ✅ Termux 原生 Node（与原生版 APK 同一套），无 Ubuntu 容器 |
+| **体积与启动** | ✅ 约 444 MB（arm64 / x86_64）；冷启动 5–6 秒 | ⚠️ 需装 Termux 并手工执行部署脚本 |
+| **离线开箱** | ✅ 依赖、pnpm、缓存与卡片样式全内置，首启不联网 | ❌ 安装阶段需联网拉取依赖 |
+| **界面与保活** | ✅ 独立全屏 App、自适应状态栏、前台保活+崩溃自愈 | ❌ 终端启动、切外部浏览器，后台易被杀 |
+| **更新体验** | ✅ 应用内一键更新（含依赖变更+失败回退），覆盖留档 | ⚠️ 需重跑脚本或手动命令行维护 |
+| **上手门槛** | ✅ 零配置，装完几十秒直接开玩 | ❌ 需要命令行基础与排错能力 |
+
+> 注：原基于 DSHA 容器的独立 APK 已停止维护并归档。已有旧版数据的用户请先导出存档与人物卡，再导入到原生版 APK 或 Termux。
+
+#### 其他方案（进阶）
+
+- **Termux**：适合熟悉命令行、希望自行掌控运行环境的用户，用一条命令安装：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/NikaidouYui/dsh-tavern/main/scripts/termux/termux-tavern.sh -o ~/termux-tavern.sh && bash ~/termux-tavern.sh
 ```
 
-始终取 `main` 的最新版；这条命令会完成安装并进入酒馆：脚本会装 Ubuntu 容器、Node、酒馆与移动版布局，启动后打开浏览器。两种方式在手机上的差异、以及 Termux 版的注意事项见 [Termux 一节](https://github.com/flizzywine/dsh-tavern/wiki/Android-%E5%AE%89%E8%A3%85%E4%B8%8E%E6%9B%B4%E6%96%B0#termux在手机里跑命令行版)。
+始终取 `main` 的最新版；脚本直接用 Termux 的 `nodejs-lts` 运行酒馆（与原生版 APK 同一套方案，不再装 Ubuntu + proot），装好酒馆与移动版布局后启动并打开浏览器；旧版容器里的存档、人物卡与模型设置会在首次安装时自动复制过来（原文件保留）。各方案在手机上的差异及 Termux 注意事项见 [Termux 一节](https://github.com/flizzywine/dsh-tavern/wiki/Android-%E5%AE%89%E8%A3%85%E4%B8%8E%E6%9B%B4%E6%96%B0#termux在手机里跑命令行版)。
 
 ### 命令行版（Windows / macOS / Linux，用浏览器玩）
 
-需要 [Node.js 22.19+](https://nodejs.org/) 和 pnpm。自带独立 DSH，默认安装到 `~/.dsh-tavern`，与已有桌面版或全局 DSH 互不影响。
+需要 [Node.js 24.9+](https://nodejs.org/) 和 pnpm。自带独立 DSH，默认安装到 `~/.dsh-tavern`，与已有桌面版或全局 DSH 互不影响。
 
 Windows（PowerShell）：
 
@@ -241,12 +262,9 @@ macOS / Linux：
 curl -fsSL 'https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@runtime-archive-main/install.sh' -o /tmp/dsh-tavern-install.sh && DSH_TAVERN_HOST=cli sh /tmp/dsh-tavern-install.sh
 ```
 
-装好后用 `dsh-tavern start` 启动，按显示的地址在浏览器打开；`dsh-tavern stop` / `status` / `update` 停止、查看、更新。
+装好后用 `dsh-tavern start` 启动，按显示的地址在浏览器打开。更新时打开 **设置 → 酒馆启动器 → 酒馆版本与更新**，点 **检查更新**，发现新版后点 **更新酒馆**。安装完成后酒馆服务会自动重启，刷新页面即可加载新版。也可以在终端运行 `dsh-tavern update`。
 
-局域网 / VPN 绑定与安全要求见[命令行远程访问文档](https://github.com/flizzywine/dsh-tavern/wiki/命令行版：局域网与VPN访问)。
-
-如果本机启用了 TUN Fake-IP，且人物卡的静态资源被拦截，可在 DSH 服务的环境中设置 `DSH_TAVERN_ALLOW_CDN_FAKE_IP=1` 后重启。收到 Fake-IP 时，酒馆通过 Cloudflare 的公共 DNS 查询 HTTPS 资源域名，再连接验证过的公网地址。
-也可在酒馆数据目录的 `tavern-settings.json` 中保存 `"allowCdnFakeIp": true`。显式保存的布尔值优先于环境变量。
+用 `dsh-tavern stop` / `status` 停止服务或查看运行状态。用 `dsh-tavern --help` 查看全部命令，`dsh-tavern help install` 查看安装宿主说明。
 
 ### 手机远程访问
 

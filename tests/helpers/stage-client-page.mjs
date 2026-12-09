@@ -16,7 +16,7 @@ let cachedClient = null, cachedOptions = null
 const HOST_SOURCES = ['shared/color-math.cjs', 'packages/dsh-presentation-protocol/src/figure-scale.cjs',
   'packages/dsh-presentation-protocol/src/stage-light.cjs', 'shared/stage-look-math.cjs', 'src/client/gal-looks.js',
   'shared/canvas-empty.cjs', 'src/client/stage-effects.cjs', 'src/client/stage-auto-timing.cjs',
-  'src/client/stage-performance-kinds.cjs', 'packages/dsh-presentation-protocol/src/stage-skin.cjs',
+  'src/client/stage-performance-kinds.cjs', 'packages/dsh-presentation-protocol/src/stage-skin-read.cjs',
   'packages/dsh-presentation-protocol/src/director-commands.cjs', 'src/client/surfaces.cjs',
   'src/client/stage-page-index.cjs', 'src/client/gal-stage-helpers.cjs', 'src/client/stage-entries.js', 'src/client/foreground.js',
   // The core's pack figure/scene composition the controller reads (options.controller.figures, options.speaker.render),
@@ -58,18 +58,18 @@ export function stageHostScript() {
   const noop=()=>{},off=()=>noop,store=value=>({get:()=>value,set(next){value=next;},subscribe:off});
   // The core's foreground owner (foreground.js forkForeground), shared with the page's own copy.
   const foreground=forkForeground;
-  const fonts={subscribe:off,getSnapshot:()=>0,resolve:(...args)=>window.stageHostFontResolve?.(...args)||{family:'serif'},ensure:async()=>{},families:()=>[]};
+  const fonts={subscribe:off,getSnapshot:()=>0,resolve:(...args)=>window.stageHostFontResolve?.(...args)||{family:'serif'},ensure:async()=>{},families:()=>[],list:async()=>[],setOverride:noop};
   const sounds={preload:noop,play:noop,useSkin:noop};
   const audioState={master:0,music:0,sfx:0,voice:0,ambience:0,ui:0,muted:{}};
   const audio={get:()=>audioState,getSnapshot:()=>audioState,setDucking:noop,setVolume:noop,toggleMute:noop,subscribe:off,context:()=>null,gain:()=>null,prepareVoice:noop,release:noop,voice:noop,keepAwake:noop};
-  const reading=store({textSpeed:0,autoWait:700,autoSpeed:1,voiceRate:1,frameCap:null,reducedMotion:false,photosensitive:true,textScale:{},hudReveal:null});
+  const reading=store({textSpeed:0,autoWait:700,autoSpeed:1,frameCap:null,reducedMotion:false,photosensitive:true,textScale:{},hudReveal:null});
   reading.set=patch=>{const next={...reading.get(),...patch};reading.get=()=>next;};
   const rpc=(...args)=>window.stageHostRpc?window.stageHostRpc(...args):Promise.reject(new Error('offline stage host: '+args[0]));
   const authority=source=>JSON.stringify([source.sessionId,source.authorityEpoch]);
   const Nothing=()=>null,Spinner=Nothing,entries=stageEntries;
   // the core's (?) (settings-ui.js HelpTip) as its closed button; the explanation stays behind it.
   const HelpTip=props=>React.createElement('span',{className:'fork-help-tip'},React.createElement('button',{type:'button',className:'fork-help-tip-button','aria-label':props.label},'?'));
-  const player={cancelPrefetch:noop,play:async()=>{},prefetch:async()=>{},stopPlayback:noop,stop:noop,get:()=>null,getError:()=>null,prioritize:noop,subscribe:off,setEnabled:noop};
+  const player={cancelPrefetch:noop,play:async()=>{},prefetch:async()=>{},stopPlayback:noop,stop:noop,get:()=>null,getError:()=>null,hasEnded:()=>false,prioritize:noop,subscribe:off,setEnabled:noop};
   const options=(overrides={})=>({rpc,
     speech:{player,available:()=>false,speechInput:()=>null,character:()=>null,language:()=>'zh',open:async()=>null},
     sceneColorMath:{galMatrix,galClamp01},
@@ -101,12 +101,14 @@ export function stageHostScript() {
     timer:{rpc,crypto,performance,setInterval,clearInterval,Icon,foreground,ResizeObserver,MutationObserver,resourceAuthority:authority,useModOptions:()=>null},
     sfx:{Audio,audio,foreground,matches:()=>false},
     soundscape:{Audio,mixer:audio},
-    mixer:{reading,voiceRateLimits:[0.8,2,0.1],Icon,Slider:Nothing,audio,sounds,entries,report:useStageEntryState,icons:{}},
+    mixer:{Icon,Slider:Nothing,audio,sounds,entries,report:useStageEntryState,icons:{}},
     widgets:{sandbox:Nothing,sounds,report:useStageEntryState,entries,setTimeout,clearTimeout,requestAnimationFrame,cancelAnimationFrame},
     video:{getService:()=>null,fetch,URL,stageVideo:{},audio,foreground,setTimeout,clearTimeout},
     loader:{getService:()=>null,fetch,URL,AbortController,decodeImage:async()=>null},
     admission:{performance,setTimeout,clearTimeout,Spinner},
-    configText:{reading,limits:STAGE_READING_LIMITS,defaults:STAGE_READING_DEFAULTS,scale:STAGE_TEXT_SCALE,scaleOf:stageTextScaleOf,fonts,FontPicker:Nothing,clock:foreground,autoDelay:galAutoDelay},
+    configText:{reading,limits:STAGE_READING_LIMITS,defaults:STAGE_READING_DEFAULTS,scale:STAGE_TEXT_SCALE,scaleOf:stageTextScaleOf,fonts,clock:foreground,autoDelay:galAutoDelay},
+    // the stage's own CONFIG font picker (gal-stage.js fontPicker): an empty catalogue (系统字体 without the dream skin's library)
+    fontPicker:{Icon,FloatingPanel:Nothing,fonts},
     configAppearance:{reading,quality:store('high'),sounds,Icon,Spinner},
     position:{storage:null,setTimeout,clearTimeout},
     hints:{storage:null,setTimeout,clearTimeout},
@@ -127,10 +129,10 @@ export function stageHostScript() {
     choiceLayout:{getComputedStyle},
     regenerate:{report:noop,sounds,useSounds:noop,episode:stageWaitLinesEpisode,waitLines:STAGE_WAIT_LINES,HelpTip,Segmented:Nothing,TextArea:Nothing,StageWaitStop,StageWaitLines},
     configScreen:{matchMedia,rpc,sections:[],useSounds:noop,sounds,Icon},
-    configFields:{HelpTip,Segmented:Nothing,Slider:Nothing,ResetButton:Nothing,FontPicker:Nothing,InlineField:Nothing,sounds,classify:()=>null},
+    configFields:{HelpTip,Segmented:Nothing,Slider:Nothing,ResetButton:Nothing,InlineField:Nothing,sounds,classify:()=>null},
     phoneLayout:{storage:null,width:()=>innerWidth,ResetButton:Nothing,sections:[]},
     sourceWidgets:{storage:null,foreground,rpc,sounds,fillInput:noop,signals:{subscribe:off},characters:{character:()=>null,mood:()=>null,moods:()=>[],actor:()=>null,face:()=>null},avatarCache:null,
-      phoneProtocol:{phoneModDirect:()=>null,phoneModOwnership:()=>null,run:async()=>null},figureResolution:{resolveFigureName:()=>null},playerErrorText:error=>String(error?.message||error||''),fetch,createImageBitmap,
+      phoneProtocol:{phoneModDirect:()=>null,phoneModOwnership:()=>null,run:async()=>null},figureResolution:{resolveFigureName:()=>null},playerErrorText:error=>String(error?.message||error||''),fetch,createImageBitmap,useModOptions:()=>null,
       sandbox:{stopSfx:noop,scroll:noop,theme:()=>null}},
     presentation:{foreground,titleTiming:STAGE_EFFECTS.title,matchMedia,getComputedStyle,ResizeObserver,MutationObserver},
     // the core's face picture (pack-playback.cjs PackImage, real); layered sprite faces stay inert offline
@@ -147,7 +149,7 @@ export function stageHostScript() {
     backlogRows:{registry:createStagePerformanceRegistry,core:STAGE_PERFORMANCE_CORE,pointer:stagePerformancePointer},
     // The clip bar and the map read the core's overlay hooks and empty states; inert here (no overlay stack).
     clipExport:{rpc,Icon,Spinner,EmptyState:Nothing,overlayEscape:()=>false,useOverlay:noop,InlineField:Nothing},
-    cg:{ResizeObserver,clock:foreground,consumer:()=>({dispose:noop,present:noop,redraw:noop,policy:noop}),paint:()=>false,policy:()=>({}),rpc},
+    cg:{ResizeObserver,clock:foreground,consumer:()=>({dispose:noop,present:noop,redraw:noop,policy:noop,holdMs:()=>0}),paint:()=>false,policy:()=>({}),rpc},
     notices:{foreground,displayPreferences:{get:()=>({}),subscribe:off},getSelection,StageWaitStop,Spinner,Icon,providerRefusal:()=>null,errorText:error=>String(error?.message||error||''),diagnosticText:()=>'',live2d:{Entry:Nothing,runtime:null}},
     Icon,
     ...overrides});
@@ -190,15 +192,21 @@ export function stageHostScript() {
 export function stageClientPageScript(seams = [], stageBuild) {
   // The module text as a strict function body (its top-level names stay out of the page), completing with the plugin.
   if (!cachedClient) {
-    const text = stageClientModuleAsScript(readFileSync(new URL('packages/dsh-tavern-stage/lib/client.js', tavern), 'utf8'))
+    const text = stageClientModuleAsScript(readFileSync(new URL('packages/dsh-tavern-stage/lib/client.js', tavern), 'utf8').replace(/\r\n/g, '\n'))
     const at = text.lastIndexOf('stageClientPlugin;')
-    cachedClient = '(()=>{' + text.slice(0, at) + 'return stageClientPlugin;' + text.slice(at + 'stageClientPlugin;'.length) + '\n})()'
+    const themeFamilies = readFileSync(new URL('packages/dsh-tavern-stage/lib/client/stage-theme-families.mjs', tavern), 'utf8').replace(/^[\s\S]*?export const STAGE_THEME_PARTS = /, '').replace(/;\s*$/, '')
+    const assetPackViews = readFileSync(new URL('packages/dsh-tavern-stage/lib/client/stage-asset-pack-ui.mjs', tavern), 'utf8').replace(/\bexport\s*\{createStageAssetPackViews\};\s*$/, '\nreturn createStageAssetPackViews;')
+    const preload = 'window.__dshStageThemeFamilies=' + themeFamilies + ';window.__dshStageAssetPackViews=(()=>{"use strict";\n' + assetPackViews + '\n})();'
+    cachedClient = '(()=>{' + preload + text.slice(0, at) + 'return stageClientPlugin;' + text.slice(at + 'stageClientPlugin;'.length) + '\n})()'
   }
   let client = cachedClient
   if (stageBuild) {
-    const text = stageClientModuleAsScript(readFileSync(stageBuild, 'utf8'))
+    const text = stageClientModuleAsScript(readFileSync(stageBuild, 'utf8').replace(/\r\n/g, '\n'))
     const at = text.lastIndexOf('stageClientPlugin;')
-    client = '(()=>{' + text.slice(0, at) + 'return stageClientPlugin;' + text.slice(at + 'stageClientPlugin;'.length) + '\n})()'
+    const themeFamilies = readFileSync(new URL('packages/dsh-tavern-stage/lib/client/stage-theme-families.mjs', tavern), 'utf8').replace(/^[\s\S]*?export const STAGE_THEME_PARTS = /, '').replace(/;\s*$/, '')
+    const assetPackViews = readFileSync(new URL('packages/dsh-tavern-stage/lib/client/stage-asset-pack-ui.mjs', tavern), 'utf8').replace(/\bexport\s*\{createStageAssetPackViews\};\s*$/, '\nreturn createStageAssetPackViews;')
+    const preload = 'window.__dshStageThemeFamilies=' + themeFamilies + ';window.__dshStageAssetPackViews=(()=>{"use strict";\n' + assetPackViews + '\n})();'
+    client = '(()=>{' + preload + text.slice(0, at) + 'return stageClientPlugin;' + text.slice(at + 'stageClientPlugin;'.length) + '\n})()'
   }
   for (const [from, to] of seams) {
     if (!client.includes(from)) throw new Error('stage client seam moved: ' + from.slice(0, 80))

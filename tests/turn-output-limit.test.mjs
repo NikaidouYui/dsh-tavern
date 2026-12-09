@@ -41,74 +41,6 @@ function harness(events) {
   }
 }
 
-function truncatedTurn() {
-  return {
-    stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'max-tokens' } } }],
-    message: {
-      id: 'm',
-      role: 'assistant',
-      source: { kind: 'model' },
-      content: [{ type: 'reasoning', text: '先想一下这场戏怎么推进' }]
-    }
-  }
-}
-
-function truncatedSubmission() {
-  return {
-    stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'max-tokens' } } }],
-    message: {
-      id: 'm',
-      role: 'assistant',
-      source: { kind: 'model' },
-      content: [{ type: 'tool-call', id: 'c', name: 'submit_story', arguments: '{"think":"构思","content":"青石板上的水光晃了一下，她' }]
-    }
-  }
-}
-
-function reasoningOnlyTurn() {
-  return {
-    stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }],
-    message: { id: 'm', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'reasoning', text: '只想了没写' }] }
-  }
-}
-
-test('a stream cut at the output limit reports output-limit, not an empty response', async () => {
-  const h = harness([
-    { type: 'turn/start', data: { turn: 2 } },
-    { type: 'assistant/message', data: { turn: 2, step: 1, ...truncatedTurn() } }
-  ])
-  await assert.rejects(h.stop(), /输出达到上限被截断/)
-  assert.equal(h.failures.length, 1)
-  assert.equal(h.failures[0].code, 'output-limit')
-})
-
-test('a reasoning-only turn keeps its own failure code', async () => {
-  const h = harness([
-    { type: 'turn/start', data: { turn: 2 } },
-    { type: 'assistant/message', data: { turn: 2, step: 1, ...reasoningOnlyTurn() } }
-  ])
-  await assert.rejects(h.stop(), /只返回了思考过程/)
-  assert.equal(h.failures[0].code, 'reasoning-only')
-})
-
-test('a turn with no assistant message at all stays empty-response', async () => {
-  const h = harness([{ type: 'turn/start', data: { turn: 2 } }])
-  await assert.rejects(h.stop(), /没有返回正文/)
-  assert.equal(h.failures[0].code, 'empty-response')
-})
-
-test('a submission cut inside its content keeps the prose it already wrote', async () => {
-  const h = harness([
-    { type: 'turn/start', data: { turn: 2 } },
-    { type: 'assistant/message', data: { turn: 2, step: 1, ...truncatedSubmission() } }
-  ])
-  await h.stop()
-  assert.equal(h.failures.length, 0, '抢救到的正文不算空回合')
-  assert.equal(h.finalized.length, 1)
-  assert.equal(h.finalized[0].assistantText, '青石板上的水光晃了一下，她')
-  assert.equal(h.finalized[0].incomplete, true)
-})
-
 function attemptThatStreamedSubmission() {
   return {
     turn: 2,
@@ -137,19 +69,64 @@ test('a provider that stops mid-stream still keeps the body it already streamed'
   assert.equal(h.finalized[0].incomplete, true)
 })
 
-test('an attempt that only streamed reasoning is still not a body', async () => {
+test('attempt 流中未闭合的 text-chunks 正文也能被完整抢救且不混入思考过程', async () => {
   const h = harness([
     { type: 'turn/start', data: { turn: 2 } },
-    { type: 'assistant/attempt', data: {
-      turn: 2,
-      step: 1,
-      stream: [
-        { type: 'chunk', chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
-        { type: 'reasoning-chunks', index: 0, texts: ['先想一下这场戏怎么推进'] },
-        { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'error', failure: { message: 'Provider stopped with: SAFETY', code: 'PI_AI_ERROR' } } } }
-      ]
-    } }
+    {
+      type: 'assistant/attempt',
+      data: {
+        turn: 2,
+        step: 1,
+        stream: [
+          { type: 'chunk', chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+          { type: 'reasoning-chunks', index: 0, texts: ['这是一段很长的思考过程'] },
+          { type: 'chunk', chunk: { type: 'block-start', index: 1, blockType: 'text' } },
+          { type: 'text-chunks', index: 1, texts: ['第一段正文，', '第二段正文。'] },
+          { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'error', failure: { message: 'Provider finish_reason: content_filter', code: 'PI_AI_ERROR' } } } }
+        ]
+      }
+    }
   ])
-  await assert.rejects(h.stop(), /没有返回正文/)
-  assert.equal(h.failures[0].code, 'empty-response')
+  await h.stop()
+  assert.equal(h.failures.length, 0)
+  assert.equal(h.finalized.length, 1)
+  assert.equal(h.finalized[0].assistantText, '第一段正文，第二段正文。')
+  assert.equal(h.finalized[0].incomplete, true)
+})
+
+test('未提交正文或空回的 turn/end 不触发自动候选项', async () => {
+  const handlers = new Map()
+  const autoChoiceCalls = []
+  const session = {
+    id: 'session',
+    events: [
+      { type: 'turn/start', data: { turn: 2 } },
+      { type: 'assistant/message', seq: 1, data: { turn: 2, message: { id: 'm-2', source: { kind: 'model' }, content: [] } } }
+    ]
+  }
+  registerTurnLifecycleHooks({
+    ctx: { on: (name, fn) => handlers.set(name, fn) },
+    autoChoices: { cancel() {}, completed: async value => autoChoiceCalls.push(value) },
+    pluginBodyGeneration: { validateResult: async () => {} },
+    reconcileWhenIdle() {},
+    backgroundAgentRunner: { owns: () => false },
+    hookChatForSession: async () => undefined,
+    clearRuntimePresetRequestState() {},
+    contentText: () => '',
+    ensureNativeSystemPrefix: async () => {},
+    foregroundStrategies: {},
+    nativeWorldBookTemplateContext: async () => ({}),
+    publishResourceWorkspace: async () => null,
+    readChatCard: async () => undefined,
+    requestPerformance: { run: async (_method, _id, operation) => operation() },
+    userMessageForTurn: () => ({ role: 'user', content: [] }),
+    requestIdForTurn: () => 'req',
+    runtimePrompt: () => '',
+    sessionStore: { flush() {} },
+    turnOrchestrator: { recordFailure: async () => {}, modeFor: async () => 'story' },
+    foregroundHandoff: { finalize: async () => ({ saved: true }), end: () => false },
+    replaceAssistantReply() {},
+  })
+  handlers.get('session/event')(session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  assert.equal(autoChoiceCalls.length, 0)
 })

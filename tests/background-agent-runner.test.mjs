@@ -9,6 +9,96 @@ function completeSystem(sections) {
 }
 
 import { createBackgroundAgentRunner } from '../tavern-plugin/lib/background-agent-runner.js'
+
+test('White Glove finishes with an ordinary reply after the last lookup uses the budget', async () => {
+  const registered = new Map()
+  const session = { id: 'white-glove-budget', events: [], append(type, data) { this.events.push({ type, data }) } }
+  let work, lookups = 0, reply
+  const runner = createBackgroundAgentRunner({ id: () => session.id, agents: {
+    get: () => ({ session: { header: {} } }),
+    async create(options) {
+      await options.setup({ systemPrompt: { section() {}, suppressRuntimeContext() {} }, on() {},
+        tools: { restrict() {}, register(tool) { registered.set(tool.name, tool); return () => registered.delete(tool.name) } } })
+      return { agent: { session, followup() { work = (async () => {
+        const lookup = registered.get('find_worldbook')
+        assert.equal(await lookup.execute({}), '查到了')
+        assert.equal(registered.get('find_worldbook'), lookup)
+        assert.equal(await lookup.execute({}), '查到了')
+        assert.equal(registered.size, 0)
+        runner.requestContext(session.id).writingPreparation.receiveVariableReply('{"facts":["塔门开着。"]}')
+        session.append('turn/end', { reason: { kind: 'completed' } })
+      })() }, async whenIdle() { await work } }, async dispose() {} }
+    }
+  } })
+  try {
+    await runner.run({ task: 'plugin', sessionId: 'parent', selection: { provider: 'fixture', model: 'fixture' },
+      ownPrefix: true, system: '写作资料', taskText: '查询场景资料', maxToolCalls: 2,
+      writingPreparation: { receiveVariableReply: text => { reply = text } },
+      tools: [{ name: 'find_worldbook', parameters: { type: 'object' } }],
+      onToolCall: () => { lookups++; return '查到了' }, acceptWithoutText: () => true })
+    assert.equal(lookups, 2)
+    assert.equal(reply, '{"facts":["塔门开着。"]}')
+  } finally { await runner.dispose() }
+})
+
+// Rule lookups that ran the round's budget out (a model retrying a refused action) never lock out the submission that
+// saves the variables: it keeps its own attempts, outside the budget.
+test('settlement: with the lookup budget spent the variable submission still goes through', async () => {
+  const { MVU_SUBMIT_UPDATE_TOOL } = await import('../tavern-plugin/lib/domain/mvu-background-settlement.js')
+  const lookup = { name: 'tavern_check', parameters: { type: 'object' } }
+  const registered = new Map(), results = [], calls = []
+  let work = Promise.resolve(), submitted = false
+  const session = { id: 'settle-budget', events: [], append(type, data) { this.events.push({ type, data }) } }
+  const runner = createBackgroundAgentRunner({ id: () => session.id, backgroundTools: [lookup, MVU_SUBMIT_UPDATE_TOOL], agents: {
+    get: () => ({ id: 'parent', session: { header: {} } }),
+    async create(options) {
+      await options.setup({ systemPrompt: { section() {}, suppressRuntimeContext() {} }, on() {},
+        tools: { restrict() {}, register(tool) { registered.set(tool.name, tool); return () => registered.delete(tool.name) } } })
+      return { agent: { session, followup() { work = (async () => {
+        for (let index = 0; index < 4; index++) results.push(await registered.get('tavern_check').execute({}))
+        results.push(await registered.get('mvu_submit_update').execute({ operations: [] }))
+        session.append('assistant/message', { message: { content: [{ type: 'text', text: '完成' }] } })
+      })() }, async whenIdle() { await work } }, async dispose() {} }
+    }
+  } })
+  try {
+    await runner.run({ sessionId: 'parent', persistent: true, task: 'settlement', selection: { provider: 'test', model: 'test' }, messages: [],
+      tools: [lookup, MVU_SUBMIT_UPDATE_TOOL], maxToolCalls: 3, toolLimitMessage: '查询已用完',
+      stopToolsWhen: () => submitted, acceptWithoutText: () => submitted,
+      onToolCall: async call => { calls.push(call.name); if (call.name === 'mvu_submit_update') submitted = true; return JSON.stringify({ ok: true }) } })
+    assert.match(results[3], /查询已用完/)
+    assert.deepEqual(calls, ['tavern_check', 'tavern_check', 'tavern_check', 'mvu_submit_update'])
+  } finally { await runner.dispose() }
+})
+
+test('a task whose budget closes its tools keeps the submission outside the budget', async () => {
+  const registered = new Map()
+  const session = { id: 'own-prefix-budget', events: [], append(type, data) { this.events.push({ type, data }) } }
+  let work, saved = null
+  const runner = createBackgroundAgentRunner({ id: () => session.id, agents: {
+    get: () => ({ session: { header: {} } }),
+    async create(options) {
+      await options.setup({ systemPrompt: { section() {}, suppressRuntimeContext() {} }, on() {},
+        tools: { restrict() {}, register(tool) { registered.set(tool.name, tool); return () => registered.delete(tool.name) } } })
+      return { agent: { session, followup() { work = (async () => {
+        await registered.get('find_worldbook').execute({})
+        await registered.get('find_worldbook').execute({})
+        assert.equal(registered.has('find_worldbook'), false, 'the budget closes the lookups')
+        await registered.get('save_result').execute({ text: '门开着' })
+        assert.equal(registered.size, 0)
+        session.append('turn/end', { reason: { kind: 'completed' } })
+      })() }, async whenIdle() { await work } }, async dispose() {} }
+    }
+  } })
+  try {
+    await runner.run({ task: 'plugin', sessionId: 'parent', selection: { provider: 'fixture', model: 'fixture' }, ownPrefix: true, system: '资料', taskText: '查询', maxToolCalls: 2,
+      tools: [{ name: 'find_worldbook', parameters: { type: 'object' } }, { name: 'save_result', parameters: { type: 'object' }, countsTowardLimit: false }],
+      stopToolsWhen: () => saved !== null, acceptWithoutText: () => saved !== null,
+      onToolCall: call => { if (call.name === 'save_result') saved = call.arguments.text; return '{}' } })
+    assert.equal(saved, '门开着')
+  } finally { await runner.dispose() }
+})
+
 test('candidate and settlement reject terminal failure even after text and a tool submission', async () => {
   for (const task of ['candidate','settlement']) for (const reason of [{kind:'error',error:{message:'transport failed'}},{kind:'aborted',reason:{kind:'user'}}]) {
     const registered = new Map()
@@ -85,7 +175,8 @@ test('后台固定背景只保存一次，连续候选、结算和恢复均进�
     return runner.run({ sessionId: 'parent', persistent: true, persistentSessionId, task: 'candidate', selection: { provider: 'test', model: 'fake' },
       system: context.taskText, backgroundContext: context.stableText, turnContext: context.dynamicText,
       systemPromptText: context.systemPromptText, postHistoryText: context.postHistoryText,
-      messages: [{ role: 'assistant', content: [{ type: 'text', text: '最新正文' }] }, { role: 'user', content: [{ type: 'text', text: '本轮候选意见' }] }]
+      candidateRequest: { text: '从正篇续上', guideText: context.guideText, guidance: '本轮候选意见' },
+      messages: [{ role: 'assistant', content: [{ type: 'text', text: '最新正文' }] }]
     })
   }
   await candidate()
@@ -115,16 +206,16 @@ test('后台固定背景只保存一次，连续候选、结算和恢复均进�
     assert.doesNotMatch(packet.text, /固定背景|固定性格|固定场景|固定示例|固定世界设定/)
     assert.doesNotMatch(packet.text, /每轮系统要求/)
     assert.match(packet.text, /最新正文/)
-    assert.match(packet.text, /最新Guide/)
-    assert.match(packet.text, /最新姿势/)
-    assert.match(packet.text, /本轮候选意见/)
-    assert.ok(packet.text.endsWith((index < 2 ? '每轮末尾要求' : '修改后的末尾要求') + '\n</post_history>'))
+    assert.match(packet.text, /<candidate_directions>[\s\S]*最新Guide/)
+    assert.doesNotMatch(packet.text, /最新姿势/, '暂停姿势总结后，候选请求应忽略存档中的旧姿势')
+    assert.match(packet.text, /<regeneration_guidance>\n本轮候选意见\n<\/regeneration_guidance>/)
+    assert.ok(packet.text.includes((index < 2 ? '每轮末尾要求' : '修改后的末尾要求') + '\n</post_history>\n\n<candidate_directions>'))
   }
   await runner.run({ sessionId: 'parent', persistent: true, persistentSessionId: 'background', task: 'settlement', selection: { provider: 'test', model: 'fake' }, system: '结算规则', messages: [], backgroundContext: '不应带入的候选背景', systemPromptText: '不应带入的系统要求', postHistoryText: '不应带入的末尾要求' })
   assert.equal(packets.at(-1).system, stableSystem, '结算与候选切换不得改写 system 前缀')
   assert.equal(packets.at(-1).text.split('结算规则').length - 1, 1)
   assert.doesNotMatch(packets.at(-1).system, /不应带入/)
-  assert.match(packets.at(-1).system, /<card_system_scope>\nThe card system prompt below only governs choice text;[^\n]*\n<\/card_system_scope>\n\n<card_system>\n/)
+  assert.match(packets.at(-1).system, /<card_system_scope>\nThe card system prompt below applies only to choice text\.\n<\/card_system_scope>\n\n<card_system>\n/)
   assert.match(packets.at(-1).system, /固定背景A/)
   assert.equal(events.filter(event => event.type === 'dsh-tavern/stable-prefix').length, 0)
   assert.equal(events.filter(event => event.type === 'user/message' && event.data.id === 'tavern-session-prefix:background').length, 1)
@@ -411,7 +502,7 @@ test('stage-director isolates native tools/persona and preserves correction hist
         assert.match(system, /GLOBAL APPEND/)
         assert.notEqual(system, 'DIRECTOR COMPLETE PERSONA')
         assert.deepEqual(modes, [])
-        assert.deepEqual(restrictions, [['skill', 'read', 'worldbook_list', 'worldbook_grep', 'tavern_read_skill_reference', 'web_search']])
+        assert.deepEqual(restrictions, [['query_lorebook', 'web_search']])
         assert.match(followed[0].content[0].text, /DIRECTOR COMPLETE PERSONA/)
       }
     } finally { await runner.dispose() }
@@ -462,8 +553,8 @@ test('插件结算工具：随后台会话固定注册，只在结算任务里�
     assert.ok(registered.has('anchor_submit'), 'plugin tools sit in the fixed tool list')
     assert.deepEqual(pluginCalls, [[{ gameId: 'parent', turn: 4 }, 'anchor_submit', { text: '门' }]])
     assert.match(results[2], /提交结算之前/, 'after the final submission a plugin tool is refused')
-    assert.match(texts[0], /【插件附加的结算任务】[\s\S]*本轮可用插件工具：anchor_submit。以本轮列出的为准[\s\S]*parent 第 4 轮记录锚点/)
-    assert.match(texts[0], /本轮不可用的插件工具（玩家在本局关闭了对应插件）：old_tool。本轮不要调用/)
+    assert.match(texts[0], /<plugin_settlement>[\s\S]*Plugin tools available this turn: anchor_submit\. This list is current[\s\S]*parent 第 4 轮记录锚点/)
+    assert.doesNotMatch(texts[0], /old_tool/)
 
     script = async () => { results.push(await registered.get('anchor_submit').execute({ text: '候选里' })) }
     await runner.run({ sessionId: 'parent', persistent: true, task: 'candidate', selection: { provider: 'test', model: 'test' },

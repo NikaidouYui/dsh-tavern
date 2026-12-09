@@ -11,7 +11,7 @@ import { projectCachedResourceBody, StaticAssetError } from '../domain/tavern-st
 import { redactMvuLoadError } from '../domain/mvu-diagnostics.js'
 import { pluginMediaRange, slicePluginMediaStream } from '../domain/plugin-media.js'
 import { PLUGIN_ASSET_PREFIX } from '../domain/plugin-assets.js'
-import { isTrustedHostRequest } from './host-fence.js'
+import { connectionRequestRejection, isTrustedHostRequest } from './host-fence.js'
 import { isSameOriginRequest, requestAuthorityOrigin } from './request-origin.js'
 import { createTavernWsRpcServer, TAVERN_WS_RPC_PATH } from './ws-rpc.js'
 import ttsMessages from '../../packages/dsh-presentation-protocol/src/tts-messages.cjs'
@@ -108,14 +108,76 @@ export function registerTavernHttpRoutes({
     }
   }
 
+  function classifyTavernRequest(method, rawUrl) {
+    const parsed = rawUrl instanceof URL ? rawUrl : new URL(rawUrl ?? '/', 'http://x')
+    const pathname = decodeURIComponent(parsed.pathname)
+    const cachedAssetMatch = /^\/api\/dsh-tavern\/remote-assets\/([0-9a-f]{64})(?:\/[^/]*)?$/i.exec(pathname)
+    const readsStaticAsset = method === 'GET' && pathname === '/api/dsh-tavern/static-assets'
+    const readsFullTemplate = method === 'GET' && pathname.startsWith(FULL_PROMPT_TEMPLATE_ASSET_PREFIX)
+    const readsOfficialMvu = method === 'GET' && pathname === OFFICIAL_MVU_VERSION.assetUrl
+    const readsRuntimeAsset = (method === 'GET' || method === 'HEAD') && pathname.startsWith(TAVERN_RUNTIME_ASSET_PREFIX)
+    const readsClientAsset = method === 'GET' && pathname.startsWith(TAVERN_CLIENT_ASSET_PREFIX)
+    const readsPluginAsset = (method === 'GET' || method === 'HEAD') && pathname.startsWith(PLUGIN_ASSET_PREFIX)
+    const readsCachedAsset = method === 'GET' && Boolean(cachedAssetMatch)
+    const castImage = method === 'GET' && pathname === '/api/dsh-tavern/cast-asset' ? parsed.searchParams : null
+    const embeddedImage = Boolean(castImage?.has('access'))
+    const readsCapability = method === 'GET' && (embeddedImage || ['/api/dsh-tavern/session-resource', '/api/dsh-tavern/helper-history'].includes(pathname))
+    const cookieFree = method === 'GET' && (readsCapability || readsCachedAsset || readsStaticAsset || readsOfficialMvu || readsFullTemplate || readsRuntimeAsset || readsClientAsset || readsPluginAsset)
+    return {
+      parsed,
+      pathname,
+      cachedAssetMatch,
+      readsStaticAsset,
+      readsFullTemplate,
+      readsOfficialMvu,
+      readsRuntimeAsset,
+      readsClientAsset,
+      readsPluginAsset,
+      readsCachedAsset,
+      castImage,
+      embeddedImage,
+      readsCapability,
+      cookieFree,
+    }
+  }
+
+  function isCookieFreeTavernRequest(request) {
+    try {
+      return classifyTavernRequest(request?.method, request?.url).cookieFree
+    } catch {
+      return false
+    }
+  }
+
   const webServer = ctx.get('webServer')
   if (webServer !== undefined) {
     ctx.effect(() => observeHttpRequests(webServer.server, snapshot => performanceDiagnostics.http(snapshot)))
+    // DSH 0.2.3+ applies Connection's source checks to anonymous routes too, which
+    // blocks sandboxed card iframes (Origin: null / Sec-Fetch-Site: cross-site).
+    // Admit only Tavern's own anonymous/capability reads here after verifying Host and Origin.
+    ctx.on?.('webserver/authorize', (request, policy) => {
+      if (policy !== 'anonymous') return
+      const origin = request?.headers?.origin
+      const isOpaqueCrossSite = origin === 'null' || (origin === undefined && request?.headers?.['sec-fetch-site'] === 'cross-site')
+      if (!isOpaqueCrossSite) return
+      const pathname = request?.url?.pathname
+      const isVersionProbe = pathname === '/version' && (request.method === 'GET' || request.method === 'HEAD')
+      const isCookieFree = !isVersionProbe && typeof pathname === 'string' && pathname.startsWith('/api/dsh-tavern/') && isCookieFreeTavernRequest(request)
+      if (!isVersionProbe && !isCookieFree) return
+      if (!isTrustedHostRequest(request, ctx.get('connection')?.trustedHosts, webServer.host)) {
+        return { kind: 'deny', status: 403 }
+      }
+      if (!isSameOriginRequest({ host: request.headers?.host, origin }) && origin !== 'null') {
+        return { kind: 'deny', status: 403 }
+      }
+      return { kind: 'allow' }
+    }, { prepend: true })
     // Fixed SillyTavern compatibility version for card-script feature probes.
     ctx.effect(() => {
       return webServer.register({
         kind: 'prefix',
         path: '/version',
+        auth: 'anonymous',
         handler: async (req, res) => {
           const pathname = new URL(req.url ?? '/', 'http://localhost').pathname
           if (pathname !== '/version') { res.writeHead(404); res.end('not found'); return }
@@ -128,7 +190,8 @@ export function registerTavernHttpRoutes({
     ctx.effect(() => webServer.register({
       kind: 'prefix',
       path: '/api/dsh-tavern',
-      handler: (req, res) => handleTavernRequest(req, res, true)
+      auth: request => isCookieFreeTavernRequest(request) ? 'anonymous' : 'required',
+      handler: (req, res, peer) => handleTavernRequest(req, res, true, peer)
     }), 'dsh-tavern: web route')
     if (typeof webServer.registerUpgrade === 'function') {
       const wsRpcServer = createTavernWsRpcServer({
@@ -139,7 +202,8 @@ export function registerTavernHttpRoutes({
       ctx.effect(() => {
         const unregister = webServer.registerUpgrade({
           path: TAVERN_WS_RPC_PATH,
-          handler: (req, socket, head) => wsRpcServer.handleUpgrade(req, socket, head),
+          auth: 'required',
+          handler: (req, socket, head, peer) => wsRpcServer.handleUpgrade(req, socket, head, peer),
         })
         return () => {
           unregister?.()
@@ -176,29 +240,32 @@ export function registerTavernHttpRoutes({
   // The script executor validates the method and pins the session before reaching this entry.
   exposeHandler?.((req, res) => handleTavernRequest(req, res, false))
 
-  async function handleTavernRequest(req, res, external = true) {
+  async function handleTavernRequest(req, res, external = true, peer = undefined) {
       {
-        let pathname
-        try { pathname = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname) }
+        let classified
+        try { classified = classifyTavernRequest(req.method, req.url) }
         catch { res.writeHead(400); res.end('invalid URL'); return }
-        const cachedAssetMatch = /^\/api\/dsh-tavern\/remote-assets\/([0-9a-f]{64})(?:\/[^/]*)?$/i.exec(pathname)
-        const readsStaticAsset = req.method === 'GET' && pathname === '/api/dsh-tavern/static-assets'
-        const readsFullTemplate = req.method === 'GET' && pathname.startsWith(FULL_PROMPT_TEMPLATE_ASSET_PREFIX)
-        const readsOfficialMvu = req.method === 'GET' && pathname === OFFICIAL_MVU_VERSION.assetUrl
-        const readsRuntimeAsset = ['GET', 'HEAD'].includes(req.method) && pathname.startsWith(TAVERN_RUNTIME_ASSET_PREFIX)
-        const readsClientAsset = req.method === 'GET' && pathname.startsWith(TAVERN_CLIENT_ASSET_PREFIX)
-        const readsPluginAsset = (req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith(PLUGIN_ASSET_PREFIX)
-        const readsCachedAsset = req.method === 'GET' && cachedAssetMatch
-        const readsCapability = req.method === 'GET' && ['/api/dsh-tavern/session-resource', '/api/dsh-tavern/helper-history'].includes(pathname)
-        const cookieFree = req.method === 'GET' && (readsCapability || readsCachedAsset || readsStaticAsset || readsOfficialMvu || readsFullTemplate || readsRuntimeAsset || readsClientAsset || readsPluginAsset)
+        const {
+          pathname,
+          cachedAssetMatch,
+          readsStaticAsset,
+          readsFullTemplate,
+          readsOfficialMvu,
+          readsRuntimeAsset,
+          readsClientAsset,
+          readsPluginAsset,
+          readsCachedAsset,
+          castImage,
+          embeddedImage,
+          cookieFree,
+        } = classified
         if (external) {
           if (cookieFree) {
-            if (!isTrustedHostRequest(req, ctx.get('connection')?.trustedHosts)) {
+            if (!isTrustedHostRequest(req, ctx.get('connection')?.trustedHosts, webServer?.host)) {
               res.writeHead(403); res.end('forbidden'); return
             }
           } else {
-            const connection = ctx.get('connection')
-            const rejection = connection ? connection.requestRejection(req) : 503
+            const rejection = connectionRequestRejection(ctx.get('connection'), req, { peer, ctx })
             if (rejection) { res.writeHead(rejection); res.end('forbidden'); return }
           }
         }
@@ -306,12 +373,14 @@ export function registerTavernHttpRoutes({
           const readiness = await runtimeReadiness
           if (!readiness.ok) throw readiness.error
           
-          if (req.method === 'GET' && pathname === '/api/dsh-tavern/cast-asset') {
-            const query = new URL(req.url, 'http://x').searchParams
-            const image = castAssets ? await castAssets.readImage(query.get('card'), query.get('file')) : undefined
+          if (castImage) {
+            const card = castImage.get('card'), file = castImage.get('file')
+            const permitted = castAssets && (!embeddedImage || castAssets.hasImageAccess(card, file, castImage.get('access')))
+            const image = permitted ? await castAssets.readImage(card, file, { embedded: embeddedImage }) : undefined
             if (image === undefined) { res.writeHead(404, { 'X-Content-Type-Options': 'nosniff' }); res.end('not found'); return }
             // Content-addressed file names: a URL never changes what it serves.
-            res.writeHead(200, { 'Content-Type': image.mediaType, 'Content-Length': image.bytes.byteLength, 'Cache-Control': 'private, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' })
+            res.writeHead(200, { 'Content-Type': image.mediaType, 'Content-Length': image.bytes.byteLength, 'Cache-Control': 'private, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff',
+              ...(embeddedImage ? { 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'Referrer-Policy': 'no-referrer' } : {}) })
             res.end(image.bytes)
             return
           }
@@ -353,13 +422,15 @@ export function registerTavernHttpRoutes({
             // 名字优先取服务端记录；URL 路径段只是给下载器的兜底（见 rpc 里 downloadUrl 的注释）。
             const requested = pathname.slice('/api/dsh-tavern/transfer-export/'.length)
             const name = String(found.filename || requested || 'DSH酒馆备份.dshtransfer').replace(/[\/:*?"<>|\r\n]/g, '_')
+            const extMatch = /\.([a-zA-Z0-9]{1,16})$/.exec(name)
+            const asciiFallback = 'tavern-export.' + (extMatch ? extMatch[1].toLowerCase() : 'bin')
             res.writeHead(200, {
               'Content-Type': 'application/zip',
               'Content-Length': found.bytes,
               'Cache-Control': 'no-store',
               'X-Content-Type-Options': 'nosniff',
               // ASCII 名给只认 filename= 的下载器，filename* 给浏览器，路径段给 Android WebView。
-              'Content-Disposition': 'attachment; filename="tavern-backup.dshtransfer"; filename*=UTF-8\'\'' + encodeURIComponent(name)
+              'Content-Disposition': 'attachment; filename="' + asciiFallback + '"; filename*=UTF-8\'\'' + encodeURIComponent(name)
             })
             if (req.method === 'HEAD' || found.bytes === 0) { res.end(); return }
             const stream = found.stream()
@@ -374,12 +445,15 @@ export function registerTavernHttpRoutes({
             let file
             try {
               const query = new URL(req.url, 'http://x').searchParams
-              let excludeFigures, packIds
+              let excludeFigures, packIds, books
               try { packIds = query.has('packIds') ? JSON.parse(query.get('packIds')) : undefined }
               catch { throw Object.assign(new Error('packIds 不是有效的 JSON 数组'), { code: 'TAVERN_EXPORT_INVALID' }) }
+              // worldBooks: the bound books the exported card carries (every format); by default all of them.
+              try { books = query.has('worldBooks') ? JSON.parse(query.get('worldBooks')) : undefined }
+              catch { throw Object.assign(new Error('worldBooks 不是有效的 JSON 数组'), { code: 'TAVERN_EXPORT_INVALID' }) }
               try { excludeFigures = JSON.parse(query.get('excludeFigures') || '[]') }
               catch { throw Object.assign(new Error('excludeFigures 不是有效的 JSON 数组'), { code: 'TAVERN_EXPORT_INVALID' }) }
-              file = await exportCardFile(query.get('path'), { format: query.get('format') ?? undefined, excludeFigures, packIds })
+              file = await exportCardFile(query.get('path'), { format: query.get('format') ?? undefined, excludeFigures, packIds, ...(books !== undefined ? { books } : {}) })
             } catch (error) {
               const status = error?.code === 'TAVERN_EXPORT_INVALID' ? 400 : error?.code === 'TAVERN_NOT_FOUND' || /路径|不存在/.test(String(error?.message)) ? 404 : error?.code === 'REVISION_CONFLICT' ? 409 : 500
               res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
@@ -503,12 +577,15 @@ export function registerTavernHttpRoutes({
           }
           if (readsStaticAsset) {
             const target = new URL(req.url ?? '/', 'http://x')
-            const asset = await tavernStaticResources.get(target.searchParams.get('url'))
+            // A card can import an unversioned CDN entry such as /latest/.
+            const moduleMaxAge = target.searchParams.get('host') === '3' ? 300 : null
+            const asset = await tavernStaticResources.get(target.searchParams.get('url'),
+              moduleMaxAge === null ? undefined : { maxAgeMs: moduleMaxAge * 1000 })
             const body = projectCachedResourceBody(asset)
             res.writeHead(200, {
               'Content-Type': str(asset.mediaType),
               'Content-Length': body.length,
-              'Cache-Control': 'public, max-age=31536000, immutable',
+              'Cache-Control': moduleMaxAge === null ? 'public, max-age=31536000, immutable' : 'public, max-age=' + moduleMaxAge,
               'Access-Control-Allow-Origin': '*',
               'Cross-Origin-Resource-Policy': 'cross-origin',
               'X-Content-Type-Options': 'nosniff',

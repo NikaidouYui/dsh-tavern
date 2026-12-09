@@ -3,6 +3,7 @@ import path from 'node:path'
 import { TAVERN_SETTINGS_PATH } from '../profile-data-store.js'
 import { beginRelaxedSync, endRelaxedSync } from './conversation-page-store.js'
 import { cardNameFromText, inspectSillyTavernChatItem, isSillyTavernChatItem } from './transfer-chats.js'
+import { isPng, pngCardPayload } from './card-assets.js'
 
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
@@ -28,6 +29,15 @@ function uniqueName(taken, base, limit = 60) {
   return base + ' (' + Date.now() + ')'
 }
 
+// A packed card is its JSON, or a card PNG (the cover carrying the card as chara/ccv3).
+function packedCard(entry, content) {
+  if (!isPng(content)) return { text: content.toString('utf8') }
+  const payload = pngCardPayload(content, path.posix.basename(str(entry)), { missing: '人物卡 PNG 里没有卡数据' })
+  return { text: Buffer.from(payload.b64, 'base64').toString('utf8'), payload }
+}
+
+const isCardArchive = item => /\.dshcard$/i.test(item.entry)
+
 function errorText(error) {
   return str(error && (error.message || error)).slice(0, 300) || '未知错误'
 }
@@ -40,7 +50,7 @@ function errorText(error) {
 export function createTransferImport(deps) {
   const { fileResources, worldBooks, presetLibrary, promptDocuments, userPreferenceProfile, regexManager,
     readTavernSettings, updateTavernSettings, importCard, importPreset, backup, chats, plugins, materials, fonts, pluginData, skills,
-    removeCreated, readSettingsDocument, assets, memory } = deps
+    removeCreated, readSettingsDocument, cardArchives, assets, memory } = deps
 
   async function cardIndex() {
     const names = new Set(), stems = new Set(), byName = new Map(), byStem = new Map()
@@ -239,28 +249,33 @@ export function createTransferImport(deps) {
         if (!usable) continue
         if (str(item.title).trim()) bundleCardNames.add(str(item.title).trim().toLowerCase())
         bundleCardNames.add(stemOf(item.entry).toLowerCase())
-        const packedCard = files.get(item.entry)
-        if (packedCard) {
-          const parsedName = cardNameFromText(packedCard.toString('utf8'))
+        if (isCardArchive(item)) continue
+        const packedBytes = await files.get(item.entry)
+        if (packedBytes) {
+          let parsedName = ''
+          try { parsedName = cardNameFromText(packedCard(item.entry, packedBytes).text) } catch { /* 坏卡在逐项检查里报告 */ }
           if (parsedName) bundleCardNames.add(parsedName.toLowerCase())
         }
       }
     }
-    const parts = manifest.parts.map(function (part) {
+    const parts = []
+    for (const part of manifest.parts) {
       if (!IMPORTABLE.includes(part.kind)) {
-        return { kind: part.kind, label: part.label, importable: false, conflicts: 0, selectable: 0,
+        parts.push({ kind: part.kind, label: part.label, importable: false, conflicts: 0, selectable: 0,
           note: part.kind === 'logs' ? '诊断日志只导出，不导入' : '下一版支持，这次不会导入', items: part.items.map(function (item) {
             return { key: item.key, title: item.title, bytes: item.bytes, usable: false, conflict: false, duplicate: false, reason: '不导入' }
-          }) }
+          }) })
+        continue
       }
-      const items = part.items.map(function (item) {
+      async function inspectItem(item) {
         const usable = item.usable !== false && (files.size === 0 || files.has(item.entry))
         if (!usable) return { key: item.key, title: item.title, bytes: item.bytes, usable: false, conflict: false, duplicate: false, reason: '包内文件损坏或缺失，已跳过' }
         if (part.kind === 'memory' && !chatKeys.has(str(item.key)))
           return { key: item.key, title: item.title, bytes: item.bytes, usable: false, conflict: false, duplicate: false, reason: '包里没有这一局的存档，导入无处可并' }
         const conflictReason = itemConflict(index, part.kind, item)
         let duplicate = false, reason = conflictReason
-        const packed = files.get(item.entry)
+        const comparesText = contents && dedupeKinds.has(part.kind) && !(part.kind === 'cards' && isCardArchive(item))
+        const packed = part.kind === 'chats' || comparesText ? await files.get(item.entry) : undefined
         if (packed && part.kind === 'chats' && isSillyTavernChatItem(item.entry, packed)) {
           let inspected
           try {
@@ -295,20 +310,24 @@ export function createTransferImport(deps) {
             reason = '本机已有相同内容的存档，默认不导入'
           }
         }
-        if (contents && packed && dedupeKinds.has(part.kind)) {
-          const text = packed.toString('utf8')
+        if (packed && comparesText) {
+          let text
+          try { text = part.kind === 'cards' ? packedCard(item.entry, packed).text : packed.toString('utf8') }
+          catch (error) { return { key: item.key, title: item.title, bytes: item.bytes, usable: false, conflict: false, duplicate: false, reason: '人物卡无效：' + errorText(error) } }
           if (contents.get(part.kind).has(contentHashOf(part.kind, text))) {
             duplicate = true
             reason = '本机已有相同内容，默认不导入'
           }
         }
         return { key: item.key, title: item.title, bytes: item.bytes, usable: true, conflict: conflictReason !== '', duplicate, reason }
-      })
-      return { kind: part.kind, label: part.label, importable: true,
+      }
+      const items = []
+      for (const item of part.items) items.push(await inspectItem(item))
+      parts.push({ kind: part.kind, label: part.label, importable: true,
         conflicts: items.filter(function (item) { return item.conflict }).length,
         selectable: items.filter(function (item) { return item.usable && !item.duplicate }).length,
-        overwriteAllowed: part.kind === SETTINGS_PART || part.kind === 'plugin-data', items }
-    })
+        overwriteAllowed: part.kind === SETTINGS_PART || part.kind === 'plugin-data', items })
+    }
     return {
       parts,
       canApply: parts.some(function (part) { return part.importable && part.selectable > 0 }),
@@ -401,9 +420,31 @@ export function createTransferImport(deps) {
         report(part.kind, part.label, 'item')
         if (item.usable === false) { result.failed.push({ title: item.title, error: '包内文件损坏或缺失' }); continue }
         if (picked && !picked.has(item.key)) { result.skipped += 1; continue }
-        const content = files.get(item.entry)
+        const content = await files.get(item.entry)
         if (content === undefined) { result.failed.push({ title: item.title, error: '包内缺少该文件' }); continue }
-        const text = content.toString('utf8')
+        if (part.kind === 'cards' && isCardArchive(item)) {
+          try {
+            const target = uniqueName(used.cardStems, stemOf(item.entry))
+            const imported = await cardArchives.restore(content, target + '.dshcard', { purpose: 'migration' })
+            if (imported.duplicate) {
+              result.skipped += 1
+              result.duplicates = (result.duplicates || []).concat(item.title)
+            } else {
+              used.cardStems.add(target.toLowerCase())
+              result.added += 1
+              result.created.push({ kind: 'cards', title: item.title, path: imported.path })
+            }
+            for (const name of [imported.name, item.title, target]) {
+              if (str(name).trim()) cardPathsByCharacter.set(name.trim().toLowerCase(), imported.path)
+            }
+          } catch (error) { result.failed.push({ title: item.title, error: errorText(error) }) }
+          continue
+        }
+        let text = '', cardPayload
+        if (part.kind === 'cards') {
+          try { ({ text, payload: cardPayload } = packedCard(item.entry, content)) }
+          catch (error) { result.failed.push({ title: item.title, error: errorText(error) }); continue }
+        } else if (!['assets', 'chats', 'fonts', 'memory', 'plugin-data', 'plugins', 'skills'].includes(part.kind)) text = content.toString('utf8')
         // 包里的内容本机已经有了：写之前就跳过，别先落盘再删（中断在半路就会留下副本）。
         // 按内容去重只记「本机已有」，这一趟自己写出来的不算，否则 dropDuplicate 会把自己刚写的删掉。
         if (dedupe.has(part.kind) && contents.get(part.kind)) {
@@ -422,7 +463,8 @@ export function createTransferImport(deps) {
             try { document = JSON.parse(text) } catch { throw new Error('人物卡不是有效的 JSON') }
             const base = stemOf(item.entry)
             const target = uniqueName(used.cardStems, base)
-            const imported = await importCard({ name: target + '.json', text })
+            // 带封面的卡按 PNG 卡导入，封面随卡落盘
+            const imported = await importCard(cardPayload ? { ...cardPayload, name: target + '.png' } : { name: target + '.json', text })
             used.cardStems.add(target.toLowerCase())
             result.added += 1
             if (imported && imported.path) {

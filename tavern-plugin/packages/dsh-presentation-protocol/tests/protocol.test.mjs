@@ -30,6 +30,20 @@ test('inertness check distinguishes schema document parameters from the browser 
 })
 import skinContract from '../src/stage-skin.cjs'
 import skinSchema from '../schema/skin.schema.json' with { type: 'json' }
+import performanceContract from '../src/performance-contract.cjs'
+
+test('skin assets accept relative HTML performance paths in both contracts', () => {
+  const pattern = new RegExp(skinSchema.properties.assets.additionalProperties.pattern)
+  const skin = structuredClone(skinContract.BUILTIN_STAGE_SKINS.classic)
+  skin.assets = { report: 'perform/report.html', look: 'phone/look.css' }
+  for (const path of Object.values(skin.assets)) assert.match(path, pattern)
+  assert.doesNotThrow(() => skinContract.validateStageSkin(skin))
+  for (const path of ['/report.html', '../report.html', 'perform/./report.html', 'perform//report.html', 'perform/report.js']) {
+    skin.assets.report = path
+    assert.doesNotMatch(path, pattern)
+    assert.throws(() => skinContract.validateStageSkin(skin), { code: 'INVALID_SKIN' })
+  }
+})
 
 test('skin source kinds describe provenance, with specific attribution in notes', () => {
   assert.deepEqual(skinContract.STAGE_SKIN_SOURCE_KINDS, ['official-asset', 'ai-generated', 'original'])
@@ -41,6 +55,19 @@ test('skin source kinds describe provenance, with specific attribution in notes'
   }
   skin.license.derived = ['specific-work-title']
   assert.throws(() => skinContract.validateStageSkin(skin), { code: 'INVALID_SKIN' })
+})
+
+test('a retired source kind is refused with the kind that replaced it, in skins and performance themes', () => {
+  for (const [retired, kind] of Object.entries(skinContract.STAGE_SKIN_RETIRED_SOURCE_KINDS)) {
+    assert.ok(skinContract.STAGE_SKIN_SOURCE_KINDS.includes(kind))
+    assert.ok(!skinContract.STAGE_SKIN_SOURCE_KINDS.includes(retired))
+  }
+  const [retired] = Object.keys(skinContract.STAGE_SKIN_RETIRED_SOURCE_KINDS)
+  const skin = { ...structuredClone(skinContract.BUILTIN_STAGE_SKINS.classic), license: { privateUse: true, derived: ['ai-generated', retired] } }
+  const message = `license.derived "${retired}" is a retired source kind: replace it with "official-asset" (the work title belongs in license.notes), then export the pack again`
+  assert.throws(() => skinContract.validateStageSkin(skin), { code: 'INVALID_SKIN', message })
+  const performance = { schema: 'dsh.performance/1', theme: skin }
+  assert.throws(() => performanceContract.validateStagePerformance(performance), { code: 'INVALID_SKIN', message: `theme.${message}` })
 })
 import * as protocol from '../src/index.js'
 import { canonicalJson, assertJson } from '../src/json.js'
@@ -89,15 +116,18 @@ test('package import graph is closed, inert and independent of Tavern/plugin imp
   for (const file of await readdir(new URL('../src/', import.meta.url))) {
     if (!/\.(?:js|cjs)$/.test(file)) continue
     const source = await readFile(new URL('../src/' + file, import.meta.url), 'utf8')
+    const nodeOnly = file === 'asset-pack-digest.js' // the one Node-only module: the digest of an asset-pack record (node:crypto), kept out of every browser entry
     for (const match of source.matchAll(/(?:from\s+|require\()['"]([^'"]+)['"]/g)) {
+      if (nodeOnly && match[1] === 'node:crypto') continue
       // Package-owned JSON schemas are inert data, not an implementation dependency.
       assert.match(match[1], /^(?:\.\/[^/]+\.(?:cjs|js)|\.\.\/schema\/[\w.-]+\.schema\.json)$/)
       const dependency = await readFile(new URL('../src/' + match[1], import.meta.url), 'utf8')
       if (match[1].endsWith('.json')) assert.equal(typeof JSON.parse(dependency), 'object')
     }
     assertNoAmbientDocument(source)
+    if (!nodeOnly) assert.doesNotMatch(source, /node:/)
     // ambient timers and I/O only: an injected clock's own methods (performance-timeline.cjs foreground.setTimeout) are inert
-    assert.doesNotMatch(source, /(?<![.\w])(?:fetch|setTimeout|setInterval|requestAnimationFrame)\s*\(|\b(?:localStorage|process)\.|node:|@deepseek-ai|export\s+function\s+apply\b/)
+    assert.doesNotMatch(source, /(?<![.\w])(?:fetch|setTimeout|setInterval|requestAnimationFrame)\s*\(|\b(?:localStorage|process)\.|@deepseek-ai|export\s+function\s+apply\b/)
   }
 })
 

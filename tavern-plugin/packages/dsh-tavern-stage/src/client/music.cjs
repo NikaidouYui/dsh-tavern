@@ -22,7 +22,7 @@ function musicLoop(buffer, points = {}) {
         restore() { channels.forEach((channel, i) => channel.set(tails[i], end - overlap)); }};
 }
 async function musicBytes(response) {
-    const limit = 60 * 1024 * 1024, reader = response.body?.getReader();
+    const limit = 96 * 1024 * 1024, reader = response.body?.getReader();
     if (!reader) {
         const bytes = await response.arrayBuffer();
         if (bytes.byteLength > limit) throw new Error('Music exceeds decode limit');
@@ -60,7 +60,10 @@ function createStageMusic({audio:forkStageAudio, foreground:forkForeground, fetc
     function pause(track) {
         if (!track) return;
         track.offset = position(track); track.paused = true;
-        if (track.source) { track.source.stop(); track.source.disconnect(); track.source.buffer = null; track.source = null; }
+        if (track.source) {
+            track.source.stop(); track.source.disconnect(); track.source.buffer = null; track.source = null;
+            track.voice.setPlaying(false);
+        }
     }
     function release(track) {
         if (!track) return;
@@ -74,6 +77,7 @@ function createStageMusic({audio:forkStageAudio, foreground:forkForeground, fetc
         source.buffer = track.buffer; source.loop = true; source.loopStart = track.loop.start; source.loopEnd = track.loop.end;
         source.connect(track.voice.input); source.start(0, track.offset);
         track.source = source; track.started = ctx.currentTime; track.paused = false;
+        track.voice.setPlaying(true);
         ctx.removeEventListener('statechange', track.statechange);
         track.statechange = () => { if (track === a) setBlocked(ctx.state === 'suspended' && !track.paused && forkForeground.isAudible()); };
         ctx.addEventListener('statechange', track.statechange);

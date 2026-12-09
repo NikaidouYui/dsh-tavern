@@ -2,7 +2,7 @@
 // No provider credentials are exposed to the script or sent to a card URL.
 function installTavernBackgroundModel({ window, request, context }) {
     const base = 'https://dsh-background.invalid/v1';
-    const model = '本局后台模型';
+    const model = (globalThis.__dshTavernT?.("common.ff2bd5c2") ?? "本局后台模型");
     const nativeFetch = window.fetch && window.fetch.bind(window);
     if (nativeFetch) window.fetch = async function (input, init) {
         let url;
@@ -14,13 +14,13 @@ function installTavernBackgroundModel({ window, request, context }) {
         const models = url.origin === 'https://dsh-background.invalid' && /\/models\/?$/.test(url.pathname);
         if (!completion && !models) return nativeFetch(input, init);
         const signal = init?.signal || input?.signal;
-        if (signal?.aborted) throw new window.DOMException('请求已取消', 'AbortError');
+        if (signal?.aborted) throw new window.DOMException((globalThis.__dshTavernT?.("helperModel.f2187b01") ?? "请求已取消"), 'AbortError');
         if (models) return new window.Response(JSON.stringify({ object: 'list', data: [{ id: model, object: 'model' }] }), { headers: { 'Content-Type': 'application/json' } });
         const raw = init?.body ?? (typeof input?.clone === 'function' ? await input.clone().text() : '');
         const config = JSON.parse(raw);
         let abort;
         const aborted = new Promise((_, reject) => {
-            abort = () => reject(new window.DOMException('请求已取消', 'AbortError'));
+            abort = () => reject(new window.DOMException((globalThis.__dshTavernT?.("helperModel.f2187b01") ?? "请求已取消"), 'AbortError'));
             signal?.addEventListener('abort', abort, { once: true });
         });
         try {
@@ -101,11 +101,13 @@ function installTavernBackgroundModel({ window, request, context }) {
     // MVU only emits its random Gemini header for a Gemini model name. The host
     // connection does not use that path; expose its effective value, retaining the
     // saved connection's preference through serialization and normalization.
-    const managedMvu = { 模型来源:'自定义', api地址:base, 密钥:'host-managed', 模型名称:model, 随机头部:false };
+    const managedMvu = { 模型来源:(globalThis.__dshTavernT?.("helperModel.c493338e") ?? "自定义"), api地址:base, 密钥:'host-managed', 模型名称:model, 随机头部:false };
     const views = new WeakMap();
-    function projectMvuSettings(value) {
+    const officialViews = new WeakMap();
+    function projectMvuSettings(value, official = false) {
         if (!value || typeof value !== 'object') return value;
-        if (views.has(value)) return views.get(value);
+        const settingsViews = official ? officialViews : views;
+        if (settingsViews.has(value)) return settingsViews.get(value);
         const managed = managedMvu;
         const configViews = new WeakMap();
         const empty = {};
@@ -113,7 +115,7 @@ function installTavernBackgroundModel({ window, request, context }) {
             if (key === 'toJSON') return () => ({ ...target });
             // Tavern's background agent already settles this chat. MVU's own extra-model
             // parse would request a second update set and append it to the reply.
-            if (key === '更新方式' && hostSettles()) return '随AI输出';
+            if (key === '更新方式' && official && hostSettles()) return (globalThis.__dshTavernT?.("helperModel.9f84516a") ?? "随AI输出");
             if (key !== '额外模型解析配置') return target[key];
             const config = target[key] && typeof target[key] === 'object' ? target[key] : empty;
             if (!configViews.has(config)) configViews.set(config, new Proxy(config, {
@@ -124,17 +126,17 @@ function installTavernBackgroundModel({ window, request, context }) {
             }));
             return configViews.get(config);
         } });
-        views.set(value, proxy);
+        settingsViews.set(value, proxy);
         return proxy;
     }
     function hostSettles() {
         try { return context?.()?.mvuSettlement === 'host'; } catch (_) { return false; }
     }
-    function normalizeMvuSettings(next, previous) {
+    function normalizeMvuSettings(next, previous, official = false) {
         if (!next || typeof next !== 'object') return next;
-        if (hostSettles() && next.更新方式 === '随AI输出' && previous && typeof previous === 'object') {
+        if (official && hostSettles() && next.更新方式 === '随AI输出' && previous && typeof previous === 'object') {
             next = { ...next };
-            if (Object.hasOwn(previous, '更新方式')) next.更新方式 = previous.更新方式; else delete next.更新方式;
+            if (Object.hasOwn(previous, (globalThis.__dshTavernT?.("helperModel.ed8a81c9") ?? "更新方式"))) next.更新方式 = previous.更新方式; else delete next.更新方式;
         }
         const config = next.额外模型解析配置;
         if (!config || typeof config !== 'object') return next;

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import vm from './fixtures/client-vm.mjs'
 import test from 'node:test'
 import React, { act } from 'react'
+import ReactDOM from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { JSDOM } from 'jsdom'
 
@@ -21,7 +22,7 @@ const TAB_ENTRIES = [
   { id: 'dsh-tavern:polish', label: '精修' }
 ]
 
-test('顶部标签默认 4 个，对话固定首位；保存、读取与恢复默认都守住这条', () => {
+test('顶部标签有固定的默认顺序，保存、读取和恢复时对话始终排首位', () => {
   assert.deepEqual([...DEFAULT_VIEW_TABS.items], ['chat', 'trajectory', 'dsh-tavern:gallery', 'dsh-tavern:polish'])
   assert.equal(VIEW_TAB_RESIDENT, 'chat')
   assert.deepEqual(presentTavernSettings({}, {}).viewTabs, { items: [...DEFAULT_VIEW_TABS.items] })
@@ -47,7 +48,7 @@ test('顶部标签默认 4 个，对话固定首位；保存、读取与恢复�
 
 function loadModule(extra = {}) {
   const context = vm.createContext(Object.assign({ React }, extra))
-  vm.runInContext(moduleSource + '\nthis.api = { tavernViewTabItems, tavernViewTabEntries, tavernViewTabPlan, applyTavernViewTabRow, TavernViewTabsSettings, tavernViewTabCatalog };', context)
+  vm.runInContext(moduleSource + '\nthis.api = { tavernViewTabItems, tavernViewTabEntries, tavernViewTabPlan, applyTavernViewTabRow, installTavernViewTabLayout, installTavernHostSessionHeaderViewTabs, TavernViewTabsSettings, tavernViewTabCatalog };', context)
   return context.api
 }
 
@@ -76,9 +77,17 @@ test('客户端标签行按设置的清单显示与排序，隐藏当前标签�
   const api = loadModule()
   const dom = new JSDOM('<body></body>', { pretendToBeVisual: true })
   try {
-    // 默认隐藏完整上下文，其余标签按配置排序。
+    // 精修关闭时，即使已选中且在配置里，也隐藏并切回对话。
+    const disabledRow = tabRow(dom, undefined, '精修')
+    let fallbackClicks = 0
+    disabledRow.querySelector('button').addEventListener('click', () => { fallbackClicks += 1 })
+    assert.equal(api.applyTavernViewTabRow(disabledRow, TAB_ENTRIES, [...DEFAULT_VIEW_TABS.items]), 3)
+    assert.equal(styleOf(disabledRow).find(item => item.id === 'dsh-tavern:polish').display, 'none')
+    assert.equal(fallbackClicks, 1)
+
+    // 开启后按保存的顺序显示精修。
     let row = tabRow(dom)
-    assert.equal(api.applyTavernViewTabRow(row, TAB_ENTRIES, [...DEFAULT_VIEW_TABS.items]), 4)
+    assert.equal(api.applyTavernViewTabRow(row, TAB_ENTRIES, [...DEFAULT_VIEW_TABS.items], { polishEnabled: true }), 4)
     assert.deepEqual(styleOf(row).map(item => [item.id, item.display, item.order]), [
       ['chat', '', '0'], ['trajectory', '', '1'], ['dsh-tavern:full-context', 'none', ''], ['dsh-tavern:gallery', '', '2'], ['dsh-tavern:polish', '', '3']
     ])
@@ -97,6 +106,40 @@ test('客户端标签行按设置的清单显示与排序，隐藏当前标签�
   } finally { dom.window.close() }
 })
 
+test('没启用生图也能打开默认画廊，仍可从顶栏设置隐藏', t => {
+  const dom = new JSDOM('<body></body>', { pretendToBeVisual: true })
+  t.after(() => dom.window.close())
+  const row = tabRow(dom, undefined, '对话')
+  const chat = row.querySelector('button')
+  const gallery = [...row.querySelectorAll('button')].find(button => button.textContent === '画廊')
+  let fallbackClicks = 0
+  chat.addEventListener('click', () => { fallbackClicks++ })
+  let frame, onPreferencesChange, viewTabs = DEFAULT_VIEW_TABS
+  dom.window.requestAnimationFrame = callback => { frame = callback; return 1 }
+  const api = loadModule({
+    displayPreferences: {
+      snapshot: () => ({ viewTabs }),
+      subscribe(listener) { onPreferencesChange = listener; return () => { onPreferencesChange = undefined } }
+    }
+  })
+  const dispose = api.installTavernViewTabLayout({
+    document: dom.window.document,
+    slots: { entries: () => TAB_ENTRIES.map(options => ({ options })) }
+  })
+  try {
+    frame()
+    assert.equal(gallery.style.display, '')
+    chat.setAttribute('aria-selected', 'false')
+    gallery.setAttribute('aria-selected', 'true')
+    viewTabs = { items: ['chat', 'trajectory'] }
+    onPreferencesChange()
+    frame()
+    assert.equal(gallery.style.display, 'none')
+    assert.equal(fallbackClicks, 1)
+  } finally { dispose() }
+  assert.equal(onPreferencesChange, undefined)
+})
+
 test('客户端清单读取时也把对话补到首位，旧配置或手改配置不会把它删掉', () => {
   const api = loadModule()
   const json = value => JSON.parse(JSON.stringify(value))
@@ -106,7 +149,7 @@ test('客户端清单读取时也把对话补到首位，旧配置或手改配�
 })
 
 test('客户端默认值与服务端一致，标签名称从槽位读（宿主的名称是函数）', () => {
-  const declaration = client.match(/const TAVERN_VIEW_TABS_DEFAULT = (.*?);\n/)[1]
+  const declaration = client.match(/(?:^|[,\s])TAVERN_VIEW_TABS_DEFAULT\s*=\s*(Object\.freeze\(\{\s*items:\s*Object\.freeze\(\[[^\]]*\]\)\s*\}\))/)[1]
   const value = vm.runInNewContext('(' + declaration + ')', { Object })
   assert.deepEqual(JSON.parse(JSON.stringify(value)), JSON.parse(JSON.stringify(DEFAULT_VIEW_TABS)))
 
@@ -179,4 +222,143 @@ test('设置里的顶部标签：对话锁定首位不可移除，其余可排�
   await press(reset)
   assert.deepEqual(saved.at(-1), { viewTabs: { items: [...DEFAULT_VIEW_TABS.items] } })
   await act(async () => root.unmount())
+})
+
+test('接管宿主 conversation.session.header：取消窄屏 120px 标签截断并保留 ⋯ 更多菜单', async t => {
+  const dom = new JSDOM('<header id="host-header"></header>', { pretendToBeVisual: true })
+  const previous = { window: globalThis.window, document: globalThis.document, act: globalThis.IS_REACT_ACT_ENVIRONMENT }
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true })
+  t.after(() => { Object.assign(globalThis, { window: previous.window, document: previous.document, IS_REACT_ACT_ENVIRONMENT: previous.act }); dom.window.close() })
+
+  const api = loadModule()
+  const h = React.createElement
+
+  // 模拟 DSH 0.2.2 宿主：hasEntryActions=true 时按 390px 窄屏截断成 2 个标签。
+  function FakeHostSessionHeader(props) {
+    const tabs = props.useConversationViews(v => v)
+    const unpinned = props.useEntryPins(v => v)
+    const hasEntryActions = props.useEntryActions(v => v)
+    const selectedId = props.useStore(s => s.view)
+    const preferred = [
+      ...tabs.filter(tab => tab.id === 'chat'),
+      ...tabs.filter(tab => tab.id !== 'chat' && !unpinned.includes(tab.id))
+    ]
+    const visibleTabs = hasEntryActions ? preferred.slice(0, 2) : preferred
+    return h(React.Fragment, null,
+      h('div', { className: 'wSkVaW_titleRow' }, '标题'),
+      !props.hideChrome && tabs.length > 1
+        ? h('div', { className: 'wSkVaW_tabs', id: 'host-tabs-row' },
+          h('div', { className: 'wSkVaW_viewTabs', role: 'tablist', 'data-conversation-tabs': '' },
+            visibleTabs.map(tab => h('button', {
+              key: tab.id, type: 'button', role: 'tab', 'aria-selected': String(tab.id === selectedId),
+              onClick: () => props.selectView(tab.id)
+            }, tab.label))
+          ),
+          hasEntryActions ? h('span', { className: 'wSkVaW_viewsMoreAnchor' }, 'host-more') : null
+        )
+        : null
+    )
+  }
+
+  const fakeUi = {
+    Button: ({ children, ...rest }) => h('button', { type: 'button', ...rest }, children),
+    Tooltip: ({ children }) => children,
+    IconEllipsisOutlineRegular: () => h('span', null, '⋯'),
+    Menu: ({ open, className, anchor, children }) => h('span', { className },
+      anchor,
+      open ? h('div', { role: 'menu', 'data-test-more-menu': '' }, children) : null
+    )
+  }
+
+  const entry = {
+    component: FakeHostSessionHeader,
+    children: { 'conversation.session.header.views.actions': { kind: 'list', scope: 'root' } }
+  }
+  const slots = {
+    inject: (_key, cb) => cb(),
+    entries: () => [entry],
+    subscribe: () => () => {}
+  }
+
+  const dispose = api.installTavernHostSessionHeaderViewTabs({ slots, ui: fakeUi, reactDom: ReactDOM })
+  assert.notEqual(entry.component, FakeHostSessionHeader, '应已包装宿主 session header 组件')
+
+  let selectedView = 'chat'
+  let unpinnedIds = []
+  let hideChrome = false
+  let actionsAvailable = true
+  let lastActionProps = null
+  const opened = []
+  const headerProps = () => ({
+    sessionId: 's1',
+    hideChrome,
+    useConversationViews: sel => sel(TAB_ENTRIES),
+    useEntryPins: sel => sel(unpinnedIds),
+    useEntryActions: sel => sel(actionsAvailable),
+    useStore: sel => sel({ view: selectedView }),
+    selectView: id => { opened.push(id); selectedView = id },
+    setPinned: () => {},
+    t: key => (key === 'session.moreViews' ? '更多会话视图' : key),
+    renderSlot: (name, ownerProps) => {
+      assert.equal(name, 'conversation.session.header.views.actions')
+      lastActionProps = ownerProps
+      return h('div', null,
+        ...ownerProps.entries.map(item => h('button', {
+          key: item.id, type: 'button', role: 'menuitem',
+          onClick: () => { ownerProps.onDismiss(); ownerProps.onOpen(item.id) }
+        }, item.label)),
+        h('button', { type: 'button', role: 'menuitem' }, '浏览更多插件')
+      )
+    }
+  })
+
+  const root = createRoot(dom.window.document.getElementById('host-header'))
+  const renderHeader = () => act(async () => root.render(h(entry.component, headerProps())))
+  await renderHeader()
+
+  // 所有 5 个标签均由宿主完整渲染在 tablist 中，不被截成 2 个。
+  const tabLabels = () => [...dom.window.document.querySelectorAll('[data-conversation-tabs] button[role="tab"]')].map(node => node.textContent)
+  assert.deepEqual(tabLabels(), ['对话', '轨迹', '完整上下文', '画廊', '精修'])
+
+  // 原「⋯」更多菜单按钮挂在 _tabs 行内、紧跟在 tablist 后面。
+  const tabsRow = dom.window.document.getElementById('host-tabs-row')
+  const moreAnchor = tabsRow.querySelector('.dsh-tavern_viewsMoreAnchor')
+  assert.ok(moreAnchor, '⋯ 锚点应挂入宿主 _tabs 容器内')
+  const moreButton = moreAnchor.querySelector('button.dsh-tavern_viewsMore')
+  assert.equal(moreButton.getAttribute('aria-label'), '更多会话视图')
+  assert.equal(moreButton.getAttribute('aria-expanded'), 'false')
+  assert.equal(tabsRow.querySelector('.wSkVaW_viewsMoreAnchor'), null, '宿主原有截断版 ⋯ 不再重复渲染')
+
+  // 点击 ⋯ 展开菜单，可渲染原 views.actions 插槽条目。
+  const plain = value => JSON.parse(JSON.stringify(value))
+  await act(async () => { moreButton.click() })
+  assert.equal(moreButton.getAttribute('aria-expanded'), 'true')
+  assert.ok(dom.window.document.querySelector('[data-test-more-menu]'))
+  assert.deepEqual(plain(lastActionProps.entries), [])
+
+  // 有宿主 unpinned 标签时，它留在 ⋯ 菜单里且可打开；选中时 ⋯ 高亮。
+  unpinnedIds = ['dsh-tavern:full-context']
+  selectedView = 'dsh-tavern:full-context'
+  await renderHeader()
+  assert.deepEqual(tabLabels(), ['对话', '轨迹', '画廊', '精修'])
+  assert.ok(moreButton.classList.contains('dsh-tavern_viewsMoreActive'))
+  assert.deepEqual(plain(lastActionProps.entries), [{ id: 'dsh-tavern:full-context', label: '完整上下文', pinned: false, active: true }])
+  const menuItem = [...dom.window.document.querySelectorAll('[data-test-more-menu] [role="menuitem"]')].find(node => node.textContent === '完整上下文')
+  await act(async () => { menuItem.click() })
+  assert.deepEqual(opened, ['dsh-tavern:full-context'])
+  assert.equal(moreButton.getAttribute('aria-expanded'), 'false')
+
+  // hideChrome 为 true 或无 actions 时不挂载 ⋯。
+  hideChrome = true
+  await renderHeader()
+  assert.equal(dom.window.document.querySelector('.dsh-tavern_viewsMoreAnchor'), null)
+
+  hideChrome = false
+  actionsAvailable = false
+  await renderHeader()
+  assert.equal(dom.window.document.querySelector('.dsh-tavern_viewsMoreAnchor'), null)
+
+  await act(async () => root.unmount())
+  dispose()
+  assert.equal(entry.component, FakeHostSessionHeader, '卸载后应恢复宿主原组件')
 })

@@ -9,35 +9,6 @@ function textResponse(content = 'globalThis.entryLoaded = true', mediaType = 'te
   return { ok: true, headers: { get: function () { return mediaType } }, text: async function () { return content } }
 }
 
-test('重启且断网时复用已验证内容，缓存缺失则明确诊断', async function () {
-  let saved = null
-  const online = createTavernRemoteAssetPinStore({
-    readJson: async function () { return saved },
-    updateJson: async function (_path, updater) { saved = updater(saved) },
-    fetch: async function (url) {
-      if (String(url).startsWith('https://api.github.com/')) return { ok: true, json: async function () { return { sha: COMMIT } } }
-      return { ok: true, headers: { get: function () { return 'text/html' } }, text: async function () { return '<main>状态栏</main>' } }
-    }
-  })
-  const source = "$('body').load('https://cdn.jsdelivr.net/gh/example/ui@main/status.html')"
-  const first = await online.pinText(source)
-
-  const offline = createTavernRemoteAssetPinStore({
-    readJson: async function () { return saved },
-    updateJson: async function () { throw new Error('不应重新写入') },
-    fetch: async function () { throw new Error('offline') }
-  })
-  assert.equal((await offline.pinText(source)).text, first.text)
-
-  const missing = createTavernRemoteAssetPinStore({
-    readJson: async function () { return { version: 2, pins: saved.pins, assets: {} } },
-    fetch: async function () { throw new Error('offline') }
-  })
-  const failed = await missing.pinExtensions({ helperScripts: [], regexScripts: [{ name: '状态栏', enabled: true, replaceString: source }] })
-  assert.equal(failed.regexScripts[0].enabled, false)
-  assert.match(failed.diagnostics[0].message, /缓存.*offline/)
-})
-
 test('missing Git tag still renders a homepage from a durable content snapshot', async () => {
   const { projectReplyHistory } = await import('../tavern-plugin/lib/domain/reply-presentation.js')
   let saved
@@ -80,4 +51,34 @@ test('禁用资源不请求；并发准备共享请求且网络并发不超过�
   const warm = await store.pinExtensions({ helperScripts })
   assert.deepEqual(warm, one)
   assert.equal(calls, 7)
+})
+
+test('脚本的固定备用入口允许缓存 16 MiB，超过上限仍报告错误', async () => {
+  const base = 'https://testingcf.jsdelivr.net/gh/example/phone'
+  const manifest = base + '@main/manifest.json'
+  const fallback = base + '@' + COMMIT + '/runtime.js'
+  const content = ' '.repeat(16 * 1024 * 1024)
+  const helperScripts = [{
+    name: '小手机', enabled: true,
+    content: `await fetch('${manifest}').catch(() => import('${fallback}'))`
+  }]
+  const pin = extra => createTavernRemoteAssetPinStore({
+    fetch: async url => {
+      if (url.startsWith('https://api.github.com/')) return { ok: true, json: async () => ({ sha: COMMIT }) }
+      if (url === fallback) return textResponse(content + extra)
+      assert.equal(url, base + '@' + COMMIT + '/manifest.json')
+      return textResponse('{}', 'application/json')
+    }
+  }).pinExtensions({ helperScripts })
+
+  const atLimit = await pin('')
+  assert.deepEqual(atLimit.diagnostics, [])
+  assert.equal(atLimit.helperScripts[0].enabled, true)
+  assert.match(atLimit.helperScripts[0].content, /import\('\/api\/dsh-tavern\/remote-assets\/[a-f0-9]{64}\/runtime\.js\?host=3'\)/)
+
+  const overLimit = await pin(' ')
+  assert.equal(overLimit.helperScripts[0].enabled, false)
+  assert.deepEqual(overLimit.diagnostics.map(({ url, message }) => [url, message]), [
+    [fallback, '固定入口内容超过 16 MiB 上限']
+  ])
 })

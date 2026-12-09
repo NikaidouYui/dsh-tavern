@@ -7,6 +7,9 @@ export class TtsError extends Error {
   constructor(code, status) { super(code); this.code = code; this.status = status; this.retryable = status ? status === 408 || status === 429 || status >= 500 : ['TIMEOUT', 'SERVICE_OFFLINE'].includes(code) }
 }
 export function fail(code, status) { throw new TtsError(code, status) }
+// A refusal whose reason is our own sentence about what the player typed (which field, how to fix it): the control route
+// shows `userMessage` as it is, and logs only the code (the sentence may quote the typed text).
+export function failSaying(code, userMessage) { throw Object.assign(new TtsError(code), {userMessage}) }
 // One safe presentation boundary for control errors and asynchronous synthesis jobs; the messages live in the protocol.
 const managedServiceMessages = new Map([
   ['SERVICE_NOT_FOUND','找不到该服务，请刷新服务列表。'],
@@ -14,6 +17,8 @@ const managedServiceMessages = new Map([
   ['SERVICE_STATUS_FAILED','暂时无法读取服务状态。'],
 ])
 export const describeTtsError = code => managedServiceMessages.get(code) || ttsMessages.describeTtsError(code)
+// A provider that refused a request may say why in its own words (`error.detail`, set by its adapter): shown after ours.
+export const describeTtsFailure = (code, detail) => describeTtsError(code) + (typeof detail === 'string' && detail ? '（原文：' + detail + '）' : '')
 export const canonical = value => JSON.stringify(sort(value))
 function sort(value) {
   if (Array.isArray(value)) return value.map(sort)

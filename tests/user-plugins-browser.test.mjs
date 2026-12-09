@@ -37,6 +37,28 @@ for (const installed of [false, true]) {
   })
 }
 
+test('酒馆插件列表隐藏卡内插件，保留酒馆内置插件和第三方舞台模组', async t => {
+  const plugins = [
+    { folder: 'werewolf', name: 'dsh-card-werewolf', source: { kind: 'card' }, enabled: true, state: 'loaded' },
+    { folder: 'massage', name: 'dsh-tavern-massage', source: { kind: 'card' }, enabled: false, state: 'disabled' },
+    { folder: 'audiobook', name: 'dsh-tavern-audiobook', source: { kind: 'builtin' }, enabled: true, state: 'loaded' },
+    { folder: 'stage-builtin', name: 'stage-builtin-mod', source: { kind: 'managed', builtin: true }, enabled: true, state: 'loaded' },
+    { folder: 'stage-custom', name: 'stage-custom-mod', source: { kind: 'managed', builtin: false }, enabled: true, state: 'loaded' },
+  ]
+  const { page } = await openTavernSettings(t, {
+    section: 'dsh-tavern: plugins settings section',
+    respond: method => method === 'listUserPlugins' ? { plugins, dir: '/tmp/tavern/plugins' } : undefined,
+  })
+  const rows = page.locator('.dsh-tavern-user-plugin')
+  await rows.filter({ hasText: 'dsh-tavern-audiobook' }).getByRole('button', { name: '停用', exact: true }).waitFor()
+  await rows.filter({ hasText: 'stage-custom-mod' }).getByRole('button', { name: '管理模组', exact: true }).waitFor()
+  assert.equal(await rows.count(), 2)
+  const builtinPath = await rows.filter({ hasText: 'dsh-tavern-audiobook' }).locator('.dsh-tavern-user-plugin-icon.is-builtin svg path').getAttribute('d')
+  const customPath = await rows.filter({ hasText: 'stage-custom-mod' }).locator('.dsh-tavern-user-plugin-icon:not(.is-builtin) svg path').getAttribute('d')
+  assert.ok(builtinPath && builtinPath.length > 10, '内置插件应渲染专属图标徽章')
+  assert.ok(customPath && customPath !== builtinPath, '非内置插件应渲染通用插件图标徽章')
+})
+
 // 设置 → 插件：已是最新时不显示更新按钮，有新版时按钮写明版本，停用/启用原地切换。
 // 手动「检查更新」跳过自动检查的缓存，按钮旁边写明结果，徽标和更新按钮随之刷新。
 test('插件列表可以手动检查更新', async t => {
@@ -81,6 +103,39 @@ test('插件列表可以手动检查更新', async t => {
   assert.equal(checks()[3].args?.fresh, true)
 })
 
+test('有独立 Release 的内置插件显示检查入口，只能安装兼容且已检查的版本', async t => {
+  const folder = 'dsh-tavern-fate-dice'
+  const target = 'v1.5.0:sha256:checked'
+  const dice = { folder, name: folder, version: '1.4.2', source: { kind: 'builtin', releaseRepo: 'bigmalove/' + folder }, enabled: true, state: 'loaded' }
+  const image = { folder: 'dsh-tavern-image', name: 'dsh-tavern-image', source: { kind: 'builtin' }, enabled: true, state: 'loaded' }
+  let update = { folder, status: 'blocked', reason: '新版需要 Tavern 插件 API v9，请先更新酒馆' }
+  const { page, calls } = await openTavernSettings(t, {
+    section: 'dsh-tavern: plugins settings section',
+    respond(method) {
+      if (method === 'listUserPlugins') return { plugins: [dice, image], dir: '/tmp/tavern/plugins' }
+      if (method === 'checkUserPluginUpdates') return { plugins: [update] }
+      if (method === 'updateUserPlugin') {
+        Object.assign(dice, { version: '1.5.0', state: 'restart' })
+        update = { folder, status: 'latest' }
+        return { plugin: { name: folder, version: dice.version, replaced: true } }
+      }
+    },
+  })
+  const diceRow = page.locator('.dsh-tavern-user-plugin').filter({ hasText: folder })
+  const imageRow = page.locator('.dsh-tavern-user-plugin').filter({ hasText: image.name })
+  await diceRow.getByText(update.reason, { exact: true }).waitFor()
+  assert.equal(await diceRow.getByRole('button', { name: /更新/ }).count(), 0)
+  assert.equal(await imageRow.getByRole('button', { name: /更新/ }).count(), 0)
+
+  update = { folder, status: 'available', latest: 'v1.5.0', target }
+  await page.getByRole('button', { name: '检查更新', exact: true }).click()
+  await diceRow.getByRole('button', { name: '更新到 1.5.0', exact: true }).click()
+  await diceRow.getByText('重启 DSH 后生效', { exact: true }).waitFor()
+  const { args } = calls.find(call => call.method === 'updateUserPlugin')
+  assert.equal(args.folder, folder)
+  assert.equal(args.target, target)
+})
+
 // 手机宽度下卡片内宽只剩两百多像素，「启用 / 更新 / 删除」三个按钮自己就要一百五十多像素：
 // 正文的 flex-basis 是 0，会被压成几十像素宽的文字列，插件名和说明逐字换行成一根竖条，
 // 卡片被撑到几百像素高。正文独占一行，动作按钮换到下一行。
@@ -112,4 +167,83 @@ test('手机宽度下插件卡片的正文不被按钮挤成逐字换行', async
   assert.ok(layout.copyHeight < 200, `正文应只占几行，实际 ${layout.copyHeight}px 高`)
   assert.ok(layout.actionsTop >= layout.copyBottom - 1, '动作按钮应换到正文下一行')
   assert.ok(layout.pageWidth <= 390, '不应把页面撑出横向滚动')
+})
+
+// 移动端触控壳（body.dsh-tavern-shell-active + 16px 输入字号）与较长插件目录路径下：
+// InlineField 镜像占位文案和底部目录路径都不能把 .dsh-tavern-user-plugins 网格撑出卡片；
+// 安装输入框单独占满首行，「安装 / 上传 ZIP」「检查更新」和插件操作按钮都在卡片内可见。
+test('手机窄屏与长路径下酒馆插件页不横向溢出且安装栏自动换行', async t => {
+  const plugins = [
+    {
+      folder: 'hub', name: 'dsh-runninghub', version: '0.1.44',
+      description: 'RunningHub 本地网关工作室：在 DSH Tavern 里异步提交图片任务并自动回填',
+      source: { kind: 'github', repo: 'bigmalove/dsh-runninghub', resolved: 'Release v0.1.44' },
+      enabled: true, state: 'restart', reason: '',
+    },
+    {
+      folder: 'st', name: 'dsh-tavern-STcontext', version: '0.8.2',
+      description: '导入 SillyTavern 预设，使用完整可见历史生成或重生成正文',
+      source: { kind: 'builtin', releaseRepo: 'bigmalove/dsh-tavern-STcontext' },
+      enabled: false, state: 'disabled', reason: '',
+    },
+  ]
+  const { page } = await openTavernSettings(t, {
+    section: 'dsh-tavern: plugins settings section',
+    contextOptions: { viewport: { width: 360, height: 800 }, hasTouch: true, isMobile: true },
+    beforeRender: () => {
+      const meta = document.createElement('meta')
+      meta.name = 'viewport'
+      meta.content = 'width=device-width,initial-scale=1'
+      document.head.appendChild(meta)
+      document.body.classList.add('dsh-tavern-shell-active')
+    },
+    respond(method) {
+      if (method === 'listUserPlugins') return { plugins, dir: '/home/administrator/.dsh-tavern/profiles/default/user-plugins/very-long-directory-path' }
+      if (method === 'checkUserPluginUpdates') return { plugins: plugins.map(p => ({ folder: p.folder, status: 'latest' })) }
+    },
+  })
+  const input = page.locator('.dsh-tavern-user-plugins-install input.fork-inline-input')
+  await page.locator('.dsh-tavern-user-plugin').first().waitFor()
+  await input.fill('https://github.com/some-very-long-organization-name/some-very-long-dsh-tavern-plugin-repository')
+  const metrics = await page.evaluate(() => {
+    const card = document.querySelector('.dsh-tavern-gs-card').getBoundingClientRect()
+    const field = document.querySelector('.dsh-tavern-user-plugins-install > .fork-inline-field').getBoundingClientRect()
+    const installBtn = document.querySelector('.dsh-tavern-user-plugins-install .dsh-tavern-btn.primary').getBoundingClientRect()
+    const zipBtn = document.querySelectorAll('.dsh-tavern-user-plugins-install .dsh-tavern-btn')[1].getBoundingClientRect()
+    const checkBtn = document.querySelector('.dsh-tavern-user-plugins-head .dsh-tavern-btn').getBoundingClientRect()
+    const actionBtn = document.querySelector('.dsh-tavern-user-plugin-actions .dsh-tavern-btn').getBoundingClientRect()
+    const folderBtn = document.querySelector('.dsh-tavern-user-plugins-folder .dsh-tavern-btn').getBoundingClientRect()
+    const overflow = [...document.querySelectorAll('.dsh-tavern-user-plugins *')]
+      .filter(el => {
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.right > card.right + 1
+      })
+      .map(el => `${el.className || el.tagName}:${Math.round(el.getBoundingClientRect().right)}>${Math.round(card.right)}`)
+    return {
+      vw: window.innerWidth,
+      docScrollW: document.documentElement.scrollWidth,
+      cardRight: card.right,
+      fieldWidth: field.width,
+      fieldBottom: field.bottom,
+      fieldHeight: field.height,
+      installTop: installBtn.top,
+      installRight: installBtn.right,
+      installHeight: installBtn.height,
+      zipTop: zipBtn.top,
+      zipRight: zipBtn.right,
+      checkRight: checkBtn.right,
+      actionRight: actionBtn.right,
+      folderRight: folderBtn.right,
+      overflow,
+    }
+  })
+  assert.deepEqual(metrics.overflow, [], `卡片内不应有子元素向右溢出：${metrics.overflow.join(', ')}`)
+  assert.ok(metrics.docScrollW <= metrics.vw, `页面不应出现横向滚动：${metrics.docScrollW} > ${metrics.vw}`)
+  assert.ok(metrics.installTop >= metrics.fieldBottom - 1, '安装按钮应换到输入框下一行')
+  assert.ok(Math.abs(metrics.zipTop - metrics.installTop) <= 2, '安装与上传 ZIP 按钮应在同一行')
+  assert.ok(metrics.zipRight <= metrics.cardRight + 1, '上传 ZIP 按钮应在卡片内')
+  assert.ok(metrics.checkRight <= metrics.cardRight + 1, '检查更新按钮应在卡片内')
+  assert.ok(metrics.actionRight <= metrics.cardRight + 1, '插件操作按钮应在卡片内')
+  assert.ok(metrics.folderRight <= metrics.cardRight + 1, '打开插件文件夹按钮应在卡片内')
+  assert.ok(Math.abs(metrics.fieldHeight - metrics.installHeight) <= 1, `输入框与按钮高度应对齐：${metrics.fieldHeight} vs ${metrics.installHeight}`)
 })

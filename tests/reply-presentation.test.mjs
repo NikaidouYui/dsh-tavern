@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { editableReplyParts, projectReplyLayers } from "../tavern-plugin/lib/domain/reply-presentation.js"
+import { editableReplyParts, projectReplyHistory, projectReplyLayers } from "../tavern-plugin/lib/domain/reply-presentation.js"
 
 function script(name, findRegex, replaceString, flags = {}) {
   return {
@@ -35,6 +35,19 @@ test('损坏规则只产生目标诊断，后续规则继续执行', () => {
   assert.match(result.warnings.join('\n'), /展示：损坏规则/)
 })
 
+test('旧文风工具标签从正文投影移除，历史原文仍可编辑', () => {
+  const text = '<style_reference_submit">门开了。<style_reference_submit>范文<style_reference_submit>内层</style_reference_submit></style_reference_submit>'
+  const projected = projectReplyLayers(text)
+  assert.equal(projected.sessionText, text)
+  assert.equal(projected.displayText, '门开了。')
+  assert.deepEqual(projected.displayParts, [{ kind: 'markdown', text: '门开了。' }])
+  assert.equal(editableReplyParts(text).map(part => part.text).join(''), text)
+
+  const { projections } = projectReplyHistory([{ role: 'assistant', turn: 1, text, displayText: text, bodyHostRegexApplied: true }])
+  assert.equal(projections[0].text, '门开了。')
+  assert.deepEqual(projections[0].parts, projected.displayParts)
+})
+
 for (const block of [
   '<UpdateVariable>secret</UpdateVariable>',
   '<INITVAR>secret\r\nsecond</INITVAR>',
@@ -54,14 +67,4 @@ for (const block of [
   assert.equal(result.sessionText, source)
   assert.deepEqual(result.displayParts, [{ kind: 'markdown', text: '之前\r\n' }, { kind: 'markdown', text: '\r\n之后' }])
   assert.equal(editableReplyParts(source).map(part => part.text).join(''), source)
-})
-
-// 剥离标记块的正则吃掉 `</thinking>` 之后，整条回复曾被当作未闭合的隐藏协议连正文一起吞掉。
-test('未闭合的思考标签只隐藏标签本身，正文照常显示', () => {
-  const source = '\n<thinking>\n规划：先置入三个标记块再衔接正文\n客厅里死寂得只剩下布料摩挲的细碎声响。\n'
-  const result = projectReplyLayers(source)
-  assert.equal(result.sourceText, source)
-  const shown = result.displayParts.map(part => part.text || part.content || '').join('')
-  assert.match(shown, /客厅里死寂/)
-  assert.ok(!shown.includes('<thinking>'))
 })

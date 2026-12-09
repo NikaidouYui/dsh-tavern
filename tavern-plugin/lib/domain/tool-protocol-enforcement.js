@@ -21,7 +21,7 @@ const directiveStorage = new AsyncLocalStorage()
 const capturedSignatures = new Map()
 const MAX_CAPTURED_SIGNATURES = 512
 const fetchPatches = new WeakMap()
-const adapterTimeoutPatches = new WeakMap()
+const llmAdapterPatches = new WeakMap()
 
 export const TOOL_CALL_STREAM_IDLE_TIMEOUT_MS = 600_000
 
@@ -203,6 +203,36 @@ export function createCapabilityQuirkStore() {
 export const defaultCapabilityQuirks = createCapabilityQuirkStore()
 
 /**
+ * 检测当前出站请求是否已启用渠道原生思考（未被剥离且未显式关闭），
+ * 避免开启原生思考时再叠加 submit_story 工具内思考槽造成双倍思考。
+ */
+export function detectNativeThinkingEnabled(body, protocol) {
+  if (!body || typeof body !== 'object') return false
+  if (protocol === 'gemini-native') {
+    const tc = body.generationConfig?.thinkingConfig
+    if (!tc || typeof tc !== 'object') return false
+    if (tc.thinkingBudget === 0 || tc.includeThoughts === false) return false
+    const level = str(tc.thinkingLevel).trim().toUpperCase()
+    if (level === 'NONE' || level === 'OFF') return false
+    return tc.includeThoughts === true || (typeof tc.thinkingBudget === 'number' && tc.thinkingBudget !== 0) || level !== ''
+  }
+  if (protocol === 'anthropic-messages') {
+    return Boolean(body.thinking && typeof body.thinking === 'object' && body.thinking.type !== 'disabled')
+  }
+  if (protocol === 'openai-completions' || protocol === 'openai-responses') {
+    const effort = str(body.reasoning_effort).trim().toLowerCase()
+    if (effort && effort !== 'none' && effort !== 'off') return true
+    if (body.reasoning && typeof body.reasoning === 'object') {
+      const nestedEffort = str(body.reasoning.effort).trim().toLowerCase()
+      if (nestedEffort && nestedEffort !== 'none' && nestedEffort !== 'off') return true
+      if (typeof body.reasoning.max_tokens === 'number' && body.reasoning.max_tokens > 0) return true
+    }
+    if (body.enable_thinking === true) return true
+  }
+  return false
+}
+
+/**
  * Transform a parsed outbound LLM request JSON object according to a Tavern tool protocol directive.
  */
 export function enhanceToolProtocolPayload(body, { url = '', headers = undefined, directive = null, quirks = defaultCapabilityQuirks } = {}) {
@@ -245,9 +275,11 @@ export function enhanceToolProtocolPayload(body, { url = '', headers = undefined
     }
   }
 
-  // Resolve per-tool schema overrides (e.g. promoting or omitting `think` on `submit_story`).
+  const hasNativeThinking = detectNativeThinkingEnabled(nextBody, protocol)
+
+  // Resolve per-tool schema overrides (e.g. promoting or omitting think slot on `submit_story`).
   const resolveSchemaSpec = typeof directive.resolveToolSchema === 'function'
-    ? name => directive.resolveToolSchema(name, { protocol, modelId, providerId, anthropicThinkingStripped, forceToolChoice: forceWanted })
+    ? name => directive.resolveToolSchema(name, { protocol, modelId, providerId, anthropicThinkingStripped, hasNativeThinking, forceToolChoice: forceWanted })
     : name => directive.toolSchemas?.[name] || null
 
   if (protocol === 'gemini-native') {
@@ -420,6 +452,32 @@ function classifyHttp400Downgrade(errorText, applied) {
   return null
 }
 
+function withSystemRole(body) {
+  return {
+    ...body,
+    messages: body.messages.map(message => message?.role === 'developer' ? { ...message, role: 'system' } : message)
+  }
+}
+
+async function rejectsDeveloperRole(response) {
+  if (response.status !== 400) return false
+  let errorText
+  try {
+    errorText = await response.clone().text()
+  } catch {
+    return false
+  }
+  if (
+    /\b(?:unsupported|invalid|unknown|unrecognized)\s+(?:message\s+)?role\s*[:=]?\s*["'`\\]*developer\b/i.test(errorText) ||
+    /(?:\brole\s*[:=]?\s*["'`\\]*developer["'`\\]*|\bdeveloper["'`\\]*\s+role)\s+(?:is\s+)?(?:not supported|not allowed|unsupported|invalid)\b/i.test(errorText) ||
+    /\bdeveloper\b["'`\\]*\s+is not one of\s*\[[^\]]*\bsystem\b/i.test(errorText)
+  ) return true
+  const allowedRoles = /\bonly\s+(?:messages?\s+with\s+)?([^.!?\n]{1,100}?)\broles?\s+(?:are\s+)?(?:supported|allowed)\b/i.exec(errorText)?.[1] ??
+    /\bInput tag 'developer' found using 'role' does not match any of the expected tags:\s*((?:'[\w-]+'\s*,\s*)*'[\w-]+')/i.exec(errorText)?.[1]
+  return Boolean(allowedRoles && /\bsystem\b/i.test(allowedRoles) && /\buser\b/i.test(allowedRoles) &&
+    /\bassistant\b/i.test(allowedRoles) && !/\bdeveloper\b/i.test(allowedRoles))
+}
+
 function inspectOpenAISseStreamForSignatures(response) {
   const contentType = getHeaderValue(response?.headers, 'content-type')
   if (!/text\/event-stream/i.test(contentType) || !response?.body || typeof response.body.tee !== 'function') {
@@ -479,8 +537,7 @@ function inspectOpenAISseStreamForSignatures(response) {
 }
 
 export function runWithToolProtocolDirective(directive, fn) {
-  if (!directive) return fn()
-  return directiveStorage.run(directive, fn)
+  return directiveStorage.run(directive || null, fn)
 }
 
 export function currentToolProtocolDirective() {
@@ -489,7 +546,8 @@ export function currentToolProtocolDirective() {
 
 /**
  * Install a ref-counted AsyncLocalStorage-scoped global fetch wrapper.
- * Requests outside `runWithToolProtocolDirective` pass straight through untouched.
+ * Tool directives apply only within `runWithToolProtocolDirective`. Role
+ * compatibility also covers Chat Completions calls made without a directive.
  */
 export function installToolProtocolFetchPatch(target = globalThis, { quirks = defaultCapabilityQuirks } = {}) {
   if (!target || typeof target.fetch !== 'function') return () => {}
@@ -499,9 +557,13 @@ export function installToolProtocolFetchPatch(target = globalThis, { quirks = de
     const replacement = async function patchedToolProtocolFetch(input, init) {
       const directive = directiveStorage.getStore()
       const wireEscape = currentWireEscape()
-      if ((!directive && !wireEscape) || !init || typeof init.body !== 'string') {
+      if (!init || typeof init.body !== 'string') {
         return original.call(this, input, init)
       }
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : str(input?.url)
+      const chatCompletions = /\/chat\/completions\/?$/i.test(url.split(/[?#]/, 1)[0])
+      const mayUseDeveloperRole = chatCompletions && init.body.includes('"developer"')
+      if (!directive && !mayUseDeveloperRole && !wireEscape) return original.call(this, input, init)
       const method = str(init.method || (input && typeof input === 'object' ? input.method : 'GET')).toUpperCase()
       if (method !== 'POST') return original.call(this, input, init)
 
@@ -512,21 +574,31 @@ export function installToolProtocolFetchPatch(target = globalThis, { quirks = de
         return original.call(this, input, init)
       }
 
-      const sendWithWireEscape = (fetchThis, fetchInput, fetchInit) => {
-        if (!wireEscape || typeof fetchInit?.body !== 'string') {
-          return original.call(fetchThis, fetchInput, fetchInit)
+      const sendRaw = (requestInit) => {
+        if (!wireEscape || typeof requestInit?.body !== 'string') {
+          return original.call(this, input, requestInit)
         }
-        return original.call(fetchThis, fetchInput, {
-          ...fetchInit,
-          body: encodeJsonWireUnicode(fetchInit.body, wireEscape)
+        return original.call(this, input, {
+          ...requestInit,
+          body: encodeJsonWireUnicode(requestInit.body, wireEscape)
         })
       }
 
-      if (!directive) {
-        return sendWithWireEscape(this, input, init)
+      const hasDeveloperRole = mayUseDeveloperRole && Array.isArray(parsedBody?.messages) &&
+        parsedBody.messages.some(message => message?.role === 'developer')
+      const systemRoleEndpoint = /^https:\/\/(?:api-inference\.modelscope\.cn|api\.siliconflow\.(?:cn|com))(?::443)?\/v1\/chat\/completions\/?(?:[?#]|$)/i.test(url)
+      let useSystemRole = hasDeveloperRole && systemRoleEndpoint
+      const send = async (requestInit, body) => {
+        if (!useSystemRole) {
+          const response = await sendRaw(requestInit)
+          if (!hasDeveloperRole || !(await rejectsDeveloperRole(response))) return response
+          useSystemRole = true
+          void response.body?.cancel().catch(() => {})
+        }
+        const systemRoleInit = { ...requestInit, body: JSON.stringify(withSystemRole(body)) }
+        return sendRaw(systemRoleInit)
       }
-
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : str(input?.url)
+      if (!directive) return send(init, parsedBody)
       let currentAttempt = enhanceToolProtocolPayload(parsedBody, {
         url,
         headers: init.headers,
@@ -535,7 +607,7 @@ export function installToolProtocolFetchPatch(target = globalThis, { quirks = de
       })
 
       if (!currentAttempt.changed) {
-        const res = await sendWithWireEscape(this, input, init)
+        const res = await send(init, parsedBody)
         return isGeminiModelId(parsedBody?.model || directive.model) ? inspectOpenAISseStreamForSignatures(res) : res
       }
 
@@ -548,7 +620,7 @@ export function installToolProtocolFetchPatch(target = globalThis, { quirks = de
           headers: currentAttempt.headers,
           body: JSON.stringify(currentAttempt.body)
         }
-        const response = await sendWithWireEscape(this, input, nextInit)
+        const response = await send(nextInit, currentAttempt.body)
         if (response.status !== 400 || !currentAttempt.changed || attempt === 2) {
           return isGeminiModelId(modelId) && currentAttempt.applied.protocol === 'openai-completions'
             ? inspectOpenAISseStreamForSignatures(response)
@@ -599,19 +671,34 @@ function raisedIdleTimeout(current, minTimeoutMs) {
     : current
 }
 
-function attachAdapterIdleTimeout(adapter, minTimeoutMs) {
+function attachLlmAdapterPatches(adapter, minTimeoutMs) {
   if (!adapter || typeof adapter !== 'object') return () => {}
+  const hasModelOf = typeof adapter.modelOf === 'function'
   const hasProfileOf = typeof adapter.profileOf === 'function'
   const hasGenerate = typeof adapter.generate === 'function'
-  if (!hasProfileOf && !hasGenerate) return () => {}
+  if (!hasModelOf && !hasProfileOf && !hasGenerate) return () => {}
 
-  let state = adapterTimeoutPatches.get(adapter)
+  let state = llmAdapterPatches.get(adapter)
   if (!state) {
     state = {
       floors: new Set(),
       minTimeoutMs: 0,
+      modelOf: null,
       profileOf: null,
       generate: null
+    }
+    if (hasModelOf) {
+      const original = adapter.modelOf
+      const replacement = function patchedChatCompletionsModelOf(...args) {
+        const model = original.apply(this, args)
+        if (model?.api !== 'openai-completions' || model.compat?.supportsDeveloperRole != null) return model
+        // Keep pi-ai's detection on its known developer-role endpoints. OpenAI compatibility alone is insufficient.
+        const origin = URL.parse(model.baseUrl)?.origin
+        if (origin === 'https://api.openai.com' || origin === 'https://openrouter.ai') return model
+        return { ...model, compat: { ...model.compat, supportsDeveloperRole: false } }
+      }
+      adapter.modelOf = replacement
+      state.modelOf = { original, replacement }
     }
     if (hasProfileOf) {
       const original = adapter.profileOf
@@ -644,7 +731,7 @@ function attachAdapterIdleTimeout(adapter, minTimeoutMs) {
       adapter.generate = replacement
       state.generate = { original, replacement }
     }
-    adapterTimeoutPatches.set(adapter, state)
+    llmAdapterPatches.set(adapter, state)
   }
 
   const token = { minTimeoutMs }
@@ -664,22 +751,24 @@ function attachAdapterIdleTimeout(adapter, minTimeoutMs) {
       state.minTimeoutMs = maxFloor
       return
     }
+    if (state.modelOf && adapter.modelOf === state.modelOf.replacement) {
+      adapter.modelOf = state.modelOf.original
+    }
     if (state.profileOf && adapter.profileOf === state.profileOf.replacement) {
       adapter.profileOf = state.profileOf.original
     }
     if (state.generate && adapter.generate === state.generate.replacement) {
       adapter.generate = state.generate.original
     }
-    adapterTimeoutPatches.delete(adapter)
+    llmAdapterPatches.delete(adapter)
   }
 }
 
 /**
- * 开启「输出走工具调用」时，将宿主 LLM 适配器的流式静默超时下限上调到 600s，
- * 避免部分渠道在批量生成长 tool_call 参数时触发默认 300s idle timeout。
- * 未开启工具调用输出或用户已配置更高超时时保持原值不变。
+ * 在 pi-ai 序列化前为 Chat Completions 渠道设置角色兼容默认值，
+ * 并在「输出走工具调用」时为宿主 LLM 适配器提高流式静默超时下限。
  */
-export function installToolCallIdleTimeoutPatch(ctx, { minTimeoutMs = TOOL_CALL_STREAM_IDLE_TIMEOUT_MS } = {}) {
+export function installLlmAdapterPatches(ctx, { minTimeoutMs = TOOL_CALL_STREAM_IDLE_TIMEOUT_MS } = {}) {
   const attached = new Map()
   let active = true
 
@@ -690,7 +779,7 @@ export function installToolCallIdleTimeoutPatch(ctx, { minTimeoutMs = TOOL_CALL_
     for (const registration of adapters.values()) {
       const adapter = registration?.adapter
       if (!adapter || attached.has(adapter)) continue
-      attached.set(adapter, attachAdapterIdleTimeout(adapter, minTimeoutMs))
+      attached.set(adapter, attachLlmAdapterPatches(adapter, minTimeoutMs))
     }
   }
 

@@ -1,11 +1,13 @@
 import { lstat, readFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
 
-import { pngCardPayload } from './card-assets.js'
+import { MAX_CARD_JSON_BYTES, MAX_CARD_PNG_BYTES, readCardDocument } from './card-assets.js'
 import { renderPngThumbnail } from './png-thumbnail.js'
 
-const CARD_EXTENSIONS = new Set(['.json', '.png', '.charx', '.dshcard'])
-const DEFAULT_MAX_BYTES = 25 * 1024 * 1024
+const CARD_EXTENSIONS = new Set(['.json', '.png', '.charx', '.dshcard', '.zip'])
+// Read from disk where they are, never loaded whole: no size limit (the phone's free space is the limit).
+const CARD_ARCHIVE_EXTENSIONS = new Set(['.charx', '.dshcard', '.zip'])
+const MAX_THUMBNAIL_SOURCE_BYTES = 32 * 1024 * 1024
 const DEFAULT_THUMBNAIL_CACHE = 240
 
 function defaultRoots() {
@@ -23,13 +25,9 @@ function decodeName(value) {
   try { return Buffer.from(value, 'base64url').toString('utf8') } catch { throw new Error('无效的手机文件标识') }
 }
 
-export function pngPayload(buffer, name) {
-  return pngCardPayload(buffer, name)
-}
-
 export function createMobileCardImport(options = {}) {
   const enabled = options.runtimeHost === 'android'
-  const maxBytes = Number.isFinite(options.maxBytes) ? options.maxBytes : DEFAULT_MAX_BYTES
+  const maxBytes = Number.isFinite(options.maxBytes) ? options.maxBytes : undefined
   const roots = (options.roots || defaultRoots()).map(function (root) {
     return { id: String(root.id), label: String(root.label), path: path.resolve(String(root.path)) }
   })
@@ -38,11 +36,13 @@ export function createMobileCardImport(options = {}) {
   const thumbnailCache = new Map()
 
   async function inspect(root, name) {
-    if (path.basename(name) !== name || !CARD_EXTENSIONS.has(path.extname(name).toLowerCase())) return null
+    const extension = path.extname(name).toLowerCase()
+    if (path.basename(name) !== name || !CARD_EXTENSIONS.has(extension)) return null
+    const limit = maxBytes ?? (CARD_ARCHIVE_EXTENSIONS.has(extension) ? Infinity : extension === '.json' ? MAX_CARD_JSON_BYTES : MAX_CARD_PNG_BYTES)
     const target = path.join(root.path, name)
     let info
     try { info = await lstat(target) } catch { return null }
-    if (!info.isFile() || info.isSymbolicLink() || info.size <= 0 || info.size > maxBytes) return null
+    if (!info.isFile() || info.isSymbolicLink() || info.size <= 0 || info.size > limit) return null
     return { id: root.id + ':' + encodeName(name), name, directory: root.label, size: info.size, modifiedAt: info.mtimeMs }
   }
 
@@ -65,23 +65,20 @@ export function createMobileCardImport(options = {}) {
     return { available: true, storageAccessible: readableRoots > 0, total: files.length, files }
   }
 
-  /** Archives (CHARX, DSH cards) are read from disk where they are, not loaded whole. */
+  /** Archives (CHARX, DSH cards, pack ZIPs) are read from disk where they are, not loaded whole. */
   async function archive(id) {
     if (!enabled) throw new Error('当前宿主不允许从手机下载目录导入')
     const entry = await resolve(id)
     const file = path.join(entry.root.path, entry.item.name)
-    return /\.(charx|dshcard)$/i.test(entry.item.name) ? { file, name: entry.item.name } : null
+    return CARD_ARCHIVE_EXTENSIONS.has(path.extname(entry.item.name).toLowerCase()) ? { file, name: entry.item.name } : null
   }
 
   async function read(id) {
     if (!enabled) throw new Error('当前宿主不允许从手机下载目录导入')
     const entry = await resolve(id)
-    const buffer = await readFile(path.join(entry.root.path, entry.item.name))
     const extension = path.extname(entry.item.name).toLowerCase()
-    if (extension === '.charx') return { kind: 'charx', name: entry.item.name, fileB64: buffer.toString('base64') }
-    return extension === '.json'
-      ? { kind: 'text', name: entry.item.name, text: buffer.toString('utf8') }
-      : pngPayload(buffer, entry.item.name)
+    if (CARD_ARCHIVE_EXTENSIONS.has(extension)) throw new Error('请通过卡包入口导入 ' + extension + ' 文件')
+    return await readCardDocument(path.join(entry.root.path, entry.item.name), entry.item.name)
   }
 
   async function resolve(id) {
@@ -102,7 +99,7 @@ export function createMobileCardImport(options = {}) {
   async function thumbnail(id) {
     if (!enabled) throw new Error('当前宿主不允许从手机下载目录导入')
     const entry = await resolve(id)
-    if (path.extname(entry.item.name).toLowerCase() !== '.png') return undefined
+    if (path.extname(entry.item.name).toLowerCase() !== '.png' || entry.item.size > MAX_THUMBNAIL_SOURCE_BYTES) return undefined
     const key = entry.item.id + ':' + entry.item.size + ':' + entry.item.modifiedAt
     if (thumbnailCache.has(key)) return thumbnailCache.get(key)
     let thumb

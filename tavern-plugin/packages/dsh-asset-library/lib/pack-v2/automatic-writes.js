@@ -8,6 +8,8 @@ import {sealPack, jsonBytes, readDocument, budget, storedCopyHashes} from './val
 import {imageKind, imageDimensions} from './media.js'
 import {copyFigureAssets} from './copy-figure.js'
 import {createSimpleSprite} from './simple-sprite.js'
+import {addStateImage} from './state-images.js'
+import {upgradeSprite} from './image-schema-upgrade.js'
 import {trimAuthoringImages, retireFigureBundles} from './image-closure.js'
 import {FIGURE_IMAGE_EXTENSION} from './figure-image-extras.js'
 import {searchLibrary, listLibraryVoices} from './library-search.js'
@@ -16,6 +18,8 @@ import {dropVoices} from './voice-authoring.js'
 // Ordinary editing and automatic deltas use the same optional-field semantics.
 export function patchFigureDocument(before, patch) {
   check(before && !Object.hasOwn(patch, 'id'), '$.figure', 'Missing figure or attempted identity change')
+  // the image schema is the library's storage form (every write stores image pools), not a patchable field
+  check(!Object.hasOwn(patch, 'schemaVersion') || patch.schemaVersion === before.schemaVersion, '$.patch.schemaVersion', 'The image schema is not editable')
   const figure = {...before, ...structuredClone(patch)}
   for (const key of ['aliases', 'description', 'guidance', 'identityAppearance', 'identitySettei', 'heightCm', 'heightBasis', 'elevationCm', 'imageColor', 'autoColor', 'emotions', 'voice', 'extensions']) {
     if (patch[key] === null) delete figure[key]
@@ -78,7 +82,7 @@ const WRITERS = Object.freeze({
   'auto-figure': {ops:['create'], texts:['name','aliases'], media:false, sourceKind:'story-speaker'},
   'auto-cast': {ops:['create','copy','patch'], texts:['name','aliases','description','guidance'], media:true, sourceKind:'auto-cast'}
 })
-const CHANGE_FIELDS = {create:[['op','kind','value'],['op','kind','value']], copy:[['op','kind','source','patch'],['op','kind','source']], patch:[['op','kind','ref','patch'],['op','kind','ref']]}
+const CHANGE_FIELDS = {create:[['op','kind','value'],['op','kind','value']], copy:[['op','kind','source','patch','copyVoice'],['op','kind','source']], patch:[['op','kind','ref','patch'],['op','kind','ref']]}
 const IMAGE_KEY = /^[A-Za-z0-9_-]{1,40}$/
 
 // The authority binds one immutable request: image bytes compare as bytes, everything else as canonical JSON.
@@ -118,6 +122,12 @@ function retireVoices(manifest, files, voices) {
   dropVoices(manifest, files, voices.filter(([id, spec]) => !bound.has(id) && canonicalJson(library.voices[id] ?? null) === canonicalJson(spec)).map(([id]) => id))
 }
 
+// A voice copied into a card's 自动素材 pack is that card's voice, not one more 通用声音: the copy keeps the sound, name and
+// sources and drops the 使用情景 (and the old `autoCast` switch) that made the original one (voice-auto-cast.cjs), so the
+// casting assistant, 可选声音 and every 通用声音 list keep showing only the original. The pack still carries the voice
+// itself, so an exported card speaks on any device.
+const cardVoiceCopy = spec => { const {guidance, autoCast, ...rest} = spec; return structuredClone(rest) }
+
 // Host capabilities bind a committed source and its planner to one immutable request.
 // Only review operations are suitable for the browser control transport.
 // A card's 自动素材 pack: the one whose autoWrite names the card (made by its first automatic write, named after the card).
@@ -125,9 +135,13 @@ function retireVoices(manifest, files, voices) {
 const routedPack = (packs, card) => packs.find(pack => pack.local.autoWrite?.cardId === card.cardId)
 const automaticPackName = cardName => cardName + ' · 自动素材'
 
-export function createAutomaticWriteMethods({run, readRun, all, load, metadata, verify, storage, cards, nextLocal, emit, blankManifest, createFigure, cas, now, limits, evictMetadata, globalPackIds = () => [], figureImageExtras = async () => ({}), carryFigureImageMedia = async () => {}}) {
+export function createAutomaticWriteMethods({run, readRun, load, metadata, verify, storage, cards, nextLocal, emit, blankManifest, createFigure, cas, now, limits, evictMetadata, globalPackIds = () => [], figureImageExtras = async () => ({}), carryFigureImageMedia = async () => {}}) {
   const authorities = new WeakMap()
   const clone = structuredClone
+  // What a writer plans against and the library search reads: every pack's manifest, figures and local state. Sprite, skin
+  // and performance documents are most of an installation's JSON; reading them for every pack overflows the metadata cache,
+  // so each call would read the whole library from disk again.
+  async function catalogue() { const packs = []; for (const id of await storage.listIds()) packs.push(await metadata(id, 'figures')); return packs }
   const receipt = (pack, writeId) => {
     const entry = pack.local.automaticWrites?.find(row => row.writeId === writeId)
     check(entry, '$.writeId', 'Automatic write not found', 'NOT_FOUND')
@@ -157,8 +171,9 @@ export function createAutomaticWriteMethods({run, readRun, all, load, metadata, 
         shape(voice.from, ['packId','voiceId'], ['packId','voiceId'], '$.changes[].voice.from')
         catalogued(voice.from.packId)
         const source = await sources(voice.from.packId)
-        spec = source.manifest.voiceLibrary?.voices[voice.from.voiceId]
-        check(spec, '$.changes[].voice.from', 'Voice missing', 'ASSET_UNAVAILABLE')
+        const original = source.manifest.voiceLibrary?.voices[voice.from.voiceId]
+        check(original, '$.changes[].voice.from', 'Voice missing', 'ASSET_UNAVAILABLE')
+        spec = cardVoiceCopy(original)
         for (const ref of voiceReferences(spec)) {
           const descriptor = source.manifest.blobs[ref.media], name = `media/${ref.media}.${descriptor.ext}`
           manifest.blobs[ref.media] = clone(descriptor); files.set(name, source.files.get(name)); hashed.set(name, ref.media)
@@ -200,9 +215,20 @@ export function createAutomaticWriteMethods({run, readRun, all, load, metadata, 
         key = 'auto' + randomUUID().replaceAll('-', '').slice(0, 24)
         const made = createSimpleSprite({images:{[emotion.id]:{hash:picture.hash, width:picture.width, height:picture.height}}, name:figure.name}, manifest.blobs)
         manifest.sprites[key] = `sprites/${key}/manifest.json`
-        outfit.sprite = {manifestKey:key, assets:made.assets}
-        next = made.manifest
+        // an image-pool figure's first picture is its 差分's pool (image-schema-upgrade.js)
+        const pools = figure.schemaVersion === 2 ? {imagePools:{[emotion.id]:{imageIds:[emotion.id], defaultImageId:emotion.id}}} : {}
+        outfit.sprite = {manifestKey:key, assets:made.assets, ...pools}
+        next = figure.schemaVersion === 2 ? upgradeSprite(made.manifest) : made.manifest
         if (!spriteDeltas.has(key)) spriteDeltas.set(key, null)
+      } else if (outfit.sprite.imagePools) {
+        // an image-pool outfit: the picture opens this 差分's pool, keyed by the 差分 where that id is free
+        const prior = readDocument(files.get(manifest.sprites[key]))
+        if (!spriteDeltas.has(key)) spriteDeltas.set(key, prior)
+        check(!outfit.sprite.imagePools[emotion.id], '$.changes[].sprites[]', '「' + figure.name + '」的「' + (emotion.label || emotion.id) + '」已经有立绘', 'DUPLICATE_ID')
+        const src = `assets/${emotion.id}-${picture.hash.slice(0, 12)}.png`
+        next = clone(prior)
+        addStateImage(figure, {[key]:next}, {outfitKey:outfit.key, stateId:emotion.id, imageId:Object.hasOwn(next.images, emotion.id) ? undefined : emotion.id,
+          image:prior.kind === 'static-sprites' ? {src} : {stage:{src, width:picture.width, height:picture.height}}, assets:{[src]:picture.hash}})
       } else {
         const prior = readDocument(files.get(manifest.sprites[key]))
         if (!spriteDeltas.has(key)) spriteDeltas.set(key, prior)
@@ -215,7 +241,8 @@ export function createAutomaticWriteMethods({run, readRun, all, load, metadata, 
       files.set(manifest.sprites[key], jsonBytes(next))
       // the default face is the figure's first 差分 once drawn; until then the first one drawn
       const first = figure.emotions[0].id
-      if (emotion.id === first) delete outfit.defaultEmotion
+      if (outfit.sprite.imagePools) { if (emotion.id === first || !outfit.sprite.imagePools[outfit.defaultEmotion]) outfit.defaultEmotion = emotion.id }
+      else if (emotion.id === first) delete outfit.defaultEmotion
       else if (!next.emotions[outfit.defaultEmotion ?? first]) outfit.defaultEmotion = emotion.id
       if (figure.appearance === 'avatar') figure.appearance = 'sprite'
     }
@@ -231,21 +258,21 @@ export function createAutomaticWriteMethods({run, readRun, all, load, metadata, 
       const voices = {}, spriteDeltas = new Map()
       if (change.op === 'create') {
         shape(change.value, writer.texts, ['name','aliases'], '$.changes[].value')
-        figureId = createFigure(manifest, files, {figure:{schemaVersion:1, ...clone(change.value), enabled:true, recall:{mode:'keyword'}, appearance:'avatar',
+        figureId = createFigure(manifest, files, {figure:{schemaVersion:manifest.schemaVersion ?? 1, ...clone(change.value), enabled:true, recall:{mode:'keyword'}, appearance:'avatar',
           emotions:clone(STANDARD_FIGURE_EMOTIONS), outfits:[], extensions:{'dsh.automatic-write':mark}}}).figureId
       } else if (change.op === 'copy') {
+        check(change.copyVoice === undefined || typeof change.copyVoice === 'boolean', '$.changes[].copyVoice', 'Expected boolean')
         shape(change.source, ['packId','figureId'], ['packId','figureId'], '$.changes[].source')
         catalogued(change.source.packId)
         const source = await sources(change.source.packId)
         check(source.figures[change.source.figureId], '$.changes[].source', 'Figure missing', 'ASSET_UNAVAILABLE')
-        check((source.manifest.schemaVersion ?? 1) === (manifest.schemaVersion ?? 1), '$.changes[].source', '这个人物的图片格式和自动素材包不同，不能复制；请新建人物', 'UNSUPPORTED_SCHEMA_VERSION')
         // the copy takes the source figure's 配图 外貌 along; the host gives it a record of its own
         const look = (await figureImageExtras(source.manifest.id, [change.source.figureId]))[change.source.figureId]
         const had = new Set(Object.keys(manifest.voiceLibrary?.voices || {}))
-        figureId = copyFigureAssets(source, change.source.figureId, manifest, files, {extensions:{...(look ? {[FIGURE_IMAGE_EXTENSION]:look} : {}), 'dsh.automatic-write':mark}}).figureId
+        figureId = copyFigureAssets(source, change.source.figureId, manifest, files, {copyVoice:change.copyVoice, extensions:{...(look ? {[FIGURE_IMAGE_EXTENSION]:look} : {}), 'dsh.automatic-write':mark}}).figureId
         for (const [name, digest] of storedCopyHashes(files, [source])) hashed.set(name, digest)
         if (look) await carryFigureImageMedia(source.manifest.id, {[change.source.figureId]:look}, manifest, files, hashed)
-        for (const [id, spec] of Object.entries(manifest.voiceLibrary?.voices || {})) if (!had.has(id)) voices[id] = clone(spec)
+        for (const [id, spec] of Object.entries(manifest.voiceLibrary?.voices || {})) if (!had.has(id)) { manifest.voiceLibrary.voices[id] = cardVoiceCopy(spec); voices[id] = cardVoiceCopy(spec) }
       } else {
         shape(change.ref, ['packId','kind','figureId'], ['packId','kind','figureId'], '$.changes[].ref')
         figureId = change.ref.figureId
@@ -262,7 +289,7 @@ export function createAutomaticWriteMethods({run, readRun, all, load, metadata, 
       // a speaker created before figures came with the standard 差分 gets them with its next automatic change
       if (!figure.emotions?.length) figure.emotions = clone(STANDARD_FIGURE_EMOTIONS)
       // looks: the 外貌 the casting assistant wrote ({face, bodySFW}). Like a copied figure's, it is in transit to the figure's
-      // 配图 人物库 record, its one home: the host moves it there after the write (image-character-follow.js), so 场景配图 draws the
+      // 配图 人物库 record, its one home: the host moves it there as the figure is written (image-character-records.js), so 场景配图 draws the
       // same person as the 立绘.
       if (change.looks !== undefined) {
         shape(change.looks, ['face','bodySFW'], [], '$.changes[].looks')
@@ -292,10 +319,11 @@ export function createAutomaticWriteMethods({run, readRun, all, load, metadata, 
       return Object.freeze({
         readContext({path}) {
           live()
-          return run([], async () => {
+          // A read: the write that follows checks the card and pack revisions it planned against.
+          return readRun([], async () => {
             const card = await cards.snapshot({path})
             check(card.raw, '$.path', 'Card unavailable', 'NOT_FOUND')
-            const packs = await all(), identity = cards.inspectRaw(card.raw), globalEnabledPackIds = globalPackIds()
+            const packs = await catalogue(), identity = cards.inspectRaw(card.raw), globalEnabledPackIds = globalPackIds()
             // A bound or global pack that is not installed is no catalogue to plan against (a shared card, a deleted pack):
             // the card is exactly one 自动素材 is for, so it is named (missingPackIds) and the automatic pack is still written.
             const named = [...new Set([...identity.boundPackIds,...globalEnabledPackIds])], ids = named.filter(id => packs.some(pack => pack.manifest.id === id))
@@ -305,14 +333,15 @@ export function createAutomaticWriteMethods({run, readRun, all, load, metadata, 
           })
         },
         // 全库搜索: every installed pack, read only (library-search.js).
-        searchLibrary({query, limit}) {
+        // systemPacks: the packs 通用声音 / 旁白 point at (their voices are 通用声音 too, voice-auto-cast.cjs).
+        searchLibrary({query, limit, systemPacks}) {
           live()
-          return readRun([], async () => searchLibrary((await all()).map(pack => ({manifest:pack.manifest, figures:pack.figures, revision:pack.local.revision})), {query, limit}))
+          return readRun([], async () => searchLibrary((await catalogue()).map(pack => ({manifest:pack.manifest, figures:pack.figures, revision:pack.local.revision})), {query, limit, systemPacks}))
         },
-        // 全库声音: every installed pack's voices, read only (library-search.js).
-        listLibraryVoices({limit} = {}) {
+        // 全库声音: every installed pack's voices, or one language's, read only (library-search.js).
+        listLibraryVoices({limit, systemPacks, language} = {}) {
           live()
-          return readRun([], async () => listLibraryVoices((await all()).map(pack => ({manifest:pack.manifest, figures:pack.figures, revision:pack.local.revision})), {limit}))
+          return readRun([], async () => listLibraryVoices((await catalogue()).map(pack => ({manifest:pack.manifest, figures:pack.figures, revision:pack.local.revision})), {limit, systemPacks, language}))
         },
         authorize(input, source, context) {
           live()
@@ -336,7 +365,7 @@ export function createAutomaticWriteMethods({run, readRun, all, load, metadata, 
         check(grant.active(), '$.authority', 'Writer has been released', 'NOT_AUTHORIZED_WRITER')
         const card = await cards.snapshot({path:request.path})
         check(card.raw && card.revision === request.expectedCardRevision, '$.expectedCardRevision', 'Card changed', 'REVISION_CONFLICT')
-        const identity = cards.inspectRaw(card.raw), packs = await all()
+        const identity = cards.inspectRaw(card.raw), packs = await catalogue()
         const routed = routedPack(packs, card)
         if (routed && !identity.boundPackIds.includes(routed.manifest.id)) return result(routed, card.revision)
         check((request.target?.packId || null) === (routed?.manifest.id || null), '$.target', 'Automatic target changed', 'REVISION_CONFLICT')
@@ -406,7 +435,7 @@ export function createAutomaticWriteMethods({run, readRun, all, load, metadata, 
       return run([], async () => {
         const card = await cards.snapshot({path})
         check(card.raw, '$.path', 'Card unavailable', 'NOT_FOUND')
-        const identity = cards.inspectRaw(card.raw), packs = await all(), routed = routedPack(packs, card)
+        const identity = cards.inspectRaw(card.raw), packs = await catalogue(), routed = routedPack(packs, card)
         if (routed) return identity.boundPackIds.includes(routed.manifest.id) ? {packId:routed.manifest.id} : null
         if (!create) return null
         const packId = randomUUID(), manifest = blankManifest(packId, automaticPackName(identity.name)), files = new Map()
@@ -419,7 +448,27 @@ export function createAutomaticWriteMethods({run, readRun, all, load, metadata, 
         return {packId}
       })
     },
-    listAutomaticWrites({packId, cursor = 0, limit = 50}) {      validateUuid(packId)
+    // A card that came back under a new id (deleted, then restored from its save) finds its 自动素材 pack still naming the
+    // old id, so its next automatic write would make a second one. The owner's bound automatic pack is handed to the card.
+    adoptAutomaticPack({path, packId, expectedRevision}) {
+      validateUuid(packId)
+      return run([packId], async () => {
+        const card = await cards.snapshot({path})
+        check(card.raw && card.cardId, '$.path', 'Card unavailable', 'NOT_FOUND')
+        const before = await metadata(packId)
+        check(before, '$.packId', 'Pack unavailable', 'ASSET_UNAVAILABLE')
+        cas(before, expectedRevision)
+        check(before.local.autoWrite, '$.packId', 'Not an automatic pack', 'ASSET_UNAVAILABLE')
+        check(cards.inspectRaw(card.raw).boundPackIds.includes(packId), '$.packId', 'The pack is not bound to this card', 'ASSET_UNAVAILABLE')
+        const routed = routedPack(await catalogue(), card)
+        if (routed?.manifest.id === packId) return {packId, cardId:card.cardId, revision:before.local.revision, adopted:false}
+        check(!routed, '$.path', 'The card already has an automatic pack: ' + routed?.manifest.id, 'REVISION_CONFLICT')
+        const local = nextLocal(before.local)
+        local.autoWrite = {...before.local.autoWrite, cardId:card.cardId}
+        await publish(before, before, local)
+        return {packId, cardId:card.cardId, previousCardId:before.local.autoWrite.cardId, revision:local.revision, adopted:true}
+      })
+    },    listAutomaticWrites({packId, cursor = 0, limit = 50}) {      validateUuid(packId)
       check(Number.isSafeInteger(cursor) && cursor >= 0 && Number.isSafeInteger(limit) && limit > 0 && limit <= 100, '$.cursor')
       return run([packId], async () => {
         const pack = await metadata(packId)

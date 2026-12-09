@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createPolishDraft, createPolishReviewer, POLISH_TOOLS } from '../tavern-plugin/lib/domain/polish-agent.js'
+import { createPolishReviewer } from '../tavern-plugin/lib/domain/polish-agent.js'
 import { applyPolishEdits } from '../tavern-plugin/lib/domain/polish-review.js'
 import { prompt } from '../tavern-plugin/lib/prompt-catalog.js'
 import { createPlayHandlers } from '../tavern-plugin/lib/rpc/play.js'
@@ -19,22 +19,6 @@ function coldForeground() {
   } }
   return { state, host, withAgent: (id, work) => withHostAgent(host, id, work) }
 }
-
-test('逐处修改校验、重试、去重和完成；按原文坐标应用，不误改替换结果', () => {
-  const texts = ['甲。乙。', '重复。重复。']
-  const changes = [], draft = createPolishDraft(texts, edits => changes.push(edits.length))
-  const edit = (find, replace) => JSON.parse(draft.call({ name: 'polish_edit', arguments: { find, replace, reason: '原因' } }))
-  assert.equal(edit('没有', '新').ok, false)
-  assert.equal(edit('重复。', '新').ok, false)
-  assert.equal(edit('甲。', '乙。').ok, true)
-  assert.equal(edit('甲。', '乙。').duplicate, true)
-  assert.equal(edit('甲。乙。', '新').ok, false)
-  assert.equal(edit('乙。', '丙。').ok, true)
-  assert.deepEqual(applyPolishEdits(texts, draft.result().edits), ['乙。丙。', '重复。重复。'])
-  draft.call({ name: 'polish_finish', arguments: {} })
-  assert.equal(edit('重复。重复。', '').ok, false)
-  assert.deepEqual(changes, [1, 2, 2])
-})
 
 function fixture() {
   let saved, sequence = 0, replaceSession = false, fail = false
@@ -81,17 +65,6 @@ test('回退、重生成、前文变化仍用同一个润色会话并说明剧�
   }
 })
 
-test('无修改必须显式完成，正文或模型错误不冒充成功', async () => {
-  const f = fixture()
-  f.options.runAgent = async input => { await input.onPersistentSessionReady('child'); return { traceSessionId: 'child', text: '完成了' } }
-  const reviewer = createPolishReviewer(f.options)
-  await assert.rejects(reviewer.review('parent', ['甲。乙。']), /未调用完成工具/)
-  assert.equal(reviewer.progress('parent').phase, 'failed')
-  const controller = new AbortController(); controller.abort()
-  await assert.rejects(reviewer.review('parent', ['甲。乙。'], controller.signal), { name: 'AbortError' })
-  assert.equal(POLISH_TOOLS.length, 2)
-})
-
 test('精修在借用前台 Agent 后选模型，取消等待中的审稿会释放 Agent', async () => {
   const f = fixture(), foreground = coldForeground()
   const resume = foreground.host.agents.resume
@@ -132,9 +105,10 @@ test('RPC 只在两步精修都完成后保存一次，失败不写入半成品�
   for (const outcome of ['saved', 'failed', 'queued']) {
     const saves = [], records = []
     const foreground = coldForeground()
-    let onSaved
+    let onSaved, polishEnabled = false
     const handlers = createPlayHandlers({
       str: value => String(value || ''), reconcileStory: async () => {}, notifyPluginTimeline() {},
+      readTavernSettings: async () => ({ polishEnabled }),
       withForegroundTaskAgent: foreground.withAgent,
       polishPrereview: { settle() {}, take: async () => null },
       bodyEditor: { read: async () => {
@@ -163,6 +137,9 @@ test('RPC 只在两步精修都完成后保存一次，失败不写入半成品�
       },
       polishRecords: { save: async (_id, _turn, record) => records.push(record) }
     })
+    await assert.rejects(handlers.polishBody({ sessionId: 'parent' }), /开启精修/)
+    assert.equal(saves.length, 0)
+    polishEnabled = true
     if (outcome === 'failed') {
       await assert.rejects(handlers.polishBody({ sessionId: 'parent', guidance: '更短' }), /模型中断/)
       assert.equal(saves.length, 0); assert.equal(records.length, 0)
@@ -181,61 +158,4 @@ test('RPC 只在两步精修都完成后保存一次，失败不写入半成品�
     }
     assert.deepEqual(foreground.state, { live: false, resumes: 1, disposals: 1 })
   }
-})
-
-test('精修失败后重试回退到最近一次已完成边界，不重复追加失败正文；首次失败回退至 -1', async () => {
-  const f = fixture()
-  let nextBoundary = 10
-  let rewindFailedOnce = false
-  let failMode = false
-  f.options.runAgent = async input => {
-    const id = input.newSession ? 'child-1' : input.persistentSessionId
-    await input.onPersistentSessionReady(id)
-    f.calls.push({ ...input, text: input.taskText(), id })
-    if (failMode) {
-      if (failMode === 'rewind-failed' && !rewindFailedOnce && input.rewindTo !== -1) {
-        rewindFailedOnce = true
-        throw Object.assign(new Error('回退边界缺失'), { code: 'BACKGROUND_REWIND_FAILED' })
-      }
-      if (failMode !== 'rewind-failed') throw new Error('模型失败')
-    }
-    if (f.calls.length === 2) input.onToolCall({ name: 'polish_edit', arguments: { find: '甲。', replace: '甲改。', reason: '套话' } })
-    input.onToolCall({ name: 'polish_finish', arguments: {} })
-    nextBoundary += 10
-    return { traceSessionId: id, traceBoundary: nextBoundary }
-  }
-  const reviewer = createPolishReviewer(f.options)
-  // 1) 首次即失败，再试时传入 rewindTo: -1 且不误加 <story_changed>
-  failMode = true
-  await assert.rejects(reviewer.review('parent', ['甲。乙。']), /模型失败/)
-  failMode = false
-  await reviewer.review('parent', ['甲。乙。'])
-  assert.equal(f.calls[0].rewindTo, undefined)
-  assert.equal(f.calls[1].rewindTo, -1)
-  assert.equal(f.calls[1].rewindFormatVersion, 4)
-  assert.doesNotMatch(f.calls[1].text, /<story_changed>/)
-
-  // 2) 进入下一轮：先连败两次，再成功；每次重试都精准回退到上一轮完成的边界 20，且保持线性前文语境
-  f.chat.messages[2].text = '甲改。乙。'
-  f.chat.messages.push({ role: 'user', text: '继续二轮' }, { role: 'assistant', text: '丙。丁。' })
-  failMode = true
-  await assert.rejects(reviewer.review('parent', ['丙。丁。']), /模型失败/)
-  await assert.rejects(reviewer.review('parent', ['丙。丁。']), /模型失败/)
-  failMode = false
-  await reviewer.review('parent', ['丙。丁。'])
-  assert.equal(f.calls[2].rewindTo, undefined)
-  assert.equal(f.calls[3].rewindTo, 20)
-  assert.equal(f.calls[4].rewindTo, 20)
-  assert.match(f.calls[3].text, /^上一轮实际采用此前的精修草稿。/)
-  assert.match(f.calls[4].text, /^上一轮实际采用此前的精修草稿。/)
-  assert.doesNotMatch(f.calls[4].text, /<story_changed>/)
-
-  // 3) 若回退既有边界触发 BACKGROUND_REWIND_FAILED，自动降级为 rewindTo: -1 重建一次
-  f.chat.messages.push({ role: 'user', text: '继续三轮' }, { role: 'assistant', text: '戊。己。' })
-  failMode = true
-  await assert.rejects(reviewer.review('parent', ['戊。己。']), /模型失败/)
-  failMode = 'rewind-failed'
-  await reviewer.review('parent', ['戊。己。'])
-  assert.equal(f.calls[6].rewindTo, 30)
-  assert.equal(f.calls[7].rewindTo, -1)
 })

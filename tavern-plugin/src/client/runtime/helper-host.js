@@ -8,7 +8,7 @@
 			script.src = '/api/dsh-tavern/vendor/runtime-assets/jquery/jquery.min.js';
 			const previousDollar = host.$;
 			script.tavernReady = new Promise(function (resolve, reject) {
-				const timer = host.setTimeout(function () { finish(new Error('宿主 jQuery 加载超时')); }, 15000);
+				const timer = host.setTimeout(function () { finish(new Error((globalThis.__dshTavernT?.("helperHost.ad61f9f3") ?? "宿主 jQuery 加载超时"))); }, 15000);
 				function finish(error) {
 					host.clearTimeout(timer);
 					script.onload = script.onerror = null;
@@ -16,11 +16,11 @@
 					if (error) reject(error); else resolve();
 				}
 				script.onload = function () {
-					if (!host.jQuery || !host.jQuery.fn || !host.jQuery.fn.jquery) return finish(new Error('宿主 jQuery 未初始化'));
+					if (!host.jQuery || !host.jQuery.fn || !host.jQuery.fn.jquery) return finish(new Error((globalThis.__dshTavernT?.("helperHost.b3ca5c70") ?? "宿主 jQuery 未初始化")));
 					if (previousDollar !== undefined && host.$ === host.jQuery) host.jQuery.noConflict();
 					finish();
 				};
-				script.onerror = function () { finish(new Error('宿主 jQuery 加载失败')); };
+				script.onerror = function () { finish(new Error((globalThis.__dshTavernT?.("helperHost.405502a7") ?? "宿主 jQuery 加载失败"))); };
 			});
 			doc.head.appendChild(script);
 			return script.tavernReady;
@@ -80,16 +80,66 @@
             layer.hidden = true;
             native.hidden = false;
             const slots = "[data-dsh-script-media]";
+            const controls = new Map();
+            const controlSelector = "button:is(.fork-voice-button, .fork-bubble-avatar-zoom, .fork-stage-enter-here)";
+            const controlAttribute = "data-dsh-script-control";
+            const controlCopies = "[" + controlAttribute + "]";
+            const voiceStateAttributes = ["aria-label", "aria-busy", "title", "disabled", "data-voice-state"];
+            const controlPrefix = view.crypto?.randomUUID?.() || Math.random().toString(36).slice(2);
+            let controlNumber = 0;
+            function proseText(root, before) {
+                const nodes = [], walker = root.ownerDocument.createTreeWalker(root, view.NodeFilter.SHOW_TEXT);
+                let text = "", node;
+                while ((node = walker.nextNode())) {
+                    if (before && (before.compareDocumentPosition(node) & view.Node.DOCUMENT_POSITION_FOLLOWING)) break;
+                    if (node.parentElement?.closest(slots + ",button,script,style")) continue;
+                    const chunk = node.data.replace(/\s+/g, "");
+                    if (!chunk) continue;
+                    text += chunk;
+                    nodes.push({ node, end: text.length });
+                }
+                return { text, nodes };
+            }
+            function newMediaDestination(slot, prose) {
+                // The image can arrive after the script already took its copy. Find the
+                // last visible prose before the native slot in the script's current DOM.
+                const before = proseText(native, slot).text;
+                if (!before) return null;
+                let end = before.length;
+                if (!prose.text.startsWith(before)) {
+                    const passage = before.slice(-80);
+                    const match = prose.text.indexOf(passage);
+                    if (match < 0 || prose.text.indexOf(passage, match + 1) >= 0) return null;
+                    end = match + passage.length;
+                }
+                const edge = prose.nodes.find(item => item.end === end)?.node;
+                if (!edge) return null;
+                const block = edge.parentElement.closest(".fork-bubble")
+                    || edge.parentElement.closest("p,blockquote,li,pre,h1,h2,h3,h4,h5,h6,div");
+                if (!block || block === layer || !layer.contains(block)) return null;
+                const destination = slot.cloneNode(false);
+                let previous = block;
+                while (previous.nextElementSibling?.matches(slots)) previous = previous.nextElementSibling;
+                previous.after(destination);
+                return destination;
+            }
             // The copy gives scripts the prose and the media positions. Move each
             // live portal only after takeover, preserving its React state and handlers.
             function placeMedia() {
+                const nativeSlots = native.querySelectorAll(slots);
+                if (!nativeSlots.length) return;
                 const destinations = takenOver ? new Map(Array.from(layer.querySelectorAll(slots), function (slot) {
                     return [slot.getAttribute("data-dsh-script-media"), slot];
                 })) : null;
-                for (const slot of native.querySelectorAll(slots)) {
+                let prose;
+                for (const slot of nativeSlots) {
                     const host = slot.tavernMediaHost;
-                    const target = destinations ? destinations.get(slot.getAttribute("data-dsh-script-media")) || layer : slot;
-                    if (host && host.parentNode !== target) target.append(host);
+                    if (!host) continue;
+                    const target = destinations ? destinations.get(slot.getAttribute("data-dsh-script-media"))
+                        || newMediaDestination(slot, prose ??= proseText(layer)) || layer : slot;
+                    if (host.parentNode === target) continue;
+                    if (typeof target.moveBefore === "function" && target.isConnected && host.isConnected) target.moveBefore(host, null);
+                    else target.append(host);
                 }
             }
             const layerObserver = new Observer(function () {
@@ -98,26 +148,70 @@
                     takenOver = true;
                     layer.hidden = false;
                     native.hidden = true;
+                    syncControls();
                 }
                 placeMedia();
             });
+            function activateControl(event) {
+                const copy = event.target.closest?.(controlCopies);
+                const source = copy && controls.get(copy.getAttribute(controlAttribute));
+                if (!source || !native.contains(source) || source.disabled || event.defaultPrevented) return;
+                // Route through the live renderer so React and the stage's delegated
+                // Markdown controls both receive the click. Keep the visible anchor for zoom.
+                const click = new view.MouseEvent("click", { bubbles: true, cancelable: true });
+                click.tavernVisibleControl = copy;
+                if (!source.dispatchEvent(click)) event.preventDefault();
+                event.stopPropagation();
+            }
+            function syncControls(changed) {
+                for (const copy of layer.querySelectorAll(controlCopies)) {
+                    const source = controls.get(copy.getAttribute(controlAttribute));
+                    if (!source) continue;
+                    if (!native.contains(source)) { copy.remove(); continue; }
+                    if (!source.matches(".fork-voice-button") || changed && !changed.has(source)) continue;
+                    for (const name of voiceStateAttributes) {
+                        const value = source.getAttribute(name);
+                        if (value === copy.getAttribute(name)) continue;
+                        if (value === null) copy.removeAttribute(name); else copy.setAttribute(name, value);
+                    }
+                    if (copy.innerHTML !== source.innerHTML) copy.replaceChildren(...Array.from(source.childNodes, node => node.cloneNode(true)));
+                }
+            }
             function rebuild() {
                 if (disposed) return;
-                if (takenOver) { placeMedia(); return; }
                 layer.replaceChildren.apply(layer, Array.from(native.childNodes).map(function (node) { return node.cloneNode(true); }));
                 for (const slot of layer.querySelectorAll(slots)) slot.replaceChildren();
+                controls.clear();
+                const copies = layer.querySelectorAll(controlSelector);
+                native.querySelectorAll(controlSelector).forEach(function (source, index) {
+                    const id = controlPrefix + ":" + ++controlNumber;
+                    controls.set(id, source);
+                    copies[index].setAttribute(controlAttribute, id);
+                });
                 // Our own copy is not a script edit.
                 layerObserver.takeRecords();
             }
-            const nativeObserver = new Observer(function () { rebuild(); });
+            const nativeObserver = new Observer(function (records) {
+                if (!takenOver) {
+                    if (records.some(record => record.type !== "attributes")) rebuild();
+                    return;
+                }
+                placeMedia();
+                const changed = new Set(records.map(function ({ target }) {
+                    return (target.nodeType === 1 ? target : target.parentElement)?.closest(controlSelector);
+                }));
+                syncControls(changed);
+            });
             rebuild();
+            layer.addEventListener("click", activateControl);
             layerObserver.observe(layer, { childList: true, subtree: true, characterData: true, attributes: true });
-            nativeObserver.observe(native, { childList: true, subtree: true, characterData: true });
+            nativeObserver.observe(native, { childList: true, subtree: true, characterData: true, attributeFilter: voiceStateAttributes });
             announceTavernMessageRendered(view, options.sessionId, options.messageId);
             return function () {
                 disposed = true;
                 layerObserver.disconnect();
                 nativeObserver.disconnect();
+                layer.removeEventListener("click", activateControl);
                 takenOver = false;
                 placeMedia();
                 layer.replaceChildren();
@@ -162,7 +256,7 @@
 				sortControl.hidden = true;
 				const option = host.document.createElement('option');
 				option.value = '13';
-				option.textContent = '自定义排序';
+				option.textContent = (globalThis.__dshTavernT?.("helperHost.eecbb4a2") ?? "自定义排序");
 				sortControl.appendChild(option);
 				sortControl.tavernCompatibilityOwners = 0;
 				host.document.body.appendChild(sortControl);
@@ -170,9 +264,9 @@
 			const ownsSortControl = sortControl && typeof sortControl.tavernCompatibilityOwners === 'number';
 			if (ownsSortControl) sortControl.tavernCompatibilityOwners++;
 			const frameElement = frameWindow.frameElement, frameDocument = frameWindow.document;
-			const bindings = (names || ["SillyTavern", "TavernHelper", "Mvu", "_", "toastr"]).map(function (name) {
+			const bindings = (names || ["SillyTavern", "TavernHelper", "Mvu", "EjsTemplate", "_", "toastr"]).map(function (name) {
 				const previous = Object.getOwnPropertyDescriptor(host, name);
-				if (previous && !previous.configurable) throw new Error("宿主接口不可替换：" + name);
+				if (previous && !previous.configurable) throw new Error((globalThis.__dshTavernT ? globalThis.__dshTavernT("helperHost.22a90a24", { p0: name }) : ("宿主接口不可替换：" + name)));
 				const binding = { name: name, previous: previous, active: true, priority: Number(priority) || 0, frameWindow: frameWindow, frameElement: frameElement, frameDocument: frameDocument, toastr: name === "toastr" ? frameWindow.toastr : undefined, get: function () {
                     function rank(owner) {
                         const sessionId = owner.frameWindow.frameElement && owner.frameWindow.frameElement.__dshTavernSessionId;
@@ -223,11 +317,17 @@
 			return release;
 		}
 
-		function releaseTavernHostJQueryHandlers(host, frameWindow) {
-            if (!host || !frameWindow || !frameWindow.Function) return;
+		function tavernHostJQueryScope(frameWindow) {
+            if (!frameWindow?.Function) return null;
+            return { document: frameWindow.document, Function: frameWindow.Function, jquery: frameWindow.jQuery,
+                sessionId: frameWindow.frameElement?.__dshTavernSessionId };
+        }
+
+		function releaseTavernHostJQueryHandlers(host, frameWindow, scope = tavernHostJQueryScope(frameWindow)) {
+            if (!host || !scope) return;
             // A trusted script can use either jQuery instance to bind live message
             // nodes. Each instance owns a separate event cache, so inspect both.
-            const registries = Array.from(new Set([host.jQuery, frameWindow.jQuery])).filter(function (jq) {
+            const registries = Array.from(new Set([host.jQuery, scope.jquery])).filter(function (jq) {
                 return jq && typeof jq.hasData === "function" && typeof jq._data === "function" && typeof jq.event?.remove === "function";
             });
             if (!registries.length) return;
@@ -239,8 +339,8 @@
                 for (const node of document.querySelectorAll?.('*') || []) targets.add(node);
             }
             addDocument(host, host.document);
-            addDocument(frameWindow, frameWindow.document);
-            const sessionId = frameWindow.frameElement?.__dshTavernSessionId;
+            addDocument(frameWindow, scope.document);
+            const sessionId = scope.sessionId;
             if (sessionId) for (const frame of host.document?.querySelectorAll?.('iframe.dsh-tavern-message-frame') || []) {
                 if (frame.__dshTavernSessionId !== sessionId) continue;
                 try {
@@ -257,13 +357,62 @@
                 const events = jq._data(target, 'events') || {};
                 for (const handlers of Object.values(events)) {
                     for (const entry of Array.from(handlers)) {
-                        if (entry.handler instanceof frameWindow.Function) {
+                        if (entry.handler instanceof scope.Function) {
                             jq.event.remove(target, entry.origType + (entry.namespace ? '.' + entry.namespace : ''), entry.handler, entry.selector);
                         }
                     }
                 }
             }
 		}
+
+        function createTavernCardFrameResources({ hostWindow, hostDocument, frame, sessionId, trustedCardMode, legacyPhoneScriptIds, storage, visible }) {
+            let artifacts, releaseStorage, releaseHostFacade, jqueryScope = null;
+            let disposed = false;
+            function openDocument() {
+                artifacts = trustedCardMode ? createTavernHostArtifactScope({
+                    document: hostDocument, sessionId, legacyPhoneScriptIds, visible
+                }) : null;
+                frame.__dshTavernHostArtifacts = artifacts;
+            }
+            function releaseDocument() {
+                const scope = jqueryScope;
+                const releaseHandlers = scope ? (() => releaseTavernHostJQueryHandlers(hostWindow, frame.contentWindow, scope)) : undefined;
+                const releases = [releaseHandlers, artifacts?.dispose, releaseHostFacade, releaseStorage];
+                artifacts = releaseHostFacade = releaseStorage = undefined;
+                jqueryScope = null;
+                for (const release of releases) {
+                    try { release?.(); }
+                    catch (error) { console.warn("人物卡脚本文档清理失败", error); }
+                }
+            }
+            openDocument();
+            frame.__dshTavernRegisterTrustedHost = function (frameWindow, release) {
+                releaseHostFacade = release;
+                jqueryScope = tavernHostJQueryScope(frameWindow);
+            };
+            return {
+                get disposed() { return disposed; },
+                mount(container) {
+                    container.appendChild(frame);
+                    releaseStorage = forkFrameStorage.register(frame, storage);
+                },
+                reload() {
+                    releaseDocument();
+                    openDocument();
+                    releaseStorage = forkFrameStorage.register(frame, storage);
+                },
+                setVisible(next) {
+                    visible = next;
+                    artifacts?.setVisible(next);
+                },
+                dispose() {
+                    if (disposed) return;
+                    disposed = true;
+                    releaseDocument();
+                    frame.remove();
+                }
+            };
+        }
 
 		// @include card-script-patches.js
         // The parent sends the latest complete context after iframe load. Keep
@@ -326,6 +475,10 @@
                 + 'createTurnFieldIndex:' + createTurnFieldIndex.toString() + ','
                 + 'applyVariableReceipt:' + applyTavernVariableReceipt.toString() + ','
 				+ 'createMessageReader:' + createTavernHelperMessageReader.toString() + ','
+                + 'createMessageWriter:' + createTavernHelperMessageWriter.toString() + ','
+                + 'createMessageCreator:' + createTavernHelperMessageCreator.toString() + ','
+                + 'installContext:' + installTavernHelperContext.toString() + ','
+                + 'isCurrentContext:' + isCurrentTavernHelperContext.toString() + ','
                 + 'installUtilities:' + installTavernHelperUtilities.toString() + ','
                 + 'installCompatibilityApi:' + installTavernHelperCompatibilityApi.toString() + ','
                 + 'installPromptApi:' + installTavernHelperPromptApi.toString() + ','
@@ -355,8 +508,9 @@
 				+ 'const createMvuLoader=' + createMvuBundleLoader.toString() + ';\n'
 				+ 'const scripts=' + JSON.stringify(modules).replace(/</g, "\\u003c") + ';\n'
 				+ 'const token=' + (deferred ? 'window.__dshTavernHelperDocumentToken' : JSON.stringify(metadata.token)) + ';\n'
+                + (input?.trustedCardMode === true || input?.previewScope === true ? '' : '(' + installTavernEmbeddedImages.toString() + ')(token,' + JSON.stringify(TAVERN_EMBEDDED_IMAGE_PATH.source) + ');\n')
 				+ 'try{'
-				+ (input && input.trustedCardMode ? 'const frame=window.frameElement;await frame.__dshTavernPrepareTrustedHost();const artifacts=frame.__dshTavernHostArtifacts;window.$=window.jQuery=artifacts?artifacts.bindJQuery(window.parent.jQuery):window.parent.jQuery;const installHostFacade=' + installTavernTrustedHostFacade.toString() + ';const releaseHostFacade=installHostFacade(window.parent,window);window.addEventListener("pagehide",releaseHostFacade,{once:true});window.addEventListener("unload",releaseHostFacade,{once:true});\n' : '')
+				+ (input && input.trustedCardMode ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperHost.4c1e0a74", { p0: installTavernTrustedHostFacade.toString() }) : ('const frame=window.frameElement,artifacts=frame.__dshTavernHostArtifacts;await frame.__dshTavernPrepareTrustedHost();if(window.frameElement!==frame||frame.__dshTavernHostArtifacts!==artifacts)throw new Error("人物卡脚本已关闭");window.$=window.jQuery=artifacts?artifacts.bindJQuery(window.parent.jQuery):window.parent.jQuery;const installHostFacade=' + installTavernTrustedHostFacade.toString() + ';const releaseHostFacade=installHostFacade(window.parent,window);frame.__dshTavernRegisterTrustedHost?.(window,releaseHostFacade);window.addEventListener("pagehide",releaseHostFacade,{once:true});window.addEventListener("unload",releaseHostFacade,{once:true});\n')) : '')
 				+ 'const installComposer=' + installLegacyTavernComposer.toString() + ';await installComposer();\n'
                 + (input && input.trustedCardMode ? 'window.__dshTavernComposerWindow=(' + createTavernComposerWindow.toString() + ')(window);if(window.jQuery){window.$=window.jQuery=window.__dshTavernComposerWindow.jQuery;}\n' : '')
                 + 'const installNodeCompatibility=' + installTavernNodeCompatibility.toString() + ';installNodeCompatibility(window);\n'

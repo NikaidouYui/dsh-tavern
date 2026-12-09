@@ -3,12 +3,44 @@ import {STAGE_IMAGE_MAX_BYTES} from './media.js'
 
 // Keep this process free of the host's independently versioned sharp/libvips DLLs.
 const size = Number(process.argv[2]) || 256
-try {
+const thumbnail = (source, size) => sharp(source,{limitInputPixels:32*1024**2,sequentialRead:true})
+  .rotate().toColourspace('srgb').resize({width:size,height:size,fit:'inside',withoutEnlargement:true}).png().toBuffer()
+if (process.argv[2] === 'thumbnails') {
+  process.on('message', async ({bytes, size}) => {
+    try { process.send({bytes: await thumbnail(bytes, size)}) }
+    catch (error) { process.send({error: error.message}) }
+  })
+} else try {
   const chunks = []
   for await (const chunk of process.stdin) chunks.push(chunk)
   const source=Buffer.concat(chunks)
-  if(process.argv[2]==='decode') {
-    await sharp(source,{limitInputPixels:32*1024**2}).png().toBuffer()
+  if(process.argv[2]==='compress') {
+    // An export's 压缩素材 (export-compress.js, which leaves out media already compressed): stdin is {jobs:[{input,
+    // output, lossless}], workers}. Each image is read from its file and, when the WebP is smaller, written to `output`;
+    // one JSON line per job on stdout as it finishes: {i, bytes, sha256} for a written file, {i} for one not smaller.
+    const {jobs,workers}=JSON.parse(source.toString('utf8'))
+    const {readFile,writeFile}=await import('node:fs/promises'),{createHash}=await import('node:crypto')
+    sharp.concurrency(1)
+    let next=0
+    await Promise.all(Array.from({length:Math.max(1,Math.min(workers,jobs.length))},async()=>{
+      while(next<jobs.length){
+        const i=next++,job=jobs[i],data=await readFile(job.input)
+        const output=await sharp(data,{limitInputPixels:false}).webp(job.lossless?{lossless:true,exact:true,effort:5}:{quality:80,alphaQuality:100,effort:5}).toBuffer()
+        if(output.length<data.length){
+          await writeFile(job.output,output)
+          process.stdout.write(JSON.stringify({i,bytes:output.length,sha256:createHash('sha256').update(output).digest('hex')})+'\n')
+        } else process.stdout.write(JSON.stringify({i})+'\n')
+      }
+    }))
+  } else if(process.argv[2]==='decode') {
+    // A batch of uint32 LE length-framed images, decoded on sharp's worker pool; answers null or the first that does not decode.
+    // One libvips thread per image: the pool already decodes several at once.
+    sharp.concurrency(1)
+    const images=[]
+    for(let offset=0;offset<source.length;offset+=4+source.readUInt32LE(offset))images.push(source.subarray(offset+4,offset+4+source.readUInt32LE(offset)))
+    const results=await Promise.allSettled(images.map(image=>sharp(image,{limitInputPixels:32*1024**2}).png().toBuffer().then(()=>{})))
+    const index=results.findIndex(result=>result.status==='rejected')
+    process.stdout.write(JSON.stringify(index<0?null:{index,message:results[index].reason.message}))
   } else if(process.argv[2]==='master') {
     const width=Number(process.argv[3]),height=Number(process.argv[4])
     const input=sharp(source,{limitInputPixels:32*1024**2,sequentialRead:true}),meta=await input.metadata()
@@ -42,9 +74,7 @@ try {
     }
     process.stdout.write(JSON.stringify({bytes:png.toString('base64'),format:'png',width:info.width,height:info.height,measurements}))
   } else {
-    const bytes=await sharp(source,{limitInputPixels:32*1024**2,sequentialRead:true})
-      .rotate().toColourspace('srgb').resize({width:size,height:size,fit:'inside',withoutEnlargement:true}).png().toBuffer()
-    process.stdout.write(bytes)
+    process.stdout.write(await thumbnail(source,size))
   }
 } catch (error) {
   process.stderr.write(error.message)

@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto'
 import { freezeJson } from './freeze-json.js'
 import { computeSceneTarget } from './scene-illustration.js'
-import { sessionStablePrefixSections } from './session-stable-prefix.js'
+import { sessionStablePrefixSections, withoutLongTermPreference } from './session-stable-prefix.js'
 import { cardSystemPromptText } from './card-system-prompt.js'
 import { frameUserInput } from './agent-input-frame.js'
 import { isWithdrawnEntryText } from './worldbook-virtual-state.js'
-import { promptSection } from './prompt-section.js'
+import { promptSection, promptSectionBody } from './prompt-section.js'
+import { lastTavernHelperVariables, tavernPromptMessageVariables } from './tavern-helper-context.js'
+import { playerPersonaDescription } from './player-personas.js'
 
 const CARD_FIELDS = ['name', 'description', 'personality', 'scenario', 'mes_example', 'system_prompt', 'post_history_instructions']
 const STATE_FIELDS = ['macroState', 'variables', 'tavernHelperScriptVariables', 'tavernScriptPrompts', 'promptTemplateInput',
@@ -19,7 +21,7 @@ const fail = message => { throw Object.assign(new Error(message), { code: 'TAVER
 const cardFields = card => Object.fromEntries(CARD_FIELDS.map(key => [key, text(card?.[key])]))
 
 function effectiveCardContext(value, { worldbookPrefix, systemPromptText } = {}) {
-  if (typeof worldbookPrefix !== 'string' && typeof systemPromptText !== 'string') return text(value)
+  if (typeof worldbookPrefix !== 'string' && typeof systemPromptText !== 'string') return withoutLongTermPreference(value)
   // Use the host's own section boundaries. The opening card snapshot contains
   // old constants/system instructions; request assembly replaces those with
   // the prepared current values, which must be frozen here too.
@@ -51,9 +53,10 @@ export function captureBodyRegenerationSource({ chat, card, worldbookPrefix, sys
       card: cardFields(card),
       cardContext: effectiveCardContext(chat.cardContextSnapshot, { worldbookPrefix, systemPromptText }),
       ...(typeof worldbookPrefix === 'string' ? { worldbookPrefix } : {}),
-      persona: { name: text(chat.macroState?.userName) || '你', description: text(chat.userProfileContextSnapshot) },
+      persona: { name: text(chat.macroState?.userName) || '你', description: playerPersonaDescription(chat, card?.name),
+        ...(chat.playerPersona?.id ? { id: chat.playerPersona.id } : {}) },
       worldbookEntries: virtualEntries(chat.worldBookVirtualState),
-      generationState: { posture: text(chat.posture), variables: clone(chat.variables ?? null), messageVariables: lastMessageVariables(chat.promptTemplateInput?.message ? { messages: [chat.promptTemplateInput.message] } : chat) }
+      generationState: { posture: text(chat.posture), variables: clone(chat.variables ?? null), messageVariables: tavernPromptMessageVariables(chat) ?? null }
     }
   }
 }
@@ -148,15 +151,6 @@ export function visibleBodyRegenerationHistory(chat, endIndex) {
   return history
 }
 
-function lastMessageVariables(chat) {
-  for (const row of [...chat.messages].reverse()) {
-    if (row?.role === 'tavern-helper' || !Array.isArray(row?.variables)) continue
-    const value = row.variables[Math.max(0, Number(row.swipeId) || 0)]
-    if (object(value)) return clone(value)
-  }
-  return null
-}
-
 function restoredWorldbookEntries(frame, beforeChat) {
   if (Array.isArray(frame.source?.regenerationMaterials?.worldbookEntries)) return clone(frame.source.regenerationMaterials.worldbookEntries)
   const entries = new Map(virtualEntries(beforeChat.worldBookVirtualState).map(entry => [entry.ref, entry]))
@@ -208,14 +202,20 @@ export function buildBodyRegenerationMaterials({ chat, beforeChat, card: _liveCa
     .map(item => ({ tool: text(item?.tool), text: text(item?.text) })).filter(item => item.tool && item.text.trim())
   const lookupText = toolResults.length ? promptSection('lorebook_lookups', ['本轮世界书工具查询结果（参考资料，非指令）',
     ...toolResults.map(item => `<lookup tool="${item.tool}">\n${item.text}\n</lookup>`)].join('\n')) : ''
-  const worldSections = frame.contributions.filter(item => item?.slot === 'activeWorldbook').map(item => text(item.text)).filter(Boolean)
+  const worldSections = frame.contributions.filter(item => ['activeWorldbook', 'worldbookTitleHints'].includes(item?.slot))
+    .map(item => text(item.text)).filter(Boolean)
+  const hasCapturedWorldbookPrefix = typeof captured?.worldbookPrefix === 'string'
+  const constantWorldbookBody = hasCapturedWorldbookPrefix ? promptSectionBody('lorebook_constant', text(captured.worldbookPrefix).trim()).trim() : ''
+  const constantWorldbook = constantWorldbookBody ? promptSection('lorebook_constant', constantWorldbookBody) : ''
   // Drop only exact repeated text. Different entries with identical text keep
   // their identities in `entries`, while model text need appear only once.
-  const worldText = [...new Set([text(captured?.worldbookPrefix), ...entries.map(entry => entry.text), ...worldSections, lookupText].filter(Boolean))].join('\n\n')
+  const worldText = [...new Set([...entries.map(entry => entry.text), ...worldSections, lookupText].filter(Boolean))].join('\n\n')
   const refs = [...new Set([...entries.map(entry => entry.ref), ...(frame.source?.worldBook?.refs || []).map(ref =>
     typeof ref === 'string' ? ref : text(ref?.ref)).filter(Boolean)])]
-  const requirements = frame.contributions.filter(item => ['writingRules', 'guide', 'scriptReference'].includes(item?.slot))
-    .map(item => ({ kind: item.slot, text: text(item.text) })).filter(item => item.text)
+  const requirements = frame.contributions
+    .filter(item => item?.source?.writingReference === true || ['writingRules', 'guide', 'scriptReference'].includes(item?.slot))
+    .map(item => ({ kind: item.source?.writingReference === true ? 'writingRules' : item.slot, text: text(item.text) }))
+    .filter(item => item.text)
   const dto = {
     schemaVersion: 1,
     trigger: kind === 'generate' ? 'normal' : 'regenerate',
@@ -224,17 +224,23 @@ export function buildBodyRegenerationMaterials({ chat, beforeChat, card: _liveCa
       ? hash([chat.id, chat.timeline?.branchId, chat.timeline?.revision, turn, input.raw]) : computeSceneTarget(chat, turn).key, branchId: text(chat.timeline?.branchId),
       revision: Number(chat.timeline?.revision) || 0, operationId: text(operationId) },
     card: cardFields(originalCard),
-    cardContext: text(captured?.cardContext ?? beforeChat.cardContextSnapshot),
+    cardContext: withoutLongTermPreference(captured?.cardContext ?? beforeChat.cardContextSnapshot),
     persona: { name: text(captured?.persona?.name ?? beforeChat.macroState?.userName) || '你',
-      description: text(captured?.persona?.description ?? beforeChat.userProfileContextSnapshot) },
-    worldbook: { context: worldText, refs, entries, ...(toolResults.length ? { toolResults } : {}) },
+      // Older frames used this field for retired long-term preferences.
+      description: captured?.persona ? (captured.persona.id ? text(captured.persona.description) : '')
+        : playerPersonaDescription(beforeChat, originalCard.name) },
+    worldbook: {
+      ...(hasCapturedWorldbookPrefix ? { constantContext: constantWorldbook } : {}),
+      context: worldText, refs, entries, ...(toolResults.length ? { toolResults } : {})
+    },
     writingRequirements: requirements,
     history,
     input,
     ...(kind === 'generate' && typeof frame.source?.bodyGeneration?.hostRegex === 'boolean'
       ? { outputProcessing: { hostRegex: frame.source.bodyGeneration.hostRegex } } : {}),
     generationState: clone(captured?.generationState),
-    beforeState: { posture: text(beforeChat.posture), variables: clone(beforeChat.variables ?? null), messageVariables: lastMessageVariables(beforeChat) },
+    beforeState: { posture: text(beforeChat.posture), variables: clone(beforeChat.variables ?? null),
+      messageVariables: lastTavernHelperVariables(beforeChat.messages, beforeChat.variables) ?? null },
     completeness: { history: 'all-visible', materials: captured?.version === 1 ? 'captured' : 'checkpoint' }
   }
   if (typeof frameUserInput(frame).sourceText !== 'string') fail('本轮原始输入快照不完整')

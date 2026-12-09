@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { imagePluginFixture } from './fixtures/image-plugin-runtime.mjs'
 import { installTavernBridge } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/tavern-bridge.js'
+import { stageImageProvider } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/model-provider.js'
 
 function mockTavern({ readTurnData, saveTurnData } = {}) {
   return {
@@ -27,18 +28,38 @@ function userPrompt(call) {
   return call.messages[0].content.find(part => part.type === 'text').text
 }
 
-test('旧配置仍通过 Tavern 正文入口注入自动配图标记，智能选图时不注入', async t => {
+test('配图时机控制旧宿主的正文标记，关闭总开关停止规划和生图', async t => {
   let prompt
+  let modelCalls = 0
   const tavern = { ...mockTavern(), promptSection(section) { prompt = section; return () => {} } }
-  const fixture = await imagePluginFixture(t, { tavern, files: {
-    'config.json': { autoImageGen: true, smartImageSelection: false, imageGenCount: 4 },
+  const fixture = await imagePluginFixture(t, { tavern, llm: planner({ onCall: () => { modelCalls++ } }), files: {
+    'config.json': { autoImageGen: false, smartImageSelection: true, imageGenCount: 4, traitMode: 'all' },
   } })
-  const runtime = await fixture.start()
-  await runtime.request('state')
+  const runtime = await fixture.start({ imageEnabled: undefined })
+  const initial = (await runtime.request('state')).body.config
+  assert.equal(initial.imageEnabled, false)
+  assert.equal(initial.smartImageSelection, false)
+  assert.equal(initial.traitMode, 'auto')
   assert.equal(prompt?.name, 'auto-image-gen')
-  assert.match(prompt.text(), /选出 4 个.*\n\nimage###<英文提示词>###/)
-  assert.equal((await runtime.request('config', { smartImageSelection: true })).status, 200)
   assert.equal(prompt.text(), '')
+  assert.match((await runtime.request('prompt-plan', { text: '雨夜列车' })).body.error, /生图插件已关闭/)
+  assert.match((await runtime.request('generate', { tag: 'rain' })).body.error, /生图插件已关闭/)
+  const stage = stageImageProvider(() => initial, () => { throw new Error('stage should not call the image provider') })
+  assert.deepEqual(stage.models(), [])
+  assert.equal(stage.status().ready, false)
+  await assert.rejects(stage.generate({ prompt: 'rain' }), /生图插件已关闭/)
+  assert.equal(modelCalls, 0)
+  assert.equal((await runtime.request('config', { imageEnabled: true })).status, 200)
+  assert.match(prompt.text(), /选出 4 个.*\n\nimage###<英文提示词>###/)
+  assert.equal((await runtime.request('config', { plannerEnabled: false, autoImageGen: true, smartImageSelection: true, traitMode: 'all' })).status, 200)
+  assert.equal(prompt.text(), '')
+  const manual = (await runtime.request('state')).body.config
+  assert.equal(manual.imageEnabled, true)
+  assert.equal(manual.plannerEnabled, false)
+  assert.equal(manual.smartImageSelection, false)
+  assert.equal(manual.traitMode, 'auto')
+  assert.equal((await runtime.request('config', { plannerEnabled: true, imageEnabled: false })).status, 200)
+  assert.equal(prompt.text(), '', '配图总开关关着时不教模型写标记')
 })
 
 test('draw-turn 单次要求使用已有角色快照但不写回；空白要求保持原提示词兼容', async t => {
@@ -76,7 +97,7 @@ test('draw-turn 单次要求使用已有角色快照但不写回；空白要求�
   assert.equal(blank.status, 200)
   assert.equal(userPrompt(calls[1]), '雨夜，她望向窗外。')
   assert.equal(reads, 2)
-  assert.equal(writes, 1, '空白要求沿用原本角色历史写回行为')
+  assert.equal(writes, 0, '空白要求没有改变角色状态时无需重复保存')
   assert.deepEqual(await fixture.read('definitions.json'), definitionsBefore)
 })
 

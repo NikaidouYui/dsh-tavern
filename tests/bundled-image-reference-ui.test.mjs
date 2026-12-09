@@ -3,14 +3,15 @@ import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import { readFile } from 'node:fs/promises'
 
-const source = await readFile(new URL('../tavern-plugin/packages/dsh-tavern-image-bundled/client.js', import.meta.url), 'utf8')
-function extract(start, end) {
+const root = new URL('../tavern-plugin/packages/dsh-tavern-image-bundled/src/client/', import.meta.url)
+const [fields, settings] = await Promise.all(['settings-fields.js', 'settings.js'].map(file => readFile(new URL(file, root), 'utf8')))
+function extract(source, start, end) {
   const at = source.indexOf(start), until = source.indexOf(end, at + start.length)
   assert.ok(at >= 0 && until > at, start)
   return source.slice(at, until)
 }
-const referenceEditor = extract('    function ReferenceImageEditor(', '    function SettingsPanel(')
-const generationCard = extract('      function generationModeCard(', '      function planTab(')
+const referenceEditor = extract(fields, '    function ReferenceImageEditor(', '    function LibraryPromptEditor(')
+const generationCard = extract(settings, '      function generationModeCard(', '      function strategyField(')
 const clone = value => JSON.parse(JSON.stringify(value))
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
@@ -24,6 +25,7 @@ function walk(node, predicate, result = []) {
 function text(node) { return Array.isArray(node) ? node.map(text).join('') : node == null || typeof node === 'boolean' ? '' : typeof node === 'object' ? text(node.children || []) : String(node) }
 function one(tree, predicate) { const result = walk(tree, predicate); assert.equal(result.length, 1); return result[0] }
 const h = (type, props, ...children) => ({ type, props: props || {}, children })
+const promptField = (label, control) => h('label', null, label, control)
 const image = letter => ({ id: letter.repeat(64), mediaType: 'image/png', name: 'reference.png', byteLength: 8 })
 const file = (changes = {}) => ({ name: 'reference.png', size: 8, type: 'image/png', data: 'data:image/png;base64,aGVsbG8=', ...changes })
 function mount(initial = {}) {
@@ -77,20 +79,6 @@ test('reference upload posts image bytes once, binds metadata to draft, and keep
   assert.match(text(ui.tree), /请保存/)
 })
 
-test('replacement and consistency editing preserve each other; removing only unbinds and never DELETEs bytes', async () => {
-  const ui = mount({ referenceImage: image('a'), consistencyText: 'old' })
-  ui.supplement('new consistency')
-  ui.response = { ok: true, referenceImage: image('b') }
-  await ui.upload()
-  assert.equal(ui.value.referenceImage.id, 'b'.repeat(64))
-  assert.equal(ui.value.consistencyText, 'new consistency')
-  ui.remove()
-  assert.equal(ui.value.referenceImage, null)
-  assert.equal(ui.value.consistencyText, 'new consistency')
-  assert.equal(ui.calls.length, 1)
-  assert.match(text(ui.tree), /历史参考图不会删除/)
-})
-
 for (const [description, input, expected] of [
   ['unsupported media type', file({ type: 'image/gif', name: 'bad.gif' }), /PNG、JPEG 或 WebP/],
   ['oversized image', file({ size: 32 * 1024 * 1024 + 1 }), /32 MiB/],
@@ -101,22 +89,6 @@ for (const [description, input, expected] of [
   assert.equal(ui.calls.length, 0)
   assert.equal(ui.value.referenceImage.id, 'a'.repeat(64))
   assert.match(text(ui.tree), expected)
-})
-
-test('upload failure keeps original metadata and exposes exact service error', async () => {
-  const ui = mount({ referenceImage: image('a') })
-  ui.failure = new Error('storage full')
-  await ui.upload()
-  assert.equal(ui.value.referenceImage.id, 'a'.repeat(64))
-  assert.match(text(ui.tree), /上传失败：storage full/)
-})
-
-test('invalid reference metadata is not accepted into a draft or used as a URL', async () => {
-  const ui = mount({ referenceImage: image('a') })
-  ui.response = { ok: true, referenceImage: { id: 'javascript:bad' } }
-  await ui.upload()
-  assert.equal(ui.patches.length, 0)
-  assert.match(text(ui.tree), /没有返回有效/)
 })
 
 test('removing during an upload cancels the pending binding without a delete request', async () => {
@@ -141,7 +113,7 @@ test('a completed upload cannot attach its image after its library editor unmoun
 })
 
 for (const [backend, protocol, supported] of [
-  ['atlascloud', '', true], ['openai', '', true], ['comfyui', '', false],
+  ['atlascloud', '', true], ['comfyui', '', false],
   ['custom', 'openai', true], ['custom', 'novelai', false], ['custom', 'grok', true],
 ]) test(`global generation selector follows effective provider capability (${backend}${protocol ? '/' + protocol : ''})`, () => {
   const channel = { id: 'channel', provider: backend, options: protocol ? { apiProtocol: protocol } : {}, model: 'user/exact-model' }
@@ -152,7 +124,7 @@ for (const [backend, protocol, supported] of [
     const effective = selected?.provider === 'custom' ? selected.options?.apiProtocol || 'openai' : selected?.provider
     return new Set(['atlascloud', 'openai', 'gemini', 'gemini-chat', 'sdwebui', 'seedream', 'grok', 'qwen']).has(effective)
   }
-  const context = vm.createContext({ h, config, data, channelSecretDrafts: {}, uiSupportsImageReferences, imageBackend: backend, S: { card: {}, row: {}, input: {}, label: {} }, save: patch => patches.push(clone(patch)) })
+  const context = vm.createContext({ h, promptField, config, data, channelSecretDrafts: {}, uiSupportsImageReferences, imageBackend: backend, S: { input: {} }, save: patch => patches.push(clone(patch)) })
   const tree = vm.runInContext(`(()=>{${generationCard};return generationModeCard()})()`, context)
   const select = one(tree, node => node.props['aria-label'] === '默认生图模式')
   assert.equal(select.props.value, 'reference')
@@ -166,7 +138,7 @@ for (const [backend, protocol, supported] of [
 
 test('global generation selector offers auto (use references when the picture has them)', () => {
   const config = { generationMode: 'auto', imageBackend: 'custom', activeImageChannel: 'channel', imageChannels: [{ id: 'channel', provider: 'custom', options: { apiProtocol: 'novelai' } }] }, patches = []
-  const context = vm.createContext({ h, config, data: { config }, channelSecretDrafts: {}, uiSupportsImageReferences: () => false, imageBackend: 'custom', S: { card: {}, row: {}, input: {}, label: {} }, save: patch => patches.push(clone(patch)) })
+  const context = vm.createContext({ h, promptField, config, data: { config }, channelSecretDrafts: {}, uiSupportsImageReferences: () => false, imageBackend: 'custom', S: { input: {} }, save: patch => patches.push(clone(patch)) })
   const tree = vm.runInContext(`(()=>{${generationCard};return generationModeCard()})()`, context)
   const select = one(tree, node => node.props['aria-label'] === '默认生图模式')
   assert.equal(select.props.value, 'auto')

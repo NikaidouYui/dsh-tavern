@@ -1,4 +1,4 @@
-import { effectivePromptPreset, GALGAME_STYLE_PRESETS, listRegisteredPromptPresets } from './prompt-presets.js'
+import { effectivePromptPreset, GALGAME_STYLE_PRESETS, STORY_AGENT_PROMPT_PRESET, listRegisteredPromptPresets } from './prompt-presets.js'
 
 /** Template selection and routing are shared by story, card, stage and image editing. */
 export const usesWorldbook = config => config?.promptSystem === 'worldbook'
@@ -7,11 +7,11 @@ const eligibleFor = (template, purpose) => template?.enabled !== false && templa
 
 export function generationTemplates(config, purpose = 'generate') {
   const fallback = config.promptDefault?.structure ? [{ ...config.promptDefault, id: '__default__' }] : []
-  return [...fallback, ...(config.promptPresets || []), ...GALGAME_STYLE_PRESETS, ...listRegisteredPromptPresets()]
+  return [...fallback, ...(config.promptPresets || []), STORY_AGENT_PROMPT_PRESET, ...GALGAME_STYLE_PRESETS, ...listRegisteredPromptPresets()]
     .filter(item => eligibleFor(item, purpose))
 }
 
-export function selectGenerationConfig(config, workflows = [], { templateId, purpose = 'generate', random, randomValue = Math.random } = {}) {
+export function selectGenerationConfig(config, workflows = [], { templateId, purpose = 'generate', random, randomValue = Math.random, keepTarget = false } = {}) {
   if (usesWorldbook(config)) return { config, template: null, workflow: null }
   if (config.promptSelectionResolved && !templateId && !random) return { config, template: config.promptSelectionTemplate || null, workflow: null }
   const preset = effectivePromptPreset(config)
@@ -35,6 +35,7 @@ export function selectGenerationConfig(config, workflows = [], { templateId, pur
   if (!selected) return { config, template: null, workflow: null }
   const next = { ...config, promptSelectionResolved: true, promptSelectionTemplate: { id: selected.id, name: selected.name },
     activePromptPreset: selected.id === '__default__' ? '' : selected.id }
+  if (keepTarget) return { config: next, template: next.promptSelectionTemplate, workflow: null }
   const targets = selected.structure.targets || []
   const target = targets.find(item => item.kind === (config.imageBackend === 'comfyui' ? 'workflow' : 'channel')
     && item.id === (config.imageBackend === 'comfyui' ? config.defaultWorkflow : config.activeImageChannel)) || targets[0]

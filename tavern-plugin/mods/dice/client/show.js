@@ -1,7 +1,8 @@
 // The stage performance a card's rules ask for on an outcome (outcomes[].show, check-engine.js CHECK_SHOWS; the record
 // carries show: {effect, label}). One effect so far, `converge` (Triangle Agency's 三重升华): the picture
 // is show-art.js (a canvas painted whole for any moment), its sound show-sound.js
-// (synthesized in code, no audio file), both on one timeline (SHOW_T); this file is the player.
+// (procedural 16-beat skeleton mixed with the packaged harmonic beds, with pure-code fallback), both on one timeline
+// (SHOW_T); this file is the player.
 //
 // Once only, like the dice throw (throw.js): a record plays when it first appears in the chat snapshot while this stage
 // is mounted, the reply runs and the reader follows live; the records already there when the stage mounts (reload,
@@ -28,44 +29,105 @@ function showKeyRecords(key) {
     return records;
 }
 
+const showSoundBedCache = new Map();
+function loadShowSoundBed(name) {
+    const file = SHOW_SOUND_BEDS[name];
+    if (!file || typeof fetch !== "function") return Promise.resolve(null);
+    if (!showSoundBedCache.has(name)) {
+        const task = fetch(SHOW_SOUND_ASSET_BASE + file).then(res => {
+            const type = res.headers?.get?.("content-type") || "";
+            return res.ok && !/text\/html/i.test(type) ? res.arrayBuffer() : null;
+        }).catch(() => null);
+        showSoundBedCache.set(name, task);
+    }
+    return showSoundBedCache.get(name);
+}
+async function decodeShowSoundBed(name, rate) {
+    const raw = await loadShowSoundBed(name);
+    if (!raw || !raw.byteLength) return null;
+    const Offline = typeof OfflineAudioContext !== "undefined" ? OfflineAudioContext : (typeof webkitOfflineAudioContext !== "undefined" ? webkitOfflineAudioContext : null);
+    if (!Offline) return null;
+    try {
+        const decoded = await new Offline(2, 1, rate).decodeAudioData(raw.slice(0));
+        const left = new Float32Array(decoded.getChannelData(0));
+        const right = new Float32Array(decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : left);
+        return { left, right, rate: decoded.sampleRate };
+    } catch (_) { return null; }
+}
+
 // The show's sound for one performance: the stems rendered in a worker, each started on the mixer at its cue on the
 // show's clock. now(): ms since the show began. → { stop(cut) }; cut silences what sounds (a skip), else it rings out.
+// The sound policy (foreground.js): the show holds its mixer route only while DSH Tavern may sound. A show that starts
+// while another app has the focus (the stage visible beside it) is silent until the focus comes back, then its stems join
+// where the show is; leaving mid-show cuts what sounds, as every other stage sound pauses.
 function showSoundPlay(layout, calm, now) {
     const prefs = forkStageAudio.get(), heard = layer => !prefs.muted[layer] && prefs[layer] > 0;
-    if (!heard("master") || !heard("sfx") || !forkForeground.isAudible()) return { stop() {} };
-    const route = forkStageAudio.bufferInput("sfx", { loudness: SHOW_SOUND_LOUDNESS, trace: { reason: "check-show", label: layout.record.show.label } });
-    if (!route) return { stop() {} };
-    const context = route.context, fade = context.createGain(), sources = new Set(), cues = showSoundCues(SHOW_T, calm);
-    fade.connect(route.input);
-    let left = cues.length, over = false;
-    const end = () => { if (over) return; over = true; worker.terminate(); URL.revokeObjectURL(url); fade.disconnect(); route.release(); };
-    const settle = () => { if (!left && !sources.size) end(); };
-    const source = ["const SHOW_SOUND_RATE=" + SHOW_SOUND_RATE, "const SHOW_SOUND_ROOT=" + SHOW_SOUND_ROOT, "const SHOW_SOUND_GAIN=" + SHOW_SOUND_GAIN, showSynth, showEdgeAt, showSlamAt, showSoundStem,
-        "onmessage=({data})=>{for(const name of data.stems){const pcm=showSoundStem(name,data.T,data.cast,data.rate);postMessage({name,left:pcm.left,right:pcm.right},[pcm.left.buffer,pcm.right.buffer])}}"].join(";\n");
+    if (!heard("master") || !heard("sfx")) return { stop() {} };
+    const cues = showSoundCues(SHOW_T, calm), stems = new Map(), sources = new Set();
+    let route = null, fade = null, over = false, stopped = false, off = null;
+    // A rendered stem on the show's clock: ahead of its cue it waits; behind it, it starts that far in; past its end, it is not heard.
+    function join(cue) {
+        const pcm = stems.get(cue.stem), context = route.context, buffer = context.createBuffer(2, pcm.left.length, SHOW_SOUND_RATE);
+        buffer.copyToChannel(pcm.left, 0); buffer.copyToChannel(pcm.right, 1);
+        const wait = (cue.at - now()) / 1000;
+        if (-wait >= buffer.duration) return;
+        const node = context.createBufferSource();
+        node.buffer = buffer; node.connect(fade); sources.add(node);
+        node.onended = () => { if (sources.delete(node)) { node.disconnect(); settle(); } };
+        node.start(context.currentTime + Math.max(0, wait), Math.max(0, -wait));
+    }
+    function open() {
+        route = forkStageAudio.bufferInput("sfx", { loudness: SHOW_SOUND_LOUDNESS, trace: { reason: "check-show", label: layout.record.show.label } });
+        if (!route) return;
+        fade = route.context.createGain(); fade.connect(route.input);
+        for (const cue of cues) if (stems.has(cue.stem)) join(cue);
+    }
+    // Gives the route back; ramp: a 40 ms fade first (a skip), else at once (the focus left: the mixer is suspended).
+    function close(ramp) {
+        const was = route, gain = fade, nodes = [...sources], at = was.context.currentTime;
+        route = null; fade = null; sources.clear();
+        if (ramp) { gain.gain.setValueAtTime(1, at); gain.gain.linearRampToValueAtTime(0, at + 0.04); }
+        let ringing = nodes.length;
+        const release = () => { gain.disconnect(); was.release(); };
+        for (const node of nodes) { node.onended = () => { node.disconnect(); if (!--ringing) release(); }; node.stop(at + (ramp ? 0.05 : 0)); }
+        if (!ringing) release();
+    }
+    function end() {
+        if (over) return;
+        over = true; off?.(); worker.terminate(); URL.revokeObjectURL(url);
+        if (route) close(false);
+    }
+    // Every stem rendered and joined, none sounding: done.
+    const settle = () => { if (route && stems.size === cues.length && !sources.size) end(); };
+    function hear(audible) {
+        if (over) return;
+        if (!audible) { if (route) close(false); if (stopped) end(); }
+        else if (!route && !stopped) { open(); settle(); }
+    }
+    const source = ["const SHOW_SOUND_RATE=" + SHOW_SOUND_RATE, "const SHOW_SOUND_ROOT=" + SHOW_SOUND_ROOT, "const SHOW_SOUND_GAIN=" + SHOW_SOUND_GAIN, showSynth, showEdgeAt, showSlamAt, showSoundMixBed, showSoundStem,
+        "onmessage=({data})=>{for(const job of data.jobs){const pcm=showSoundStem(job.name,data.T,data.cast,data.rate,job.bed||null);postMessage({name:job.name,left:pcm.left,right:pcm.right},[pcm.left.buffer,pcm.right.buffer])}}"].join(";\n");
     const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" })), worker = new Worker(url);
     worker.onmessage = ({ data }) => {
-        left--;
-        const cue = cues.find(cue => cue.stem === data.name), buffer = context.createBuffer(2, data.left.length, context.sampleRate), node = context.createBufferSource();
-        buffer.copyToChannel(data.left, 0); buffer.copyToChannel(data.right, 1);
-        node.buffer = buffer; node.connect(fade);
-        // On the show's clock: ahead of its cue it waits; behind it, it starts that far in.
-        const wait = (cue.at - now()) / 1000;
-        if (-wait < buffer.duration) {
-            sources.add(node);
-            node.onended = () => { sources.delete(node); node.disconnect(); settle(); };
-            node.start(context.currentTime + Math.max(0, wait), Math.max(0, -wait));
-        }
+        stems.set(data.name, data);
+        if (route) join(cues.find(cue => cue.stem === data.name));
         settle();
     };
-    worker.postMessage({ stems: cues.map(cue => cue.stem), T: SHOW_T, cast: { dice: layout.dice.length, marked: layout.marked.length, corners: layout.corners, letters: layout.letters.length }, rate: context.sampleRate });
+    const cast = { dice: layout.dice.length, marked: layout.marked.length, corners: layout.corners, letters: layout.letters.length };
+    const post = (jobs, transfer = []) => { if (!over) worker.postMessage({ jobs, T: SHOW_T, cast, rate: SHOW_SOUND_RATE }, transfer); };
+    if (calm) {
+        decodeShowSoundBed("calm", SHOW_SOUND_RATE).then(bed => post([{ name: "calm", bed }], bed ? [bed.left.buffer, bed.right.buffer] : []));
+    } else {
+        post([{ name: "open", bed: null }]);
+        decodeShowSoundBed("bloom", SHOW_SOUND_RATE).then(bed => post([{ name: "bloom", bed }, { name: "exit", bed: null }], bed ? [bed.left.buffer, bed.right.buffer] : []));
+    }
+    off = forkForeground.subscribeAudio(hear);
     return {
+        // The picture is over: a cut silences what sounds; else it rings out, and a show unheard so far stays so.
         stop(cut) {
-            if (!cut || over) return;
-            const at = context.currentTime;
-            fade.gain.setValueAtTime(1, at); fade.gain.linearRampToValueAtTime(0, at + 0.04);
-            worker.terminate(); left = 0;
-            for (const node of sources) node.stop(at + 0.05);
-            settle();
+            if (over) return;
+            stopped = true;
+            if (cut && route) close(true);
+            if (cut || !route) end();
         }
     };
 }
@@ -184,7 +246,8 @@ const checkShowStage = { player: null, play(record, effect, label, calm) {
     return player ? new Promise(done => player.enqueue([Object.assign({}, record, { show: { effect, label } })], calm, done)) : Promise.resolve();
 } };
 
-// Stage overlay props as DiceThrow's (mod-clients.js overlay). Records with show play as they arrive live.
+// Stage overlay props as DiceThrow's (mod-clients.js overlay). Records with show play live: one the
+// reply called for partway through when the reader comes to that place in the text (place.js), any other as it arrives.
 function CheckShow(props) {
     const h = React.createElement;
     const layer = React.useRef(null), player = React.useRef(null), seen = React.useRef(null), latest = React.useRef(props);
@@ -197,20 +260,28 @@ function CheckShow(props) {
         checkShowStage.player = p;
         return () => { p.dispose(); player.current = null; if (checkShowStage.player === p) checkShowStage.player = null; };
     }, []);
-    React.useEffect(() => {
-        if (!seen.current || seen.current.session !== props.sessionId) seen.current = { session: props.sessionId, ids: null, shown: new Set() };
+    const placeKey = dicePlaceKey(props.place);
+    // Before the paint, so the card never shows its result first.
+    React.useLayoutEffect(() => {
+        if (!seen.current || seen.current.session !== props.sessionId) seen.current = { session: props.sessionId, ids: null, shown: new Set(), queue: dicePlaceQueue() };
         if (!key) return;
         const records = showKeyRecords(key), s = seen.current;
         const fresh = s.ids ? records.filter(record => !s.ids.has(record.callId)) : [];
         // The first snapshot this stage sees is history: nothing in it performs, and its performed records stay performed.
         const first = !s.ids;
         if (first) s.ids = new Set();
-        const due = fresh.filter(record => record.show && !(record.of && s.shown.has(record.of)));
+        const arrived = fresh.filter(record => record.show && !(record.of && s.shown.has(record.of)));
         for (const record of records) { s.ids.add(record.callId); if (record.show && record.id) s.shown.add(record.id); }
-        const now = latest.current;
-        if (first || !due.length || !now.running || !now.live) return;
+        const now = latest.current, turn = Number(key.slice(0, key.indexOf("|")));
+        if (!first && arrived.length && now.running) s.queue.add(arrived, turn);
+        // A show whose place the reader passed while the stage was not live (skipping, the backlog, a menu or page open,
+        // the box hidden) waits until it is live again, within its round: a newer round drops it.
+        s.queue.drop(item => item.turn < turn);
+        if (!now.live) return;
+        const due = s.queue.take(now.place);
+        if (!due.length) return;
         player.current.enqueue(due, now.calm === true);
-    }, [key, props.sessionId]);
+    }, [key, props.sessionId, placeKey, props.live]);
     React.useEffect(() => { if (!props.live) player.current?.skip(); }, [props.live]);
     React.useEffect(() => { if (!props.veiled) player.current?.resume(); }, [props.veiled]);
     return h("div", { ref: layer, className: "fork-check-show", "aria-hidden": true, hidden: true }, h("canvas", { className: "fork-check-show-field" }));

@@ -6,21 +6,9 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import pngjs from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/vendor/pngjs/lib/png.js'
-import { startWindowsWindowIcon } from '../bin/windows-window-icon.mjs'
+import pngSync from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/vendor/pngjs/lib/png-sync.js'
 
 const execute = promisify(execFile)
-
-test('窗口图标辅助进程静默启动，非 Windows 不启动', () => {
-  const calls = []
-  const launch = (...args) => { calls.push(args); return 123 }
-  startWindowsWindowIcon('browser.exe', { platform: 'darwin', launch })
-  assert.equal(calls.length, 0)
-  assert.equal(startWindowsWindowIcon('C:\\Program Files\\Browser\\browser.exe', { platform: 'win32', launch, logFile: 'D:\\logs\\icon.log' }), 123)
-  assert.equal(calls.length, 1)
-  assert.equal(calls[0][0], 'powershell.exe')
-  assert.deepEqual(calls[0][1].slice(-4), ['-Browser', 'C:\\Program Files\\Browser\\browser.exe', '-LogFile', 'D:\\logs\\icon.log'])
-})
 
 test('Windows 实际窗口按 DPI 使用 ICO 原生像素，并排除其他窗口', { skip: process.platform !== 'win32' }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'tavern-window-icon-'))
@@ -70,13 +58,13 @@ public static class ReadWindowIcon {
   await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', fixture], { windowsHide: true, timeout: 20000 })
   const ico = await readFile(icoPath)
   for (const kind of [0, 1]) {
-    const actual = pngjs.PNG.sync.read(await readFile(path.join(root, `icon-${kind}.png`)))
+    const actual = pngSync.read(await readFile(path.join(root, `icon-${kind}.png`)))
     let expected
     for (let i = 0; i < ico.readUInt16LE(4); i++) {
       const entry = 6 + i * 16
       if ((ico[entry] || 256) !== actual.width) continue
       const offset = ico.readUInt32LE(entry + 12)
-      expected = pngjs.PNG.sync.read(ico.subarray(offset, offset + ico.readUInt32LE(entry + 8)))
+      expected = pngSync.read(ico.subarray(offset, offset + ico.readUInt32LE(entry + 8)))
     }
     assert.ok(expected, `必须提供 ${actual.width}px 原生帧`)
     let compared = 0

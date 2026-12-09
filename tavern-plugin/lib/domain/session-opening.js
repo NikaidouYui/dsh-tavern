@@ -1,19 +1,22 @@
 import { createHash } from 'node:crypto'
 import { cardOpeningChoices, cardOpeningSwipes } from './card-openings.js'
 import { nativeOpeningMessageId } from './native-opening.js'
-import { sessionEvents } from './session-events.js'
+import { sessionEventAt, sessionEvents } from './session-events.js'
 import { replaceSessionSurface } from './session-surface-mutations.js'
 import { isNewTurnInput } from './session-turn-input.js'
-import { projectOpeningCommit } from './runtime-content-projection.js'
+import { isDisplayOnlyGreeting, projectOpeningGreeting } from './opening-greeting.js'
 import { projectReplyLayers } from './reply-presentation.js'
-import { replyProse, writeReplyProse } from './reply-prose.js'
+import { writeReplyProse } from './reply-prose.js'
 import { composeTavernRegexScripts } from './card-extension-reading.js'
+import { encodeOpeningIdentity, replaceOpeningIdentities } from './opening-identity.js'
+import { boundPlayerPersonaChange } from './player-personas.js'
 
 /** Only an untouched greeting may switch openings. */
 export function sessionOpeningDescriptor(chat, card) {
   const messages = chat?.messages || []
   if (!['story', 'script'].includes(chat?.mode) || messages.length !== 1 || messages[0]?.greeting !== true) return null
-  if (chat.regenInProgress || Object.values(chat.timeline?.operations || {}).some(op => op.status === 'running')) return null
+  if (chat.regenInProgress || Object.values(chat.timeline?.operations || {}).some(op =>
+    op.status === 'running' && !(op.kind === 'body' && op.bodyGeneration?.status === 'failed'))) return null
   const { swipes, openingIds } = cardOpeningSwipes(card)
   const text = messages[0].sourceText ?? messages[0].text
   const selectedIndex = messages[0].openingChoiceId
@@ -37,11 +40,16 @@ export function selectSessionOpening({ chat, card, swipeId, message, expectedOpe
   return { id: descriptor.openingIds[swipeId], text: descriptor.swipes[swipeId], current: descriptor.selectedIndex === swipeId }
 }
 
-export function assertOpeningIdle({ session, agent }) {
-  if (agent?.phase?.kind === 'running' || sessionEvents(session).some(event =>
+export function openingIsIdle({ session, agent }, chatId) {
+  const openingId = nativeOpeningMessageId(chatId)
+  return agent?.phase?.kind !== 'running' && !sessionEvents(session).some(event =>
     isNewTurnInput(event) ||
     (event.type === 'user/message' && event.data?.source?.kind === 'human' && event.surfaceOp === 'append') ||
-    (event.type === 'assistant/message' && event.data?.turn > 1 && event.surfaceOp === 'append'))) {
+    (event.type === 'assistant/message' && event.data?.turn > 1 && event.surfaceOp === 'append' && event.data?.message?.id !== openingId))
+}
+
+function assertOpeningIdle(target, chatId) {
+  if (!openingIsIdle(target, chatId)) {
     throw new Error('首轮已开始，请新开游戏切换开场')
   }
 }
@@ -80,29 +88,44 @@ export function replaceSessionOpening(session, chat) {
 export function renameOpeningPlayerSlots(row, { previousName, playerName, charName }) {
   if (!row?.greeting || typeof row.sourceText !== 'string' || typeof row.projectionText !== 'string') return null
   const segments = [['']]
+  const syntaxBySegment = [[]]
+  const syntaxes = []
+  replaceOpeningIdentities(row.sourceText, (_name, syntax, token) => {
+    syntaxes.push(syntax)
+    return token
+  })
   const tokens = row.sourceText.split(/(\{\{[^{}]*\}\}|<(?:user|char)>)/gi)
+  let slot = 0
   for (let index = 0; index < tokens.length; index++) {
     const text = tokens[index], parts = segments.at(-1)
     if (index % 2 === 0) {
-      if (/\{\{|\}\}/.test(text)) return null
       parts[parts.length - 1] += text
-    } else if (/^(?:\{\{\s*user\s*\}\}|<user>)$/i.test(text)) parts.push('')
-    else if (/^(?:\{\{\s*char\s*\}\}|<char>)$/i.test(text)) parts[parts.length - 1] += charName
-    else segments.push([''])
+    } else if (/^(?:\{\{\s*user\s*\}\}|<user>)$/i.test(text)) {
+      parts.push('')
+      syntaxBySegment.at(-1).push(syntaxes[slot++])
+    } else if (/^(?:\{\{\s*char\s*\}\}|<char>)$/i.test(text)) {
+      parts[parts.length - 1] += encodeOpeningIdentity(charName, syntaxes[slot++] || 'text')
+    } else {
+      segments.push([''])
+      syntaxBySegment.push([])
+    }
   }
   if (!segments.some(parts => parts.length > 1)) return null
+  const join = (parts, index, name) => parts[0] + parts.slice(1).map((text, position) =>
+    encodeOpeningIdentity(name, syntaxBySegment[index][position] || 'text') + text).join('')
   const value = row.projectionText
   if (segments.length === 1) {
     // Infer the name actually rendered, including saves renamed by older versions.
     const parts = segments[0]
+    if (join(parts, 0, previousName) === value) return join(parts, 0, playerName)
     const length = (value.length - parts.join('').length) / (parts.length - 1)
     if (!Number.isInteger(length) || length < 1) return null
     const renderedName = value.slice(parts[0].length, parts[0].length + length)
-    return parts.join(renderedName) === value ? parts.join(playerName) : null
+    return parts.join(renderedName) === value ? join(parts, 0, playerName) : null
   }
   // Stateful and random macros separate literal runs. Only rewrite a run when
   // its earliest and latest possible positions agree in the saved projection.
-  const chunks = segments.map(parts => parts.join(previousName))
+  const chunks = segments.map((parts, index) => join(parts, index, previousName))
   const end = value.length - chunks.at(-1).length
   if (!value.startsWith(chunks[0]) || !value.endsWith(chunks.at(-1))) return null
   const positions = [0]
@@ -124,7 +147,7 @@ export function renameOpeningPlayerSlots(row, { previousName, playerName, charNa
   cursor = 0
   for (const [index, parts] of segments.entries()) {
     if (parts.length === 1) continue
-    renamed += value.slice(cursor, positions[index]) + parts.join(playerName)
+    renamed += value.slice(cursor, positions[index]) + join(parts, index, playerName)
     cursor = positions[index] + chunks[index].length
   }
   return renamed + value.slice(cursor)
@@ -140,13 +163,9 @@ export function projectSessionOpening(session, chat, decision) {
   if (!(index >= 0)) return decision
   const nodes = session.surface?.nodes
   if (!nodes?.length) return decision
-  const read = typeof session.eventAt === 'function' ? seq => session.eventAt(seq) : (() => {
-    const events = new Map(sessionEvents(session).map(event => [event.seq, event]))
-    return seq => events.get(seq)
-  })()
   let opening
   for (const seq of nodes) {
-    const event = read(seq)
+    const event = sessionEventAt(session, seq)
     if (event?.type !== 'assistant/message' || event.data?.message?.id !== id) continue
     opening = event
     break
@@ -157,7 +176,8 @@ export function projectSessionOpening(session, chat, decision) {
   return { ...decision, messages }
 }
 
-export function createSessionOpeningChanges({ chats, cards, native, scriptContinuity, serialize }) {
+export function createSessionOpeningChanges({ chats, cards, snapshots, native, scriptContinuity, serialize }) {
+  const playerNameBusy = '请等当前生成结束后再修改玩家称呼'
   // Chat is the durable selection. Reopen and first submission can finish an
   // interrupted write to the DSH history using this same operation.
   async function recover(chat, target) {
@@ -187,7 +207,7 @@ export function createSessionOpeningChanges({ chats, cards, native, scriptContin
     const original = await chats.resolve(sessionId)
     if (!original) throw new Error('找不到游玩对话')
     const target = await native.wait(sessionId)
-    assertOpeningIdle(target)
+    assertOpeningIdle(target, original.id)
     const chat = await recover(original, target)
     const card = await cards.readChat(chat)
     const selection = selectSessionOpening({ ...input, chat, card })
@@ -200,42 +220,38 @@ export function createSessionOpeningChanges({ chats, cards, native, scriptContin
     ])
     if (extensions?.openingSetup) throw new Error('此卡的开局表单需要在开局时选择')
     const saved = await persist(chat, target, 'opening.switch', current => {
-      assertOpeningIdle(target)
+      assertOpeningIdle(target, current.id)
       if ((Number(current.tavernHelperLifecycleRevision) || 0) !== lifecycle) throw new Error('开局状态已变化，请重新选择')
-      selectSessionOpening({ ...input, chat: current, card })
+      const selected = selectSessionOpening({ ...input, chat: current, card })
       const nativeGreeting = findSessionOpening(target.session, current)
       if (!nativeGreeting) throw new Error('找不到本局开场白的原生消息')
-      const projection = projectOpeningCommit(selection.text, {
-        charName: card.name,
+      const previousRow = current.messages[0]
+      const greeting = projectOpeningGreeting({
+        card, choices: cardOpeningChoices(card), openingId: selected.id, extensions,
         macroState: { userName: current.macroState.userName, local: {}, global: {} },
-        regexScripts: composeTavernRegexScripts(extensions, current.runtimePresetSnapshot?.regexScripts, current.regexOverrides?.preset),
-        regexPlacement: 2, isEdit: false, depth: 0
+        preset: current.runtimePresetSnapshot, presetOverrides: current.regexOverrides?.preset,
+        usesMvu: current.mvu?.enabled, previousRow, selectionRevision: lifecycle + 1
       })
-      const choices = cardOpeningChoices(card)
-      const row = current.messages[0]
-      const greeting = {
-        ...replyProse(selection.text, projection),
-        role: 'assistant', greeting: true, turn: 1, ts: row.ts, stagePageVersion: row.stagePageVersion,
-        openingChoiceId: selection.id, openingSelectionRevision: lifecycle + 1
-      }
-      if (row.messageUid) greeting.messageUid = row.messageUid
       if (current.mvu?.enabled) {
-        greeting.swipes = choices.map(choice => choice.text)
-        greeting.swipeId = choices.findIndex(choice => choice.id === selection.id)
-        greeting.variables = choices.map(() => ({}))
-        greeting.mvu = { modified: false, diagnostics: [], events: [] }
         current.mvu = { ...current.mvu, diagnostics: [], openingInitialization: { version: 2, status: 'pending' } }
       }
-      current.messages = [greeting]
-      current.openingText = projection.sessionText || '\u3000'
-      current.macroState = projection.macroState
-      current.presentationWarnings = projection.warnings
-      current.variables = {}
+      const leavingChooser = isDisplayOnlyGreeting(previousRow, current.openingText)
+      current.messages = [greeting.row]
+      current.openingText = greeting.nativeText
+      current.macroState = greeting.macroState
+      current.presentationWarnings = greeting.warnings
+      if (!leavingChooser) current.variables = {}
+      else if (current.mvu?.enabled && current.variables) {
+        // The chooser may have saved the player's settings just before switching.
+        // The new floor still initializes its own MVU state.
+        delete current.variables.stat_data
+        delete current.variables.schema
+      }
       delete current.tavernPluginMetadata
       delete current.tavernScriptPrompts
       if (script) {
         const chunkSize = current.scriptState?.chunkSize
-        current.scriptState = scriptContinuity.startAligned(script, projection.sessionText, card.script_start)
+        current.scriptState = scriptContinuity.startAligned(script, greeting.row.text, card.script_start)
         if (chunkSize !== undefined) current.scriptState = scriptContinuity.transition({
           script, state: current.scriptState, event: { kind: 'set-chunk-size', chunkSize }
         }).state
@@ -246,26 +262,42 @@ export function createSessionOpeningChanges({ chats, cards, native, scriptContin
     return { selectedIndex: input.swipeId, lifecycleRevision: lifecycle + 1, openingVersion: sessionOpeningDescriptor(saved, card).version }
   }
 
-  async function setPlayerName(sessionId, userName) {
+  async function setPlayerName(sessionId, userName, persona, { explicitPersona = false, readLibrary } = {}) {
     let chat = await chats.resolve(sessionId)
+    if (readLibrary) {
+      const change = boundPlayerPersonaChange(readLibrary(), chat)
+      if (!change) return
+      userName = change.userName
+      persona = change.persona
+    }
     if (!chat) throw new Error('当前会话没有绑定人物卡')
     if (chat.mode === 'card') throw new Error('卡片工作台不使用玩家称呼')
     chat = await recover(chat)
-    const name = String(userName ?? '').trim().slice(0, 80) || '你'
+    const name = persona === null && userName === undefined ? chat.macroState?.userName || '你' : String(userName ?? '').trim().slice(0, 80) || '你'
+    const playerPersona = persona === undefined ? chat.playerPersona : persona
+    const personaChanged = (playerPersona?.description || '') !== (chat.playerPersona?.description || '') ||
+      Boolean(playerPersona) !== Boolean(chat.playerPersona) || Boolean(playerPersona?.builtin) !== Boolean(chat.playerPersona?.builtin)
     const opening = chat.messages[0]
     const previousName = String(chat.macroState?.userName ?? '') || '你'
+    const nameChanged = name !== previousName
     const projectionText = renameOpeningPlayerSlots(opening, { previousName, playerName: name, charName: String(chat.cardName ?? '') })
     const changed = projectionText !== null && projectionText !== opening.projectionText
     const extensions = changed ? await cards.extensions(chat.cardPath, chat) : null
-    const target = changed && chat.nativeOpeningAppended ? await native.wait(sessionId) : null
-    await persist(chat, target, 'player-name.set', current => {
+    const prefixPatch = (nameChanged || personaChanged) && chat.requestMode !== 'sillytavern' && typeof snapshots?.rebuildPrefix === 'function'
+      ? await snapshots.rebuildPrefix({ ...chat, playerPersona, macroState: { local: {}, global: {}, ...chat.macroState, userName: name } })
+      : null
+    const target = (changed || prefixPatch || persona !== undefined) && chat.nativeOpeningAppended ? await native.wait(sessionId) : null
+    const saved = await persist(chat, target, 'player-name.set', current => {
+      if (target?.agent?.phase?.kind === 'running' || current.regenInProgress) throw new Error(playerNameBusy)
+      if ((nameChanged || personaChanged) && (Number(current.cardContextRevision) || 0) !== (Number(chat.cardContextRevision) || 0)) {
+        throw new Error('人物卡上下文已变化，请重新保存玩家设定')
+      }
       let replacedGreeting
       if (changed) {
         const row = current.messages[0]
         if (!row?.greeting || row.sourceText !== opening.sourceText || row.projectionText !== opening.projectionText) {
           throw new Error('开场白已变化，请重新保存玩家称呼')
         }
-        if (target?.agent?.phase?.kind === 'running' || current.regenInProgress) throw new Error('请等当前生成结束后再修改玩家称呼')
         const projection = projectReplyLayers(row.sourceText, {
           projectionText, charName: current.cardName, macroState: { userName: name },
           regexScripts: composeTavernRegexScripts(extensions, current.runtimePresetSnapshot?.regexScripts, current.regexOverrides?.preset),
@@ -285,15 +317,33 @@ export function createSessionOpeningChanges({ chats, cards, native, scriptContin
         }
       }
       current.macroState = { local: {}, global: {}, ...current.macroState, userName: name }
+      if (playerPersona) current.playerPersona = playerPersona
+      else delete current.playerPersona
+      if (explicitPersona) current.playerPersonaOverride = true
+      if (prefixPatch) Object.assign(current, prefixPatch)
+      if (nameChanged && current.foregroundCapabilities) {
+        current.foregroundCapabilities = { ...current.foregroundCapabilities, stale: true }
+      }
       return replacedGreeting
     })
+    if (prefixPatch && target?.session && typeof native.ensurePrefix === 'function') {
+      await native.ensurePrefix(target.session, saved.cardContextSnapshot, Number(saved.cardContextRevision) || 0)
+      await native.flush(target.session)
+    }
     return name
+  }
+
+  async function syncPlayerPersona(sessionId, readLibrary) {
+    try { return await setPlayerName(sessionId, undefined, undefined, { readLibrary }) }
+    catch (error) { if (error.message !== playerNameBusy) throw error }
   }
 
   return Object.freeze({
     recover,
     switchOpening: (sessionId, input) => serialize(sessionId, () => switchOpening(sessionId, input)),
     setPlayerName: (sessionId, userName) => serialize(sessionId, () => setPlayerName(sessionId, userName)),
+    setPlayerPersona: (sessionId, persona, userName) => serialize(sessionId, () => setPlayerName(sessionId, persona?.name ?? userName, persona, { explicitPersona: true })),
+    syncPlayerPersona: (sessionId, readLibrary) => serialize(sessionId, () => syncPlayerPersona(sessionId, readLibrary)),
     request: Object.freeze({
       beforeFirstStep: sessionId => serialize(sessionId, async () => {
         await recover(await chats.openingSwitchState(sessionId))

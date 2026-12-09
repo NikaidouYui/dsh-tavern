@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { promptSection } from '../domain/prompt-section.js'
 import { createModelStreamProgress } from '../domain/model-stream-progress.js'
 import { assertFrozenStageRequest } from '../domain/stage-shared-context.js'
@@ -5,8 +6,12 @@ import { createImportContextPreparation, needsImportContextPreparation } from '.
 import { createStoryCompactionRequest, nativelyRetainedRounds, retainRecentStoryRounds, storyVolumeMerge, storyVolumePlan, usesStoryCompaction } from '../domain/story-compaction.js'
 import { installCompactionRequestProjection } from '../domain/compaction-request.js'
 import { installPrefixBoundReasoningProjection } from '../domain/prefix-bound-reasoning.js'
-import { omitEmptyProviderContent } from '../domain/provider-message-content.js'
+import { omitEmptyProviderContent, sanitizeProviderSurrogates } from '../domain/provider-message-content.js'
+import { omitToolCalls, omitUnusedToolHistory } from '../domain/tool-history-presentation.js'
+import { projectWithoutStyleReference } from '../domain/style-reference-request.js'
+import legacySeeds from '../domain/session-seed-trajectory.cjs'
 import { installWorkspaceInstructionPresentation } from '../domain/workspace-instruction-presentation.js'
+import { isTavernAgentSession } from '../domain/tavern-agent-scope.js'
 import { presentModelError } from '../domain/model-error-presentation.js'
 import { markRequestHandled, requestHandledBy } from '../domain/request-lineage.js'
 import { toolProtocolDirectiveOf } from '../domain/foreground-orchestration-strategies.js'
@@ -15,12 +20,59 @@ import { isAutoToolOnlyModel, runWithToolProtocolDirective } from '../domain/too
 import { attachWireEscape, runWithWireEscape, wireEscapeModeOf } from '../domain/wire-unicode-escape.js'
 import { isTurnInput } from '../domain/session-turn-input.js'
 import { createToolReplyStreamTracker } from '../domain/tool-reply-stream-parser.js'
+import { projectWritingPreparationRequest, PURE_WRITING_REQUEST, WRITING_PREPARATION_REQUEST } from '../domain/pure-writing-request.js'
+import { filterPlayMessages, installPlayContextPolicy } from '../domain/play-request-policy.js'
+import { hasPlaySkillContext, projectPlaySkillMessages } from '../domain/play-skill-context.js'
+import { USE_SKILL_TOOL } from '../domain/foreground-tools.js'
 
 // Prompt prose source. Keys are stable; interpolation arguments are data.
 export const PROMPT_PROSE = Object.freeze({
   p001: "Plugin summary requirements:"
 })
 
+const { tavernIsLegacySeedTrajectory } = legacySeeds
+const PLAY_CONTEXT_SURFACE = 'tavern-play-context-surface'
+const RETIRED_POSTURE_TOOL = 'posture_submit'
+
+export function applyCompactionModel(request, selection) {
+  if (!selection?.provider || !selection?.model) return request
+  const next = { ...request, provider: selection.provider, model: selection.model }
+  if (typeof selection.reasoningEffort === 'string' && selection.reasoningEffort) next.reasoningEffort = selection.reasoningEffort
+  else delete next.reasoningEffort
+  return next
+}
+
+function writingPreparationStreamFilter(receiveVariableReply) {
+  const textByIndex = new Map()
+  const replyBlocks = new Map()
+  const limit = 2048
+  let toolCall = false
+  return chunk => {
+    const isText = chunk.type === 'text-delta' || (chunk.type === 'block-start' && chunk.blockType === 'text')
+      || (chunk.type === 'block-end' && chunk.block?.type === 'text')
+    if (Number.isInteger(chunk.index) && !textByIndex.has(chunk.index)) textByIndex.set(chunk.index, isText)
+    if (receiveVariableReply) {
+      if (chunk.type === 'tool-call-delta' || chunk.blockType === 'tool-call' || chunk.block?.type === 'tool-call') toolCall = true
+      if (!toolCall && isText && chunk.type !== 'block-start') {
+        const index = chunk.index ?? 0
+        const value = chunk.type === 'block-end' ? chunk.block.text : (replyBlocks.get(index) || '') + chunk.text
+        replyBlocks.set(index, String(value ?? '').slice(0, limit + 1))
+      }
+      if (!toolCall && chunk.type === 'finish' && (chunk.reason ?? chunk).kind === 'stop') {
+        const reply = [...replyBlocks].sort(([a], [b]) => a - b).map(([, value]) => value).join('')
+        if (reply.length <= limit) receiveVariableReply(reply)
+      }
+    }
+    if (isText) return null
+    if (chunk.type !== 'finish' || !Array.isArray(chunk.replayState?.blocks)) return chunk
+    const textBlocks = [...textByIndex.values()]
+    if (!textBlocks.some(Boolean)) return chunk
+    // Replay entries are positional in the original response, including the removed text.
+    const { replayState, ...finish } = chunk
+    if (replayState.blocks.length !== textBlocks.length) return finish
+    return { ...finish, replayState: { ...replayState, blocks: replayState.blocks.filter((_, index) => !textBlocks[index]) } }
+  }
+}
 
 export function registerModelStreamHooks({
   agentRegistry,
@@ -28,11 +80,13 @@ export function registerModelStreamHooks({
   backgroundAgentRunner,
   chatForSession,
   chatHeaderForSession,
+  compactionModel,
   ctx,
   foregroundStrategies,
   fullTemplateRuntime,
   modelRequestLog,
   modelSelection,
+  playSkillsFor,
   pluginCompactionNotes,
   pluginSettlementProgress,
   replyStarted,
@@ -68,22 +122,47 @@ export function registerModelStreamHooks({
   // Whether a session is a Tavern game: its header answers that, not its history.
   const isGame = async sessionId => Boolean(await chatHeaderForSession(str(sessionId), []))
   const ownsSession = async sessionId => backgroundAgentRunner.owns(sessionId) || await isGame(sessionId)
-  // Compaction keeps its newest replies after the summary, behind a prefix they were not signed against.
-  installPrefixBoundReasoningProjection(ctx, { ownsSession, session: id => sessionStore.get(id) || agentRegistry.get(id)?.session || backgroundAgentRunner.requestSession(id) })
-  installWorkspaceInstructionPresentation(ctx, async sessionId => {
-    if (backgroundAgentRunner.owns(sessionId)) return true
-    return isGame(sessionId)
+  installPlayContextPolicy(ctx, {
+    async stateFor(id) {
+      if (backgroundAgentRunner.owns(id)) return null
+      const head = await chatHeaderForSession(str(id), ['mode', 'disabledForegroundTools', 'disabledWritingSkills'])
+      return head ? { ...head, mode: head.mode || 'story', writingPreparationActive: foregroundStrategies.pureWritingTurn?.(id) === true } : null
+    },
+    systemSectionsFor: foregroundStrategies.systemSectionsFor,
+    skillsFor: playSkillsFor
   })
+  // Keep scripted openings from old saves out of request and compaction context.
+  ctx.on('llm/stream', (request, next) => {
+    if (!request?.messages?.some(tavernIsLegacySeedTrajectory)) return next()
+    return ctx.llm.stream({ ...request, messages: request.messages.filter(message => !tavernIsLegacySeedTrajectory(message)) })
+  }, { prepend: true })
+  // Signed reasoning is replayed only within the turn in progress (its tool loop).
+  installPrefixBoundReasoningProjection(ctx, { ownsSession, session: id => sessionStore.get(id) || agentRegistry.get(id)?.session || backgroundAgentRunner.requestSession(id) })
+  installWorkspaceInstructionPresentation(ctx, sessionId => isTavernAgentSession(sessionId, {
+    isGame, isBackground: id => backgroundAgentRunner.owns(id),
+    readHeader: id => (sessionStore.get(id) || agentRegistry.get(id)?.session)?.header
+  }))
   installCompactionRequestProjection(ctx, ownsSession, async request => {
+    // 前台对话压缩优先使用全局设置的专用压缩模型；后台 Agent 保持各自任务模型。
+    const foreground = !backgroundAgentRunner.owns(request.sessionId)
+    let routed = foreground && typeof compactionModel === 'function'
+      ? applyCompactionModel(request, await compactionModel())
+      : request
     // Story/script chats summarize with the story prompt and keep the latest rounds
     // verbatim after the summary; other sessions keep DSH's prompt.
-    const head = await chatHeaderForSession(str(request.sessionId), ['backgroundTasks'])
-    if (!usesStoryCompaction(head)) return { request }
+    const head = await chatHeaderForSession(str(request.sessionId), [])
+    if (!usesStoryCompaction(head)) return { request: routed }
+    if (foreground) {
+      const skills = hasPlaySkillContext(routed.messages) ? (await playSkillsFor?.(request.sessionId)) || [] : undefined
+      routed = projectWithoutStyleReference({ ...routed, messages: filterPlayMessages(routed.messages,
+        text => foregroundStrategies.systemSectionsFor?.(request.sessionId, text), { skills }) })
+    }
     // An imported game compacts right away: an oversized history is summarized in segments
     // (bounded-compaction.js), so the first-play capacity check is not a precondition.
     // Seam to the plugin layer: plugins may add what the summary must keep.
     const notes = pluginCompactionNotes ? await pluginCompactionNotes({ gameId: str(request.sessionId) }).catch(() => []) : []
     const session = sessionStore.get(request.sessionId) || agentRegistry.get(request.sessionId)?.session
+    // 保留轮数与前情卷预算仍按前台会话自身模型窗口计算，实际摘要与合并请求走 routed（压缩专用模型）。
     const retention = await storyRetention(request)
     const natively = nativelyRetainedRounds(session, request)
     // Which story turns this compaction folds: everything but the rounds kept verbatim.
@@ -97,25 +176,25 @@ export function registerModelStreamHooks({
       : ((await chatForSession(str(request.sessionId)))?.messages || []).filter(message => message?.role === 'assistant' && Number(message.turn) > 0).map(message => Number(message.turn))
     const volumes = storyVolumePlan(request, { through: turns[turns.length - 1 - kept - natively], budget: retention.volumeBudget, estimate: retention.estimate })
     const instruction = [runtimePrompt('story-compaction'), volumes.instruction, ...(notes.length ? [promptSection('plugin_compaction', [PROMPT_PROSE.p001, ...notes.map(note => note.text)].join('\n\n'))] : [])].join('\n\n')
-    const story = createStoryCompactionRequest(request, instruction)
+    const story = createStoryCompactionRequest(routed, instruction)
     let prefix = volumes.prefix
     if (volumes.merge) {
       // Only the oldest volumes are rewritten, in their own call; a failed merge keeps them all.
-      try { prefix = [prefix[0], await mergeStoryVolumes(volumes.merge, request), ...prefix.slice(1)] }
+      try { prefix = [prefix[0], await mergeStoryVolumes(volumes.merge, routed), ...prefix.slice(1)] }
       catch (error) {
         console.warn('dsh-tavern: 合并旧卷失败，本次原样保留全部旧卷：', error?.message || error)
         prefix = [prefix[0], ...volumes.merge.volumes.map(volume => volume.text), ...prefix.slice(1)]
       }
     }
     return { ...retainRecentStoryRounds(story, retention.rounds - natively, retention), prefix }
-  }, {
-    // Foreground summaries use the body's model; background Agents keep their task route.
-    route: sessionId => backgroundAgentRunner.owns(sessionId) ? null : modelSelection(str(sessionId))
   })
   async function mergeStoryVolumes(merge, request) {
     const { header, prompt } = storyVolumeMerge(merge)
     let text = ''
-    for await (const event of ctx.llm.stream({ provider: request.provider, model: request.model, purpose: 'compaction', signal: request.signal,
+    const rawSessionId = str(request?.sessionId)
+    const mergeSessionId = rawSessionId ? `tavern-compaction-merge:${rawSessionId}` : `tavern-compaction-merge:${randomUUID()}`
+    for await (const event of ctx.llm.stream({ sessionId: mergeSessionId, provider: request.provider, model: request.model, purpose: 'compaction', signal: request.signal,
+      ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}),
       ...(request.maxTokens ? { maxTokens: request.maxTokens } : {}),
       messages: [{ id: 'tavern-story-volume-merge', role: 'user', content: [{ type: 'text', text: prompt }] }] })) {
       if (event?.type === 'block-end' && event.block?.type === 'text') text += event.block.text
@@ -127,11 +206,16 @@ export function registerModelStreamHooks({
   }
 
   async function gameChildSession(sessionId) {
-    const parentSessionId = str((sessionStore.get(sessionId) || agentRegistry.get(sessionId)?.session)?.header?.parentSession)
-    if (!parentSessionId || parentSessionId === sessionId || backgroundAgentRunner.owns(parentSessionId)) return null
-    const chat = await chatHeaderForSession(parentSessionId, ['requestMode', 'compatibilityTraces', 'bypassPlanId', 'runtimePresetSnapshot'])
-    if (!chat || !['story', 'script'].includes(chat.mode)) return null
-    return { chat, context: { scope: 'background', task: 'subagent', parentSessionId, turn: await latestLoggedTurn(chat.id) } }
+    const parentOf = id => str((sessionStore.get(id) || agentRegistry.get(id)?.session)?.header?.parentSession)
+    const visited = new Set([sessionId])
+    let parentSessionId = parentOf(sessionId)
+    while (parentSessionId && !visited.has(parentSessionId)) {
+      visited.add(parentSessionId)
+      const chat = await chatHeaderForSession(parentSessionId, ['requestMode', 'compatibilityTraces', 'bypassPlanId', 'runtimePresetSnapshot'])
+      if (chat) return ['story', 'script'].includes(chat.mode) ? { chat, parentSessionId } : null
+      parentSessionId = backgroundAgentRunner.requestContext(parentSessionId)?.parentSessionId || parentOf(parentSessionId)
+    }
+    return null
   }
   // A request that carries no turn is filed under the game's latest turn so old bodies are pruned with the rest.
   async function latestLoggedTurn(chatId) {
@@ -165,12 +249,24 @@ export function registerModelStreamHooks({
         source: { kind: 'model', provider: str(options.provider), model: str(options.model) }
       }))
     }
-    const projectedRequest = (requestHandledBy(options, 'full-template') || importContextPreparation.isPrepared(options)) ? null : foregroundStrategies.projectRequest(options, coordinates)
-    if (projectedRequest !== null) return ctx.llm.stream(projectedRequest)
     const backgroundContext = backgroundAgentRunner.requestContext(sessionId)
+    const writingContext = backgroundContext?.writingPreparation
+    if (options.purpose === undefined && writingContext && !requestHandledBy(options, WRITING_PREPARATION_REQUEST)) {
+      return ctx.llm.stream(markRequestHandled(projectWritingPreparationRequest(options, writingContext), WRITING_PREPARATION_REQUEST))
+    }
+    if (options.purpose === undefined && !requestHandledBy(options, PURE_WRITING_REQUEST) && foregroundStrategies.pureWritingTurn?.(sessionId)) {
+      return (async function * () {
+        yield * ctx.llm.stream(await foregroundStrategies.prepareWritingRequest(options))
+      })()
+    }
+    const projectedRequest = (!writingContext && !requestHandledBy(options, 'full-template') && !importContextPreparation.isPrepared(options))
+      ? foregroundStrategies.projectRequest(options, coordinates) : null
+    if (projectedRequest !== null) return ctx.llm.stream(projectedRequest)
     const ownerSessionId = backgroundContext ? backgroundContext.parentSessionId : sessionId
     return (async function * () {
-      if (!backgroundContext && options.purpose === undefined && pluginBodyGeneration) {
+      const writingPreparation = requestHandledBy(options, WRITING_PREPARATION_REQUEST)
+      const pureWriting = requestHandledBy(options, PURE_WRITING_REQUEST) || writingPreparation
+      if (!pureWriting && !backgroundContext && options.purpose === undefined && pluginBodyGeneration) {
         const session = sessionStore.get(sessionId) || agentRegistry.get(sessionId)?.session
         const direct = await pluginBodyGeneration.direct(session, options.signal)
         if (direct) { yield * direct; return }
@@ -178,25 +274,52 @@ export function registerModelStreamHooks({
       // a director already owns frozen, projected sources.
       const director = backgroundContext?.task === 'stage-director'
       if (director) assertFrozenStageRequest(backgroundContext, options)
-      const prepared = director ? options : await importContextPreparation.prepare(options)
+      const prepared = director || pureWriting ? options : await importContextPreparation.prepare(options)
       if (prepared !== options) { yield * ctx.llm.stream(prepared); return }
       const chat = ownerSessionId === '' ? undefined : await chatHeaderForSession(ownerSessionId, [
-        'requestMode', 'compatibilityTraces', 'bypassPlanId', 'runtimePresetSnapshot', 'foregroundFrames'
+        'requestMode', 'compatibilityTraces', 'bypassPlanId', 'runtimePresetSnapshot'
       ])
-      if (!director && chat && ['story', 'script'].includes(chat.mode) && options.purpose === undefined && chat.requestMode !== 'sillytavern' && !requestHandledBy(options, 'full-template')) {
+      const renderTemplate = !pureWriting || (!writingPreparation && Boolean(chat?.runtimePresetSnapshot))
+      if (renderTemplate && !director && chat && ['story', 'script'].includes(chat.mode) && options.purpose === undefined && chat.requestMode !== 'sillytavern' && !requestHandledBy(options, 'full-template')) {
         const projected = await fullTemplateRuntime.forSession(ownerSessionId).projectRequestProjection({ messages: options.messages, system: options.system, model: options.model })
         yield * ctx.llm.stream(markRequestHandled({ ...options, ...projected }, 'full-template'))
         return
       }
       // Agents a plugin creates under a game are not Tavern's own sessions; log them
       // as that game's background requests so 完整上下文 can show them.
-      const child = options.purpose === undefined && !backgroundContext && !chat ? await gameChildSession(sessionId) : null
-      // Templates can erase text after the history projection. Check the final
-      // Tavern request before recording it or starting the downstream stream.
-      if (chat || backgroundContext || child || requestHandledBy(options, 'compaction-projection')) {
-        const cleaned = omitEmptyProviderContent(options)
-        if (cleaned !== options) { yield * ctx.llm.stream(cleaned); return }
+      const child = !backgroundContext && !chat ? await gameChildSession(sessionId) : null
+      const game = chat || child?.chat
+      if (['story', 'script'].includes(game?.mode)) {
+        const background = Boolean(backgroundContext || child)
+        const toolName = background ? 'skill' : USE_SKILL_TOOL
+        const toolEnabled = options.tools?.some(tool => tool.name === toolName) === true
+        // The host tool policy may re-enter after narrowing a background request.
+        // Recheck the Skill catalog if that pass removed the loader.
+        const surface = PLAY_CONTEXT_SURFACE + (toolEnabled ? ':with-skills' : ':without-skills')
+        if (!requestHandledBy(options, surface)) {
+          // Retired tool calls can still be present in resumed native sessions.
+          let messages = omitToolCalls(options.messages, block => block.name === RETIRED_POSTURE_TOOL)
+          if (hasPlaySkillContext(messages)) {
+            const skills = await playSkillsFor?.(backgroundContext?.parentSessionId || child?.parentSessionId || sessionId,
+              undefined, background ? 'background' : 'foreground') || []
+            messages = projectPlaySkillMessages(messages, skills, toolEnabled, toolName)
+          }
+          const tools = options.tools?.some(tool => tool.name === RETIRED_POSTURE_TOOL)
+            ? options.tools.filter(tool => tool.name !== RETIRED_POSTURE_TOOL) : options.tools
+          if (messages !== options.messages || tools !== options.tools) {
+            yield * ctx.llm.stream(markRequestHandled({ ...options, messages, ...(tools ? { tools } : {}) }, surface))
+            return
+          }
+        }
       }
+      // Templates can erase text after the history projection, and prior history or
+      // tool results may carry lone UTF-16 surrogates rejected by strict JSON gateways.
+      // Check the final request before recording it or starting the downstream stream.
+      const baseCleaned = (chat || backgroundContext || child || requestHandledBy(options, 'compaction-projection'))
+        ? omitUnusedToolHistory(omitEmptyProviderContent(options))
+        : options
+      const cleaned = sanitizeProviderSurrogates(baseCleaned)
+      if (cleaned !== options) { yield * ctx.llm.stream(cleaned); return }
       if (!director && !requestHandledBy(options, 'plugin-request-rewriter') && requestRewriters?.active) {
         const scope = options.purpose === 'compaction' ? 'compaction'
           : backgroundContext ? 'background'
@@ -245,41 +368,55 @@ export function registerModelStreamHooks({
           })
         : null
       let requestRecord = null
-      if (child) requestRecord = await modelRequestLog.record({ chat: child.chat, context: child.context, coordinates: {}, options })
+      if (child && (options.purpose === undefined || options.purpose === 'compaction')) requestRecord = await modelRequestLog.record({
+        chat: child.chat, context: { scope: 'background', task: options.purpose === 'compaction' ? 'compaction' : 'subagent',
+          turn: await latestLoggedTurn(child.chat.id) }, coordinates: {}, options })
       // Dev diagnostics: the summary request actually sent (after routing and story projection).
       else if (options.purpose === 'compaction' && requestHandledBy(options, 'compaction-projection') && chat !== undefined && ['story', 'script', 'card'].includes(chat.mode)) {
         const turn = backgroundContext ? Number(backgroundContext.turn) || 0 : await latestLoggedTurn(chat.id)
         requestRecord = await modelRequestLog.record({ chat, context: { ...backgroundContext, task: 'compaction', turn }, coordinates: { turn }, options })
       } else if (options.purpose === undefined && chat !== undefined && ['story', 'script', 'card'].includes(chat.mode)) {
         const coordinates = requestCoordinates.get(sessionId) || {}
-        requestRecord = await modelRequestLog.record({ chat, context: backgroundContext, coordinates, options })
+        const systemSections = !backgroundContext ? foregroundStrategies.systemSectionsFor?.(sessionId, options.system) : undefined
+        requestRecord = await modelRequestLog.record({ chat, context: backgroundContext, coordinates, options, ...(systemSections?.length ? { systemSections } : {}) })
         if (!backgroundContext && ['story', 'script'].includes(chat.mode)) {
           // Evidence only: scanning a multi-MB request must not delay the first token.
           // Calling an async function directly still runs its synchronous prefix here:
           // prompt concatenation and output matching belong after the provider stream starts.
-          void Promise.resolve().then(() => worldbookRecallLog.requested(chat, options, requestRecord.id))
+          void Promise.resolve().then(async () => {
+            const activeFrame = coordinates.frame
+            const recallChat = activeFrame?.source?.worldBook?.recallLog
+              ? chat
+              : await chatHeaderForSession(ownerSessionId, ['foregroundFrames']).catch(() => chat)
+            return worldbookRecallLog.requested(recallChat, options, requestRecord.id, activeFrame)
+          })
             .catch(error => console.warn('dsh-tavern: 世界书请求日志关联失败', String(error?.message || error)))
         }
       }
-      const progress = child ? event => pluginSettlementProgress?.model(child.context.parentSessionId, event) : () => {}
+      const progress = child ? event => pluginSettlementProgress?.model(child.parentSessionId, event) : () => {}
       progress('start')
       // The story reply of a turn started streaming (正文开始; once per turn, see index.js).
       if (!backgroundContext && !child && options.purpose === undefined && ['story', 'script'].includes(chat?.mode)) replyStarted?.(sessionId, requestCoordinates.get(sessionId)?.turn)
       let responseText = ''
       let toolStreamedText = ''
       const toolReplyTracker = createToolReplyStreamTracker(STORY_SUBMIT_TOOL_NAME)
-      // A provider can end after emitting visible prose with finish_reason=error,
-      // content_filter, or drop the terminal chunk altogether. The host normally records
-      // only an assistant/attempt for those turns, and the failed-turn cleanup then removes
-      // the story placeholder: the player watches a reply vanish after it streamed.
-      // Let the ordinary max-tokens path commit that visible prefix instead.
+      // A provider can end early after emitting visible prose (finish_reason=error,
+      // content_filter, SAFETY, MALFORMED_RESPONSE, etc.), or drop the terminal chunk
+      // altogether. The host normally records only an assistant/attempt for those turns,
+      // and the failed-turn cleanup then removes the story placeholder: the player
+      // watches a reply vanish after it streamed. Let the ordinary max-tokens path
+      // commit that visible prefix instead; only turns with no body text (or explicit
+      // user aborts) stay discarded as failures.
       const preservePartial = !backgroundContext && !child && options.purpose === undefined && ['story', 'script'].includes(chat?.mode)
-      const hasBodyText = () => responseText.trim() !== '' || toolStreamedText.trim() !== ''
+      function hasVisibleBody() {
+        const text = (rewriter ? replyBlocks.map(block => block.text).join('') : responseText) || toolStreamedText
+        return text.trim() !== ''
+      }
       function recoveredFinish(reason) {
-        if (!preservePartial || !hasBodyText() || options.signal?.aborted) return null
+        if (!preservePartial || !hasVisibleBody() || options.signal?.aborted) return null
         const kind = typeof reason?.kind === 'string' ? reason.kind : ''
         if (kind === 'aborted') return null
-        return { kind: 'max-tokens', recoveredFrom: kind === 'error' || kind === 'content-filter' ? kind : 'interrupted' }
+        return { kind: 'max-tokens', recoveredFrom: kind === 'error' || kind === 'content-filter' ? 'error' : 'interrupted' }
       }
       // Optional observers initialize independently; they never hold up model tokens.
       const replyObserver = openReplyObservers?.({signal:options.signal, sessionId:ownerSessionId,
@@ -287,31 +424,49 @@ export function registerModelStreamHooks({
         enabled:!backgroundContext && !child && options.purpose === undefined && ['story','script'].includes(chat?.mode)})
       // 正文流式润色：插件注册了改写器时，text-delta 先攒成安全段落、改写后再往前端吐。
       // 工具提交的正文（submit_story 的 JSON 参数）不经过这里，那种模式仍走结算后替换。
-      const rewriteStream = replyStreamRewriters?.active
-        && !backgroundContext && !child && options.purpose === undefined
-        && chat && ['story', 'script'].includes(chat.mode)
-        && !activeDirective?.storyOutputToolCall
-        ? replyStreamRewriters.open({
-            sessionId: ownerSessionId,
-            chatId: chat.id,
-            turn: requestCoordinates.get(sessionId)?.turn,
-            mode: chat.mode,
-            signal: options.signal
-          })
+      const rewriter = !backgroundContext && !child && options.purpose === undefined
+        && chat && ['story', 'script'].includes(chat.mode) && !activeDirective?.storyOutputToolCall
+        ? replyStreamRewriters?.pick()
         : null
       const wireEscapeMode = wireEscapeModeOf(options)
       const stream = runWithWireEscape(wireEscapeMode, () => runWithToolProtocolDirective(activeDirective, () => next()))
-      let finish = null, usage = null
-      // 改写补出来的 text-delta 要沿用同一段正文的 index，assembler 靠它把 token 并进同一个正文块。
-      let rewriteIndex = null
-      async function drainRewriteStream() {
-        if (!rewriteStream) return null
-        const rest = await rewriteStream.drain()
-        if (!rest) return null
-        responseText += rest
-        if (!activeDirective?.storyOutputToolCall) replyObserver?.append(rest)
-        return { type: 'text-delta', ...(rewriteIndex === null ? {} : { index: rewriteIndex }), text: rest }
+      const rewriteContext = {
+        sessionId: ownerSessionId,
+        chatId: chat?.id,
+        turn: requestCoordinates.get(sessionId)?.turn,
+        mode: chat?.mode,
+        signal: options.signal
       }
+      const openRewrite = () => replyStreamRewriters.open(rewriteContext, rewriter)
+      const openBlocks = new Map()
+      const replyBlocks = []
+      function rewriteBlock(index) {
+        const key = index ?? 0
+        if (!openBlocks.has(key)) {
+          const block = { index, stream: openRewrite(), source: '', text: '' }
+          openBlocks.set(key, block)
+          replyBlocks.push(block)
+        }
+        return openBlocks.get(key)
+      }
+      function appendRewritten(block, text) {
+        block.text += text
+        responseText += text
+        if (text) replyObserver?.append(text)
+      }
+      function rewriteDelta(block, text) {
+        return { type: 'text-delta', ...(block.index == null ? {} : { index: block.index }), text }
+      }
+      async function* flushRewriteBlocks() {
+        for (const block of openBlocks.values()) {
+          const rest = await block.stream.drain()
+          appendRewritten(block, rest)
+          if (rest) yield rewriteDelta(block, rest)
+        }
+        openBlocks.clear()
+      }
+      let finish = null, usage = null
+      const filterPreparation = writingPreparation ? writingPreparationStreamFilter(writingContext?.receiveVariableReply) : null
       let failure = null, interrupted = false
       const liveness = createModelStreamProgress({signal:options.signal})
       let iterator, exhausted = false
@@ -323,25 +478,44 @@ export function registerModelStreamHooks({
           if (item.done) {exhausted = true; break}
           let chunk = item.value
           liveness.chunk(chunk)
-          if (chunk && chunk.type === 'text-delta') {
+          if (filterPreparation && chunk) {
+            chunk = filterPreparation(chunk)
+            if (chunk === null) continue
+          }
+          if (rewriter && chunk?.type === 'block-start' && chunk.blockType === 'text') rewriteBlock(chunk.index)
+          if (chunk?.type === 'text-delta') {
             const delta = str(chunk.text)
-            if (rewriteStream) {
-              if (Number.isInteger(chunk.index)) rewriteIndex = chunk.index
-              const rewritten = rewriteStream.push(delta)
+            if (rewriter) {
+              const block = rewriteBlock(chunk.index)
+              block.source += delta
+              const rewritten = block.stream.push(delta)
               if (!rewritten) { progress('output'); continue }
-              responseText += rewritten
-              if (!activeDirective?.storyOutputToolCall) replyObserver?.append(rewritten)
+              appendRewritten(block, rewritten)
               chunk = { ...chunk, text: rewritten }
             } else {
               responseText += delta
               if (!activeDirective?.storyOutputToolCall) replyObserver?.append(delta)
             }
           }
-          if (chunk && chunk.type === 'finish' && rewriteStream) {
-            // 收尾段也要改写后才能发 finish，否则前端会把最后一段当新消息接在后面。
-            const drained = await drainRewriteStream()
-            if (drained) yield drained
+          if (rewriter && chunk?.type === 'block-end' && chunk.block?.type === 'text') {
+            const block = rewriteBlock(chunk.index)
+            const complete = str(chunk.block.text)
+            // block-end can carry text that was never sent as deltas.
+            if (complete.startsWith(block.source)) {
+              const rest = block.stream.push(complete.slice(block.source.length)) + await block.stream.drain()
+              appendRewritten(block, rest)
+              if (rest) yield rewriteDelta(block, rest)
+            } else {
+              // The final block supersedes divergent deltas. Do not append the
+              // replacement to deltas the consumer has already received.
+              block.stream.abort()
+              const replacement = openRewrite()
+              block.text = replacement.push(complete) + await replacement.drain()
+            }
+            chunk = { ...chunk, block: { ...chunk.block, text: block.text } }
+            openBlocks.delete(chunk.index ?? 0)
           }
+          if (chunk?.type === 'finish') yield* flushRewriteBlocks()
           if (chunk && chunk.type === 'tool-call-delta') {
             const extracted = toolReplyTracker.pushToolDelta(chunk)
             if (extracted.matched && extracted.contentDelta !== '') {
@@ -362,11 +536,7 @@ export function registerModelStreamHooks({
           if (chunk && ['text-delta', 'reasoning-delta', 'tool-call-delta'].includes(chunk.type)) progress('output')
           yield chunk
         }
-        if (rewriteStream) {
-          // 没有 finish（中断/空流）时把缓冲里的正文放出来；已 drain 过就是空串。
-          const drained = await drainRewriteStream()
-          if (drained) yield drained
-        }
+        yield* flushRewriteBlocks()
         if (!finish || finish.kind === 'aborted') {
           const recovered = !finish ? recoveredFinish(null) : null
           if (recovered) {
@@ -376,8 +546,7 @@ export function registerModelStreamHooks({
         }
       } catch (error) {
         if (!finish && preservePartial && !options.signal?.aborted && error?.code !== 'MODEL_STREAM_ABORTED' && error?.name !== 'AbortError') {
-          const drained = await drainRewriteStream().catch(() => null)
-          if (drained) yield drained
+          try { yield* flushRewriteBlocks() } catch {}
           const recovered = recoveredFinish({ kind: 'error', error })
           if (recovered) {
             finish = recovered
@@ -395,14 +564,18 @@ export function registerModelStreamHooks({
         // A hung iterator must not hold the foreground/settlement release path.
         if (!exhausted && iterator?.return) void Promise.resolve().then(() => iterator.return()).catch(() => {})
         progress('end')
+        const finalText = (rewriter ? replyBlocks.map(block => block.text).join('') : responseText) || toolStreamedText
         const completed = !failure && !options.signal?.aborted && finish && finish.kind !== 'error' && finish.kind !== 'aborted'
-        replyObserver?.finish(completed, completed && finish.kind === 'stop')
+        const emptyStop = finish?.kind === 'stop' && finalText.trim() === ''
+        replyObserver?.finish(completed && !emptyStop, completed && !emptyStop && finish.kind === 'stop')
         foregroundStrategies.completeRequest(options, completed)
         const owner = child ? child.chat : chat
         if (owner && requestRecord) {
-          try { await modelRequestLog.complete({ chatId: owner.id, id: requestRecord.id, text: responseText || toolStreamedText, finish, usage, error: failure,
-            interrupted: interrupted || (!failure && !finish) || finish?.kind === 'aborted' || options.signal?.aborted || Boolean(timing.interruption), timing }) }
-          catch (error) { console.error('dsh-tavern: 模型结果日志写入失败', str(error && error.message || error)) }
+          // complete() 内部同步进入 chatId 写盘队列，evidence()/settled() 会自动等待落盘，
+          // 无需在流结束 finally 阻塞主回合提交。
+          void Promise.resolve(modelRequestLog.complete({ chatId: owner.id, id: requestRecord.id, sessionId, text: finalText, finish, usage, error: failure,
+            interrupted: interrupted || (!failure && !finish) || finish?.kind === 'aborted' || options.signal?.aborted || Boolean(timing.interruption), timing }))
+            .catch(error => { console.error('dsh-tavern: 模型结果日志写入失败', str(error && error.message || error)) })
         }
       }
     })()

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,13 +17,14 @@ const patches = Object.values(workspace.patchedDependencies || {}).map(value => 
 const required = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'bin/dsh-compatibility.mjs', 'bin/dsh-tavern.mjs', 'bin/launcher-environment.mjs', 'bin/launcher-settings.mjs', 'bin/profile-installation.mjs', 'bin/service-lifecycle.mjs', 'bin/application-update.mjs', 'config/dsh-compatibility.json', ...patches]
 required.push(...['sprite','avatar','avatar-sheet','settei','identity-settei','background','redraw-note'].map(kind=>'tavern-plugin/presets/asset-gen/templates/'+kind+'.md'))
 required.push('bin/dsh-tavern-update-helper.mjs', 'bin/windows-update-launch.mjs', 'bin/update-diagnostics.mjs')
+required.push('tavern-plugin/lib/host/worldbook.js')
 const bundledWorldbooks = ['tavern-plugin/packages/dsh-tavern-image-bundled/世界书-通用生图规则.json', 'tavern-plugin/packages/dsh-tavern-image-bundled/世界书-角色与服装库.json']
 required.push('bin/bundled-scene-image-plugin.mjs', 'tavern-plugin/packages/dsh-tavern-image-bundled/package.json', 'tavern-plugin/packages/dsh-tavern-image-bundled/BUNDLED-VERSION.json', 'tavern-plugin/packages/dsh-tavern-image-bundled/cordis.patch.yml', 'tavern-plugin/packages/dsh-tavern-image-bundled/lib/index.js', 'tavern-plugin/packages/dsh-tavern-image-bundled/client.js', ...bundledWorldbooks)
 required.push('tavern-plugin/lib/domain/server-template-runtime.js', 'tavern-plugin/lib/domain/server-template-worker.js', 'tavern-plugin/lib/vendor/st-prompt-template/server-artifact/engine.js', 'tavern-plugin/lib/vendor/st-prompt-template/server-artifact/manifest.json')
 required.push('tavern-plugin/lib/domain/card-export-settings.js', 'tavern-plugin/lib/domain/tavern-client-assets.js', 'tavern-plugin/lib/client-assets/tavern.css')
-required.push('bin/build-tavern-client.mjs', 'tavern-plugin/lib/optional-stage.js', 'tavern-plugin/lib/stage-switch.js')
+required.push('bin/build-tavern-client.mjs', 'tavern-plugin/lib/optional-stage.js', 'tavern-plugin/lib/stage-switch.js', 'tavern-plugin/lib/asset-engine-settings-owner.js')
 required.push(...['bubble-line.cjs', 'widget-contracts.cjs', 'stage-page-index.cjs', 'mod-projection.cjs', 'stage-performance-kinds.cjs', 'stage-auto-timing.cjs', 'stage-widgets.cjs', 'widget-definitions.cjs', 'widgets/countdown.cjs', 'widgets/notification.cjs', 'widgets/note.cjs', 'widgets/chat-thread.cjs'].map(file=>'tavern-plugin/src/client/'+file))
-required.push(...['package.json','cordis.patch.yml','lib/index.js','lib/client.js','lib/client-assets.js','lib/client/skin-overlay.mjs','lib/runtime.js','lib/module.js','lib/requests.js','lib/rpc.js','lib/workflow.js','lib/story-observer.js','lib/card-assets.js'].map(file=>'tavern-plugin/packages/dsh-tavern-stage/'+file))
+required.push(...['package.json','cordis.patch.yml','lib/index.js','lib/client.js','lib/client-assets.js','lib/client/skin-overlay.mjs','lib/client/stage-asset-pack-ui.mjs','lib/client/stage-theme-families.mjs','lib/runtime.js','lib/module.js','lib/requests.js','lib/rpc.js','lib/workflow.js','lib/story-observer.js','lib/card-assets.js'].map(file=>'tavern-plugin/packages/dsh-tavern-stage/'+file))
 required.push(...['asset-engine.js', 'asset-runtime.js', 'card-zip-target.js', 'cg-gallery.js', 'domain/stage-director.js', 'domain/stage-projection.js', 'domain/performance-projection.js', 'domain/stage-playback.js', 'domain/widget-window-projection.js', 'domain/widget-variable-service.js', 'engine-judge.js', 'figure-voice-authoring.js', 'mod-config-host.js', 'mod-config.js', 'mod-service.js', 'mod-stage.js', 'mod-system-execution.js', 'mod-system-production.js'].map(file=>'tavern-plugin/packages/dsh-tavern-stage/lib/'+file))
 required.push(...['stage.js','host/extension.js','host/stage-service.js','host/stage-clock.js','timer-clock.cjs','client/stage.cjs','client/timer.cjs'].map(file=>'tavern-plugin/mods/timer/'+file))
 required.push(...['runtime-kernel.cjs', 'runtime-store.cjs', 'session.cjs', 'entry.cjs', 'skin-overlay-timing.cjs', 'lifetime.cjs', 'director-source.cjs', 'resources.cjs', 'resource-runner.cjs'].map(file=>'tavern-plugin/packages/dsh-tavern-stage/lib/client/'+file))
@@ -166,9 +167,11 @@ test('CDN 清单生成器包含全部依赖补丁及其校验值', async t => {
     await mkdir(path.join(fixture, 'tavern-plugin', directory))
     await writeFile(path.join(fixture, 'tavern-plugin', directory, 'unused.txt'), 'development only')
   }
+  if (process.platform !== 'win32') await chmod(path.join(fixture, 'install.sh'), 0o755)
   execFileSync(process.execPath, [path.join(root, '.github/scripts/write-runtime-manifest.mjs'), 'a'.repeat(40), '42'], { cwd: fixture })
   const manifest = JSON.parse(await readFile(path.join(fixture, 'dsh-tavern-runtime.json'), 'utf8'))
   assert.equal(manifest.schemaVersion, 2)
+  if (process.platform !== 'win32') assert.deepEqual(manifest.executables, ['install.sh'])
   assert.ok(!manifest.files.some(file => file.path.endsWith('/unused.txt')), 'CDN 也不应下载嵌套的测试或文档')
   assert.equal(manifest.releaseSequence, 42)
   assert.equal(manifest.version, JSON.parse(await readFile(path.join(fixture, 'package.json'), 'utf8')).version)

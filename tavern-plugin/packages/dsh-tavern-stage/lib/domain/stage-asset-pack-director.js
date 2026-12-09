@@ -5,7 +5,8 @@ import {stateSourceHints} from '../../../../lib/domain/mods/state-source.js'
 import {judgeEnabled} from '../../../../lib/domain/engine-judge.js'
 import {greenJudgeQuestions} from './stage-judge-recall.js'
 import {directionStyles, directionStyleSections} from '../../../../lib/domain/direction-styles.js'
-import {figureCatalogue, resolution} from '../../../../lib/domain/figure-catalogue.js'
+import {effectiveFigurePackIds, figureActorKey, figureCatalogue, resolution} from '../../../../lib/domain/figure-catalogue.js'
+import {relocateStage, stageLocator} from './stage-relocate.js'
 import {figureEmotionRows,figureDefaultEmotion} from '../../../dsh-asset-library/lib/asset-packs/figure-emotions.js'
 import { initializeStateImages, admitStateImages, hasStateImagePools } from '../../../../lib/domain/state-image-admission.js'
 import {recallFigures} from '../../../../lib/domain/figure-recall.js'
@@ -28,6 +29,7 @@ import directorCommands from '../../../dsh-presentation-protocol/src/director-co
 import packAvatar from '../../../../lib/domain/pack-avatar.cjs' // shared cast appearance projection
 import { cgPromptRow } from './stage-cg.js'
 import { createDirectorHandles } from './stage-director-handles.js'
+import { standInActors, rekeyStandIns } from './stage-stand-in.js'
 import {coreItemCatalogue} from '../../../../lib/domain/item-catalogue.js'
 import { assembleModPrompt } from '../../../../lib/domain/mods/prompts.js'
 import {assembleModPrompts} from '../../../../lib/domain/mod-system-prompts.js'
@@ -36,6 +38,7 @@ import {modError} from '../../../../lib/domain/mod-system-contract.js'
 import { modStagePromptState } from '../../../../lib/domain/mods/stage-state.js'
 import { modStageContribution } from '../../../../lib/domain/mods/stage-contributions.js'
 import {directorSchemaDefinitions} from './stage-director-schema.js'
+import {automaticMusicOrigin, automaticMusicCue} from './auto-music.js'
 
 // Prompt prose source. Keys are stable; interpolation arguments are data.
 export const PROMPT_PROSE = Object.freeze({
@@ -77,7 +80,7 @@ export function frozenActors(extension, snapshots, state, globalEnabledPackIds =
       const spriteAnatomy = Object.fromEntries(Object.entries(outfit.sprite?.anatomy || {}).map(([id, a]) => [id, derive(a)]))
       const anatomy = form === 'sprite' ? Object.values(spriteAnatomy) : [outfit[form]?.anatomy].filter(Boolean).map(derive)
       // the outfit's 使用情景 travels with it; empty adds nothing.
-      return [{key:outfit.key, label:outfit.label, ...(outfit.sprite?.imagePools ? {sprite:{manifestKey:outfit.sprite.manifestKey,imagePools:outfit.sprite.imagePools,anatomy:spriteAnatomy},defaultEmotion:figureDefaultEmotion(figure,outfit),fallbackTo:outfit.fallbackTo || {}} : {}), ...(outfit.guidance ? {guidance:outfit.guidance} : {}), ...(outfit.recall ? {recall:outfit.recall} : {}), enabled:outfit.enabled, ruler:{heightCm:figure.heightCm ?? 150,
+      return [{key:outfit.key, label:outfit.label, ...(outfit.sprite?.imagePools ? {sprite:{manifestKey:outfit.sprite.manifestKey,imagePools:outfit.sprite.imagePools,anatomy:spriteAnatomy},defaultEmotion:figureDefaultEmotion(figure,outfit),fallbackTo:outfit.fallbackTo || {}} : {}), ...(outfit.guidance ? {guidance:outfit.guidance} : {}), ...(outfit.recall ? {recall:outfit.recall} : {}), enabled:outfit.enabled, ruler:{heightCm:figure.heightCm ?? figureScale.FIGURE_DISPLAY.DEFAULT_HEIGHT_CM,
         headRatio:Math.max(0, ...anatomy.map(a => a.headRatio)) || 1, elevationCm:figure.elevationCm ?? 0}}]
     })
     // figure order initializes outfits; carry keeps valid story state.
@@ -185,25 +188,32 @@ function recallDirectorCatalogue({extension, snapshots, globalEnabledPackIds, mo
 /** The recalled catalogue of prepareAssetPackDirector for the same input, without the rest of the preparation. */
 export function assetPackDirectorCatalogue({ raw, snapshots = [], globalEnabledPackIds = [], engine, units, recallUnits = units, assetStatus = {}, judgeRecall, mods, record, baseline, opening, activeStageSkin, condition }) {
   const extension = readCardAssetExtension(raw)
-  return extension ? recallDirectorCatalogue({extension, snapshots, globalEnabledPackIds, mods, recallUnits, dimensions:directorDimensions(engine), assetStatus, judgeRecall, engine, activeStageSkin, condition, state:record ? readAssetPackRecord(record).end : baseline || opening}) : null
+  return extension ? recallDirectorCatalogue({extension, snapshots, globalEnabledPackIds, mods, recallUnits, dimensions:directorDimensions(engine), assetStatus, judgeRecall, engine, activeStageSkin, condition, state:relocateStage(record ? readAssetPackRecord(record).end : baseline || opening, stageLocator(effectiveFigurePackIds(extension.assetBindings, globalEnabledPackIds), snapshots, figureActorKey))}) : null
 }
 
 /** Only a new Card Preparation binding extension opts in. An absent extension returns null;
  * a malformed extension rejects, and a missing asset service never selects the old catalogue.
  */
-export function prepareAssetPackDirector({ raw, cardRevision, snapshots = [], globalEnabledPackIds = [], engine, target, units, imageUnits = units, pageIndex, assetStatus = {}, record, predecessor = [], generation = 0, baseline, opening, modelInfo, recallUnits = units, continuation = false, items, condition, judgeRecall, modPrompts = [], modPromptContext, mods, stateSource, playerInput = '', playerName, modTurn = {}, activeStageSkin }) {
+// A figure's first outfit with something to show on stage (not only an avatar), or null: a stand-in turns into it.
+export function stageOutfitKey(figure) {
+  return (figure?.outfits || []).find(outfit => outfit.enabled && packAvatar.packAppearance(outfit, figure.appearance).form !== 'avatar')?.key ?? null
+}
+
+export function prepareAssetPackDirector({ raw, cardRevision, snapshots = [], globalEnabledPackIds = [], engine, target, units, imageUnits = units, pageIndex, assetStatus = {}, record, predecessor = [], generation = 0, baseline, opening, modelInfo, recallUnits = units, continuation = false, items, condition, judgeRecall, modPrompts = [], modPromptContext, mods, stateSource, playerInput = '', playerName, modTurn = {}, activeStageSkin, standInLooks = {}, standInPacks = [] }) {
   if(modPromptContext && modPrompts.length)throw modError('MOD_CODE_CONFLICT','Use one director mod contribution source')
   const promptContext=modPromptContext && captureModPromptContext(modPromptContext)
   const extension = readCardAssetExtension(raw)
   if (!extension) return null
   const dimensions = directorDimensions(engine)
-  const carried = record ? readAssetPackRecord(record).end : baseline || opening
+  // the carried stage names where its items are now (an item moved to another pack is still the same item)
+  const carried = relocateStage(record ? readAssetPackRecord(record).end : baseline || opening, stageLocator(effectiveFigurePackIds(extension.assetBindings, globalEnabledPackIds), snapshots, figureActorKey))
   const figureRows = figureCatalogue({snapshots,bindings:extension.assetBindings,globalEnabledPackIds,roster:carried?.actors})
   // avatar-only contacts are not stage choices.
   const eligibleActors = dimensions.actors ? frozenActors(extension, snapshots, carried, globalEnabledPackIds, figureRows) : {}
   const figureRecall = recallFigures({rows:figureRows.filter(row => Object.hasOwn(eligibleActors,row.actorKey)),units:recallUnits,roster:carried?.actors,judgeRecall})
   const actors = Object.fromEntries(figureRecall.rows.map(row => [row.actorKey,eligibleActors[row.actorKey]]))
-  let previous = projectAssetPackSnapshot(carried || initialAssetPackStage({}))
+  // A stand-in whose person now has a figure to show becomes that figure's actor, in its place on stage.
+  let previous = rekeyStandIns(projectAssetPackSnapshot(carried || initialAssetPackStage({})), figureRows, eligibleActors)
   // A mod's measured progress since its last record (a timer's balance) folds into the carried draft first.
   if(!continuation)for(const [modId,turn] of Object.entries(modTurn))if(turn.progress)previous=modStageContribution(modId)?.applyProgress?.(previous,turn.progress) || previous
   if(!continuation)previous=releaseStageControls(previous,control=>
@@ -212,12 +222,22 @@ export function prepareAssetPackDirector({ raw, cardRevision, snapshots = [], gl
     mods?.capabilities && !mods.capabilities[control.consumer]?.some(edge=>edge.available && edge.provider===control.provider))
   if (!continuation && previous.performance?.phase === 'exit') previous.performance = null
   validateAssetPackStage(previous)
+  // New speakers with nothing of their own to show yet (and stand-ins still on the carried stage) are actors too, in the
+  // 通用角色 立绘 自动素材 lent them (借用形象; standInLooks: its record's looks, read for every window). A lent figure need not be
+  // bound to the card: 自动素材 lends from the whole library (standInPacks: the lent packs' snapshots).
+  const lentPackIds = [...new Set(Object.values(standInLooks).map(look => look.packId))]
+  const lentRows = lentPackIds.length ? figureCatalogue({snapshots:standInPacks, bindings:{boundPackIds:lentPackIds}}) : []
+  const standIns = dimensions.actors ? standInActors({units, carried:previous, castRows:figureRows, lentRows, actors:eligibleActors, player:playerName, looks:standInLooks,
+    actorOf:row => Object.values(frozenActors(extension, snapshots, null, globalEnabledPackIds, [row]))[0]}) : {actors:{}, speakers:{}}
+  Object.assign(actors, standIns.actors)
+  const castActors = {...eligibleActors, ...standIns.actors}
   const catalogue = recallDirectorCatalogue({extension, snapshots, globalEnabledPackIds, mods, recallUnits, dimensions, assetStatus, judgeRecall, engine, activeStageSkin, condition, state:previous})
   items = dimensions.items !== false && catalogue.candidates.props?.length ? {...items,version:2,enabled:true,catalogue:coreItemCatalogue(catalogue,snapshots)} : undefined
   // retain motion/photosensitivity safety, not presentation quotas.
   const actionCaps = { act: engine.actionCaps?.act ?? 4, beat: engine.actionCaps?.beat ?? 6 }
   for (const [key, cap] of Object.entries(actionCaps)) check(Number.isSafeInteger(cap) && cap >= 0 && cap <= 256, '$.actionCaps.' + key)
   const speakerActors = Object.fromEntries(units.filter(unit => typeof unit !== 'string' && unit.kind === 'line').flatMap(unit => {
+    if (standIns.speakers[unit.alias]) return [[unit.alias,standIns.speakers[unit.alias]]]
     const resolved = resolution.resolveFigureName(figureRows, unit, carried?.actors)
     return resolved.status === 'resolved' && unit.alias !== resolved.actorKey ? [[unit.alias,resolved.actorKey]] : []
   }))
@@ -245,7 +265,7 @@ export function prepareAssetPackDirector({ raw, cardRevision, snapshots = [], gl
   }
   const context = { catalogue, actors, dimensions, actionCaps, phone, speakerActors, figureRows:figureRecall.all, performanceEnabled:engine.stageToggles?.performance !== false, performanceDocuments, ...(items?.enabled ? {items} : {}), ...(mods ? {modCommands:mods.commands,schemaModCommands:mods.schemaCommands || mods.commands,capabilities:mods.capabilities} : {}) }
   // carry recorded actors independently of this turn's trigger-only choices.
-  const projected = carryProjection(previous, {...context, actors:eligibleActors})
+  const projected = carryProjection(previous, {...context, actors:castActors})
   // Recall hides choices, not persistent state. Keep only stop/clear when a kind is empty.
   const state = projected.state
   const judgeQuestions = judgeEnabled(engine.judge) ? greenJudgeQuestions({catalogue,actors:eligibleActors,figures:figureRecall,units:recallUnits,state,dimensions}) : undefined
@@ -304,8 +324,15 @@ export function buildAssetPackRequest(prepared, incremental = true, progress, gu
   const enabled = kind => ({ backgrounds: d.scene, music: d.music, sfx: d.events && d.sfx, looks: d.lighting, widgets: d.widgets, props: !!context.items?.enabled, performances:d.performance, cg: d.cg, ambience: d.sound })[kind]
   // constants never inherit recall rank, carried state or per-turn metadata.
   const fixedRow = row => row.ref.kind !== 'props' && row.reasons.includes('constant')
+  const candidateNote = (kind, row) => {
+    if (kind === 'performances') return row.performanceNote
+    const {directorNote, extensions} = row.asset
+    return kind === 'music' && extensions?.[automaticMusicOrigin]?.generated === true
+      ? [directorNote, automaticMusicCue].filter(Boolean).join(' ') : directorNote
+  }
   const cataloguePart = fixed => Object.fromEntries(Object.entries(context.catalogue.candidates).filter(([kind]) => enabled(kind)).map(([kind, rows]) => [kind,
-    rows.filter(row => fixedRow(row) === fixed).slice().sort((a, b) => codepointCompare(assetRefKey(a.ref), assetRefKey(b.ref))).map(row => kind === 'cg' ? {...cgPromptRow(row, context.actors),label:row.asset.name} : ({ ref: row.ref, label: row.asset.name, directorNote: kind === 'performances' ? row.performanceNote : row.asset.directorNote,
+    rows.filter(row => fixedRow(row) === fixed).slice().sort((a, b) => codepointCompare(assetRefKey(a.ref), assetRefKey(b.ref))).map(row => kind === 'cg' ? {...cgPromptRow(row, context.actors),label:row.asset.name} : ({ ref: row.ref, label: row.asset.name, directorNote: kind === 'performances' ? row.performanceNote : kind === 'music' && row.asset.extensions?.[automaticMusicOrigin]?.generated
+      ? `${row.asset.directorNote} ${automaticMusicCue}` : row.asset.directorNote,
       ...(kind === 'performances' ? {levels:row.performanceLevels,default:row.performanceDefault,...(row.performanceTopicBudget?{topic:true}:{})} : {}),
       ...(assetVariantCandidate(row.asset)?{variants:kind === 'props' ? row.asset.variants.entries.map(({id,name})=>id===name?id:id+'='+name) : assetVariantCandidate(row.asset)}:{}),
       ...(kind === 'widgets' ? {namespace:row.widget.namespace,commands:row.widget.commands.map(({name,summary,params,bindings}) => ({name,summary,params,...(bindings ? {bindings} : {})})),...(row.widget.stateSchema && canonicalJson(row.widget.stateSchema) !== canonicalJson(row.widget.commands.find(command => command.effect === 'state.set')?.params || null) ? {stateSchema:row.widget.stateSchema} : {}),...(row.widget.lifetime ? {lifetime:row.widget.lifetime} : {}),caps:row.widget.caps} : {}),

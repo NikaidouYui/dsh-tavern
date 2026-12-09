@@ -13,6 +13,7 @@ window.__ModuleLoader__.load({
 
     /** Shared RPC channel owned by this plugin's Host half. */
     const CHANNEL = '/profile-bridge'
+    const ACHIEVEMENT_UNLOCK_EVENT = 'dsh-tavern-achievements:unlocked'
     /** Locale namespace of this page. */
     const NS = 'profileBridge'
 
@@ -41,6 +42,21 @@ window.__ModuleLoader__.load({
       lastOperationFailure: "上次操作失败",
       operationDone: "上次操作已完成。",
       updates: '酒馆版本与更新',
+      achievements: '成就库',
+      refreshAchievements: '刷新成就',
+      refreshingAchievements: '正在检查存档…',
+      achievementsAdded: '已补记 {count} 项成就。',
+      noNewAchievements: '没有新的成就可补记。',
+      achievementRefreshUnavailable: '请在「酒馆插件」中启用成就插件后重试。',
+      achievementRefreshFailed: '刷新成就失败，请重试。',
+      achievementCharacter: '人物卡',
+      achievementTotalChars: '总字数',
+      achievementStartedAt: '开始游玩',
+      achievementReached: '游玩满',
+      achievementMilestoneSuffix: '轮！',
+      achievementMemento: 'DSH Tavern 游玩纪念',
+      achievementMotto: '愿每一次游玩，都有星光作伴',
+      achievementCharUnit: '字',
       installedBuild: '当前安装',
       latestBuild: '最新发布',
       unknownBuild: '构建未知',
@@ -52,12 +68,17 @@ window.__ModuleLoader__.load({
       updateTavern: '更新酒馆',
       repairTavern: '修复安装',
       switchToUpdate: '请先切换到 DSH 酒馆，再在启动器中更新。',
+      standaloneUpdate: '请在系统 PowerShell 运行 dsh-tavern stop --host desktop 停止独立后台，然后在官方 DeepSeek Harness 中切换到酒馆并更新。',
       updating: '正在更新酒馆…',
       cancelUpdate: '取消更新',
       cancellingUpdate: '正在取消更新…',
       updateBlocked: '正在等待安装进程安全停止。',
       updateFailed: '更新失败，请重试。',
       updateComplete: '酒馆已更新。',
+      cliHost: '命令行版',
+      cliUpdateUnavailable: '酒馆更新服务尚未加载。',
+      cliUpdateHint: '安装完成后会自动重启酒馆服务，页面可能短暂断开。',
+      cliUpdateComplete: '酒馆服务已重启。刷新页面即可加载新版界面。',
       desktopUpdateReady: '新版已准备好。请先保存工作，重启后会应用更新。',
       desktopUpdateQuit: '请从应用菜单或托盘退出 DeepSeek Harness，更新完成后会自动打开。',
       updateRestart: '更新已安装。请退出并重新打开 DeepSeek Harness 以应用更新。',
@@ -144,6 +165,20 @@ window.__ModuleLoader__.load({
       lastOperationFailure: "The last operation failed",
       operationDone: "The last operation completed.",
       updates: 'Tavern version and updates',
+      achievements: 'Achievements',
+      refreshAchievements: 'Refresh achievements',
+      refreshingAchievements: 'Checking saves…',
+      achievementsAdded: 'Added {count} to the achievement library.',
+      noNewAchievements: 'No new achievements found.',
+      achievementRefreshUnavailable: 'Enable the achievement plugin in Tavern Plugins, then try again.',
+      achievementRefreshFailed: 'Could not refresh achievements. Try again.',
+      achievementCharacter: 'Character card',
+      achievementTotalChars: 'Total characters',
+      achievementStartedAt: 'Started playing',
+      achievementReached: 'Reached',
+      achievementMilestoneSuffix: 'rounds!',
+      achievementMemento: 'DSHTavern Memento',
+      achievementCharUnit: 'characters',
       installedBuild: 'Installed build',
       latestBuild: 'Latest release',
       unknownBuild: 'Unknown build',
@@ -155,12 +190,17 @@ window.__ModuleLoader__.load({
       updateTavern: 'Update Tavern',
       repairTavern: 'Repair installation',
       switchToUpdate: 'Switch to DSH Tavern, then update from the launcher.',
+      standaloneUpdate: 'Run dsh-tavern stop --host desktop in PowerShell, then switch to Tavern in the official DeepSeek Harness app and update.',
       updating: 'Updating Tavern…',
       cancelUpdate: 'Cancel update',
       cancellingUpdate: 'Cancelling update…',
       updateBlocked: 'Waiting for the installer to stop safely.',
       updateFailed: 'Update failed. Please try again.',
       updateComplete: 'Tavern was updated.',
+      cliHost: 'Command-line edition',
+      cliUpdateUnavailable: 'The Tavern update service has not loaded.',
+      cliUpdateHint: 'Tavern restarts automatically after installation. This page may briefly disconnect.',
+      cliUpdateComplete: 'The Tavern service restarted. Refresh this page to load the updated interface.',
       desktopUpdateReady: 'The update is ready. Save your work, then restart to apply it.',
       desktopUpdateQuit: 'Quit DeepSeek Harness from the app menu or tray. It will reopen after the update.',
       updateRestart: 'The update is installed. Quit and reopen DeepSeek Harness to apply it.',
@@ -225,10 +265,13 @@ window.__ModuleLoader__.load({
 
     /** Scoped stylesheet; class names are prefixed so they never leak into the host. */
     const CSS = `
+@import url('/profile-bridge/achievement-art.css');
 .pb { display: grid; gap: 16px; font-size: 13px; line-height: 1.6; color: inherit; width: 100%; max-width: 640px; min-width: 0;
   --pb-accent: #4d6bfe; --pb-accent-soft: rgba(77,107,254,0.07); --pb-line: rgba(127,127,127,0.25); --pb-fill: rgba(127,127,127,0.06); }
 .pb * { box-sizing: border-box; }
-.pb-head { display: grid; gap: 2px; }
+.pb-head { display: flex; align-items: center; gap: 12px; }
+.pb-brand { display: grid; gap: 2px; min-width: 0; }
+.pb-logo { display: block; flex: none; }
 .pb-title { margin: 0; font-size: 16px; font-weight: 600; }
 .pb-sub { margin: 0; opacity: 0.6; }
 .pb-bar { display: flex; align-items: center; gap: 12px; padding: 10px 12px 10px 16px; border-radius: 10px; background: var(--pb-accent-soft); }
@@ -264,6 +307,11 @@ window.__ModuleLoader__.load({
 .pb-fold[open] summary::before { transform: rotate(90deg); }
 .pb-fold summary:hover { opacity: 1; }
 .pb-fold p { margin: 6px 0; opacity: 0.6; font-size: 12px; }
+.pb-achievement-library { display: grid; gap: 12px; min-width: 0; }
+.pb-achievement-library h3 { margin: 0; font-size: 14px; }
+.pb-achievement-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.pb-achievements { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 14px; margin: 0; padding: 0; list-style: none; }
+.pb-achievement-card { min-width: 0; width: 100%; max-width: 290px; aspect-ratio: 3 / 4; }
 .pb-pre { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--pb-fill); max-height: 200px; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-all; }
 `
 
@@ -284,6 +332,82 @@ window.__ModuleLoader__.load({
         /^[0-9a-f]{40}$/i.test(commit || '')
           ? h('a', { href: `https://github.com/NikaidouYui/dsh-tavern/commit/${commit}`, target: '_blank', rel: 'noreferrer', title: commit }, h('code', null, commit.slice(0, 8)))
           : t('unknownBuild'))
+    }
+
+    function AchievementCard({ tier, t }) {
+      const number = value => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString() : '—'
+      const date = value => value ? new Intl.DateTimeFormat('sv-SE', { year: 'numeric', month: '2-digit', day: '2-digit' })
+        .format(value).replaceAll('-', '.') : '—'
+      const unlocked = tier.unlockedAt ? new Date(tier.unlockedAt) : null
+      const chars = number(tier.contextChars)
+      const motto = t('achievementMotto')
+      const fields = [
+        ['name', 'achievementCharacter', tier.cardName || '—'],
+        ['words', 'achievementTotalChars', chars === '—' ? chars : chars + ' ' + t('achievementCharUnit')],
+        ['date', 'achievementStartedAt', date(tier.startedAt)],
+      ]
+      return h('li', { className: 'pb-achievement-card achievement-art', 'data-tier': tier.id },
+        tier.cover ? h('img', { className: 'achievement-art-cover', src: tier.cover, alt: '', draggable: false }) : null,
+        motto !== 'achievementMotto' ? h('span', { className: 'achievement-art-motto', 'aria-hidden': 'true' }, motto) : null,
+        h('img', { className: 'achievement-art-medal', src: '/profile-bridge/achievement-medal.webp', alt: '', draggable: false }),
+        h('div', { className: 'achievement-art-stars', 'aria-hidden': 'true' },
+          Array.from({ length: 6 }, (_, i) => h('span', { key: i }))),
+        h('span', { className: 'achievement-art-badge', 'aria-hidden': 'true' }, tier.rounds),
+        h('div', { className: 'achievement-art-pills' }, fields.map(([icon, label, value]) =>
+          h('div', { className: 'achievement-art-pill', key: icon, 'data-stat': icon },
+            h('span', { className: 'achievement-art-icon', 'data-icon': icon, 'aria-hidden': 'true' }),
+            h('span', { className: 'achievement-art-pill-label' }, t(label)),
+            h('b', { className: 'achievement-art-pill-value', title: icon === 'name' ? value : undefined }, value)))),
+        h('div', { className: 'achievement-art-result' },
+          h('div', { className: 'achievement-art-sticker' },
+            t('achievementReached') + ' ', h('b', null, tier.rounds), ' ' + t('achievementMilestoneSuffix')),
+          h('strong', { className: 'achievement-art-title' }, tier.title)),
+        h('div', { className: 'achievement-art-footer' }, t('achievementMemento'),
+          unlocked ? h(React.Fragment, null, ' · ', h('time', { dateTime: unlocked.toISOString() }, date(unlocked))) : null))
+    }
+
+    function AchievementLibrary({ call, refreshAchievements, t }) {
+      const [earned, setEarned] = React.useState([])
+      const [refresh, setRefresh] = React.useState(null)
+      const request = React.useRef(0)
+      const loadEarned = React.useCallback(async () => {
+        const current = ++request.current
+        const result = await call('achievements', {})
+        if (result?.ok !== true || !Array.isArray(result.value)) throw new Error(describeFailure(result?.error))
+        if (current === request.current) setEarned(result.value.filter(tier => tier.earned === true))
+      }, [call])
+
+      React.useEffect(() => {
+        const onUnlock = () => { void loadEarned().catch(() => {}) }
+        window.addEventListener(ACHIEVEMENT_UNLOCK_EVENT, onUnlock)
+        onUnlock()
+        return () => {
+          request.current++
+          window.removeEventListener(ACHIEVEMENT_UNLOCK_EVENT, onUnlock)
+        }
+      }, [loadEarned])
+
+      async function refreshFromSaves() {
+        setRefresh({ busy: true })
+        try {
+          const { added } = await refreshAchievements()
+          await loadEarned()
+          setRefresh({ added })
+        } catch (error) {
+          setRefresh({ error: error?.code === 'TAVERN_PLUGIN_NOT_FOUND' ? 'achievementRefreshUnavailable' : 'achievementRefreshFailed' })
+        }
+      }
+
+      if (!earned.length && !refreshAchievements) return null
+      return h('section', { className: 'pb-achievement-library', 'aria-label': t('achievements') },
+        h('div', { className: 'pb-achievement-header' },
+          h('h3', null, t('achievements')),
+          refreshAchievements ? h('button', { type: 'button', className: 'pb-btn pb-btn-quiet', disabled: refresh?.busy,
+            onClick: () => void refreshFromSaves() }, t(refresh?.busy ? 'refreshingAchievements' : 'refreshAchievements')) : null),
+        refresh?.error ? h('p', { className: 'pb-error', role: 'alert' }, t(refresh.error)) : null,
+        refresh?.added !== undefined ? h('p', { className: 'pb-sub', role: 'status' },
+          refresh.added ? t('achievementsAdded').replace('{count}', refresh.added) : t('noNewAchievements')) : null,
+        earned.length ? h('ul', { className: 'pb-achievements' }, earned.map(tier => h(AchievementCard, { key: tier.id, tier, t }))) : null)
     }
 
     /** @param {{ t: Function, rpcCall: Function }} props */
@@ -349,6 +473,7 @@ window.__ModuleLoader__.load({
       const installDone = status?.lastResult?.status === 'succeeded' && status.lastResult.mode === 'install'
 
       const next = status?.host === 'next'
+      const cli = status?.host === 'cli'
       const nextUpdatePreparation = pending ? status.nextUpdatePreparation : undefined
       const manualQuitPending = pending && !next && !['install', 'relocate', 'uninstall'].includes(status?.lastResult?.mode) && (applied?.closesApp === false || (applied === null && status?.lastResult?.closesApp === false))
       const current = next ? status.activeName : status?.linkTargetName ?? (inTavern() ? 'tavern' : 'desktop')
@@ -439,14 +564,15 @@ window.__ModuleLoader__.load({
       }
 
       const title = t('section')
-      const isDesktop = status?.appKind === 'desktop' || status?.desktopTavernWindow === true
+      const isDesktop = !cli && (status?.appKind === 'desktop' || status?.desktopTavernWindow === true)
       const installation = status?.installation
-      const showUpdates = isDesktop && (status?.desktopApp === true || status?.desktopTavernWindow === true) && installation?.available && !status?.installAvailable
+      const showUpdates = cli || (isDesktop && (status?.desktopApp === true || status?.desktopTavernWindow === true) && installation?.available && !status?.installAvailable)
+      const updateUnavailable = cli && !status.updateSupported
       const updating = updateInProgress(update?.phase)
       const nextManagementUnavailable = next && !['desktop', 'tavern'].includes(current)
       const managementBlocked = !isDesktop || status?.desktopApp !== true || nextManagementUnavailable || !installation?.available || busy || pending || !!updateAction || updating || Boolean(lastFailure?.recoveryRequired)
       React.useEffect(() => {
-        if (!showUpdates || updateAction) return
+        if (!showUpdates || updateUnavailable || updateAction) return
         let alive = true, timer
         const refresh = async () => {
           try {
@@ -465,15 +591,22 @@ window.__ModuleLoader__.load({
         if (updating) timer = setTimeout(refresh, 1500)
         else void refresh()
         return () => { alive = false; clearTimeout(timer) }
-      }, [call, showUpdates, updating, updateAction])
+      }, [call, showUpdates, updateUnavailable, updating, updateAction])
       async function applyUpdate(endpoint) {
         if (actionInFlight.current || busy || pending || managementAction || lastFailure?.recoveryRequired) return
         actionInFlight.current = true
         setUpdateAction(endpoint)
         setUpdateFailure('')
+        // The CLI can stop serving before the start receipt reaches the browser.
+        // Keep reading status after a lost response without repeating the write.
+        const restartingCli = cli && endpoint === 'start-update'
+        if (restartingCli) setUpdate({ ...update, phase: 'running', cancellable: false })
         try {
           const result = await call(endpoint, {})
-          if (result?.ok !== true) throw new Error(describeFailure(result?.error))
+          if (result?.ok !== true) {
+            if (restartingCli) setUpdate(update)
+            throw new Error(describeFailure(result?.error))
+          }
           setUpdate(result.value)
           if (endpoint === 'restart-desktop-update' && !result.value.closesApp) setUpdateFailure(t('desktopUpdateQuit'))
           if (result.value.scheduled) {
@@ -507,11 +640,12 @@ window.__ModuleLoader__.load({
       }
       const updateAvailable = update?.phase === 'update-available'
       const repairRequired = update?.phase === 'repair-required'
+      const updateHint = next ? 'nextSwitchToUpdate' : standalone && status.platform === 'win32' ? 'standaloneUpdate' : 'switchToUpdate'
       const showUpdateAction = (updateAvailable || repairRequired) && update.canUpdate && !pending && !updateAction
       const updateButtonLabel = repairRequired ? (next ? 'nextRepair' : 'repairTavern') : (next ? 'nextUpdate' : 'updateTavern')
       const checking = updateAction === 'check-update'
       const updateRestart = update?.phase === 'completed' && update.requiresRestart
-      const updateButtonsBlocked = busy || pending || !!managementAction || !!updateAction || Boolean(lastFailure?.recoveryRequired)
+      const updateButtonsBlocked = updateUnavailable || busy || pending || !!managementAction || !!updateAction || Boolean(lastFailure?.recoveryRequired)
       const updateError = !checking && (updateFailure || update?.error || (['failed', 'check-failed'].includes(update?.phase) ? t('updateFailed') : ''))
       const progressLabel = updateAction === 'cancel-update' || update?.phase === 'cancelling' ? t('cancellingUpdate')
         : update?.phase === 'blocked' ? t('updateBlocked') : update?.stage || t('updating')
@@ -549,8 +683,11 @@ window.__ModuleLoader__.load({
       return h('section', { className: 'pb' },
         h('style', null, CSS),
         h('header', { className: 'pb-head' },
-          h('h2', { className: 'pb-title' }, title),
-          h('p', { className: 'pb-sub' }, status === null ? t('loading') : !isDesktop ? t('cliHint') : standalone ? t('standalone') : t(next ? 'nextExplain' : 'explain')),
+          h('img', { className: 'pb-logo', src: `${CHANNEL}/logo.png`, width: 48, height: 48, alt: '' }),
+          h('div', { className: 'pb-brand' },
+            h('h2', { className: 'pb-title' }, title),
+            h('p', { className: 'pb-sub' }, status === null ? t('loading') : cli ? t('cliHost') : !isDesktop ? t('cliHint') : standalone ? t('standalone') : t(next ? 'nextExplain' : 'explain')),
+          ),
         ),
         !isDesktop ? null : standalone ? h('div', { className: 'pb-bar' },
           h('span', { className: 'pb-bar-text' }),
@@ -615,8 +752,10 @@ window.__ModuleLoader__.load({
           !checking && !updateAction && (updateAvailable || update?.phase === 'up-to-date') ? h('p', {
             className: 'pb-update-badge' + (updateAvailable ? ' pb-update-badge-available' : ''), role: 'status',
           }, t(updateAvailable ? 'updateAvailable' : 'upToDate')) : null,
-          !checking && (updateAvailable || repairRequired) && update?.canUpdate === false && !pending ? h('p', { className: 'pb-sub' }, t(next ? 'nextSwitchToUpdate' : 'switchToUpdate')) : null,
+          !checking && (updateAvailable || repairRequired) && update?.canUpdate === false && !pending ? h('p', { className: 'pb-sub' }, t(updateHint)) : null,
           next && showUpdateAction && !pending ? h('p', { className: 'pb-sub' }, t('nextUpdateHint')) : null,
+          cli && showUpdateAction ? h('p', { className: 'pb-sub' }, t('cliUpdateHint')) : null,
+          updateUnavailable ? h('p', { className: 'pb-error', role: 'alert' }, t('cliUpdateUnavailable')) : null,
           !checking && update?.checkWarning ? h('p', { className: 'pb-sub' }, update.checkWarning) : null,
           checking ? h('p', { role: 'status' }, t('checkingUpdate')) : null,
           update?.awaitingDesktopExit ? h('p', { role: 'status' }, t('desktopUpdateReady'))
@@ -624,7 +763,7 @@ window.__ModuleLoader__.load({
             h('p', { role: 'status' }, progressLabel),
             update?.phase !== 'blocked' ? h('progress', { 'aria-label': progressLabel }) : null) : null,
           updateError ? h('p', { className: 'pb-error', role: 'alert' }, updateError) : null,
-          update?.phase === 'completed' ? h('p', { className: 'pb-done', role: 'status' }, t(updateRestart ? (standalone ? 'updateRestartWindow' : 'updateRestart') : 'updateComplete')) : null,
+          update?.phase === 'completed' ? h('p', { className: 'pb-done', role: 'status' }, t(cli ? 'cliUpdateComplete' : updateRestart ? (standalone ? 'updateRestartWindow' : 'updateRestart') : 'updateComplete')) : null,
           h('div', { className: 'pb-actions' },
             ['ready', 'restarting'].includes(nextUpdatePreparation) ? h('button', { type: 'button', className: 'pb-btn',
               disabled: Boolean(updateAction), onClick: () => void restartNextUpdate() }, t('nextRestartUpdate')) : null,
@@ -664,7 +803,8 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'pb-btn pb-btn-quiet', disabled: busy || pending, onClick: () => { setManagementAction(null); setDestination(''); setFailure(null) } }, t('cancel'))),
           ) : null,
         ) : null,
-        h('details', { className: 'pb-fold' },
+        h(AchievementLibrary, { call, refreshAchievements: inTavern() ? props.refreshAchievements : undefined, t }),
+        cli ? null : h('details', { className: 'pb-fold' },
           h('summary', null, t('more')),
           h('p', null, t(next ? 'nextExplain' : 'why')),
           status?.transcriptPath ? h('p', { className: 'pb-sub' }, t('logLocation') + status.transcriptPath) : null,
@@ -690,13 +830,22 @@ window.__ModuleLoader__.load({
         }
         const t = ctx.locale.bind(NS)
         const rpcCall = (endpoint, payload) => ctx.connection.rpc.call(CHANNEL, endpoint, payload)
+        let tavernUi
+        ctx.inject?.(['tavernUi'], owner => owner.effect(() => {
+          tavernUi = owner.tavernUi
+          return () => { tavernUi = undefined }
+        }, 'profile-bridge: achievement refresh'))
+        const refreshAchievements = () => {
+          if (!tavernUi) throw Object.assign(new Error('Tavern UI is unavailable'), { code: 'TAVERN_PLUGIN_NOT_FOUND' })
+          return tavernUi.callHost('dsh-tavern-achievements/refresh-achievements', {})
+        }
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'profile-bridge: locale dictionaries')
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'profile-bridge',
           order: 60,
           label: () => t('section'),
-          inject: () => ({ rpcCall, t }),
+          inject: () => ({ rpcCall, refreshAchievements, t }),
         }, ProfileBridgeSettings))
       },
     }

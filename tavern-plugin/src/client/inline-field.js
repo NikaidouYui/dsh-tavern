@@ -16,7 +16,7 @@
 //   placeholder, disabled, className, wide (spans both columns of a InlineGrid), title, controlRef, controlClassName,
 //   trail (small nodes after the value: a 「已修改」 tag, a reset button)
 //   text:   maxLength, trim (default true), multiline (wraps in the value column; one paragraph, Enter saves), lines (with
-//           multiline: keeps line breaks — Shift+Enter starts a new line, Enter still saves), count (with multiline +
+//           multiline: keeps line breaks — Enter starts a new line, Ctrl/Cmd+Enter or blur saves), count (with multiline +
 //           maxLength: a quiet 「n/max」 only near the limit)
 //   number: unit (text after the value), min, max, step (↑ / ↓), integer, optional (empty commits null)
 //   menu:   options [{value, label, title?, group?}] — consecutive options with the same `group` sit under that quiet heading
@@ -31,7 +31,7 @@
 // <InlineRow label help? multiline?> — the same row around any other control (switch, slider, text area).
 const INLINE_GLYPHS = { chevDown: "M4.5 6.5 8 10l3.5-3.5", chevRight: "M6.5 4.5 10 8l-3.5 3.5", check: "M3.5 8.5l3 3 6-7", plus: "M8 3.5v9M3.5 8h9", close: "M5 5l6 6M11 5l-6 6",
     // the one rotate-arrow reset glyph (the panel's IconButton icon:'reset' reads this path too).
-    reset: "M3.2 6.5A5 5 0 1 1 3.5 10M3 3v3.5h3.5", warning: "M8 2.5 14 13H2zM8 6.5v3M8 11.4v.1" };
+    reset: "M3.2 6.5A5 5 0 1 1 3.5 10M3 3v3.5h3.5", eyedropper: "M10 3.2l2.8 2.8M11.6 2.4a1.4 1.4 0 0 1 2 2L12 6 10 4zM9.4 4.6l2 2-5.6 5.6-2.6.9.9-2.6z", warning: "M8 2.5 14 13H2zM8 6.5v3M8 11.4v.1" };
 function InlineGlyph(props) {
     const h = React.createElement;
     return h("svg", { className: "fork-inline-glyph", width: 16, height: 16, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true },
@@ -50,13 +50,17 @@ function ResetButton(props) {
 // `.ap-ui.ap-layer` (panel tokens, display: contents) with position: fixed, placed against the window: under the value,
 // or above it when the window has more room there, kept inside the window edges (the same rule as the stage panel's
 // popoverPlace). An overflow: hidden / scrolling panel or dialog therefore never clips it. It follows scrolling and
-// closes when its value scrolls out of sight. Without a DOM portal (tests, SSR) it stays inline, absolutely positioned.
-function inlinePlace(anchor, size, view) {
+// closes when its value scrolls out of sight. Its height is the window's room on that side, not a fixed cap: scrollbars are
+// hidden (ui-design R22), so a list cut short at a group boundary read as complete and its later groups were never found.
+// A list taller than the room still scrolls, with the edge that has more fading (theme.css 「fork inline edit」).
+// Without a DOM portal (tests, SSR) it stays inline, absolutely positioned.
+function inlinePlace(anchor, size, view, alignEnd) {
     const gap = 4, edge = 8, below = view.height - anchor.bottom - gap - edge, above = anchor.top - gap - edge, up = size.height > below && above > below;
     const maxHeight = Math.max(0, Math.floor(up ? above : below)), height = Math.min(size.height, maxHeight);
     const top = up ? Math.max(edge, anchor.top - gap - height) : Math.max(edge, Math.min(anchor.bottom + gap, view.height - edge - height));
-    const left = Math.max(edge, Math.min(anchor.left - 6, view.width - edge - size.width));
-    return { top: Math.round(top), left: Math.round(left), maxHeight: Math.min(320, maxHeight), up };
+    const start = alignEnd ? anchor.right - size.width : anchor.left - 6;
+    const left = Math.max(edge, Math.min(start, view.width - edge - size.width));
+    return { top: Math.round(top), left: Math.round(left), maxHeight, up };
 }
 function inlineCanPortal() { return typeof ReactDOM !== "undefined" && !!ReactDOM && typeof ReactDOM.createPortal === "function" && typeof document !== "undefined" && !!document.body; }
 // the one popup stack (ui-design §三.16). Every fork popup — dialogs (Modal, CatSheet,
@@ -150,7 +154,7 @@ function useWindowFullscreen(open, options) {
         return holdWindowFullscreen({ onLost: () => latest.current.onLost && latest.current.onLost(), topLayer: () => latest.current.topLayer && latest.current.topLayer() });
     }, [open]);
 }
-function useInlinePopup() {
+function useInlinePopup({ focusSelector, alignEnd = false } = {}) {
     const [open, setOpen] = React.useState(false), [place, setPlace] = React.useState(null), root = React.useRef(null), trigger = React.useRef(null), pop = React.useRef(null);
     const close = refocus => { setOpen(false); setPlace(null); if (refocus && trigger.current && trigger.current.focus) trigger.current.focus(); };
     const floating = inlineCanPortal();
@@ -162,7 +166,7 @@ function useInlinePopup() {
             const anchor = trigger.current && trigger.current.getBoundingClientRect ? trigger.current.getBoundingClientRect() : null, node = pop.current;
             if (!anchor || !node) return;
             if (anchor.bottom < 0 || anchor.top > window.innerHeight) { setOpen(false); setPlace(null); return; }
-            const next = inlinePlace(anchor, { width: node.offsetWidth, height: Math.min(320, Math.max(node.offsetHeight, node.scrollHeight)) }, { width: window.innerWidth, height: window.innerHeight });
+            const next = inlinePlace(anchor, { width: node.offsetWidth, height: Math.max(node.offsetHeight, node.scrollHeight) }, { width: window.innerWidth, height: window.innerHeight }, alignEnd);
             setPlace(p => p && p.top === next.top && p.left === next.left && p.maxHeight === next.maxHeight ? p : next);
         };
         update(); window.addEventListener("resize", update); window.addEventListener("scroll", update, true);
@@ -170,12 +174,12 @@ function useInlinePopup() {
         const watch = typeof ResizeObserver === "function" && pop.current ? new ResizeObserver(update) : null;
         if (watch) watch.observe(pop.current);
         return () => { if (watch) watch.disconnect(); window.removeEventListener("resize", update); window.removeEventListener("scroll", update, true); };
-    }, [open, floating, Boolean(place)]);
+    }, [open, floating, Boolean(place), alignEnd]);
     React.useEffect(function () {
         // A portalled menu is hidden until measured; focusing it earlier silently fails.
         const node = pop.current; if (!open || (floating && !place) || !node || !node.querySelector) return;
         if (!floating && node.scrollIntoView) node.scrollIntoView({ block: "nearest" });
-        const first = node.querySelector('[aria-checked="true"]:not(:disabled),[aria-pressed="true"]') || node.querySelector("button:not(:disabled),input");
+        const first = (focusSelector && node.querySelector(focusSelector)) || node.querySelector('[aria-checked="true"]:not(:disabled),[aria-pressed="true"]') || node.querySelector("button:not(:disabled),input");
         if (first && first.focus) first.focus({ preventScroll: true });
     }, [open, floating, Boolean(place)]);
     const keys = event => {
@@ -199,10 +203,10 @@ function inlineMenuKeys(event) {
     event.preventDefault(); items[(next + n) % n].focus();
 }
 function inlineNumberProblem(text, p, name) {
-    if (!text.trim()) return p.optional ? "" : "请填写" + name;
+    if (!text.trim()) return p.optional ? "" : (globalThis.__dshTavernT ? globalThis.__dshTavernT("inlineField.2e8d65eb", { p0: name }) : ("请填写" + name));
     const n = Number(text);
-    if (!Number.isFinite(n) || (p.integer && !Number.isInteger(n))) return name + "需为" + (p.integer ? "整数" : "数字");
-    if ((p.min !== undefined && n < p.min) || (p.max !== undefined && n > p.max)) return name + "需为 " + (p.min ?? "") + "–" + (p.max ?? "") + (p.unit ? " " + p.unit : "");
+    if (!Number.isFinite(n) || (p.integer && !Number.isInteger(n))) return name + (globalThis.__dshTavernT?.("inlineField.15515cc3") ?? "需为") + (p.integer ? (globalThis.__dshTavernT?.("inlineField.58306b30") ?? "整数") : (globalThis.__dshTavernT?.("common.7a4dc825") ?? "数字"));
+    if ((p.min !== undefined && n < p.min) || (p.max !== undefined && n > p.max)) return (globalThis.__dshTavernT ? globalThis.__dshTavernT("inlineField.22edf421", { p0: name, p1: p.min ?? "", p2: p.max ?? "", p3: p.unit ? " " + p.unit : "" }) : (name + "需为 " + (p.min ?? "") + "–" + (p.max ?? "") + (p.unit ? " " + p.unit : "")));
     return "";
 }
 // text / number: always a real text box, drawn as plain text; hover / focus / ✎ are the shared `fork-edit` look (theme.css
@@ -223,6 +227,7 @@ function InlineText(p) {
     }
     const step = dir => { const n = Number(draft); if (!Number.isFinite(n)) return; let v = n + dir * (p.step || 1); if (p.min !== undefined) v = Math.max(p.min, v); if (p.max !== undefined) v = Math.min(p.max, v); setDraft(String(+v.toFixed(6))); p.report(""); };
     const keys = event => {
+        if (event.isComposing || event.keyCode === 229) return;
         if (event.key === "Enter") { event.preventDefault(); if (commit() && event.currentTarget && event.currentTarget.blur) event.currentTarget.blur(); }
         else if (event.key === "Escape" && (draft !== last.current || p.error)) { event.stopPropagation(); event.preventDefault(); cancelled.current = true; setDraft(last.current); p.report(""); if (event.currentTarget && event.currentTarget.blur) event.currentTarget.blur(); }
         else if (number && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); step(event.key === "ArrowUp" ? 1 : -1); }
@@ -230,7 +235,7 @@ function InlineText(p) {
     // `multiline` (text only) — a paragraph that wraps inside the value
     // column instead of scrolling sideways: a borderless text area that grows with its text (the same mirrored span sizes
     // it). It stays one paragraph: Enter saves like the one-line box, typed / pasted line breaks become spaces.
-    // `lines` keeps line breaks (a 演出风格 text); Shift+Enter adds one.
+    // `lines` keeps line breaks (世界书内容、人物卡长文本等): Enter 正常换行，Ctrl/Cmd+Enter 或失焦保存。
     // `count` (with maxLength) shows a quiet 「n/max」 under the text only
     // once the draft reaches 90% of the limit.
     const count = p.count && p.maxLength && draft.length >= p.maxLength * 0.9 ? h("span", { className: "fork-inline-count", "aria-live": "polite", "data-full": draft.length >= p.maxLength || undefined }, draft.length + "/" + p.maxLength) : null;
@@ -239,7 +244,7 @@ function InlineText(p) {
             value: draft, placeholder: p.placeholder, maxLength: p.maxLength, spellCheck: false, autoComplete: "off",
             disabled: p.disabled, title: p.title, "aria-label": p.name, "aria-invalid": p.error ? true : undefined, "aria-describedby": p.error ? p.errorId : undefined, "data-fork-draft": draft !== last.current || undefined,
             onFocus: () => { focused.current = true; }, onChange: event => { setDraft(p.lines ? event.target.value.replace(/\r\n?/g, "\n") : event.target.value.replace(/\s*[\r\n]+\s*/g, " ")); p.report(""); },
-            onKeyDown: event => { if (p.lines && event.key === "Enter" && event.shiftKey) return; keys(event); },
+            onKeyDown: event => { if (p.lines && event.key === "Enter" && !event.ctrlKey && !event.metaKey) return; keys(event); },
             onBlur: () => { focused.current = false; if (cancelled.current) { cancelled.current = false; return; } commit(); } })), count);
     // `secret` masks the value (a password box) and the sizing mirror only counts it.
     return h(React.Fragment, null,
@@ -253,24 +258,33 @@ function InlineText(p) {
 }
 function InlineMenu(p) {
     const h = React.createElement, pop = useInlinePopup(), options = p.options || [], current = options.find(o => o.value === p.value);
+    const [query, setQuery] = React.useState("");
+    React.useEffect(() => { if (!pop.open) setQuery(""); }, [pop.open]);
+    const needle = query.trim().toLowerCase();
+    const visible = needle ? options.filter(o => [o.label, o.value].some(v => String(v).toLowerCase().includes(needle))) : options;
     const pick = value => { pop.close(true); if (value !== p.value) p.onCommit(value); };
+    // `chip` ({ props, children }: InlineGrid's 「＋ 名称」 chip of an empty hideEmpty menu) is drawn as the trigger instead.
+    const face = p.chip ? { ...p.chip.props, disabled: p.chip.props.disabled || p.disabled }
+        : { className: "fork-inline-trigger" + (p.controlClassName ? " " + p.controlClassName : ""), disabled: p.disabled, title: p.title,
+            "aria-label": p.name + "：" + (current ? current.label : p.placeholder || (globalThis.__dshTavernT?.("common.55a04b58") ?? "未设置")), "data-empty": current ? undefined : true };
     return h("span", { className: "fork-inline-anchor", ref: pop.root, onKeyDown: pop.keys },
-        h("button", { ref: node => { pop.trigger.current = node; if (p.controlRef) p.controlRef.current = node; }, type: "button", className: "fork-inline-trigger" + (p.controlClassName ? " " + p.controlClassName : ""),
-            disabled: p.disabled, title: p.title, "aria-haspopup": "menu", "aria-expanded": pop.open, "aria-label": p.name + "：" + (current ? current.label : p.placeholder || "未设置"),
-            "data-empty": current ? undefined : true, onClick: () => pop.setOpen(!pop.open),
+        h("button", { ...face, ref: node => { pop.trigger.current = node; if (p.controlRef) p.controlRef.current = node; }, type: "button",
+            "aria-haspopup": "menu", "aria-expanded": pop.open, onClick: () => pop.setOpen(!pop.open),
             onKeyDown: event => { if (event.key === "ArrowDown" && !pop.open) { event.preventDefault(); pop.setOpen(true); } } },
-            h("span", { className: "fork-inline-text" }, current ? current.label : p.placeholder || "—"), h(InlineGlyph, { name: "chevDown" })),
+            ...(p.chip ? p.chip.children : [h("span", { key: "t", className: "fork-inline-text" }, current ? current.label : p.placeholder || "—"), h(InlineGlyph, { key: "g", name: "chevDown" })])),
         pop.open ? pop.layer({ className: "fork-inline-pop", role: "menu", "aria-label": p.name, onKeyDown: inlineMenuKeys },
-            options.flatMap((o, i) => [
+            p.search && h(SearchBox, { label: p.search, value: query, onChange: setQuery }),
+            p.search && !visible.length && h(EmptyState, { query, plain: true, compact: true }),
+            visible.flatMap((o, i) => [
                 // a group heading (e.g. the provider above its models).
-                o.group && (i === 0 || options[i - 1].group !== o.group) ? h("div", { key: "group:" + i, role: "presentation", className: "fork-inline-group" }, o.group) : null,
+                o.group && (i === 0 || visible[i - 1].group !== o.group) ? h("div", { key: "group:" + i, role: "presentation", className: "fork-inline-group" }, o.group) : null,
                 // `disabled` greys an option out (↑ ↓ skip it); `note` is a short
                 // reason after its label (「不支持工具调用」).
                 h("button", { key: String(o.value), type: "button", role: "menuitemradio", "aria-checked": o.value === p.value, className: "fork-inline-option" + (o.group ? " is-grouped" : ""), title: o.title, disabled: o.disabled || undefined, onClick: () => pick(o.value) },
                     h("span", null, o.label), o.note ? h("span", { className: "fork-inline-option-note" }, o.note) : null, o.value === p.value ? h(InlineGlyph, { name: "check" }) : null)])) : null);
 }
 function InlineColor(p) {
-    const h = React.createElement, pop = useInlinePopup(), value = p.value || "", effective = value || p.auto || "#808080", autoLabel = p.autoLabel || "自动", [hexError, setHexError] = React.useState("");
+    const h = React.createElement, pop = useInlinePopup(), value = p.value || "", effective = value || p.auto || "#808080", autoLabel = p.autoLabel || (globalThis.__dshTavernT?.("common.4afad877") ?? "自动"), [hexError, setHexError] = React.useState("");
     const pick = next => { pop.close(true); if ((next || "") !== value) p.onCommit(next); };
     // no preset palettes; unless the caller's data declares one, the swatches are shades of
     // the automatic colour (else the current value), figureColorShades in shared/figure-auto-color.cjs.
@@ -283,10 +297,14 @@ function InlineColor(p) {
         pop.open ? pop.layer({ className: "fork-inline-pop is-palette", role: "dialog", "aria-label": p.name },
             p.allowAuto !== false ? h("button", { type: "button", className: "fork-inline-option", "aria-label": autoLabel + p.name, "aria-pressed": !value, onClick: () => pick(null) },
                 h("span", { className: "fork-inline-swatch", style: { "--swatch": p.auto || "#808080" } }), h("span", null, autoLabel), !value ? h(InlineGlyph, { name: "check" }) : null) : null,
-            palette.length ? h("div", { className: "fork-inline-palette", role: "group", "aria-label": "常用颜色" }, palette.map(c => h("button", { key: c, type: "button", className: "fork-inline-palette-swatch",
+            palette.length ? h("div", { className: "fork-inline-palette", role: "group", "aria-label": (globalThis.__dshTavernT?.("inlineField.01a046b0") ?? "常用颜色") }, palette.map(c => h("button", { key: c, type: "button", className: "fork-inline-palette-swatch",
                 "aria-label": p.name + " " + c, "aria-pressed": c.toLowerCase() === value.toLowerCase(), style: { "--swatch": c }, onClick: () => pick(c) }))) : null,
-            h(InlineField, { kind: "text", label: "色值", controlLabel: p.name + "色值", value, placeholder: "#RRGGBB", maxLength: 7,
-                validate: v => /^#[0-9a-f]{6}$/i.test(v) ? "" : "请输入 #RRGGBB", onCommit: v => pick(v) })) : null);
+            h("div", { className: "fork-inline-color-row" },
+                h(InlineField, { kind: "text", label: (globalThis.__dshTavernT?.("inlineField.3def4d30") ?? "色值"), controlLabel: (globalThis.__dshTavernT ? globalThis.__dshTavernT("inlineField.2bb15ac8", { p0: p.name }) : (p.name + "色值")), value, placeholder: "#RRGGBB", maxLength: 7,
+                    validate: v => /^#[0-9a-f]{6}$/i.test(v) ? "" : (globalThis.__dshTavernT?.("inlineField.713facec") ?? "请输入 #RRGGBB"), onCommit: v => pick(v) }),
+                // native EyeDropper (Chromium / Electron) only; where it is missing the button is not drawn.
+                typeof EyeDropper === "function" ? h("button", { type: "button", className: "fork-cfg-icon fork-inline-eyedropper", title: "从屏幕取色", "aria-label": "从屏幕取色",
+                    onClick: () => { new EyeDropper().open().then(r => pick(r.sRGBHex), () => {}); } }, h(InlineGlyph, { name: "eyedropper" })) : null)) : null);
 }
 // `suggest` (string[], best first) turns the ＋ field into a combobox. Focus shows
 // the candidates not yet chosen; typing filters them live (case-insensitive substring, prefix matches first); ↑ ↓ move,
@@ -306,7 +324,7 @@ function chipSuggestions(candidates, words, draft) {
     return create ? matches.concat([{ create: raw }]) : matches;
 }
 function InlineChips(p) {
-    const h = React.createElement, words = p.value || [], [draft, setDraft] = React.useState(""), addLabel = p.addLabel || "添加" + p.name;
+    const h = React.createElement, words = p.value || [], [draft, setDraft] = React.useState(""), addLabel = p.addLabel || (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.5e953141", { p0: p.name }) : ("添加" + p.name));
     const split = p.split || (text => [...new Set(String(text || "").split(/[,，、\n]/).map(w => w.trim()).filter(Boolean))]);
     const suggesting = Array.isArray(p.suggest), pop = useInlinePopup(), [listOpen, setListOpen] = React.useState(false), [active, setActive] = React.useState(0);
     const listId = (p.errorId || "fork-chips") + "-list", options = suggesting && listOpen ? chipSuggestions(p.suggest, words, draft) : [];
@@ -332,14 +350,14 @@ function InlineChips(p) {
             onPointerDown: event => event.preventDefault(), onMouseDown: event => event.preventDefault() },
         options.map((o, i) => h("div", { key: typeof o === "string" ? "w:" + o : "new", id: optionId(i), role: "option", "aria-selected": i === at, className: "fork-chip-option" + (typeof o === "string" ? "" : " is-create"),
             onPointerEnter: () => setActive(i), onClick: () => choose(o) },
-            typeof o === "string" ? o : h(React.Fragment, null, h(InlineGlyph, { name: "plus" }), h("span", null, "新建“" + o.create + "”"))))) : null;
+            typeof o === "string" ? o : h(React.Fragment, null, h(InlineGlyph, { name: "plus" }), h("span", null, (globalThis.__dshTavernT ? globalThis.__dshTavernT("inlineField.d31f23da", { p0: o.create }) : ("新建“" + o.create + "”"))))))) : null;
     return h("span", { className: "fork-inline-chips", ref: suggesting ? pop.root : undefined },
         words.map((word, index) => h("span", { key: word, className: "fork-inline-chip" }, p.chipMenu
                 ? h(InlineChipMenu, { word, index, p })
                 : p.onPick
-                ? h("button", { type: "button", className: "fork-inline-chip-pick", title: p.pickTitle || "只看「" + word + "」", "aria-label": (p.pickTitle || "筛选") + " " + word, onClick: () => p.onPick(word, index) }, word)
+                ? h("button", { type: "button", className: "fork-inline-chip-pick", title: p.pickTitle || (globalThis.__dshTavernT ? globalThis.__dshTavernT("inlineField.12aba7d2", { p0: word }) : ("只看「" + word + "」")), "aria-label": (p.pickTitle || (globalThis.__dshTavernT?.("common.dcce9a14") ?? "筛选")) + " " + word, onClick: () => p.onPick(word, index) }, word)
                 : h("span", null, word),
-            h("button", { type: "button", className: "fork-inline-chip-remove", disabled: p.disabled, "aria-label": "删除" + p.name + " " + word, title: "删除", onClick: () => p.onCommit(words.filter(w => w !== word)) }, h(InlineGlyph, { name: "close" })))),
+            h("button", { type: "button", className: "fork-inline-chip-remove", disabled: p.disabled, "aria-label": (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.1dc2f4d6", { p0: p.name, p1: word }) : ("删除" + p.name + " " + word)), title: (globalThis.__dshTavernT?.("common.3755f56f") ?? "删除"), onClick: () => p.onCommit(words.filter(w => w !== word)) }, h(InlineGlyph, { name: "close" })))),
         h("label", { className: "fork-inline-chip-add", ref: suggesting ? pop.trigger : undefined, "data-draft": draft ? true : undefined, "data-held": held || undefined, title: addLabel, onFocus: () => setHeld(true) }, h(InlineGlyph, { name: "plus" }),
             h("input", { ref: p.controlRef, className: "fork-inline-input", type: "text", size: 1, value: draft, disabled: p.disabled, spellCheck: false, autoComplete: "off", "aria-label": addLabel, "data-fork-draft": draft ? true : undefined,
                 "aria-invalid": p.error ? true : undefined, "aria-describedby": p.error ? p.errorId : undefined,
@@ -383,7 +401,7 @@ function InlineChipMenu({ word, index, p }) {
 function InlineLink(p) {
     const h = React.createElement;
     return h("button", { ref: p.controlRef, type: "button", className: "fork-inline-trigger is-link" + (p.controlClassName ? " " + p.controlClassName : ""), disabled: p.disabled, title: p.title,
-            "aria-label": p.ariaLabel || p.name + "：" + (p.value || p.placeholder || "未设置"), "data-empty": p.value ? undefined : true, onClick: p.onOpen },
+            "aria-label": p.ariaLabel || p.name + "：" + (p.value || p.placeholder || (globalThis.__dshTavernT?.("common.55a04b58") ?? "未设置")), "data-empty": p.value ? undefined : true, onClick: p.onOpen },
         p.before || null, h("span", { className: "fork-inline-text" }, p.value || p.placeholder || "—"), p.after || null, h(InlineGlyph, { name: "chevRight" }));
 }
 const INLINE_KINDS = { text: InlineText, number: InlineText, menu: InlineMenu, color: InlineColor, chips: InlineChips, link: InlineLink };
@@ -402,6 +420,9 @@ function InlineField(props) {
         if (p.disabled || !node || !target || !target.closest || !node.contains(target)) return;
         const hit = target.closest("button, input, textarea, select, a, label, [role], [tabindex], .fork-inline-pop, .fork-inline-error");
         if ((hit && node.contains(hit)) || target.closest(".fork-inline-field") !== node) return;
+        // A menu opens from its own control or its label only: the empty part of a wide value cell (beside a short choice,
+        // up to the dialog's buttons) is not a place anyone means to open a list from.
+        if (kind === "menu" && target.closest(".fork-inline-value")) return;
         const control = node.querySelector(kind === "chips" ? ".fork-inline-chip-add input" : ".fork-inline-value input, .fork-inline-value textarea, .fork-inline-value button");
         if (!control || control.disabled) return;
         if (control.tagName === "INPUT" || control.tagName === "TEXTAREA") { control.focus(); const end = control.value.length; try { control.setSelectionRange(end, end); } catch (_) { /* not a text box */ } }
@@ -431,8 +452,8 @@ function InlineRow(props) {
 // a grid shows no empty rows. A field marked
 // `hideEmpty` whose value is empty ('' / null / [] / 0) leaves its row and becomes a small dashed 「＋ 名称」 chip; the chips
 // share one line at the grid's end. A click (Enter / Space) puts the row back in its place and focuses it; leaving it
-// still empty (blur, or Esc) folds it back into its chip (Esc returns the focus to the chip). Rows with a value, menus,
-// switches and InlineRow are never hidden. The one implementation for every 素材库 entry view (ui-design R4).
+// still empty (blur, or Esc) folds it back into its chip (Esc returns the focus to the chip). An empty hideEmpty menu's
+// chip opens that menu's own list in place; a pick fills the row. Rows with a value, switches and InlineRow are never hidden. The one implementation for every 素材库 entry view (ui-design R4).
 // An empty optional *section* (an entry's 变体 without a table) is not shown
 // at all: its owner puts <InlineSectionAdd key label onAdd /> among the grid's children and it becomes one more 「＋ 名称」 chip
 // on the same line; the click is the section's own add (the section then appears with what was added). `render(chip)`
@@ -453,7 +474,7 @@ function InlineGrid(props) {
         if (child.type === InlineSectionAdd) { adds.push({ key, name: q.label, control: q.label, onAdd: q.onAdd, render: q.render }); return; }
         if (!q.hideEmpty) { rows.push(child); return; }
         const empty = inlineEmptyValue(q.value), open = opened.has(key);
-        if (empty && !open) adds.push({ key, name: typeof q.label === "string" ? q.label : q.controlLabel || "", control: q.controlLabel || (typeof q.label === "string" ? q.label : "") });
+        if (empty && !open) adds.push({ key, name: typeof q.label === "string" ? q.label : q.controlLabel || "", control: q.controlLabel || (typeof q.label === "string" ? q.label : ""), menu: q.kind === "menu" ? q : null });
         else rows.push(clone(child, { addKey: key, autoEdit: open && empty }));
     });
     const fold = (key, chip) => { setOpened(s => { const next = new Set(s); next.delete(key); return next; }); if (chip) setRefocus(key); };
@@ -480,9 +501,10 @@ function InlineGrid(props) {
             } },
         ...rows,
         adds.length ? h("div", { className: "fork-inline-adds" }, adds.map(add => {
-            const chip = { props: { type: "button", className: "fork-inline-add-field", "data-add-chip": add.key, "aria-label": "添加" + add.control, title: "添加" + add.control, disabled: p.disabled || undefined },
+            const chip = { props: { type: "button", className: "fork-inline-add-field", "data-add-chip": add.key, "aria-label": (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.5e953141", { p0: add.control }) : ("添加" + add.control)), title: (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.5e953141", { p0: add.control }) : ("添加" + add.control)), disabled: p.disabled || undefined },
                 children: [h(InlineGlyph, { key: "g", name: "plus" }), h("span", { key: "t" }, add.name)] };
             if (add.render) return h(React.Fragment, { key: add.key }, add.render(chip));
+            if (add.menu) return h(React.Fragment, { key: add.key }, h(InlineMenu, { ...add.menu, name: add.control, chip }), add.menu.trail || null);
             return h("button", { key: add.key, ...chip.props, onClick: add.onAdd ? () => add.onAdd() : () => setOpened(s => new Set(s).add(add.key)) }, ...chip.children);
         })) : null);
 }
@@ -528,8 +550,8 @@ function PanelBoundary(props) {
             if (!this.state.failed) return this.props.children === undefined ? null : this.props.children;
             const line = h("p", { className: "ap-hint-line fork-panel-error", role: "alert", "data-panel": this.props.name || undefined },
                 h("span", { className: "ap-hint-mark", "aria-hidden": true }, h(InlineGlyph, { name: "warning" })),
-                h("span", null, "这一项暂时无法显示"),
-                h("button", { type: "button", className: "ap-hint-chip", onClick: this.retry }, "重试"));
+                h("span", null, (globalThis.__dshTavernT?.("inlineField.b18e318a") ?? "这一项暂时无法显示")),
+                h("button", { type: "button", className: "ap-hint-chip", onClick: this.retry }, (globalThis.__dshTavernT?.("common.e2d53a6d") ?? "重试")));
             return this.props.lead ? h(React.Fragment, null, this.props.lead, line) : line;
         }
     };
@@ -537,10 +559,10 @@ function PanelBoundary(props) {
 }
 function EmptyState(props) {
     const h = React.createElement, p = props || {};
-    const q = String(p.query || "").trim(), searching = !!q, filtered = !!p.filter, noun = p.noun || "条目";
-    const line = p.text || (searching ? "没有找到「" + q + "」" : filtered ? "没有「" + p.filter + "」" + noun : "还没有" + noun);
+    const q = String(p.query || "").trim(), searching = !!q, filtered = !!p.filter, noun = p.noun || (globalThis.__dshTavernT?.("common.4e5f90ff") ?? "条目");
+    const line = p.text || (searching ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("inlineField.81bb7afb", { p0: q }) : ("没有找到「" + q + "」")) : filtered ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("inlineField.671f7857", { p0: p.filter, p1: noun }) : ("没有「" + p.filter + "」" + noun)) : (globalThis.__dshTavernT ? globalThis.__dshTavernT("inlineField.533ad213", { p0: noun }) : ("还没有" + noun)));
     const quiet = !!p.plain && searching && !filtered;
-    const clear = !quiet && (searching || filtered) && p.onClear ? (searching && filtered ? "清除搜索和筛选" : searching ? "清除搜索" : "清除筛选") : "";
+    const clear = !quiet && (searching || filtered) && p.onClear ? (searching && filtered ? (globalThis.__dshTavernT?.("inlineField.03b54137") ?? "清除搜索和筛选") : searching ? (globalThis.__dshTavernT?.("inlineField.318ea18e") ?? "清除搜索") : (globalThis.__dshTavernT?.("common.4bbc4e5f") ?? "清除筛选")) : "";
     const name = searching ? "search" : filtered ? "filter" : !p.icon || typeof p.icon === "string" ? p.icon || "empty" : null;
     const icon = name ? h("svg", { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none" },
         h("path", { d: EMPTY_GLYPHS[name] || EMPTY_GLYPHS.empty, stroke: "currentColor", strokeWidth: 1.3, strokeLinecap: "round", strokeLinejoin: "round" })) : p.icon;
@@ -659,4 +681,63 @@ function InlineAdd(props) {
         onKeyDown: event => { if (event.key === "Enter") { event.preventDefault(); accept(); } else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); cancel(); } } });
     if (p.bare) return box;
     return h("div", { className: p.className || "fork-inline-add-row" }, box, p.children);
+}
+// Drag a row with the mouse, long-press then drag on touch, or Alt+↑ / Alt+↓ on a focused row: the one list reorder
+// (the 素材库 figure list, a card's world books). useListReorder({ids, enabled, onMove}) → row(id): props for that row
+// (inside a [role=listbox]), and `dragging` for the list. onMove(id, beforeId) moves `id` in front of `beforeId` (null =
+// to the end) — the caller writes it (one write per drop). A touch hold released without moving is the row's long press:
+// it reaches the row as a contextmenu event, so the row's menu (useContextMenu with hold:false) opens.
+// scrollParent(el): the nearest ancestor that scrolls vertically (or null).
+function scrollParent(el) { for (let node = el; node && node.nodeType === 1; node = node.parentElement) { const y = getComputedStyle(node).overflowY; if (y === "auto" || y === "scroll") return node; } return null; }
+const REORDER_HOLD_MS=400,REORDER_SLOP=6,REORDER_EDGE=36;
+function useListReorder({ids,enabled,onMove}) {
+  const [drag,setDrag]=React.useState(null),live=React.useRef(null);
+  React.useEffect(()=>()=>live.current?.stop(),[]);
+  // The row whose upper half holds y (insert in front of it), or null past the last row. Rows are read from the DOM, so a
+  // windowed list counts only what is mounted — the rows around the pointer always are.
+  const beforeAt=(list,y)=>{for(const row of list.querySelectorAll('[data-reorder-id]')){const r=row.getBoundingClientRect();if(y<r.top+r.height/2)return row.dataset.reorderId;}return null;};
+  // A drop that leaves the order as it is (onto itself or the row right after it) shows no marker and writes nothing.
+  const changes=(id,before)=>{const at=ids.indexOf(id);return before!==id&&before!==(ids[at+1]??null);};
+  function down(e,id) {
+    if(!enabled||live.current||e.button!==0||e.target?.closest?.('[aria-haspopup],input,textarea'))return;
+    const list=e.currentTarget.closest('[role=listbox]');if(!list)return;
+    const touch=e.pointerType!=='mouse',pointer=e.pointerId,x0=e.clientX,y0=e.clientY,scroller=scrollParent(list),doc=list.ownerDocument,win=doc.defaultView,rowEl=e.currentTarget;
+    const s={active:false,moved:false,before:undefined,y:y0,timer:0,frame:0};
+    const begin=()=>{s.active=true;s.timer=0;win.getSelection?.()?.removeAllRanges?.();setDrag({id,before:undefined});
+      // Near the scroll box's top / bottom edge the list scrolls while the row is held there.
+      const tick=()=>{const r=scroller?.getBoundingClientRect();if(r){const d=s.y<r.top+REORDER_EDGE?-1:s.y>r.bottom-REORDER_EDGE?1:0;if(d){scroller.scrollTop+=d*8;aim();}}s.frame=win.requestAnimationFrame(tick);};
+      s.frame=win.requestAnimationFrame(tick);};
+    const aim=()=>{const before=beforeAt(list,s.y),shown=changes(id,before)?before:undefined;if(shown!==s.before){s.before=shown;setDrag({id,before:shown});}};
+    const move=ev=>{if(ev.pointerId!==pointer)return;s.y=ev.clientY;
+      if(!s.active){if(Math.hypot(ev.clientX-x0,ev.clientY-y0)<=REORDER_SLOP)return;if(touch)return stop();begin();}
+      if(Math.hypot(ev.clientX-x0,ev.clientY-y0)>REORDER_SLOP)s.moved=true;
+      ev.preventDefault();aim();};
+    // Once a touch drag runs the page must not scroll under it; before that a swipe scrolls as usual (and cancels the hold).
+    const touchmove=ev=>{if(s.active)ev.preventDefault();};
+    const noMenu=ev=>{if(s.active||s.timer)ev.preventDefault();};
+    const up=ev=>{if(ev.pointerId!==pointer)return;const {active,before,moved}=s;stop();if(!active)return;
+      // The release must not also click the row (select it) or whatever it ends over.
+      const swallow=c=>{c.stopPropagation();c.preventDefault();};win.addEventListener('click',swallow,{capture:true,once:true});win.setTimeout(()=>win.removeEventListener('click',swallow,true),0);
+      if(touch&&!moved)rowEl.dispatchEvent(new win.MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:x0,clientY:y0}));
+      else if(before!==undefined)onMove(id,before);};
+    const cancel=ev=>{if(ev.pointerId===pointer)stop();};
+    const stop=()=>{win.clearTimeout(s.timer);win.cancelAnimationFrame(s.frame);live.current=null;setDrag(null);
+      doc.removeEventListener('pointermove',move);doc.removeEventListener('pointerup',up);doc.removeEventListener('pointercancel',cancel);
+      doc.removeEventListener('touchmove',touchmove,{passive:false});doc.removeEventListener('contextmenu',noMenu);};
+    live.current={stop};
+    doc.addEventListener('pointermove',move);doc.addEventListener('pointerup',up);doc.addEventListener('pointercancel',cancel);
+    doc.addEventListener('touchmove',touchmove,{passive:false});doc.addEventListener('contextmenu',noMenu);
+    if(touch)s.timer=win.setTimeout(begin,REORDER_HOLD_MS);
+  }
+  const keys=(e,id)=>{
+    if(!enabled||!e.altKey||(e.key!=='ArrowUp'&&e.key!=='ArrowDown'))return;
+    e.preventDefault();e.stopPropagation();const at=ids.indexOf(id);
+    if(e.key==='ArrowUp'&&at>0)onMove(id,ids[at-1]);
+    if(e.key==='ArrowDown'&&at<ids.length-1)onMove(id,ids[at+2]??null);
+  };
+  const last=ids[ids.length-1];
+  const row=id=>enabled?{'data-reorder-id':id,'aria-keyshortcuts':'Alt+ArrowUp Alt+ArrowDown',onPointerDown:e=>down(e,id),onKeyDown:e=>keys(e,id),
+    'data-dragging':drag?.id===id||undefined,
+    'data-drop':drag&&drag.before!==undefined?(drag.before===id?'before':drag.before===null&&id===last?'after':undefined):undefined}:{};
+  return {row,dragging:!!drag};
 }

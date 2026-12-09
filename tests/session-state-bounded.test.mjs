@@ -24,7 +24,7 @@ for(const count of [20,400,10000])test(`warm scoped session input stays bounded 
  assert.deepEqual(state.messages[count-1],(await store.readSessionState('c')).messages[count-1])
 })
 
-import {createSessionStateView} from '../tavern-plugin/lib/domain/chat-session-state.js'
+import {createSessionStateView,projectChatSessionState} from '../tavern-plugin/lib/domain/chat-session-state.js'
 test('rollback view reuses native immutable evidence for variable-only revisions',()=>{
  let visits=0
  const events=Object.freeze(new Proxy(Array.from({length:400},(_,seq)=>Object.freeze({seq,type:'session/note',data:{}})),{get(t,k,r){if(/^\d+$/.test(String(k)))visits++;return Reflect.get(t,k,r)}}))
@@ -87,4 +87,59 @@ for(const count of [20,400,10000])test(`unchanged regenerated mappings are not r
  assert.equal(initial.regeneratedDshTurns['1'],100)
  const unknown=projector.volatile({...chat,_storageRevision:4,regeneratedDshTurns:{'1':777}}, {}, {baseRevision:3,indices:[],layoutChanged:false})
  assert.equal(unknown.regeneratedDshTurns['1'],777,'unknown header changes must rebuild')
+})
+
+test('cold native readSessionState matches warm projectChatSessionState across volatile header fields', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-cold-parity-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const open = () => createChatJournalStore({ dataRoot: root, newConversations: true })
+  const writer = open()
+  await writer.update('c', () => ({
+    id: 'c', sessionId: 's', mode: 'story', _storageRevision: 1,
+    settleStatus: 'pending', settleError: null,
+    foregroundError: { turn: 2, requestId: 'req-1', code: 'FAILED', message: 'boom' },
+    ledger: { version: 1, summary: 'ledger-summary' },
+    ledgerTask: { status: 'running', updatedAt: 100 },
+    userInputEdits: { '2': { editedAt: 200 } },
+    lastCardSave: { turn: 2, path: 'cards/a.png', createsCard: false, changed: true },
+    mvu: { enabled: true, owner: 'official', openingInitialization: { version: 2, status: 'pending' }, openingStartVariables: { huge: 'skip' } },
+    regenInProgress: true,
+    regenRecovery: {
+      targetMessageUid: 'uid-2', unansweredTail: true, storyTurn: 2, temporaryReplacingTurn: 2,
+      candidateFrame: { source: { narrativeDamperOutcome: { kind: 'ok' } }, hugePrompt: 'skip' }
+    },
+    messages: [{ role: 'user', turn: 1, text: 'hi' }, { role: 'assistant', turn: 1, text: 'hello' }]
+  }))
+  const warm = await writer.readSessionState('c')
+  const cold = await open().readSessionState('c')
+  assert.deepEqual(cold, warm)
+  assert.deepEqual(cold.foregroundError, { turn: 2, requestId: 'req-1', code: 'FAILED', message: 'boom' })
+  assert.equal(cold.settleStatus, 'pending')
+  assert.deepEqual(cold.ledger, { version: 1, summary: 'ledger-summary' })
+  assert.deepEqual(cold.ledgerTask, { status: 'running', updatedAt: 100 })
+  assert.deepEqual(cold.userInputEdits, { '2': { editedAt: 200 } })
+  assert.deepEqual(cold.lastCardSave, { turn: 2, path: 'cards/a.png', createsCard: false, changed: true })
+  assert.deepEqual(cold.mvu, { enabled: true, owner: 'official', openingInitialization: { version: 2, status: 'pending' } })
+  assert.deepEqual(cold.regenRecovery, {
+    targetMessageUid: 'uid-2', unansweredTail: true, storyTurn: 2, temporaryReplacingTurn: 2, damperOutcome: { kind: 'ok' }
+  })
+})
+
+test('card 会话状态带 nativeCommits，story 不带，冷读与内存投影一致', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-card-commits-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const commits = { 1: { turn: 1, userText: '一', before: { ledger: { summary: '大对象' } } } }
+  const messages = [{ role: 'user', turn: 1, text: '一' }, { role: 'assistant', turn: 1, text: '正文' }]
+  const writer = createChatJournalStore({ dataRoot: root, newConversations: true })
+  for (const mode of ['card', 'story']) await writer.update(mode, () => ({
+    id: mode, sessionId: 's', mode, _storageRevision: 1, nativeCommits: commits, messages
+  }))
+  const cold = createChatJournalStore({ dataRoot: root })
+  const cardChat = { id: 'card', sessionId: 's', mode: 'card', _storageRevision: 1, nativeCommits: commits, messages }
+  const warm = projectChatSessionState(cardChat)
+  const cardState = await cold.readSessionState('card')
+  assert.deepEqual(cardState.nativeCommits, warm.nativeCommits)
+  assert.equal(warm.nativeCommits[1].before.ledger.summary, '大对象')
+  assert.equal((await cold.readSessionState('story')).nativeCommits, undefined)
+  assert.equal(projectChatSessionState({ ...cardChat, mode: 'story' }).nativeCommits, undefined)
 })

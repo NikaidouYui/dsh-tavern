@@ -2,8 +2,14 @@ function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
 }
 
+// A provider that ends its answer early names only its own finish reason (pi-ai: `Provider stopped with: REASON`).
+const PROVIDER_STOP = /^Provider stopped with: ([A-Z_]+)$/
+
 function failureMessage(error) {
-  return '这一轮没有生成正文：' + (str(error.message).trim() || '模型请求失败')
+  const message = str(error.message).trim()
+  const stop = PROVIDER_STOP.exec(message)
+  if (stop) return '这一轮没有生成正文：模型提前结束了回答（' + stop[1] + '），可以重新生成这一轮'
+  return '这一轮没有生成正文：' + (message || '模型请求失败')
 }
 
 /** Pull a persistent background cycle only when the foreground needs its result. */
@@ -20,8 +26,30 @@ export function createForegroundHandoff(options = {}) {
     throw new Error('Foreground Handoff 缺少回合、存储或后台任务 adapter')
   }
 
+  const turnOutcomes = new Map()
+  function turnKey(sessionId, turn) {
+    return str(sessionId) + ':' + Number(turn)
+  }
+  function rememberTurnOutcome(sessionId, turn, outcome) {
+    if (!Number.isSafeInteger(Number(turn))) return
+    const key = turnKey(sessionId, turn)
+    turnOutcomes.delete(key)
+    turnOutcomes.set(key, outcome)
+    if (turnOutcomes.size > 200) turnOutcomes.delete(turnOutcomes.keys().next().value)
+  }
+  function consumeTurnOutcome(sessionId, turn) {
+    if (!Number.isSafeInteger(Number(turn))) return undefined
+    const key = turnKey(sessionId, turn)
+    const outcome = turnOutcomes.get(key)
+    turnOutcomes.delete(key)
+    return outcome
+  }
+
   async function finalize(input) {
-    return await turns.finalize(input)
+    const result = await turns.finalize(input)
+    if (result?.detached === true) rememberTurnOutcome(input?.sessionId, input?.turn, 'detached')
+    else if (result?.saved === true) rememberTurnOutcome(input?.sessionId, input?.turn, 'committed')
+    return result
   }
 
   async function syncCandidateMessageId(sessionId, requestId, messageId) {
@@ -40,7 +68,10 @@ export function createForegroundHandoff(options = {}) {
   async function awaitOpening(sessionId) {
     const opening = store.openingStateForSession ? await store.openingStateForSession(sessionId) : null
     const chat = opening ? opening.chat : await store.chatForSession(sessionId)
-    if (openingPending(chat)) await options.scriptDispatch.waitUntilReady(sessionId)
+    if (openingPending(chat)) {
+      options.demandScriptRuntime?.(sessionId)
+      await options.scriptDispatch.waitUntilReady(sessionId)
+    }
   }
 
   async function prepare(input) {
@@ -58,7 +89,10 @@ export function createForegroundHandoff(options = {}) {
       const marked = await store.chatForSession(input.sessionId)
       if (marked?.regenRecovery?.candidateFrame?.kind === 'foreground') return await turns.prepare(input)
     }
-    if (openingPending(chat)) await options.scriptDispatch.waitUntilReady(input.sessionId)
+    if (openingPending(chat)) {
+      options.demandScriptRuntime?.(input.sessionId)
+      await options.scriptDispatch.waitUntilReady(input.sessionId)
+    }
     // The tasks the next turn waits for (blocksNextTurn: settlement, plugin tasks) finish first.
     if (chat !== undefined) await options.beforeNextTurn?.(chat)
     // A failed turn is cleaned up after the failure, but that may not have happened (no live
@@ -94,7 +128,20 @@ export function createForegroundHandoff(options = {}) {
 
   function end(input = {}) {
     const reason = str(input.reason)
+    const outcome = consumeTurnOutcome(input.sessionId, input.turn)
     if (reason === 'completed' || reason === 'max-tokens') {
+      if (outcome === 'detached') return false
+      if (outcome !== 'committed') {
+        if (input.edit === true) return false
+        void options.cancelPresentation?.(input.sessionId)
+        options.turnDiscarded?.(input.sessionId, input.turn)
+        later(async function () {
+          const target = { sessionId: input.sessionId, turn: input.turn }
+          await turns.discard(target)
+          if (cleanupFailedTurn !== null) await cleanupFailedTurn(target)
+        }, '清理未提交前台回合')
+        return false
+      }
       later(async function () {
         const chat = await (store.stateForSession || store.chatForSession)(input.sessionId)
         if (chat === undefined) return
@@ -103,14 +150,20 @@ export function createForegroundHandoff(options = {}) {
         if (chat.regenInProgress === true) return
         // Independent session: start from the host's committed body, never await settlement.
         // A Tavern edit's own turn writes no reply: it is 剧情回退或改写, announced by the edit.
-        if (input.edit !== true) options.replyCommitted?.(input.sessionId)
+        if (input.edit !== true) {
+          const notified = options.replyCommitted?.(input.sessionId)
+          if (notified && typeof notified.then === 'function') await notified
+        }
         const activity = tasks.activity(chat)
         if (activity.role === 'settlement' && (activity.phase === 'pending' || activity.phase === 'running')) {
           await queueBackground(chat.id)
+        } else if (input.edit !== true && await options.hasAfterTasks?.(input.sessionId)) {
+          await queueBackground(chat.id, { afterOnly: true })
         }
       }, '启动后台结算')
       return true
     }
+    if (input.edit !== true) void options.cancelPresentation?.(input.sessionId)
     options.turnDiscarded?.(input.sessionId, input.turn)
     later(async function () {
       const target = { sessionId: input.sessionId, turn: input.turn }
@@ -134,21 +187,15 @@ export function createForegroundHandoff(options = {}) {
       try {
         const chat = await (store.readState || store.readChat)(chatId)
         if (chat === undefined) continue
-        await tasks.recover(chat, startedBefore ? { startedBefore } : {})
+        await tasks.recover(chat, {
+          ...(startedBefore ? { startedBefore } : {}),
+          ...(store.readState ? { prefetchedState: chat } : {})
+        })
       } catch (error) {
         logger.error('dsh-tavern: 恢复后台周期失败 ' + str(chatId), error && error.message || error)
       }
     }
   }
 
-  /** 在即将开始普通前台回合前清理未清理的失败轮及被放弃的重生成目标；重生成进行中不触发。 */
-  async function clearFailedTurns(sessionId) {
-    const chat = await (store.stateForSession || store.chatForSession)?.(sessionId)
-    if (chat === undefined) return 0
-    if (!['story', 'script'].includes(chat.mode || 'story')) return 0
-    if (chat.regenInProgress === true) return 0
-    return Number(await options.clearFailedTurns?.(sessionId)) || 0
-  }
-
-  return Object.freeze({ awaitOpening, prepare, clearFailedTurns, finalize, syncCandidateMessageId, end, recover })
+  return Object.freeze({ awaitOpening, prepare, finalize, syncCandidateMessageId, end, recover })
 }

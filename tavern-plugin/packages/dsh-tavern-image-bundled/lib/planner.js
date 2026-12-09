@@ -1,74 +1,42 @@
+import { drawImageTool, drawImageToolWithLayout } from './draw-image-tool.js'
+import { normalizePlannedImageLayout } from './job-limits.js'
 import { STRUCTURED_PROMPT_GUIDANCE } from './prompt-presets.js'
-import { libraryImageDetails, libraryPromptOverride } from './library-prompts.js'
+import { characterLibraryPrompt, libraryImageDetails, libraryPromptOverride } from './library-prompts.js'
 
-/**
- * 生图规划：把正文交给"图图"（一个后台模型调用），换回一组 <image> 块。
- *
- * 这一层让前台模型完全不用管图 —— 它只管写正文；配哪几张、插在哪、
- * 用什么提示词，全部由这里另起一次模型调用决定。
- *
- * 规则和输出格式沿用「comfyui 正文生图变量」世界书的约定：
- *   <images><image>
- *     <regex>原文里一字不差的一句话</regex>      ← 图插在这句之后
- *     <title_styled>标题</title_styled>
- *     <Tag_think>画面思考</Tag_think>
- *     <size>分辨率</size>
- *     <prompts>女主姓名, 英文自然语言长句, 句尾Booru标签</prompts>
- *   </image></images>
- */
+export function drawingTool({ agentLayout, storyTools }) {
+  const tool = agentLayout ? drawImageToolWithLayout : drawImageTool
+  return !storyTools ? tool : { ...tool, parameters: { ...tool.parameters, properties: {
+    ...tool.parameters.properties, styleId: { type: 'string', description: '本张临时画风。填写 find_image_assets 返回的准确画风 ID。省略沿用当前设置。' },
+  } } }
+}
 
-/** 世界书条目的默认选择：任务规则区（0-19）、思考模式、以及角色/服装库的说明。 */
 export const RULE_ENTRY_HINT = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 142]
 
 export function worldbookEntries(raw) {
   const inner = raw && typeof raw === 'object' ? Object.values(raw)[0] : null
   const list = inner && typeof inner === 'object' && Array.isArray(inner.entries) ? inner.entries : []
-  return list.map((entry, index) => ({
-    index,
-    comment: String(entry?.comment ?? entry?.name ?? `条目 ${index}`),
-    content: String(entry?.content ?? ''),
-    length: String(entry?.content ?? '').length,
-  }))
+  return list.map((entry, index) => {
+    const content = String(entry?.content ?? '')
+    return { index, comment: String(entry?.comment ?? entry?.name ?? `条目 ${index}`), content, length: content.length }
+  })
 }
 
-/**
- * 剥掉"给别的引擎看的"语法，只留给人/模型读的规则正文。
- *
- * 世界书常被 MVU 复用，条目开头会有 {@setvar::生图数量::3-5@}、
- * <system_override> 这类标记 —— 它们是给 Tavern/MVU 的，发给画图规划模型只会干扰，
- * 尤其像"生图数量"这种参数，应该由插件设置说了算，不能被世界书覆盖。
- */
 export function stripEngineSyntax(text) {
-  let out = String(text ?? '')
-  // MVU 的变量赋值：{@setvar::名字::值@} / {@getvar::名字@} / {@setvar:id@}
-  out = out.replace(/\{@\s*(?:set|get|add|inc|dec)var[^@]*@\}/gi, '')
-  // 别的插件常用的 {{...}} 宏
-  out = out.replace(/\{\{[^{}]{0,80}\}\}/g, '')
-  // 纯包装标签：<system_override> </system_override> 之类
-  out = out.replace(/<\/?(?:system_override|system|override|attention|hint)>/gi, '')
-  // 收尾：清掉多余空行
-  return out.split('\n').map(l => l.replace(/\s+$/, '')).join('\n').replace(/\n{3,}/g, '\n\n').trim()
+  return String(text ?? '')
+    .replace(/\{@\s*(?:set|get|add|inc|dec)var[^@]*@\}/gi, '')
+    .replace(/\{\{[^{}]{0,80}\}\}/g, '')
+    .replace(/<\/?(?:system_override|system|override|attention|hint)>/gi, '')
+    .split('\n').map(l => l.replace(/\s+$/, '')).join('\n').replace(/\n{3,}/g, '\n\n').trim()
 }
 
-/**
- * 把世界书条目拼成一段规则文本。
- *
- * 开关只有一个：条目自己的 enabled（在世界书 tab 里勾）。
- * 之所以还留 selected 参数，是为了兼容"条目上没有 enabled 字段"的旧数据 ——
- * 那种情况才回退到用 plannerEntries / 默认规则区。
- */
 export function rulesFromEntries(entries, selected) {
   const hasEnabled = entries.some(e => e && 'enabled' in e)
   const wanted = Array.isArray(selected) && selected.length ? new Set(selected.map(Number)) : new Set(RULE_ENTRY_HINT)
   const blocks = []
   for (const entry of entries) {
-    // enabled 是唯一开关；没有 enabled 字段时才用老的 chosen 列表
-    if (hasEnabled) {
-      if (entry.enabled === false) continue
-    } else if (!wanted.has(entry.index)) continue
+    if (hasEnabled ? entry.enabled === false : !wanted.has(entry.index)) continue
     const body = stripEngineSyntax(entry.content)
-    if (!body.trim()) continue
-    blocks.push(`<!-- ${entry.comment} -->\n${body}`)
+    if (body.trim()) blocks.push(`<!-- ${entry.comment} -->\n${body}`)
   }
   return blocks.join('\n\n')
 }
@@ -81,12 +49,12 @@ function tagInner(chunk, tag) {
 
 const CHARACTER_BLOCK_RE = /<character_(\d+)\b[^>]*>([\s\S]*?)<\/character_\1>/gi
 
-function collectCharacterBlocks(chunk) {
+function collectCharacterBlocks(chunk, withNumber = false) {
   const list = []
   for (const hit of String(chunk ?? '').matchAll(CHARACTER_BLOCK_RE)) {
     const prompt = tagInner(hit[2], 'prompt')
     if (!prompt) continue
-    list.push({ prompt, centers: tagInner(hit[2], 'centers') || tagInner(hit[2], 'center'), uc: tagInner(hit[2], 'uc') || tagInner(hit[2], 'negative') })
+    list.push({ ...(withNumber ? { number: Number(hit[1]) } : {}), prompt, centers: tagInner(hit[2], 'centers') || tagInner(hit[2], 'center'), uc: tagInner(hit[2], 'uc') || tagInner(hit[2], 'negative') })
   }
   return list
 }
@@ -95,6 +63,19 @@ function collectCharacterBlocks(chunk) {
 // not only a comma-delimited tag list. Subjects metadata is never image prompt text.
 const stripSubjectBlocks = text => String(text).replace(/<subjects\b[^>]*>[\s\S]*?<\/subjects\s*>/gi, '')
 const promptBody = text => stripSubjectBlocks(text).replace(/<\/?[a-z][\w-]*[^>]*>/gi, ' ').trim()
+
+// A planner can echo its routing fields inside a caption. Keep the fields on the plan.
+const stripImagePlacementTags = text => text.replace(/<(image_layout|imageLayout|regex|regex_mount|挂载文本)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+
+export function stripImagePlacement(text) {
+  return stripImagePlacementTags(String(text ?? ''))
+    .replace(/^[ \t]*(?:【(?:正文排版|插图排版|挂载位置)】[ \t]*[:：]?|(?:正文排版|插图排版|挂载位置)[ \t]*[:：])[^\r\n]*(?:\r?\n|$)/gmu, '')
+    .replace(/(?:["']?(?:image_layout|imageLayout)["']?\s*[:：]\s*)?\{([^{}]*)\}/g, (match, inner) => {
+      const keys = [...inner.matchAll(/"([^"]+)"\s*:/g)].map(item => item[1])
+      return keys.length === 3 && ['align', 'width', 'wrap'].every(key => keys.includes(key)) ? '' : match
+    })
+    .trim()
+}
 
 function splitPromptsBlock(rawPrompts, wholeBlock = rawPrompts) {
   // Remove routing metadata before every path, including explicit scene and
@@ -123,55 +104,47 @@ export function parsePromptsBlock(text) {
   return splitPromptsBlock(raw, raw)
 }
 
-export function formatPromptsBlock(scene, characters) {
+export function formatPromptsBlock(scene, characters, { keepNumbers = false } = {}) {
   const lines = ['<scene_composition>' + String(scene ?? '').trim() + '</scene_composition>']
   ;(Array.isArray(characters) ? characters : []).forEach((item, index) => {
     const prompt = String(item?.prompt ?? '').trim()
     if (!prompt) return
-    const n = index + 1
+    const n = keepNumbers && item?.number != null ? item.number : index + 1
     lines.push('<character_' + n + '>', '<prompt>' + prompt + '</prompt>')
-    const centers = String(item?.centers ?? '').trim()
+    const centers = String(item?.centers ?? '').trim(), uc = String(item?.uc ?? '').trim()
     if (centers) lines.push('<centers>' + centers + '</centers>')
-    const uc = String(item?.uc ?? '').trim()
     if (uc) lines.push('<uc>' + uc + '</uc>')
     lines.push('</character_' + n + '>')
   })
   return lines.join('\n')
 }
 
+export function editableJobPrompt(job) {
+  const scene = String(job?.params?.rawTag || job?.params?.tag || job?.positive || '')
+  const characters = job?.params?.characters
+  return Array.isArray(characters) && characters.some(item => item?.prompt) && !/<scene_composition|<character_\d/i.test(scene)
+    ? formatPromptsBlock(scene, characters) : scene
+}
+
 /** Merge a model's edited structure with original per-character metadata. */
 export function preserveCharacterMetadata(originalText, revisedText, fallbackCharacters = []) {
-  const before = parsePromptsBlock(originalText)
-  const revised = stripSubjectBlocks(revisedText ?? '')
+  const before = parsePromptsBlock(originalText), revised = stripSubjectBlocks(revisedText ?? '')
   const after = /<scene_composition|<character_\d/i.test(revised)
-    ? parsePromptsBlock(revised)
-    : { scene: revised.replace(/<[^>]+>/g, '').trim(), characters: [] }
-  const numberedBlocks = text => [...stripSubjectBlocks(text ?? '').matchAll(CHARACTER_BLOCK_RE)]
-    .filter(hit => tagInner(hit[2], 'prompt'))
-    .map(hit => ({ number: Number(hit[1]), prompt: tagInner(hit[2], 'prompt'), centers: tagInner(hit[2], 'centers') || tagInner(hit[2], 'center'), uc: tagInner(hit[2], 'uc') || tagInner(hit[2], 'negative') }))
-  const originalByNumber = new Map(numberedBlocks(originalText).map(item => [item.number, item]))
-  const revisedBlocks = numberedBlocks(revised)
-  // If the model returns unnumbered/plain text, keep the source roster as before.
+    ? parsePromptsBlock(revised) : { scene: revised.replace(/<[^>]+>/g, '').trim(), characters: [] }
+  const origBlocks = collectCharacterBlocks(stripSubjectBlocks(originalText ?? ''), true)
+  const revisedBlocks = collectCharacterBlocks(revised, true)
   if (!revisedBlocks.length) {
     return formatPromptsBlock(after.scene || before.scene, before.characters.length ? before.characters : fallbackCharacters)
   }
+  const origByNum = new Map(origBlocks.map(item => [item.number, item]))
   const seen = new Set()
   const merged = revisedBlocks.map(item => {
     seen.add(item.number)
-    const original = originalByNumber.get(item.number)
-    return { number: item.number, prompt: item.prompt, centers: item.centers || original?.centers || '', uc: item.uc || original?.uc || '' }
+    const orig = origByNum.get(item.number)
+    return { number: item.number, prompt: item.prompt, centers: item.centers || orig?.centers || '', uc: item.uc || orig?.uc || '' }
   })
-  for (const item of numberedBlocks(originalText)) {
-    if (!seen.has(item.number)) merged.push({ ...item })
-  }
-  const lines = ['<scene_composition>' + String(after.scene || before.scene).trim() + '</scene_composition>']
-  for (const item of merged) {
-    lines.push('<character_' + item.number + '>', '<prompt>' + item.prompt + '</prompt>')
-    if (item.centers) lines.push('<centers>' + item.centers + '</centers>')
-    if (item.uc) lines.push('<uc>' + item.uc + '</uc>')
-    lines.push('</character_' + item.number + '>')
-  }
-  return lines.join('\n')
+  for (const item of origBlocks) if (!seen.has(item.number)) merged.push({ ...item })
+  return formatPromptsBlock(after.scene || before.scene, merged, { keepNumbers: true })
 }
 
 function normalizeImageSubjects(value) {
@@ -226,8 +199,15 @@ function splitSceneSubjects(scene) {
   return { scene }
 }
 
+function parsePlannedImageLayout(body) {
+  const raw = tagInner(body, 'image_layout')
+  if (!raw || raw.length > 200) return null
+  try { return normalizePlannedImageLayout(JSON.parse(raw)) }
+  catch { return null }
+}
+
 /** Parse complete image blocks only; partial streamed blocks must not be submitted. */
-export function parseImagePlan(text) {
+export function parseImagePlan(text, { agentLayout = false } = {}) {
   const source = String(text ?? '')
   const images = []
   const blockRe = /<image\b[^>]*>([\s\S]*?)<\/image>/gi
@@ -236,9 +216,13 @@ export function parseImagePlan(text) {
     const pick = (...tags) => tags.map(tag => tagInner(body, tag)).find(Boolean) || ''
     const rawPrompts = pick('prompts', 'prompt') || pick('scene_composition')
     if (!rawPrompts) continue
-    const { scene: rawScene, characters } = splitPromptsBlock(rawPrompts, body)
-    const { scene, ...embeddedSubjects } = splitSceneSubjects(rawScene)
+    const parsed = splitPromptsBlock(stripImagePlacementTags(rawPrompts), stripImagePlacementTags(body))
+    const { scene, ...embeddedSubjects } = splitSceneSubjects(stripImagePlacement(parsed.scene))
+    const characters = parsed.characters.map(character => ({
+      ...character, prompt: stripImagePlacement(character.prompt), uc: stripImagePlacement(character.uc),
+    })).filter(character => character.prompt)
     const taggedSubjects = parseImageSubjects(body)
+    const imageLayout = agentLayout && parsePlannedImageLayout(body)
     if (!scene.trim() && !characters.length) continue
     images.push({
       mount: pick('regex', '挂载文本', 'regex_mount'),
@@ -246,8 +230,9 @@ export function parseImagePlan(text) {
       think: pick('Tag_think', 'think'),
       size: pick('size'),
       prompts: scene,
-      ...(pick('negative_prompt', 'negative') ? { negative: pick('negative_prompt', 'negative') } : {}),
+      ...(pick('negative_prompt', 'negative') ? { negative: stripImagePlacement(pick('negative_prompt', 'negative')) } : {}),
       characters,
+      ...(imageLayout && { imageLayout }),
       ...(taggedSubjects.subjects || taggedSubjects.subjectsError ? taggedSubjects : embeddedSubjects),
     })
   }
@@ -345,7 +330,7 @@ export function outfitsMentioned(outfits, text) {
   })
 }
 
-export function characterRoster(definitions, { fullTraits = false, text = '', identityReferences = false, strictWardrobe = false, hasIdentityReference = character => Boolean(character.referenceImage?.id) } = {}) {
+export function characterRoster(definitions, { fullTraits = false, text = '', identityReferences = false, strictWardrobe = false, includeOutfitBack = true, hasIdentityReference = character => Boolean(character.referenceImage?.id) } = {}) {
   const blocks = []
   const printedOutfits = []
   for (const character of definitions?.characters ?? []) {
@@ -361,6 +346,11 @@ export function characterRoster(definitions, { fullTraits = false, text = '', id
       : '  有身份参考图（此处只列出可用性，规划模型未收到图片）')
     if (String(character.consistencyText ?? '').trim()) lines.push('  身份一致性补充：' + clip(character.consistencyText, 700))
     const raw = libraryPromptOverride(character)
+    if (useReference && !fullTraits) {
+      const appearance = characterLibraryPrompt(character, { mode: 'natural', traitMode: 'sfw' })
+        .split('\n').map(line => clip(line, 110)).filter(Boolean).join(' / ')
+      if (appearance) lines.push('  人物库外貌（仅用于辨认人物与性别，不抄进画面；与正文称谓冲突时以此为准）：' + appearance)
+    }
     if (!useReference) {
       if (raw) lines.push('  人物提示词（通过人物名引用）：' + clip(raw, fullTraits ? 700 : 180))
       const details = clip(libraryImageDetails(character).join('\n'), 180)
@@ -375,7 +365,7 @@ export function characterRoster(definitions, { fullTraits = false, text = '', id
       if (useReference && key !== 'feature') historyTraits.push(detail)
       else lines.push(detail)
     }
-    if (historyTraits.length) lines.push('  固定外貌旧值（仅用于 character_updates 核对明确的永久变化，不写进画面正文）：', ...historyTraits)
+    if (historyTraits.length) lines.push('  固定外貌旧值（仅用于 character_updates 核对明确的永久变化，以及按人物库辨认人物与性别；不写进画面正文）：', ...historyTraits)
     const outfits = (character.outfits ?? []).filter(o => o && o.enabled !== false)
     // 同一角色的另一个形态（名字互为前缀）如果服装表完全相同，就不再重复列一遍。
     const signature = outfits.map(o => String(o.name ?? '')).join('|')
@@ -385,7 +375,8 @@ export function characterRoster(definitions, { fullTraits = false, text = '', id
       printedOutfits.push({ name, signature })
       const describe = o => {
         const raw = libraryPromptOverride(o)
-        const bits = [o.upper, o.lower, o.shoes, o.accessory, o.full, o.back].map(v => clip(v, 55)).filter(v => v && !/^(?:none|n\/a|null)$/i.test(v))
+        const layers = includeOutfitBack ? [o.upper, o.upperBack, o.lower, o.lowerBack] : [o.upper, o.lower]
+        const bits = [...layers, o.shoes, o.accessory, o.full, o.back].map(v => clip(v, 55)).filter(v => v && !/^(?:none|n\/a|null)$/i.test(v))
         const details = clip(libraryImageDetails(o).join('\n'), 100)
         return (o.name || '未命名') + ' = ' + ([raw === null ? bits.join(' / ') : clip(raw, 180), details].filter(Boolean).join(' / ') || '（未填）')
       }
@@ -425,7 +416,16 @@ export function characterRoster(definitions, { fullTraits = false, text = '', id
 }
 
 /** 拼规划用的 system：世界书规则 + 角色清单 + 张数 + 额外叮嘱。 */
-export function buildPlannerSystem({ rules, dynamicRules = '', visualEntries = '', roster, rosterIndex = '', count, extra, context, smartSelection = false, characterUpdates = false, force = false, promptMode = '', compactWorldbook = false, identityReferences = false, referenceSubjects = false }) {
+export const storyImageSpacingGuidance = '多图优先选由至少一段有内容的正文隔开的分镜。若正文很短或关键画面本来就相邻，可以就近配图；保持真实的分镜锚点。'
+
+export const agentImageLayoutGuidance = [
+  '先看整轮，再给每张图安排阅读作用。揭示新地点、关键转折或需要停下来看的画面适合主图；人物反应、道具和局部动作通常是补图。多图先找视觉重心，再逐张判断补图怎么随正文读。遇到两个独立场景时，按各自的叙事分量选择。结尾有新的视觉信息才在末段配图。',
+  '把图挂在对应画面首次完整出现的自然段末，再看紧接的文字。连续旁白接着描述同一幕时，用左或右的 auto（约 30–42%）；漫长且连续的纯旁白也可以用较窄的 center + both（约 27–32%）。左右看主体朝向、同段文字起势和邻近插图。渲染器会按正文栏宽、实际图高和文字量适配。',
+  '紧接舞台对白、只有短句或画面读完就换话题时，补图可以独立靠左、靠右或小幅居中（约 34–46%，wrap=none），让气泡和短句独占一行。把 74–88% 的独立居中只用于主横图；主竖图约 44–54%，以实际生成画幅为准。正文末尾缺乏相邻旁白时使用紧凑独立布局。',
+  '例：发现怀表后继续描写修理动作，用 {"align":"right","width":36,"wrap":"auto"}；对话之间的一瞥，用 {"align":"left","width":39,"wrap":"none"}；雾散后第一次看到整座山谷，用 {"align":"center","width":82,"wrap":"none"}。返回 {align,width,wrap}，width 为正文栏的 18–100 整数百分比，wrap 为 auto、none、side 或 both。挂载段落、正文中的对齐、显示宽度和文字环绕只填各自的结构化字段。画面提示词只描述镜头里看得见的内容，画面构图与生成分辨率另外填写。结合用户排版偏好，保持正文顺序。',
+].join('\n')
+
+export function buildPlannerSystem({ rules, dynamicRules = '', visualEntries = '', roster, rosterIndex = '', count, extra, context, smartSelection = false, characterUpdates = false, force = false, promptMode = '', compactWorldbook = false, identityReferences = false, referenceSubjects = false, agentLayout = false, agentLayoutFormat = '', agentLayoutNotes = '' }) {
   const parts = []
   const structured = promptMode === 'structured'
   const natural = promptMode === 'natural'
@@ -448,9 +448,14 @@ export function buildPlannerSystem({ rules, dynamicRules = '', visualEntries = '
     // Reference planning picks each picture's references from <subjects>; the template must carry it, or planners copy the template and drop it.
     '<images><image><regex>正文中逐字一致的一句话</regex><title_styled>一句简短标题</title_styled><size>...</size>'
       + (referenceSubjects ? '<subjects>[{"characterId":"本张出镜人物的精确角色ID"}]</subjects>' : '')
+      + (agentLayout ? '<image_layout>{"align":"right","width":36,"wrap":"auto"}</image_layout>' : '')
       + '<prompts>完整画面提示词</prompts></image></images>',
     '若输出分角色 XML，必须保留输入角色块的 character_N 编号；不能按输出顺序重新编号。',
     '每张图承担不同叙事功能、景别或动作，并先呈现最重要的瞬间。每张按正文对应时点写服装、地点和外貌；若正文没有写出变化，才沿用此前已确立的状态。只根据正文，不编造。',
+    storyImageSpacingGuidance,
+    ...(agentLayout ? [agentImageLayoutGuidance + ' 把 JSON 放进每张图的 <image_layout>。'] : []),
+    ...(agentLayout && agentLayoutFormat ? [agentLayoutFormat] : []),
+    ...(agentLayout && agentLayoutNotes ? ['用户排版偏好：' + JSON.stringify(agentLayoutNotes)] : []),
     '</固定输出协议>',
   ].join('\n'))
   if (structured) parts.push('结构化分节写在每个 <image> 的 <prompts> 内，保持中文自然段与换行；分节可由世界书调整，但必须保留完整闭合的 image/regex/prompts 外层 XML 协议，以便逐图流式提交。不要将分节正文改成 JSON，也不要输出 Markdown 代码围栏。')
@@ -624,8 +629,17 @@ export function dedupeTags(text) {
   return kept.join(', ')
 }
 
+function plannerSessionId(sessionId) {
+  const id = String(sessionId ?? '').trim()
+  if (!id) return ''
+  // Avoid passing a raw game foreground sessionId into llm.stream, which would
+  // cause Tavern's llm/stream hook to classify this background planner call as
+  // a foreground turn of that game.
+  return id.startsWith('dsh-image-') ? id : 'dsh-image-planner:' + id
+}
+
 /** 真正调一次模型，把流式文本收完。 */
-export async function runPlanner(llm, { provider, model, system, text, maxTokens = 12000, temperature = 1, signal, onDelta, images, reasoningEffort, sessionId }) {
+export async function runPlanner(llm, { onDrawImage, provider, model, system, text, maxTokens = 12000, temperature = 1, signal, onDelta, images, reasoningEffort, sessionId, agentLayout = false, storyTools = false, history = [], extraTools = [], captureBlocks = false }) {
   signal?.throwIfAborted()
   if (!llm || typeof llm.stream !== 'function') throw new Error('当前 DSH 没有可用的 llm 服务')
   if (!provider || !model) throw new Error('还没在控制台里选规划用的模型')
@@ -664,8 +678,10 @@ export async function runPlanner(llm, { provider, model, system, text, maxTokens
       if (info?.reasoning?.efforts?.some(item => String(item.id) === String(reasoningEffort))) selectedEffort = String(reasoningEffort)
     } catch { /* if capability lookup is unavailable, retain the DSH default */ }
   }
+  const scopedSessionId = plannerSessionId(sessionId)
+  const submitTool = drawingTool({ agentLayout, storyTools })
   const chunks = llm.stream({
-    ...(sessionId ? { sessionId: String(sessionId) } : {}),
+    ...(scopedSessionId ? { sessionId: scopedSessionId } : {}),
     provider,
     model,
     ...(selectedEffort ? { reasoningEffort: selectedEffort } : {}),
@@ -673,21 +689,30 @@ export async function runPlanner(llm, { provider, model, system, text, maxTokens
     temperature,
     maxTokens,
     signal,
-    messages: [{ role: 'user', content }],
+    ...(onDrawImage || captureBlocks ? { tools: [submitTool, ...extraTools], toolChoice: 'auto' } : {}),
+    messages: [{ role: 'user', content }, ...history],
   })
   let output = ''
   let usage = null
   let failure = null
+  const blocks = []
+  let replayState
   for await (const chunk of chunks) {
     signal?.throwIfAborted()
     if (!chunk || typeof chunk !== 'object') continue
     if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
       output += chunk.text
       onDelta?.(chunk.text)
+    } else if (chunk.type === 'block-end') {
+      if (captureBlocks && chunk.block) blocks.push(chunk.block)
+      if (chunk.block?.type === 'tool-call' && chunk.block.name === drawImageTool.name) onDrawImage?.(chunk.block.arguments)
     } else if (chunk.type === 'usage') {
       usage = chunk.usage ?? null
+    } else if (captureBlocks && chunk.type === 'replay-state') {
+      replayState = chunk.replayState ?? chunk.state
     } else if (chunk.type === 'finish') {
       const reason = chunk.reason ?? {}
+      replayState = chunk.replayState ?? reason.replayState ?? replayState
       if (reason.kind === 'error' || reason.kind === 'aborted') {
         failure = reason.failure?.message || (reason.kind === 'aborted' ? '规划被取消' : '规划调用失败')
       }
@@ -695,7 +720,7 @@ export async function runPlanner(llm, { provider, model, system, text, maxTokens
   }
   signal?.throwIfAborted()
   if (failure && !output.trim()) throw new Error(failure)
-  return { text: output, usage, failure }
+  return { text: output, usage, failure, ...(captureBlocks && { blocks, replayState }) }
 }
 
 /** 解析设计输出的 <人物> / <服装> 块。 */
@@ -708,104 +733,48 @@ function fieldOf(body, label) {
   return String(hit[1]).trim().replace(/^\*+|\*+$/g, '').trim()
 }
 
+const DESIGN_TRAIT_FIELDS = [
+  ['feature', '角色特征'], ['face', '五官外貌'], ['faceBack', '五官外貌背面'],
+  ['bodySFW', '上半身SFW'], ['bodySFWBack', '上半身SFW背面'], ['lowerSFW', '下半身SFW'], ['lowerSFWBack', '下半身SFW背面'],
+  ['bodyNSFW', '上半身NSFW'], ['bodyNSFWBack', '上半身NSFW背面'], ['lowerNSFW', '下半身NSFW'], ['lowerNSFWBack', '下半身NSFW背面'],
+  ['negative', '负面'],
+]
+const parseOutfitBlock = (inner, includeAlias = false) => ({
+  name: fieldOf(inner, '服装名称') || (includeAlias ? fieldOf(inner, '名称') : '') || '服装',
+  upper: fieldOf(inner, '上衣'), upperBack: fieldOf(inner, '上衣背面'), lowerBack: fieldOf(inner, '下装背面'),
+  lower: fieldOf(inner, '下装'), shoes: fieldOf(inner, '鞋袜'), accessory: fieldOf(inner, '配饰'),
+  full: fieldOf(inner, '整体'), back: fieldOf(inner, '背面'), negative: fieldOf(inner, '负面'),
+})
+const normDesignKey = v => String(v ?? '').toLowerCase().replace(/[\s_\-.]/g, '')
+
 export function parseDesign(text) {
-  const source = String(text ?? '')
-  const people = []
+  const source = String(text ?? ''), people = []
   for (const match of source.matchAll(/<人物[^>]*>([\s\S]*?)<\/人物>/g)) {
     const body = match[1]
     const person = {
-      name: fieldOf(body, '中文名称'),
-      match: fieldOf(body, '英文名称'),
-      note: fieldOf(body, '角色说明'),
-      traits: {
-        feature: fieldOf(body, '角色特征'),
-        face: fieldOf(body, '五官外貌'),
-        faceBack: fieldOf(body, '五官外貌背面'),
-        bodySFW: fieldOf(body, '上半身SFW'),
-        bodySFWBack: fieldOf(body, '上半身SFW背面'),
-        lowerSFW: fieldOf(body, '下半身SFW'),
-        lowerSFWBack: fieldOf(body, '下半身SFW背面'),
-        bodyNSFW: fieldOf(body, '上半身NSFW'),
-        bodyNSFWBack: fieldOf(body, '上半身NSFW背面'),
-        lowerNSFW: fieldOf(body, '下半身NSFW'),
-        lowerNSFWBack: fieldOf(body, '下半身NSFW背面'),
-        negative: fieldOf(body, '负面'),
-      },
-      outfits: [],
-    }
-    for (const fit of body.matchAll(/<服装[^>]*>([\s\S]*?)<\/服装>/g)) {
-      const inner = fit[1]
-      person.outfits.push({
-        name: fieldOf(inner, '服装名称') || '服装',
-        upper: fieldOf(inner, '上衣'),
-        lower: fieldOf(inner, '下装'),
-        shoes: fieldOf(inner, '鞋袜'),
-        accessory: fieldOf(inner, '配饰'),
-        full: fieldOf(inner, '整体'),
-        back: fieldOf(inner, '背面'),
-        negative: fieldOf(inner, '负面'),
-      })
+      name: fieldOf(body, '中文名称'), match: fieldOf(body, '英文名称'), note: fieldOf(body, '角色说明'),
+      traits: Object.fromEntries(DESIGN_TRAIT_FIELDS.map(([key, label]) => [key, fieldOf(body, label)])),
+      outfits: [...body.matchAll(/<服装[^>]*>([\s\S]*?)<\/服装>/g)].map(fit => parseOutfitBlock(fit[1])),
     }
     if (person.name || person.traits.face) people.push(person)
   }
-
-  // 服装块也可能写在 <人物> 外面（规范里就是"人物1 → 人物1的服装 → 人物2 → …"），
-  // 靠「归属人」关联到对应角色。这里把没被上面吃掉的服装块补挂上去。
   if (people.length) {
-    const inside = people.reduce((n, p) => n + (p.outfits?.length ?? 0), 0)
     for (const fit of source.matchAll(/<服装[^>]*>([\s\S]*?)<\/服装>/g)) {
-      const inner = fit[1]
-      const item = {
-        name: fieldOf(inner, '服装名称') || fieldOf(inner, '名称') || '服装',
-        upper: fieldOf(inner, '上衣'),
-        lower: fieldOf(inner, '下装'),
-        shoes: fieldOf(inner, '鞋袜'),
-        accessory: fieldOf(inner, '配饰'),
-        full: fieldOf(inner, '整体'),
-        back: fieldOf(inner, '背面'),
-        negative: fieldOf(inner, '负面'),
-      }
+      const inner = fit[1], item = parseOutfitBlock(inner, true)
       if (!item.name && !item.upper && !item.lower && !item.full) continue
-      const owner = fieldOf(inner, '归属人') || fieldOf(inner, '角色')
-      const key = String(owner).toLowerCase().replace(/[\s_\-.]/g, '')
-      let target = null
-      if (key) {
-        target = people.find(p => {
-          const a = String(p.name ?? '').toLowerCase().replace(/[\s_\-.]/g, '')
-          const b = String(p.match ?? '').toLowerCase().replace(/[\s_\-.]/g, '')
-          // 前缀/全等而不是 includes：空格标点已剔除，includes 会让短名吃到长名（归属人 li 命中 lina）。
-      return (a && (a === key || a.startsWith(key) || key.startsWith(a))) || (b && (b === key || b.startsWith(key) || key.startsWith(b)))
-        })
-      }
+      const key = normDesignKey(fieldOf(inner, '归属人') || fieldOf(inner, '角色'))
+      const matchName = v => v && (v === key || v.startsWith(key) || key.startsWith(v))
+      let target = key ? people.find(p => matchName(normDesignKey(p.name)) || matchName(normDesignKey(p.match))) : null
       if (!target && people.length === 1) target = people[0]
-      if (!target) continue
-      const dup = (target.outfits ?? []).some(o => o.name === item.name)
-      if (dup) continue
+      if (!target || (target.outfits ?? []).some(o => o.name === item.name)) continue
       target.outfits = (target.outfits ?? []).concat([item])
     }
-    // 静默统计，方便排查
-    const after = people.reduce((n, p) => n + (p.outfits?.length ?? 0), 0)
-    if (after !== inside) {
-      // 只在真的补挂了服装时才动
-    }
-  }
-  // 没有 <人物> 包起来时，退一步：整篇里直接找 <服装>。
-  // 但必须能定位到归属人，否则会产出"名字和字段全空的角色"污染人物库（曾经因此入库两个空条目）。
-  if (!people.length) {
+  } else {
     for (const fit of source.matchAll(/<服装[^>]*>([\s\S]*?)<\/服装>/g)) {
-      const inner = fit[1]
-      const owner = fieldOf(inner, '归属人')
-      const fitName = fieldOf(inner, '服装名称')
-      const upper = fieldOf(inner, '上衣')
+      const inner = fit[1], owner = fieldOf(inner, '归属人'), fitName = fieldOf(inner, '服装名称'), upper = fieldOf(inner, '上衣')
       if (!owner || (!fitName && !upper)) continue
-      people.push({
-        name: owner, match: owner, note: '', traits: {}, outfits: [{
-          name: fitName || '服装',
-          upper, lower: fieldOf(inner, '下装'), shoes: fieldOf(inner, '鞋袜'),
-          accessory: fieldOf(inner, '配饰'), full: fieldOf(inner, '整体'), back: fieldOf(inner, '背面'),
-          negative: fieldOf(inner, '负面'),
-        }],
-      })
+      const { upperBack, lowerBack, ...outfit } = parseOutfitBlock(inner)
+      people.push({ name: owner, match: owner, note: '', traits: {}, outfits: [outfit] })
     }
   }
   return people

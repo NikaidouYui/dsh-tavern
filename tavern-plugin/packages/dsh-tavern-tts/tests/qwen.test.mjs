@@ -245,8 +245,8 @@ test('Qwen base voices are the documented system list; draft probe never synthes
   const service = createServiceSettings({ tts, get: () => settings, replace: async v => { settings = v }, credentials: () => credentials, fetch })
   t.after(async () => { service.dispose(); await tts.dispose() })
   const missing = await service.probe({ kind: 'qwen', config: { region: 'intl' } })
-  assert.equal(missing.status, 'connected'); assert.ok(missing.voices.some(v => v.id === 'Bella')); assert.equal(calls.length, 1)
-  assert.equal(calls[0].options.headers.Authorization,undefined); calls.length = 0
+  // no key: 测试 says so before any request, the rule 添加 follows too
+  assert.equal(missing.status, 'credentials-required'); assert.equal(calls.length, 0)
   const ok = await service.probe({ kind: 'qwen', config: { region: 'intl' }, secrets: { key: 'typed-key' } })
   assert.equal(ok.status, 'connected'); assert.equal(JSON.stringify(ok).includes('typed-key'), false)
   assert.equal(calls[0].url, 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models'); assert.equal(calls[0].options.headers.Authorization, 'Bearer typed-key')
@@ -267,5 +267,5 @@ test('Qwen base voices are the documented system list; draft probe never synthes
   assert.deepEqual([(await service.list())[0].check.status, (await service.list())[0].check.message], ['error', '通义千问配音访问被拒绝，请检查模型权限与账户状态'])
   assert.equal(calls.every(c => c.options.method === 'GET'), true)
   assert.equal(service.kinds().some(k => k.kind === 'reference'), false)
-  assert.deepEqual(service.kinds().filter(k => k.paid).map(k => k.kind).sort(), ['azure', 'fish-audio', 'minimax', 'openai-compatible', 'qwen', 'volcengine'])
+  assert.deepEqual(service.kinds().filter(k => k.paid).map(k => k.kind).sort(), ['azure', 'fish-audio', 'lyria', 'minimax', 'openai-compatible', 'qwen', 'volcengine'])
 })

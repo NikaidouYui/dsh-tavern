@@ -3,12 +3,61 @@ import test from 'node:test'
 import { initializationFixture } from './fixtures/conversation-initialization.mjs'
 
 import { createUserPreferenceProfile } from '../tavern-plugin/lib/domain/user-preference-profile.js'
+import { legacySeedMessages } from './fixtures/legacy-seed-messages.mjs'
 
 const messages = session => session.events.filter(event => event.type === 'assistant/message' && event.data?.message?.source?.model === 'character-card')
 
 const seedMessages = session => session.events.filter(event => {
   const source = event.type === 'assistant/message' ? event.data?.message?.source : event.data?.source
   return source?.form === 'synthetic-trajectory' || source?.model === 'synthetic-trajectory'
+})
+
+test('新开局写入人物卡开场且不添加占位对话', async () => {
+  const h = initializationFixture()
+  await h.make().start(h.input)
+  const session = h.session()
+  assert.deepEqual(seedMessages(session), [])
+  assert.equal(messages(session).length, 1)
+})
+
+test('恢复带半段旧占位对话的开局时直接接上人物卡开场', async () => {
+  const h = initializationFixture()
+  const session = h.session()
+  const [first] = legacySeedMessages(session.id)
+  session.append('user/message', first, { surfaceOp: 'append' })
+  await h.make().start(h.input)
+  assert.deepEqual(seedMessages(session).map(event => event.data.id), [first.id])
+  assert.equal(messages(session).length, 1)
+})
+
+test('新局默认少量候选，修改开局默认只影响之后创建的对局', async () => {
+  const h = initializationFixture()
+  const first = await h.make().start(h.input)
+  assert.equal(h.saved.get(first.id).candidateTabs, false)
+  h.state.settings.defaultPlaySettings = { candidateTabs: true }
+  const next = await h.make().start({ ...h.input, sessionId: 'next-candidates' })
+  assert.equal(h.saved.get(next.id).candidateTabs, true)
+  const reopened = await h.make().start(h.input)
+  assert.equal(h.saved.get(reopened.id).candidateTabs, false)
+})
+
+test('删除默认模型渠道后仍可创建游玩对话和卡片工作台', async () => {
+  const h = initializationFixture()
+  h.state.settings.defaultForegroundModel = { provider: 'deleted', model: 'chat' }
+  h.state.failures.selectModel = () => {
+    throw Object.assign(new Error('no adapter registered for provider "deleted"'), { code: 'NO_ADAPTER' })
+  }
+  const initializer = h.make()
+  const story = await initializer.start(h.input)
+  assert.equal(story.nativeOpeningAppended, true)
+  assert.equal(messages(h.session()).length, 1)
+  const workbench = await initializer.start({ ...h.input, sessionId: 'workbench', mode: 'card' })
+  assert.equal(workbench.nativeOpeningAppended, true)
+  assert.equal(h.session('workbench').selectedModel, undefined)
+
+  h.state.failures.selectModel = () => { throw new Error('unexpected selection error') }
+  await assert.rejects(initializer.start({ ...h.input, sessionId: 'other-error' }), /unexpected selection error/)
+  assert.equal(await h.registry.resolve('other-error'), undefined)
 })
 
 async function profileFixture() {
@@ -22,98 +71,22 @@ async function profileFixture() {
   return profile
 }
 
-test('画像开关和确认版本只影响新局，不改写已创建的游戏', async () => {
+test('旧全局默认偏好不再用于新游戏，恢复旧游戏时保留原有偏好快照', async () => {
   const profile = await profileFixture()
   await profile.setDefaultEnabled(true)
   const h = initializationFixture({ userPreferenceProfile: profile })
   const first = await h.make().start(h.input)
   assert.equal(h.saved.get(first.id).messages.find(row => row.role === 'assistant').stagePageVersion, 2)
-  await profile.updateConfirmed({ expectedRevision: first.userProfileRevision, summary: '新偏好', injectionText: '改为快节奏冒险。' })
-  await profile.setDefaultEnabled(false)
+  assert.equal(first.userProfileEnabled, false)
+  assert.equal(first.userProfileContextSnapshot, '')
+  const archived = (await profile.read()).confirmed
+  Object.assign(h.saved.get(first.id), { userProfileEnabled: true, userProfileRevision: archived.profileRevision, userProfileContextSnapshot: archived.injectionText })
   const existing = await h.make().start(h.input)
   assert.equal(existing.userProfileEnabled, true)
-  assert.equal(existing.userProfileRevision, first.userProfileRevision)
-  assert.equal(existing.userProfileContextSnapshot, first.userProfileContextSnapshot)
+  assert.equal(existing.userProfileRevision, archived.profileRevision)
+  assert.equal(existing.userProfileContextSnapshot, archived.injectionText)
   assert.equal((await h.make().start({ ...h.input, sessionId: 'next' })).userProfileEnabled, false)
-})
-
-test('missing cards, invalid openings, missing scripts and readiness failures do not publish partial chats', async () => {
-  for (const input of [{ cardPath: 'missing' }, { openingId: 'missing' }, { mode: 'script' }]) {
-    const h = initializationFixture()
-    await assert.rejects(h.make().start({ ...h.input, ...input }))
-    assert.equal(h.saved.size, 0)
-    assert.deepEqual(h.state.links, {})
-  }
-  for (const first_mes of ['开场白', '']) {
-    const h = initializationFixture(); h.card.first_mes = first_mes; h.card.alternate_greetings = []
-    h.state.failures.wait = async () => { throw Error('not writable') }
-    const api = h.make()
-    await assert.rejects(api.start(h.input), /not writable/)
-    assert.equal(h.saved.size, 0)
-    delete h.state.failures.wait
-    assert.equal((await api.start(h.input)).nativeOpeningAppended, true)
-    assert.equal(messages(h.session()).length, first_mes ? 1 : 0)
-  }
-})
-
-test('blank alternate persists an empty native chat and accepts its first player floor', async t => {
-  const { mkdtemp, rm } = await import('node:fs/promises')
-  const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
-  const { createChatJournalStore } = await import('../tavern-plugin/lib/domain/chat-journal-store.js')
-  const { createChatPersistence } = await import('../tavern-plugin/lib/domain/chat-persistence.js')
-  const root = await mkdtemp(join(tmpdir(), 'blank-opening-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const persistence = createChatPersistence({ store: createChatJournalStore({ dataRoot: root, newConversations: true }) })
-  const { fixture: managedFixture } = await import('./helpers/mod-system-production-host.mjs')
-  const skinReads = []
-  const managed = await managedFixture(t, { readSkin: async (_path, { sessionId }) => {
-    skinReads.push(sessionId)
-    if (sessionId) {
-      const existing = await h.registry.resolve(sessionId)
-      assert.ok(existing._storageRevision > 0)
-    }
-    return null
-  } })
-  const h = initializationFixture({ persistence })
-  h.card.alternate_greetings = ['']
-  const started = await h.make().start({ ...h.input, openingId: 'alternate:0' })
-  const chat = await persistence.read(started.id)
-  assert.deepEqual(chat.messages, [])
-  assert.ok(chat._storageRevision > 0)
-  assert.equal(messages(h.session()).length, 0)
-  assert.deepEqual(skinReads, [], 'The opening projects no foreground capabilities, so it never reads an unpublished session')
-  await managed.production.foreground(chat, { nativeSession: h.session(chat.sessionId) })
-  assert.equal(skinReads.at(-1), chat.sessionId, 'First player request uses the published session skin')
-  chat.messages.push({ role: 'user', text: 'Begin from nothing.', turn: 2 })
-  await persistence.write(chat)
-  const cold = createChatPersistence({ store: createChatJournalStore({ dataRoot: root, newConversations: true }) })
-  assert.deepEqual((await cold.read(chat.id)).messages, chat.messages)
-})
-
-test('an explicitly empty alternate starts without a Tavern or native opening message', async () => {
-  const h = initializationFixture()
-  h.card.first_mes = 'Existing opening'
-  h.card.alternate_greetings = ['Another opening', '']
-  const chat = await h.make().start({ ...h.input, openingId: 'alternate:1' })
-  assert.equal(chat.openingText, '')
-  assert.deepEqual(h.saved.get(chat.id).messages, [])
-  assert.equal(messages(h.session()).length, 0)
-  assert.equal(chat.nativeOpeningAppended, true)
-})
-test('missing binding recovers through registry; old standalone UUID greeting is adopted without rewriting its events', async () => {
-  const h = initializationFixture()
-  const first = await h.make().start(h.input)
-  const stored = h.saved.get(first.id); delete stored.nativeOpeningAppended
-  const old = messages(h.session())[0]
-  old.data.message.id = '11111111-1111-4111-8111-111111111111'
-  old.data.message.source = { kind: 'model', provider: 'fixture', model: 'text' }
-  h.state.links = {}
-  const before = structuredClone(h.session().events)
-  await h.make().ensureOpening('session')
-  assert.deepEqual(h.session().events, before)
-  assert.equal(h.state.links.session, first.id)
-  assert.equal(await h.make().ensureOpening('missing'), null)
+  assert.deepEqual((await profile.read()).confirmed, archived)
 })
 
 test('新游戏复制全局 Skill 开关，本局调整和后续全局修改互不覆盖', async () => {

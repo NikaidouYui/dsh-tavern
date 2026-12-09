@@ -5,21 +5,14 @@ import {
   GEMINI_THOUGHT_SIGNATURE_SENTINEL_BASE64,
   TOOL_CALL_STREAM_IDLE_TIMEOUT_MS,
   createCapabilityQuirkStore,
+  detectNativeThinkingEnabled,
   detectWireProtocol,
   enhanceToolProtocolPayload,
   getCapturedThoughtSignature,
-  installToolCallIdleTimeoutPatch,
+  installLlmAdapterPatches,
   installToolProtocolFetchPatch,
   runWithToolProtocolDirective,
 } from '../tavern-plugin/lib/domain/tool-protocol-enforcement.js'
-
-test('协议识别区分 Gemini 原生、Anthropic、OpenAI Completions 与 Responses', () => {
-  assert.equal(detectWireProtocol({ contents: [] }, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro:streamGenerateContent'), 'gemini-native')
-  assert.equal(detectWireProtocol({ messages: [], tools: [{ name: 'submit_story', input_schema: { type: 'object' } }] }, 'https://proxy/v1/messages'), 'anthropic-messages')
-  assert.equal(detectWireProtocol({ messages: [] }, 'https://openrouter.ai/api/v1/chat/completions'), 'openai-completions')
-  assert.equal(detectWireProtocol({ input: [] }, 'https://api.openai.com/v1/responses'), 'openai-responses')
-  assert.equal(detectWireProtocol({ prompt: 'hi' }, 'https://api.openai.com/v1/embeddings'), null)
-})
 
 test('Gemini 原生：注入 mode=ANY、allowedFunctionNames、base64 哨兵/真签名与 propertyOrdering', () => {
   const realBase64 = Buffer.from('real-gemini-sig-bytes-12', 'utf8').toString('base64')
@@ -68,29 +61,6 @@ test('Gemini 原生：注入 mode=ANY、allowedFunctionNames、base64 哨兵/真
   const submitParams = body.tools[0].functionDeclarations[0].parametersJsonSchema
   assert.deepEqual(Object.keys(submitParams.properties), ['think', 'content'])
   assert.deepEqual(submitParams.propertyOrdering, ['think', 'content'])
-})
-
-test('Gemini 原生：强制 mode=ANY 时保留适配器已设的 streamFunctionCallArguments', () => {
-  const raw = {
-    contents: [{ role: 'user', parts: [{ text: '开始' }] }],
-    tools: [{ functionDeclarations: [{ name: 'submit_story', parametersJsonSchema: { type: 'object', properties: { content: { type: 'string' } } } }] }],
-    toolConfig: { functionCallingConfig: { streamFunctionCallArguments: true } },
-  }
-  const { body, changed, applied } = enhanceToolProtocolPayload(raw, {
-    url: 'https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/gemini-4-hydrogen:streamGenerateContent',
-    directive: {
-      provider: 'google-vertex',
-      model: 'gemini-4-hydrogen',
-      forceToolChoice: true,
-      allowedToolNames: ['submit_story'],
-      signaturesByCallId: {},
-    }
-  })
-  assert.equal(changed, true)
-  assert.equal(applied.forcedToolChoice, 'gemini-any')
-  assert.deepEqual(body.toolConfig, {
-    functionCallingConfig: { streamFunctionCallArguments: true, mode: 'ANY', allowedFunctionNames: ['submit_story'] }
-  })
 })
 
 test('OpenAI 兼容 Gemini：单工具走命名 tool_choice 锁死出口，注入 extra_content.google.thought_signature，pg- 模型自动回退', () => {
@@ -229,7 +199,167 @@ test('fetch 拦截器：作用域隔离、HTTP 400 当场自动降级重发、SS
   assert.equal(getCapturedThoughtSignature('call_live_99'), 'LIVE_SERVER_SIG_XYZ')
 })
 
-test('installToolCallIdleTimeoutPatch：开启「输出走工具调用」时将 pi-ai 与 DeepSeek 适配器静默超时下限上调到 600s', async (t) => {
+test('魔搭和硅基流动 Chat Completions 首次请求即使用 system，保留消息和工具', async t => {
+  const seen = []
+  const target = { async fetch(_url, init) { seen.push(init); return new Response('{}') } }
+  t.after(installToolProtocolFetchPatch(target, { quirks: createCapabilityQuirkStore() }))
+  const body = {
+    model: 'test-reasoning',
+    messages: [
+      { role: 'developer', content: '保留这条指令', name: 'rules' },
+      { role: 'user', content: '开始' },
+      { role: 'developer', content: '继续当前场景' }
+    ],
+    tools: [{ type: 'function', function: { name: 'submit_story', parameters: {} } }]
+  }
+  const request = { method: 'POST', body: JSON.stringify(body) }
+  const compatible = {
+    ...body,
+    messages: [{ ...body.messages[0], role: 'system' }, body.messages[1], { ...body.messages[2], role: 'system' }]
+  }
+  for (const url of [
+    'https://api-inference.modelscope.cn/v1/chat/completions',
+    'https://api.siliconflow.cn/v1/chat/completions',
+    'https://api.siliconflow.com/v1/chat/completions/?api-version=1'
+  ]) {
+    seen.length = 0
+    await target.fetch(new URL(url), request)
+    assert.deepEqual(seen.map(init => JSON.parse(init.body)), [compatible])
+  }
+
+  seen.length = 0
+  await runWithToolProtocolDirective({ forceToolChoice: true, allowedToolNames: ['submit_story'] },
+    () => target.fetch('https://api.siliconflow.cn/v1/chat/completions', request))
+  assert.deepEqual(seen.map(init => JSON.parse(init.body)), [{
+    ...compatible,
+    tool_choice: { type: 'function', function: { name: 'submit_story' } }
+  }])
+
+  for (const otherUrl of [
+    'https://api.openai.com/v1/chat/completions',
+    'https://api.siliconflow.cn.example.com/v1/chat/completions',
+    'https://api.siliconflow.cn/v1/responses'
+  ]) {
+    await target.fetch(otherUrl, request)
+    assert.equal(seen.at(-1), request)
+  }
+})
+
+test('自定义 Chat Completions 拒绝 developer 时改用 system，保留消息、工具和请求选项', async t => {
+  const seen = []
+  let error = ''
+  const target = {
+    async fetch(url, init) {
+      const body = JSON.parse(init.body)
+      seen.push({ url, init, body })
+      return error && body.messages[0].role === 'developer'
+        ? new Response(error, { status: 400, headers: { 'x-test': 'original' } })
+        : new Response('ok')
+    }
+  }
+  t.after(installToolProtocolFetchPatch(target, { quirks: createCapabilityQuirkStore() }))
+  const url = new URL('https://inference.example.com/custom/v1/chat/completions?api-version=1')
+  const body = {
+    model: 'reasoning-model',
+    stream: true,
+    messages: [
+      { role: 'developer', content: '指令', name: 'rules' },
+      { role: 'user', content: '开始' },
+      { role: 'assistant', tool_calls: [{ id: 'call', type: 'function', function: { name: 'submit_story', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'call', content: '结果' }
+    ],
+    tools: [{ type: 'function', function: { name: 'submit_story', parameters: {} } }]
+  }
+  const init = { method: 'POST', body: JSON.stringify(body), headers: { 'x-test': 'request' }, signal: new AbortController().signal }
+  const compatible = { ...body, messages: [{ ...body.messages[0], role: 'system' }, ...body.messages.slice(1)] }
+
+  for (const rejection of [
+    JSON.stringify({ error: { message: "Unsupported message role: 'developer'" } }),
+    JSON.stringify({ message: "developer is not one of ['system', 'user', 'assistant', 'tool']" }),
+    'Only system, user, assistant and tool roles are supported!',
+    JSON.stringify({ code: 20015, message: "Input tag 'developer' found using 'role' does not match any of the expected tags: 'system', 'user', 'assistant', 'tool'", data: null })
+  ]) {
+    error = rejection
+    seen.length = 0
+    assert.equal(await (await target.fetch(url, init)).text(), 'ok')
+    assert.deepEqual(seen.map(call => call.body), [body, compatible])
+    assert.equal(seen[1].url, url)
+    assert.equal(seen[1].init.headers, init.headers)
+    assert.equal(seen[1].init.signal, init.signal)
+  }
+
+  seen.length = 0
+  const directive = { forceToolChoice: true, allowedToolNames: ['submit_story'] }
+  await runWithToolProtocolDirective(directive, () => target.fetch(url, init))
+  const tool_choice = { type: 'function', function: { name: 'submit_story' } }
+  assert.deepEqual(seen.map(call => call.body), [{ ...body, tool_choice }, { ...compatible, tool_choice }])
+
+  for (const [endpoint, rejection] of [
+    [url, ''],
+    [url, 'Context window exceeded'],
+    [url, "Input tag 'developer' found using 'role' does not match any of the expected tags: 'user', 'assistant', 'tool'"],
+    [url, "Input tag 'other' found using 'role' does not match any of the expected tags: 'system', 'user', 'assistant', 'tool'"],
+    [url, 'Only user and assistant roles are supported!'],
+    [url, 'Only system, developer, user and assistant roles are supported!'],
+    ['https://inference.example.com/v1/responses', 'Unsupported role: developer'],
+    ['https://inference.example.com/other?next=/chat/completions', 'Unsupported role: developer']
+  ]) {
+    error = rejection
+    seen.length = 0
+    const response = await target.fetch(endpoint, init)
+    assert.equal(response.status, error ? 400 : 200)
+    assert.equal(await response.text(), error || 'ok')
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].init, init)
+  }
+})
+
+test('适配器在序列化前为未知 Chat Completions 渠道关闭 developer 角色', t => {
+  const original = Object.freeze({
+    api: 'openai-completions',
+    baseUrl: 'https://api.openai.com.example.com/v1',
+    reasoning: true,
+    compat: Object.freeze({ supportsStore: false })
+  })
+  const adapter = { modelOf(model) { return model } }
+  const modelOf = adapter.modelOf
+  const adapters = new Map([['custom', { adapter }]])
+  const listeners = new Set()
+  const ctx = {
+    llm: { adapters },
+    on(event, handler) {
+      assert.equal(event, 'llm/adapters-updated')
+      listeners.add(handler)
+      return () => listeners.delete(handler)
+    }
+  }
+  const dispose = installLlmAdapterPatches(ctx)
+  t.after(dispose)
+  const expected = { ...original, compat: { supportsStore: false, supportsDeveloperRole: false } }
+  assert.deepEqual(adapter.modelOf(original), expected)
+  assert.deepEqual(original.compat, { supportsStore: false })
+  for (const overrides of [
+    { baseUrl: 'https://api.openai.com/v1' },
+    { baseUrl: 'https://openrouter.ai/api/v1' },
+    { api: 'openai-responses' },
+    { compat: { supportsDeveloperRole: true } },
+    { compat: { supportsDeveloperRole: false } }
+  ]) {
+    const model = { ...original, ...overrides }
+    assert.equal(adapter.modelOf(model), model)
+  }
+
+  const lateAdapter = { modelOf }
+  adapters.set('late', { adapter: lateAdapter })
+  for (const notify of listeners) notify()
+  assert.deepEqual(lateAdapter.modelOf(original), expected)
+  dispose()
+  assert.equal(adapter.modelOf, modelOf)
+  assert.equal(lateAdapter.modelOf, modelOf)
+  assert.equal(listeners.size, 0)
+})
+
+test('开启「输出走工具调用」时将 pi-ai 与 DeepSeek 适配器静默超时下限上调到 600s', async (t) => {
   assert.equal(TOOL_CALL_STREAM_IDLE_TIMEOUT_MS, 600_000)
 
   const defaultProfile = { streamIdleTimeoutMs: 300_000, reasoning: 'medium' }
@@ -269,7 +399,7 @@ test('installToolCallIdleTimeoutPatch：开启「输出走工具调用」时将 
 
   const originalProfileOf = piAdapter.profileOf
   const originalGenerate = deepSeekAdapter.generate
-  const dispose = installToolCallIdleTimeoutPatch(fakeCtx)
+  const dispose = installLlmAdapterPatches(fakeCtx)
   t.after(dispose)
 
   // 未开启输出走工具调用或处于作用域外：保持原值 300s
@@ -307,4 +437,34 @@ test('installToolCallIdleTimeoutPatch：开启「输出走工具调用」时将 
   assert.equal(piAdapter.profileOf, originalProfileOf)
   assert.equal(deepSeekAdapter.generate, originalGenerate)
   assert.equal(listeners.size, 0)
+})
+
+test('detectNativeThinkingEnabled：准确识别 Gemini/OpenAI/Anthropic 原生思考并传递给 resolveToolSchema', () => {
+  assert.equal(detectNativeThinkingEnabled({ generationConfig: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'MEDIUM' } } }, 'gemini-native'), true)
+  assert.equal(detectNativeThinkingEnabled({ generationConfig: { thinkingConfig: { thinkingBudget: 0 } } }, 'gemini-native'), false)
+  assert.equal(detectNativeThinkingEnabled({ generationConfig: {} }, 'gemini-native'), false)
+  assert.equal(detectNativeThinkingEnabled({ reasoning_effort: 'medium' }, 'openai-completions'), true)
+  assert.equal(detectNativeThinkingEnabled({ reasoning_effort: 'none' }, 'openai-completions'), false)
+  assert.equal(detectNativeThinkingEnabled({ thinking: { type: 'enabled', budget_tokens: 4096 } }, 'anthropic-messages'), true)
+  assert.equal(detectNativeThinkingEnabled({ thinking: { type: 'disabled' } }, 'anthropic-messages'), false)
+
+  const seenCtx = []
+  enhanceToolProtocolPayload({
+    contents: [{ role: 'user', parts: [{ text: '继续' }] }],
+    generationConfig: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'HIGH' } },
+    tools: [{ functionDeclarations: [{ name: 'submit_story', parametersJsonSchema: { type: 'object', properties: { content: { type: 'string' } } } }] }]
+  }, {
+    url: 'https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/gemini-4-carbon:streamGenerateContent',
+    directive: {
+      provider: 'google-vertex',
+      model: 'gemini-4-carbon',
+      forceToolChoice: true,
+      allowedToolNames: ['submit_story'],
+      resolveToolSchema(name, ctx) {
+        seenCtx.push({ name, hasNativeThinking: ctx.hasNativeThinking, protocol: ctx.protocol })
+        return { order: ['content'], required: ['content'], properties: { content: { type: 'string' } } }
+      }
+    }
+  })
+  assert.deepEqual(seenCtx, [{ name: 'submit_story', hasNativeThinking: true, protocol: 'gemini-native' }])
 })

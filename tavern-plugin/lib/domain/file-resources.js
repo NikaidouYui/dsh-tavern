@@ -6,9 +6,12 @@ import { randomUUID } from 'node:crypto'
 import { createDurableFilePromotion } from '../durable-file-promotion.js'
 import { createResourceMutationJournal } from './resource-mutation-journal.js'
 import { inspectPreset } from './preset-reading.js'
-import { isPng, pngCardPayload, pngCardTextChunk, pngRawTextChunks, pngWithTextChunks } from './card-assets.js'
+import { cardPngBytes, isPng, pngCardPayload, pngCardTextChunk, pngRawTextChunks, pngWithTextChunks } from './card-assets.js'
+import { decodeTextResourceByEncoding, detectAndDecodeTextResource } from './text-encoding.js'
 
 const KIND_DIR = Object.freeze({ card: 'cards', preset: 'presets', source: 'materials', script: 'scripts', worldbook: 'worldbooks' })
+const ENCODING_DETECTED_KINDS = new Set(['source', 'script'])
+const TEXT_ENCODING_CACHE_LIMIT = 256
 const INTERNAL_FILE_PATTERNS = Object.freeze([/\.write-lock$/i, /\.pending-\d+-[0-9a-f-]+$/i, /\.staging-[0-9a-f-]+$/i])
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i
 
@@ -55,7 +58,7 @@ export function resourceKind(value) {
 function extensionForText(name, fallback = '.txt') {
   const safe = safeResourceName(name)
   const ext = path.extname(safe).toLowerCase()
-  return ext === '.txt' || ext === '.md' || ext === '.json' || ext === '.epub' ? safe : safe + fallback
+  return ['.txt', '.md', '.json', '.jsonl', '.epub'].includes(ext) ? safe : safe + fallback
 }
 
 function rawText(record) {
@@ -91,6 +94,7 @@ export function createFileResourceStore(options = {}) {
   const legacyRoot = path.join(dataRoot, 'legacy-id-storage')
   const markerPath = path.join(dataRoot, '.file-resources-v1.json')
   const durableFiles = options.files || createDurableFilePromotion(options.filePromotion)
+  const textEncodingCache = new Map()
   const mutations = options.mutations || createResourceMutationJournal({
     dataRoot,
     files: durableFiles,
@@ -99,7 +103,8 @@ export function createFileResourceStore(options = {}) {
 
   const bindings = createResourceBindings({ dataRoot, durableFiles, absolute, list, normalizeResourcePath })
   const { globalWorldBookSources, setGlobalWorldBook, bindMaterial, unbindMaterial, bindWorldBook, bindWorldBooks,
-    unbindWorldBook, worldBookBindingForCard, scriptForCard, scriptBindingsForCards, cardsForMaterial, legacyScriptForCard } = bindings
+    unbindWorldBook, worldBookBindingForCard, scriptForCard, scriptBindingsForCards, cardsForMaterial, legacyScriptForCard,
+    styleReferenceBindings, styleReferenceForCard, setGlobalStyleReference, setCardStyleReference, setBookStyleReferenceCards } = bindings
 
   function absolute(relative, original = false) {
     const normalized = normalizeResourcePath(relative)
@@ -115,13 +120,37 @@ export function createFileResourceStore(options = {}) {
 
   async function writeNew(target, data) {
     await mkdir(path.dirname(target), { recursive: true })
-    if (await exists(target)) throw new Error('文件已存在: ' + path.relative(dataRoot, target))
-    await writeFile(target, data)
+    try { await writeFile(target, data, { flag: 'wx' }) }
+    catch (error) {
+      if (error?.code === 'EEXIST') throw new Error('文件已存在: ' + path.relative(dataRoot, target), { cause: error })
+      throw error
+    }
+  }
+
+  function rememberTextEncoding(target, version, encoding) {
+    if (!version) { textEncodingCache.delete(target); return }
+    textEncodingCache.delete(target)
+    textEncodingCache.set(target, { version, encoding })
+    while (textEncodingCache.size > TEXT_ENCODING_CACHE_LIMIT) {
+      textEncodingCache.delete(textEncodingCache.keys().next().value)
+    }
+  }
+
+  function forgetTextEncoding(target) {
+    textEncodingCache.delete(target)
+  }
+
+  function forgetTextEncodingTree(directory) {
+    const prefix = directory.endsWith(path.sep) ? directory : directory + path.sep
+    for (const key of textEncodingCache.keys()) {
+      if (key === directory || key.startsWith(prefix)) textEncodingCache.delete(key)
+    }
   }
 
   async function writeWorking(relative, data) {
     const normalized = normalizeResourcePath(relative)
     const target = absolute(normalized)
+    forgetTextEncoding(target)
     await durableFiles.write(target, data)
   }
 
@@ -300,9 +329,35 @@ export function createFileResourceStore(options = {}) {
   }
 
   async function readText(relative) {
-    const target = absolute(relative)
-    const value = await durableFiles.read(target)
-    return value === undefined ? undefined : value.toString('utf8')
+    const normalized = normalizeResourcePath(relative)
+    const target = absolute(normalized)
+    if (!ENCODING_DETECTED_KINDS.has(resourceKind(normalized))) {
+      const value = await durableFiles.read(target)
+      return value === undefined ? undefined : value.toString('utf8')
+    }
+    const loaded = typeof durableFiles.readWithVersion === 'function'
+      ? await durableFiles.readWithVersion(target)
+      : await durableFiles.read(target).then(bytes => bytes === undefined ? undefined : { bytes, version: '' })
+    if (loaded === undefined) {
+      forgetTextEncoding(target)
+      return undefined
+    }
+    const { bytes, version } = loaded
+    if (version !== '') {
+      const cached = textEncodingCache.get(target)
+      if (cached !== undefined && cached.version === version) {
+        try {
+          const text = decodeTextResourceByEncoding(bytes, cached.encoding)
+          rememberTextEncoding(target, version, cached.encoding)
+          return text
+        } catch {
+          forgetTextEncoding(target)
+        }
+      }
+    }
+    const decoded = detectAndDecodeTextResource(bytes)
+    rememberTextEncoding(target, version, decoded.encoding)
+    return decoded.text
   }
 
   async function metadata(relative) {
@@ -412,7 +467,7 @@ export function createFileResourceStore(options = {}) {
       const originalDir = path.dirname(absolute(relative, true))
       const stem = path.basename(relative, '.json')
       const original = path.join(originalDir, stem + (payload.kind === 'png' ? '.png' : '.json'))
-      const bytes = payload.kind === 'png' ? Buffer.from(payload.fileB64, 'base64') : payload.text || JSON.stringify(card)
+      const bytes = payload.kind === 'png' ? cardPngBytes(payload) : payload.text || JSON.stringify(card)
       await mutations.run('replace-card:' + relative, async plan => {
         if (oldName && path.join(originalDir, oldName) !== original) await plan.remove(path.join(originalDir, oldName))
         await plan.write(original, bytes)
@@ -432,13 +487,15 @@ export function createFileResourceStore(options = {}) {
     const workingName = path.parse(rawName).name + '.json'
     const relative = 'cards/' + workingName
     const originalName = payload && payload.kind === 'png' ? path.parse(rawName).name + '.png' : workingName
-    const originalData = payload && payload.kind === 'png' && payload.fileB64
-      ? Buffer.from(payload.fileB64, 'base64')
+    const originalData = payload && payload.kind === 'png' && (Buffer.isBuffer(payload.fileBytes) || payload.fileB64)
+      ? cardPngBytes(payload)
       : (typeof (payload && payload.text) === 'string' ? payload.text : JSON.stringify(card, null, 2))
     const saved = clone(card)
     delete saved.id
-    await writeNew(absolute('cards/' + originalName, true), originalData)
-    try { await writeNew(absolute(relative), JSON.stringify(saved, null, 2)) } catch (error) { await rm(absolute('cards/' + originalName, true), { force: true }); throw error }
+    await mutations.run('import-card:' + relative, async plan => {
+      await plan.writeNew(absolute('cards/' + originalName, true), originalData)
+      await plan.writeNew(absolute(relative), JSON.stringify(saved, null, 2))
+    })
     return relative
   }
 
@@ -457,7 +514,9 @@ export function createFileResourceStore(options = {}) {
       relative = 'materials/' + name
       if (options.unique) {
         const parsed = path.parse(name)
-        for (let suffix = 1; await exists(absolute(relative)) || await exists(absolute(relative, true)); suffix++) {
+        for (let suffix = 1; ; suffix++) {
+          if (options.reuse && await readText(relative).catch(() => undefined) === text) return relative
+          if (!await exists(absolute(relative)) && !await exists(absolute(relative, true))) break
           relative = 'materials/' + parsed.name + ' (' + suffix + ')' + parsed.ext
         }
       }
@@ -479,7 +538,7 @@ export function createFileResourceStore(options = {}) {
     const name = extensionForText(payload?.name || '未命名剧本.txt')
     const text = str(payload?.text).replace(/\r\n?/g, '\n').trim()
     const existing = 'materials/' + name
-    const matches = await readText(existing) === text
+    const matches = await readText(existing).catch(() => undefined) === text
     const owners = matches ? await cardsForMaterial(existing) : []
     if (matches && owners.every(owner => owner === card)) {
       await edit.bindMaterial(card, existing)
@@ -522,6 +581,8 @@ export function createFileResourceStore(options = {}) {
     const nextOriginal = absolute(next, true)
     if (next !== current && (await exists(nextWorking) || await exists(nextOriginal))) throw new Error('文件已存在: ' + next)
     await mutations.run('replace-script:' + current, async function (plan) {
+      forgetTextEncoding(oldWorking)
+      forgetTextEncoding(nextWorking)
       if (nextWorking !== oldWorking) await plan.remove(oldWorking)
       if (nextOriginal !== oldOriginal) await plan.remove(oldOriginal)
       await plan.write(nextWorking, text)
@@ -548,6 +609,7 @@ export function createFileResourceStore(options = {}) {
     }).map(function (name) { return path.join(recoveryDir, name) }) : []
     const writeBindings = await edit.prepareRemove(normalized, kind)
     await mutations.run('remove-resource:' + normalized, async function (plan) {
+      forgetTextEncoding(absolute(normalized))
       await plan.remove(absolute(normalized))
       for (const target of originals.concat(recoveries)) await plan.remove(target)
       await writeBindings(plan)
@@ -618,6 +680,12 @@ export function createFileResourceStore(options = {}) {
     }
     const writeBindings = await edit.prepareRename(oldPath, newPath, kind)
     await mutations.run('rename-resource:' + oldPath, async function (plan) {
+      forgetTextEncoding(oldWorking)
+      forgetTextEncoding(newWorking)
+      if (kind === 'card') {
+        forgetTextEncodingTree(path.join(resourcesRoot, 'scripts', oldStem))
+        forgetTextEncodingTree(path.join(resourcesRoot, 'scripts', path.parse(newName).name))
+      }
       for (const move of moves) {
         if (move.from !== move.to) await plan.move(move.from, move.to)
       }
@@ -683,7 +751,7 @@ export function createFileResourceStore(options = {}) {
     const replacements = new Map()
     for (const materialPath of await list('source')) {
       if (path.posix.extname(materialPath).toLowerCase() !== '.json') continue
-      const text = await readText(materialPath)
+      const text = await readText(materialPath).catch(() => undefined)
       if (text === undefined || !inspectPreset(text, materialPath).recognized) continue
       const presetPath = 'presets/' + path.posix.basename(materialPath)
       if (await exists(absolute(presetPath)) || await exists(absolute(presetPath, true))) continue
@@ -836,6 +904,7 @@ export function createFileResourceStore(options = {}) {
     remove: (...args) => bindings.mutate(edit => remove(edit, ...args)),
     rename: (...args) => bindings.mutate(edit => renameResource(edit, ...args)),
     replaceScript, restoreCard, scriptBindingsForCards, setCardCover, scriptForCard,
+    styleReferenceBindings, styleReferenceForCard, setGlobalStyleReference, setCardStyleReference, setBookStyleReferenceCards,
     unbindMaterial, unbindWorldBook, worldBookBindingForCard, writeWorking
   })
 }

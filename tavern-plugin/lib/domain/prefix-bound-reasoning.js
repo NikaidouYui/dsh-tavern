@@ -15,7 +15,7 @@ export function hasSignedReasoning(message) {
 }
 
 /**
- * The one way a reasoning block leaves a replayed message whose prefix changed.
+ * The one way a reasoning block leaves a replayed message.
  * Reasoning is not story content: whole blocks go, including redacted ones. The
  * adapter's replay metadata indexes the original block array and pairs reply items
  * with the dropped reasoning (OpenAI rejects a message item without its reasoning
@@ -32,47 +32,57 @@ export function withoutReplayReasoning(message) {
 }
 
 /**
- * Assistant messages whose prefix a surface replacement rewrote after they were produced.
- * A replacement (compaction checkpoint, edited or restored message, trimmed import)
- * keeps the position of what it replaces but takes a new, higher seq, so every older
- * node after it now follows a prefix it was not produced after.
+ * Ids of the replies whose signed reasoning still follows the prefix it was signed after:
+ * those of the turn in progress (its tool loop, after the session's last turn/start)
+ * that no surface replacement has since moved. A replacement (compaction checkpoint,
+ * edited or restored message, trimmed import) keeps the position of what it replaces
+ * but takes a new, higher seq, so every older node after it follows a new prefix.
  */
-export function rebasedMessageIds(session) {
+function replayableReplyIds(session) {
   const ids = new Set()
+  for (let seq = (session?.seq ?? 0) - 1; seq >= 0; seq--) {
+    const event = session.eventAt(seq)
+    if (event?.type === 'turn/start') break
+    if (event?.type === 'assistant/message' && event.data?.message?.id) ids.add(event.data.message.id)
+  }
   let newest = -1
   for (const seq of session?.surface?.nodes || []) {
     if (seq > newest) { newest = seq; continue }
-    const event = session.eventAt(seq)
-    if (event?.type === 'assistant/message' && event.data?.message?.id) ids.add(event.data.message.id)
+    ids.delete(session.eventAt(seq)?.data?.message?.id)
   }
   return ids
 }
 
-/** The request with signed reasoning removed from rebased messages; the request itself when there is none. */
-export function projectRebasedReasoning(request, session) {
-  const rebased = rebasedMessageIds(session)
-  if (!rebased.size) return request
+/**
+ * The request with signed reasoning kept only on the replies of the turn in progress;
+ * the request itself when nothing else carries any. Claude requires the last reply of a
+ * tool loop to keep its thinking, and accepts history without earlier turns' thinking,
+ * whatever changed since (an edit, a compaction, a regenerated turn, another tools list).
+ */
+export function projectPriorTurnReasoning(request, session) {
+  const keep = replayableReplyIds(session)
   let changed = false
   const messages = request.messages.flatMap(message => {
-    if (!rebased.has(message?.id) || !hasSignedReasoning(message)) return [message]
+    if (!hasSignedReasoning(message) || keep.has(message.id)) return [message]
+    const rest = withoutReplayReasoning(message)
+    if (rest === message) return [message]
     changed = true
-    const kept = withoutReplayReasoning(message)
-    return kept ? [kept] : []
+    return rest ? [rest] : []
   })
   return changed ? { ...request, messages } : request
 }
 
 /**
- * Every model request of a Tavern session, whatever its wire API, drops signed reasoning
- * its prefix no longer matches. The projection is a pure function of the surface, so each
- * later request sends the same bytes and the prompt cache holds. Summary requests drop all
- * reasoning in their own projection (compaction-request.js).
+ * Every model request of a Tavern session, whatever its wire API, sends signed reasoning
+ * only for the turn in progress. The projection is a pure function of the session, so
+ * each later request of a turn sends the same bytes and the prompt cache holds. Summary
+ * requests drop all reasoning in their own projection (compaction-request.js).
  */
 export function installPrefixBoundReasoningProjection(ctx, { ownsSession, session }) {
   ctx.on('llm/stream', (request, next) => {
     if (request?.purpose === 'compaction' || !request?.sessionId || requestHandledBy(request, MARK) ||
       !Array.isArray(request.messages) || !request.messages.some(hasSignedReasoning)) return next()
-    const projected = projectRebasedReasoning(request, session(request.sessionId))
+    const projected = projectPriorTurnReasoning(request, session(request.sessionId))
     if (projected === request) return next()
     return (async function * () {
       if (!(await ownsSession(request.sessionId))) { yield * next(); return }

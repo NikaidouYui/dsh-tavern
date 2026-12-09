@@ -5,12 +5,17 @@
 //  - 不再经过宿主那列按 turn 画的目录：重试、撤回、被取代的尝试轮也各占一根，点了
 //    要么落空、要么只滚一段；
 //  - 已经滚过滚动区顶部的那一层就是当前层，随滚动跟着走；
-//  - 宿主那列仍然收起来，免得两列刻度并排；
+//  - 宿主那列仍然收起来，免得两列刻度并排；卡片工作台没有故事楼层，那边反过来把宿主的
+//    轮次导航放回来（见 adoptHostTurnRail）；
 //  - 宽屏是右边居中的一列；窄屏（900px 以下）换成紧凑版：贴着右边，一层一根细线，
 //    最多 14 根（层数再多就隔层取样），热区 24×12 且层间留缝 —— 缝隙和列外都让手势
 //    落到正文上，滑正文不会被刻度抢走；
 //  - 手指滑过（>8px）不算点：只有按稳了松开才跳，跳完给目标层闪一下浅底，并在下面
 //    挂 1.8 秒「回到刚才」——误触可当场撤回。
+const railHiddenAttribute = "data-dsh-tavern-rail-hidden";
+// 卡片会话里放回来的宿主轮次导航带这个标记，由 tavern.css 解除窄列收起。
+const hostTurnRailAttribute = "data-dsh-tavern-host-turn-rail";
+
 function createStoryFloorRail(root, options) {
 	const host = (options && options.window) || (typeof window !== "undefined" ? window : null);
 	const doc = host && host.document || (root && root.ownerDocument) || (typeof document !== "undefined" ? document : null);
@@ -97,11 +102,11 @@ function createStoryFloorRail(root, options) {
 		return targetSessionId ? null : ((doc && doc.body) || null);
 	}
 	let scope = findScope();
-	const hiddenAttribute = "data-dsh-tavern-rail-hidden";
+	const hiddenAttribute = railHiddenAttribute;
 	const compactAttribute = "data-compact";
-	const label = (options && options.label) || "楼层跳转";
-	const jumpLabel = (options && options.jumpLabel) || "跳到第 {floor} 楼";
-	const undoLabel = (options && options.undoLabel) || "回到刚才";
+	const label = (options && options.label) || (globalThis.__dshTavernT?.("turnRail.b16e688a") ?? "楼层跳转");
+	const jumpLabel = (options && options.jumpLabel) || (globalThis.__dshTavernT?.("turnRail.3590664d") ?? "跳到第 {floor} 楼");
+	const undoLabel = (options && options.undoLabel) || (globalThis.__dshTavernT?.("turnRail.95147e6f") ?? "回到刚才");
 	const narrow = (options && options.narrow) || 900;
 	// 手指移动超过这个距离就是「滑」不是「点」（触屏常见 8–10px）。
 	const tapSlop = (options && options.tapSlop) || 8;
@@ -111,7 +116,7 @@ function createStoryFloorRail(root, options) {
 	// 窄屏要点两下才跳：第一下只是「选定这一层」，这个窗口内再点同一下才真的跳。
 	// 1500ms 留够阅读「再点一下 · 第 N 楼」并落第二指的时间，不再因 350ms 过短导致反复只闪不跳。
 	const armMs = (options && options.armMs) || 1500;
-	const hintLabel = (options && options.hintLabel) || "再点一下 · 第 {floor} 楼";
+	const hintLabel = (options && options.hintLabel) || (globalThis.__dshTavernT?.("turnRail.74287abc") ?? "再点一下 · 第 {floor} 楼");
 	let rail = null, frame = 0, floorsKey = "", compact = false;
 	let undoBox = null, undoTimer = 0, flashTimer = 0, undoFrom = 0, undoRow = null;
 	let hintBox = null, armTimer = 0, armedFloor = null, armedScrollTop = 0;
@@ -160,6 +165,13 @@ function createStoryFloorRail(root, options) {
 	}
 	const ticks = new Map(); // floor -> { button, row }
 	const hiddenHostNavs = new Set(); // 被这一列收起来的宿主刻度列，卸下时还给宿主
+	// 把收起的宿主刻度列还给宿主：一层楼层都没有时（卡片模式）右侧只能靠宿主那列。
+	function releaseHostNavs() {
+		for (const nav of hiddenHostNavs) {
+			if (!targetSessionId || scopeMatchesTarget(nav)) nav.removeAttribute(hiddenAttribute);
+		}
+		hiddenHostNavs.clear();
+	}
 	function floorOf(row) {
 		const value = Number(row.getAttribute("data-floor"));
 		return Number.isInteger(value) && value > 0 ? value : null;
@@ -486,10 +498,15 @@ function createStoryFloorRail(root, options) {
 			return;
 		}
 		const list = rows();
-		// 宿主那列刻度还在 DOM 里（它按 turn 画，跟故事楼层对不上），继续收起来。
-		const mark = typeof scope.querySelector === "function" ? scope.querySelector('[class*="_mark"][aria-label]') : null;
-		const hostNav = mark ? mark.closest("nav") : null;
-		if (hostNav && !hostNav.hasAttribute(hiddenAttribute)) { hostNav.setAttribute(hiddenAttribute, ""); hiddenHostNavs.add(hostNav); }
+		// 宿主那列刻度按 turn 画，跟故事楼层对不上：只有这件事确实画出了楼层刻度才收起它。
+		// 一层都没有时（卡片模式只用宿主那列）得原样留着，否则右侧一片空白。
+		if (list.length) {
+			const mark = typeof scope.querySelector === "function" ? scope.querySelector('[class*="_mark"][aria-label]') : null;
+			const hostNav = mark ? mark.closest("nav") : null;
+			if (hostNav && !hostNav.hasAttribute(hiddenAttribute)) { hostNav.setAttribute(hiddenAttribute, ""); hiddenHostNavs.add(hostNav); }
+		} else {
+			releaseHostNavs();
+		}
 		// 宽/窄决定刻度怎么取样，所以也进 key：跨过 900px 时整列重画。
 		const width = scope.getBoundingClientRect().width;
 		if (width > 0) compact = width <= narrow;
@@ -523,7 +540,16 @@ function createStoryFloorRail(root, options) {
 		// 已排了一次同步：sync() 会重新 findScope() 并读实时 DOM，不必再扫这批变更。
 		if (frame) return false;
 		const scopeAlive = !!(scope && scope !== doc.body && scope.isConnected !== false);
-		const scopeRenderable = scopeAlive && isRenderableScope(scope);
+		// 刻度列显示着时，滚动容器外、又不是它祖先的变更不再量容器：容器尺寸变了有 ResizeObserver，祖先的
+		// hidden/class/style 下面单独判断。getBoundingClientRect 会强制排版，舞台每帧改样式时每批变更都量一次，
+		// 手机主线程被占满。没有 ResizeObserver 的环境照旧量。
+		let scopeRenderable;
+		const lost = function () {
+			if (!scopeAlive) return true;
+			if (resize) return false;
+			if (scopeRenderable === undefined) scopeRenderable = isRenderableScope(scope);
+			return !scopeRenderable;
+		};
 		const railHidden = !rail || rail.hidden || rail.style.display === "none";
 		for (let i = 0; i < mutations.length; i++) {
 			const m = mutations[i];
@@ -532,7 +558,7 @@ function createStoryFloorRail(root, options) {
 				const attr = m.attributeName;
 				if (attr === "data-conversation-session" || attr === "data-content-phase") return true;
 				if (scopeAlive && m.target !== scope && typeof scope.contains === "function" && scope.contains(m.target)) continue;
-				if (railHidden || !scopeRenderable) return true;
+				if (railHidden || lost()) return true;
 				if (m.target === doc.documentElement || m.target === doc.body
 					|| (scopeAlive && m.target && typeof m.target.contains === "function" && m.target.contains(scope))) return true;
 				continue;
@@ -543,8 +569,8 @@ function createStoryFloorRail(root, options) {
 				const node = touched[j];
 				if (!node || isOwnNode(node)) continue;
 				// MutationObserver 在 DOM 变更生效之后回调：抽屉/遮罩移除时 scope 可能刚刚恢复可见，
-				// 但 rail 仍停在上一轮的 hidden，因此也要看 railHidden 而不能只看 !scopeRenderable。
-				if (railHidden || !scopeRenderable) return true;
+				// 但 rail 仍停在上一轮的 hidden，因此也要看 railHidden 而不能只看容器量不量得到。
+				if (railHidden || lost()) return true;
 				// 流式正文往气泡里塞的是文本和行内节点：文本永远匹配不到滚动容器。
 				if (node.nodeType !== 1) continue;
 				if (node.matches && (node.matches("[data-conversation-scroll]") || node.matches("[data-conversation-session]"))) return true;
@@ -654,10 +680,7 @@ function createStoryFloorRail(root, options) {
 			disarm();
 			if (flashTimer) { host.clearTimeout(flashTimer); flashTimer = 0; }
 			if (undoRow) { undoRow.removeAttribute("data-floor-flash"); undoRow = null; }
-			for (const nav of hiddenHostNavs) {
-				if (!targetSessionId || scopeMatchesTarget(nav)) nav.removeAttribute(hiddenAttribute);
-			}
-			hiddenHostNavs.clear();
+			releaseHostNavs();
 			if (scope && typeof scope.querySelectorAll === "function" && (!targetSessionId || scopeMatchesTarget(scope))) {
 				for (const nav of Array.from(scope.querySelectorAll("[" + hiddenAttribute + "]"))) nav.removeAttribute(hiddenAttribute);
 			}
@@ -706,5 +729,74 @@ function acquireStoryFloorRail(sessionId, options) {
 				entry.rail.dispose();
 			}
 		}
+	};
+}
+
+// 卡片工作台是宿主的原生聊天列表，没有 [data-story-row]，插件这列没东西可画。
+// 右侧跳转改交给宿主自己的轮次导航（nav[aria-label="轮次导航"]，同样是右边一列刻度，带
+// 悬停预览、当前轮高亮，还能「加载并跳转」尚未载入的轮次）。宿主按会话列宽度用容器查询
+// （<=900px）整列藏起来，酒馆的会话列一直窄于 900，卡片会话里给它挂上标记，由 tavern.css
+// 放回来。故事会话不受影响：那边插件自己的楼层刻度列占同一块右边，两列并排反而更乱。
+// DSH 把访问过的会话容器留在 DOM 里，所以按 [data-conversation-session] 只认本会话那一列。
+function adoptHostTurnRail(options) {
+	const win = (options && options.window) || (typeof window !== "undefined" ? window : null);
+	const doc = (win && win.document) || (options && options.doc) || (typeof document !== "undefined" ? document : null);
+	const targetSessionId = options && typeof options.sessionId === "string" && options.sessionId ? options.sessionId : "";
+	if (!doc) return function () {};
+	const Observer = win && typeof win.MutationObserver === "function" ? win.MutationObserver : null;
+	let timer = 0;
+	// 这一列自己挂过标记的宿主 nav：卸载时只还自己动过的那几列。
+	const marked = new Set();
+	function sessionOwnerOf(node) {
+		if (!node || typeof node.closest !== "function") return null;
+		const owner = node.closest("[data-conversation-session]");
+		return owner ? (owner.getAttribute("data-conversation-session") || "") : null;
+	}
+	// 和 createStoryFloorRail 同一套归属判断：DSH 会把访问过的会话容器留在 DOM 里，
+	// 只认 data-conversation-session 等于本会话的那一列，后台卡片会话不碰游玩会话。
+	function owns(nav) {
+		if (!nav || nav.isConnected === false) return false;
+		if (!targetSessionId) return true;
+		const owner = sessionOwnerOf(nav);
+		if (owner !== null) return owner === targetSessionId;
+		return !(typeof doc.querySelector === "function" && doc.querySelector("[data-conversation-session]"));
+	}
+	function hostNavs() {
+		const out = [];
+		if (!doc.querySelectorAll) return out;
+		for (const nav of Array.from(doc.querySelectorAll("nav[aria-label]"))) {
+			// 宿主刻度列的标记子节点 class 形如 <hash>_mark；插件自己那列的刻度不带这个。
+			if (!nav || !nav.querySelector || !nav.querySelector('[class*="_mark"]')) continue;
+			if (nav.classList && nav.classList.contains("dsh-tavern-turn-rail")) continue;
+			if (!owns(nav)) continue;
+			out.push(nav);
+		}
+		return out;
+	}
+	function apply() {
+		timer = 0;
+		for (const nav of hostNavs()) {
+			// 插件真画了楼层时收起来过的那列，卡片会话里也一并还回去。
+			if (nav.hasAttribute(railHiddenAttribute)) nav.removeAttribute(railHiddenAttribute);
+			if (nav.getAttribute(hostTurnRailAttribute) !== "") nav.setAttribute(hostTurnRailAttribute, "");
+			marked.add(nav);
+		}
+	}
+	function schedule() {
+		if (timer) return;
+		timer = win && typeof win.setTimeout === "function" ? win.setTimeout(apply, 80) : 0;
+		if (!timer) apply();
+	}
+	apply();
+	const observer = Observer ? new Observer(schedule) : null;
+	if (observer && doc.body) {
+		observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "data-conversation-session"] });
+	}
+	return function () {
+		if (observer) observer.disconnect();
+		if (timer && win && typeof win.clearTimeout === "function") win.clearTimeout(timer);
+		timer = 0;
+		for (const nav of marked) nav.removeAttribute(hostTurnRailAttribute);
+		marked.clear();
 	};
 }

@@ -15,7 +15,9 @@ export function fishSpeechText(text, params, voiceDirections, spoken) {
 
 export const FISH_MOODS = Object.freeze({}) // styles belong to voice declarations.
 export {FISH_MODELS} from './fish-models.js'
-import {FISH_DEFAULT_MODEL, FISH_MODELS, fishModel, isFishCloud} from './fish-models.js'
+import {FISH_DEFAULT_MODEL, FISH_MODELS, fishModel, isFishCloud, fishPricePerMillionBytes} from './fish-models.js'
+import { loadSpend as fishSpend } from './spend.js'
+export { fishSpend }
 export function fishRetryDelay(value, attempt, now = Date.now()) {
   const seconds = value === null ? NaN : Number(value)
   const requested = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - now
@@ -28,7 +30,7 @@ function failure(status) {
   throw error
 }
 const HOLD_TTL_MS = 120000
-export function createFishAudioAdapter({fetch = globalThis.fetch, sleep = (ms, signal) => delay(ms, undefined, {signal}), networkTimeoutMs = 120000} = {}) {
+export function createFishAudioAdapter({fetch = globalThis.fetch, sleep = (ms, signal) => delay(ms, undefined, {signal}), networkTimeoutMs = 120000, loadSpend = fishSpend} = {}) {
   const lanes = new Map(), infos = new Map(), libraries = new Map(), discovery = createFishDiscovery({fetch})
   // a server's own /v1/info, cached per URL and key until a refresh; a failed ask is not kept.
   function served(p, secret, refresh = false) {
@@ -70,13 +72,15 @@ export function createFishAudioAdapter({fetch = globalThis.fetch, sleep = (ms, s
     if (!model) fail('INVALID_PARAMS')
     return {model,capabilities:metadata.capabilities}
   }
-  async function request(p, key, route, init, signal, onChunk, model, activity) {
+  async function request(p, key, route, init, signal, onChunk, retryFree, activity, timing = () => {}) {
     for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted()
       const options = {...init, headers:{...(key ? {Authorization:'Bearer ' + key} : {}),...init.headers},redirect:'error',signal}
+      timing('sent')
       const response = await (activity ? activity.send(fetch,p.config.url + route,options) : fetch(p.config.url + route,options))
+      timing('headers')
       await activity?.headers(response)
-      if (response.status === 429 && isFishCloud(p.config) && model?.billing === 'free' && attempt < 2) {
+      if (response.status === 429 && retryFree && attempt < 2) {
         const wait = fishRetryDelay(response.headers.get('retry-after'), attempt)
         await response.body?.cancel()
         // Do not shorten Retry-After: the operation deadline aborts long waits instead.
@@ -111,8 +115,9 @@ export function createFishAudioAdapter({fetch = globalThis.fetch, sleep = (ms, s
     async probe(provider, secret) {
       const p = {...provider,config:providerConfig('fish-audio',provider.config)}
       if (!isFishCloud(p.config)) { await info(p, secret, true); return }
-      // /model is public (any key, even a wrong one, answers 200); the account's credit is the free read that checks the key itself.
-      try { await request(p,secret.key,'/wallet/self/api-credit',{method:'GET'},AbortSignal.timeout(10000)) }
+      // /model is public (any key, even a wrong one, answers 200); the account's own models (self=true) need the key and are a
+      // free read. Not the wallet: billing has its own outages (503 billing_maintenance) while speech works.
+      try { await request(p,secret.key,'/model?self=true&page_size=1',{method:'GET'},AbortSignal.timeout(10000)) }
       catch (error) { if (error instanceof TtsError) throw error; fail('SERVICE_OFFLINE') }
     },
     synthesize(provider, secret, spec) {
@@ -125,26 +130,38 @@ export function createFishAudioAdapter({fetch = globalThis.fetch, sleep = (ms, s
       // The cloud takes several lines at once; the service's synthesis queue bounds how many (capabilities.concurrency).
       const cloud = isFishCloud(p.config)
       const previous = !cloud && lanes.get(p.config.url) || Promise.resolve()
+      const timing = spec.timing || (() => {})
       const work = previous.catch(() => {}).then(async () => {
+        timing('adapterLane')
         signal?.throwIfAborted()
         const references = spec.references || (spec.reference ? [spec.reference] : undefined)
         // The figure's model is params.model (its source's choice); portable voice metadata (spec.model) is never sent upstream.
         const params = presetParams('fish-audio',spec.params, references ? {referenceId:'inline'} : {})
+        if (cloud && /^local_[a-f0-9]{64}$/.test(params.referenceId)) fail('VOICE_NOT_FOUND')
         if (references && spec.params?.referenceId !== undefined) fail('INVALID_PARAMS')
         const voice = references ? {references:inlineReferences(references)} : {reference_id:params.referenceId}
         const {model,capabilities} = await speakingModel(p, secret, params.model)
+        timing('model')
         // The service prepares text before cache identity; direct adapter callers use the same projection.
         const text = spec.textPrepared ? spec.text : fishSpeechText(spec.text, params, model.voiceDirections ?? capabilities.voiceDirections)
         const body = {text,...voice,format:'pcm',sample_rate:44100,latency:params.latency,prosody:{speed:params.speed,volume:params.volume},normalize:params.normalize}
         // Fish streams /v1/tts as it speaks; spec.onPcm receives the 16-bit mono 44.1 kHz PCM as it arrives.
         const init = {method:'POST',headers:{'Content-Type':references ? 'application/msgpack' : 'application/json',model:model.id},body:references ? fishMessagePack(body) : JSON.stringify(body)}
         const run = snapshot ? work => snapshot.run(work) : work => work(null)
-        const pcm = await run(activity => {
+        const pcm = await run(async activity => {
           if (activity) signal = AbortSignal.any([AbortSignal.timeout(networkTimeoutMs),activity.signal])
-          return request(p,secret.key,'/v1/tts',init,signal,spec.onPcm,model,activity)
+          const textUtf8Bytes = Buffer.byteLength(text)
+          const estimatedCostUsd = cloud ? Math.ceil(textUtf8Bytes * fishPricePerMillionBytes(model.id)) / 1e6 : null
+          if (cloud && model.billing !== 'free') {
+            const spend = await loadSpend()
+            signal.throwIfAborted()
+            await spend?.check({category:'other', purpose:'Fish 云端朗读', estimatedUsd:estimatedCostUsd})
+          }
+          spec.onRequest?.({model:model.id, textUtf8Bytes, estimatedCostUsd})
+          return request(p,secret.key,'/v1/tts',init,signal,spec.onPcm,!spec.singleAttempt && cloud && model.billing === 'free',activity,timing)
         })
         return wav(pcmWav(pcm,44100))
-      }).catch(error => { if (error instanceof TtsError) throw error; fail(signal?.aborted ? signal.reason?.name === 'TimeoutError' ? 'TIMEOUT' : 'ABORTED' : error?.name === 'AbortError' ? 'ABORTED' : 'SERVICE_OFFLINE') }).finally(() => snapshot?.dispose())
+      }).catch(error => { if (error instanceof TtsError || (typeof error?.code === 'string' && error.code.startsWith('API_SPEND_'))) throw error; fail(signal?.aborted ? signal.reason?.name === 'TimeoutError' ? 'TIMEOUT' : 'ABORTED' : error?.name === 'AbortError' ? 'ABORTED' : 'SERVICE_OFFLINE') }).finally(() => snapshot?.dispose())
       if (cloud) return work
       lanes.set(p.config.url,work)
       void work.finally(() => { if (lanes.get(p.config.url) === work) lanes.delete(p.config.url) }).catch(() => {})

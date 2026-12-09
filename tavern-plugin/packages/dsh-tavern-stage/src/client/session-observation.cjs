@@ -26,8 +26,14 @@ function createStageSessionObservation({owner,resources,resourceOwner,selection,
         // The anchor of a page read back (history mode) whose projection or media are still loading, else null.
         const settlingAt = state => state.cursor?.mode === 'history' && (state.pending?.projection || state.pending?.resources) ? state.cursor.anchor : null;
         own(() => stopVoiceSource?.());
+        // A line that failed because the voice service was not running is asked again when its backoff ends (the service
+        // may have been started since); one timer for the whole queue, re-armed by every sync.
+        let voiceRetry = null;
+        own(() => clearTimeout(voiceRetry));
         const syncVoice = () => {
             if (!active()) return;
+            clearTimeout(voiceRetry);
+            if (document.hidden) return;
             const id = selection.current() || null;
             const store = id ? owner.get(id) : null;
             if (store !== voiceStore) {
@@ -75,7 +81,13 @@ function createStageSessionObservation({owner,resources,resourceOwner,selection,
                 add(row.text.pages);
             }
             voice.retain(handles);
-            for (const handle of handles) void handle.prefetch();
+            const asked = handles.map(handle => handle.prefetch());
+            void Promise.all(asked).then(() => {
+                if (!active()) return;
+                const waits = handles.map(handle => handle.retryIn?.()).filter(wait => wait !== null && wait !== undefined);
+                clearTimeout(voiceRetry);
+                if (waits.length) voiceRetry = setTimeout(syncVoice, Math.max(1000, Math.min(...waits)));
+            });
         };
         own(selection.list.subscribe(syncVoice));
         own(entry.shown.subscribe(syncVoice));
@@ -89,8 +101,8 @@ function createStageSessionObservation({owner,resources,resourceOwner,selection,
         own(() => media.music.activate(null));
         own(() => media.background.activate(null));
         own(() => media.ambience.activate(null));
-        // The BGM pause is the pause of every looping sound: the ambience holds while the player's pause is on.
-        own(media.music.subscribe(() => media.ambience.hold(media.music.get().loopsPaused)));
+        // The BGM's silence (the player's pause, or leaving the stage: away) is the silence of every looping sound: the ambience holds with it.
+        own(media.music.subscribe(() => media.ambience.hold(media.music.get().paused)));
         own(selection.list.subscribe(bgmSelect));
         const bgmKick = () => { if(!active())return; media.music.kick(); media.ambience.resume(); };
         document.addEventListener('pointerdown', bgmKick, true);
@@ -106,9 +118,10 @@ function createStageSessionObservation({owner,resources,resourceOwner,selection,
         own(() => { avatarGeneration++; portraits.select(null); });
         own(() => stopAvatarSource?.());
         const pumpAvatars = () => {
+            if (!active() || document.hidden) return;
             // Catalogue faces are speculative; leave the connection slots to the entry page.
             const entering = entry.entering();
-            if (active() && (entering || entry.hasDisplay()) && entry.shown.get() !== avatarStore) return;
+            if ((entering || entry.hasDisplay()) && entry.shown.get() !== avatarStore) return;
             while (avatarFlights < 2 && avatarQueue.length) {
                 avatarFlights++;
                 avatarQueue.shift()().finally(() => { avatarFlights--; pumpAvatars(); });
@@ -117,7 +130,7 @@ function createStageSessionObservation({owner,resources,resourceOwner,selection,
         own(() => pumpAvatars());
         const avatarRevisions = new Map();
         const syncAvatars = () => {
-            if (!active()) return;
+            if (!active() || document.hidden) return;
             const id = selection.current() || null;
             if (id !== avatarSession) { avatarSession = id; avatarGeneration++; prefetches.clear(); }
             portraits.select(id);
@@ -181,10 +194,14 @@ function createStageSessionObservation({owner,resources,resourceOwner,selection,
 
         const stopSpineRuntime = packs.runtimeChanged(() => packChanged(null));
         own(stopSpineRuntime);
+        let wasHidden = Boolean(document.hidden);
         const visibility = () => {
             if (!active()) return;
+            const hidden = Boolean(document.hidden);
             const snapshot = selection.list.getSnapshot();
-            for (const id of Object.keys(snapshot.byId || {})) owner.get(id)?.dispatch({type: 'VISIBILITY', visible: !document.hidden});
+            for (const id of Object.keys(snapshot.byId || {})) owner.get(id)?.dispatch({type: 'VISIBILITY', visible: !hidden});
+            if (wasHidden && !hidden) { wasHidden = false; syncVoice(); syncAvatars(); }
+            else wasHidden = hidden;
         };
         // Visibility is observation/visual policy only. Never mute audio on hide.
         document.addEventListener('visibilitychange', visibility);

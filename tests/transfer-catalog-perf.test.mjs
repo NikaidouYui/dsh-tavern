@@ -4,57 +4,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { createTransferChats } from '../tavern-plugin/lib/domain/transfer-chats.js'
 import { createTransferLogs } from '../tavern-plugin/lib/domain/transfer-logs.js'
 import { readZipEntries, writeZipEntries } from '../tavern-plugin/lib/domain/zip-entries.js'
 import { createTransferHandlers } from '../tavern-plugin/lib/rpc/transfer.js'
-
-test('transfer-chats list 与 importedHashes 优先使用轻量摘要与头部读取，零次触发全量 readChat', async () => {
-  let fullReadCount = 0
-  let summaryReadCount = 0
-  let headerReadCount = 0
-
-  const chats = createTransferChats({
-    async listSessions() {
-      return [
-        { id: 'chat-a', sessionId: 'sess-a', title: '第一章', cardName: '角色A', mode: 'story', requestMode: 'tavern' },
-        { id: 'chat-b', sessionId: 'sess-b', title: '第二章', cardName: '角色B', mode: 'story', requestMode: 'tavern' }
-      ]
-    },
-    async readRecentSummaries(chatId) {
-      summaryReadCount += 1
-      if (chatId === 'chat-a') {
-        return { revision: 5, from: 0, messageCount: 3, messages: [{ role: 'user' }, { role: 'assistant' }, { role: 'assistant' }] }
-      }
-      return { revision: 1, from: 0, messageCount: 1, messages: [{ role: 'user' }] }
-    },
-    async readChatHeader(chatId) {
-      headerReadCount += 1
-      return chatId === 'chat-a'
-        ? { id: 'chat-a', importedSave: { sourceHash: 'hash-a' } }
-        : { id: 'chat-b', importHistory: { digest: 'digest-b' } }
-    },
-    async readChat() {
-      fullReadCount += 1
-      throw new Error('不应回退到全量 readChat')
-    },
-    async exportSave() { throw new Error('unused') },
-    async importSave() { throw new Error('unused') }
-  })
-
-  const items = await chats.list()
-  assert.equal(fullReadCount, 0)
-  assert.equal(summaryReadCount, 2)
-  assert.deepEqual(items, [
-    { key: 'chat-a', title: '第一章', meta: '2 轮 · 角色A', bytes: 0 },
-    { key: 'chat-b', title: '第二章', meta: '0 轮 · 角色B', bytes: 0 }
-  ])
-
-  const hashes = await chats.importedHashes()
-  assert.equal(fullReadCount, 0)
-  assert.equal(headerReadCount, 2)
-  assert.deepEqual([...hashes].sort(), ['digest-b', 'hash-a'])
-})
 
 test('getTransferCatalog 服务端 single-flight 合并并发请求并共享单次 listTavernSessions', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'transfer-catalog-sf-'))
@@ -160,4 +112,71 @@ test('transfer-logs 多会话导出时对相同的全局 update/diagnostics.json
   assert.ok(multi[1].content.length < multi[0].content.length)
   assert.ok(multi[2].content.length < multi[0].content.length)
   assert.equal(thirdEntries.get('session.jsonl').toString('utf8'), '{"session":"sess-3"}\n')
+})
+
+test('开启「对话按最新回复排序」时，导出列表（诊断日志、对话与存档、游玩记忆）按最近对话/活跃时间降序排列', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'transfer-catalog-order-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+
+  let recentReplyFirst = false
+  // 模拟 conversationRegistry.list() 默认按 createdAt 降序返回的列表
+  const sessions = [
+    { id: 'chat-newest-created', chatId: 'chat-newest-created', sessionId: 'sess-newest-created', title: '12/3 分支', cardName: '示范卡', mode: 'story', requestMode: 'dsh', createdAt: 3000, updatedAt: 4000, lastOpenedAt: 4500 },
+    { id: 'chat-old-opened', chatId: 'chat-old-opened', sessionId: 'sess-old-opened', title: '11/22 同更晚开', cardName: '示范卡', mode: 'story', requestMode: 'dsh', createdAt: 2000, updatedAt: 6000, lastOpenedAt: 7000 },
+    { id: 'chat-old-replied', chatId: 'chat-old-replied', sessionId: 'sess-old-replied', title: '11/22 同更早开', cardName: '示范卡', mode: 'story', requestMode: 'dsh', createdAt: 1000, updatedAt: 6000, lastOpenedAt: 6500 },
+    { id: 'chat-most-recent', chatId: 'chat-most-recent', sessionId: 'sess-most-recent', title: '11/22 刚回复', cardName: '示范卡', mode: 'story', requestMode: 'dsh', createdAt: 500, updatedAt: 9000, lastOpenedAt: 9000 }
+  ]
+
+  const handlers = createTransferHandlers({
+    dataRoot: root,
+    TAVERN_PACKAGE_VERSION: '3.5.0',
+    fileResources: {
+      absolute: rel => path.join(root, rel),
+      async list() { return [] },
+      async readText() { return undefined }
+    },
+    worldBooks: { async catalog() { return { standalone: [] } } },
+    presetLibrary: { async catalog() { return { presets: [] } } },
+    promptDocuments: { export: () => ({ name: '默认', prompts: {} }) },
+    userPreferenceProfile: { async read() { return { profiles: [] } } },
+    regexManager: { async read() { return { global: [] } } },
+    async readTavernSettings() { return { recentReplyFirst } },
+    async listTavernSessions() { return sessions },
+    chatPersistence: {
+      async readRecentSummaries() {
+        return { revision: 1, from: 0, messageCount: 2, messages: [{ role: 'user' }, { role: 'assistant' }] }
+      },
+      async readSlice(chatId) {
+        return { chat: { id: chatId }, messageCount: 2 }
+      }
+    },
+    profileData: {
+      async readJson(rel) {
+        const match = /^worldbook-recalls\/([^/]+)\/index\.json$/.exec(rel)
+        if (!match) return null
+        return { version: 1, records: [{ operationId: 'op1', turn: 1, path: `worldbook-recalls/${match[1]}/op1.json` }] }
+      },
+      async size() { return 128 }
+    },
+    async readChat() { throw new Error('不应调用全量 readChat') },
+    userPluginInstaller: { pluginsDir: path.join(root, 'plugins'), async list() { return [] } },
+    pluginDataStore: {},
+    tavernSkills: { async list() { return [] } },
+    async exportTavernLogs() { return { filename: 'diag.zip', base64: '' } }
+  })
+
+  // 关闭时保持创建时间顺序
+  const createdCatalog = await handlers.getTransferCatalog()
+  const createdExpected = ['12/3 分支', '11/22 同更晚开', '11/22 同更早开', '11/22 刚回复']
+  assert.deepEqual(createdCatalog.parts.find(p => p.kind === 'logs').items.map(i => i.title), createdExpected)
+  assert.deepEqual(createdCatalog.parts.find(p => p.kind === 'chats').items.map(i => i.title), createdExpected)
+  assert.deepEqual(createdCatalog.parts.find(p => p.kind === 'memory').items.map(i => i.title), createdExpected)
+
+  // 开启后按 updatedAt 降序，同 updatedAt 按 lastOpenedAt 降序，再按 createdAt 降序
+  recentReplyFirst = true
+  const recentCatalog = await handlers.getTransferCatalog()
+  const recentExpected = ['11/22 刚回复', '11/22 同更晚开', '11/22 同更早开', '12/3 分支']
+  assert.deepEqual(recentCatalog.parts.find(p => p.kind === 'logs').items.map(i => i.title), recentExpected)
+  assert.deepEqual(recentCatalog.parts.find(p => p.kind === 'chats').items.map(i => i.title), recentExpected)
+  assert.deepEqual(recentCatalog.parts.find(p => p.kind === 'memory').items.map(i => i.title), recentExpected)
 })

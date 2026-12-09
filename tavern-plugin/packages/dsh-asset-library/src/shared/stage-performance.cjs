@@ -3,15 +3,15 @@
 // Host-side inert authoring contract; no executable assets or player state.
 const schema=require('../schema/performance.schema.json');
 const {validateSkinSchema}=require('./skin-overlay.cjs');
-const {validateStageSkin}=require('./stage-skin.cjs');
+const {validateStageSkin,stageSkinRetiredSourceKind}=require('./stage-skin.cjs');
 function check(ok,message) {if(!ok)throw Object.assign(new Error(message),{code:'INVALID_PERFORMANCE'});}
 function validateStagePerformance(document) {
     check(new TextEncoder().encode(JSON.stringify(document)).length<=131072,'Performance document exceeds 128 KiB');
+    stageSkinRetiredSourceKind(document?.theme?.license,'theme.license');
     try {validateSkinSchema(schema,document);} catch(error) {throw Object.assign(new Error(error.message),{code:'INVALID_PERFORMANCE'});}
     // levels/overlays use the shared skin format, not another renderer.
     if(document.theme) validateStageSkin(document.theme);
     check(document.legacySkinId === undefined || document.legacySkinId === document.theme?.id,'Historical skin alias must match embedded theme');
-    check(!document.theme?.license?.privateUse || document.license.privateUse,'Private theme cannot be relabelled public');
     check(!Object.hasOwn(document.packs,'self'),'self is the owning pack, not an overridable alias');
     for (const id of Object.values(document.packs)) check(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id),'Invalid performance pack UUID');
     check(!document.levels || Object.hasOwn(document.levels,String(document.levels.default)),'Default performance level must be declared');

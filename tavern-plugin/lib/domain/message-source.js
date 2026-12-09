@@ -50,9 +50,38 @@ export function isProducerSource(source, name) {
   return sourceProducerName(source) === name
 }
 
+export function isTimeContextMessage(message) {
+  if (message?.role !== 'user') return false
+  const producer = sourceProducerName(message.source)
+  return message.source?.kind === 'time-context' || producer === 'time-context' || producer === '@deepseek-ai/dsh-time-context'
+}
+
 /** DSH 原生 system-prompt 行：迁移前是插件包装，迁移后是自有 kind。 */
 export function isSystemPromptSource(source) {
   const kind = source === null || typeof source !== 'object' ? undefined : source.kind
   if (kind === 'system-prompt') return true
   return kind === 'plugin' && source.plugin === '@deepseek-ai/dsh-system-prompt'
+}
+
+/**
+ * Extract one section's text from a system-prompt message.
+ * DSH 0.2.0-0.2.2 inline `section.text`; 0.2.3+ index into `message.content`
+ * via `contentIndex` and optional `noticeIndex`.
+ */
+export function systemPromptSectionText(section, content) {
+  if (!section || typeof section !== 'object') return ''
+  if (typeof section.text === 'string') return section.text
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  if (Array.isArray(section.noticeIndex)) {
+    for (const index of section.noticeIndex) {
+      const block = content[index]
+      if (block?.type === 'text' && typeof block.text === 'string' && block.text) parts.push(block.text)
+    }
+  }
+  if (Number.isInteger(section.contentIndex)) {
+    const block = content[section.contentIndex]
+    if (block?.type === 'text' && typeof block.text === 'string' && block.text) parts.push(block.text)
+  }
+  return parts.join('\n\n')
 }

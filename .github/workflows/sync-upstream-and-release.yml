@@ -79,6 +79,7 @@ jobs:
           UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
           GITHUB_REF_NAME: ${{ github.event.repository.default_branch }}
           FORCE_SYNC: ${{ inputs.force_sync == true }}
+          ALLOW_WORKFLOW_CHANGES: ${{ secrets.SYNC_TOKEN != '' }}
         run: |
           set -euo pipefail
           node .github/scripts/sync-upstream.mjs --report-conflict
@@ -184,6 +185,7 @@ jobs:
           SHORT_SHA: ${{ steps.sync.outputs.short_upstream_sha }}
           UPSTREAM_COMMITS: ${{ steps.sync.outputs.upstream_commits }}
           AUTO_RESOLVED: ${{ steps.sync.outputs.auto_resolved_files }}
+          DEFERRED_WORKFLOWS: ${{ steps.sync.outputs.deferred_workflow_files }}
           GATE_PASSED: ${{ steps.gate.outputs.passed }}
           INPUT_AUTO_MERGE: ${{ inputs.auto_merge }}
           VAR_AUTO_MERGE: ${{ vars.AUTO_MERGE_UPSTREAM_PR || 'true' }}
@@ -219,6 +221,14 @@ jobs:
               echo '```text'
               echo "$AUTO_RESOLVED"
               echo '```'
+            fi
+            if [[ -n "$DEFERRED_WORKFLOWS" ]]; then
+              echo ""
+              echo "### 已暂缓同步的上游工作流文件（缺少 workflows 写权限）"
+              echo '```text'
+              echo "$DEFERRED_WORKFLOWS"
+              echo '```'
+              echo "提示：如需自动同步 \`.github/workflows/*\`，请在仓库 Secrets 中添加具备 \`repo\` + \`workflow\` 权限的 \`SYNC_TOKEN\`，或在本地执行手动合并。"
             fi
             if [[ "$GATE_PASSED" != "true" && -s "$RUNNER_TEMP/gate-tail.log" ]]; then
               echo ""

@@ -1,12 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { createChatJournalStore } from '../tavern-plugin/lib/domain/chat-journal-store.js'
 import { createChatPersistence } from '../tavern-plugin/lib/domain/chat-persistence.js'
-import { createBoundedHistory, readRecentWindow, readRowsAt } from '../tavern-plugin/lib/domain/bounded-history.js'
+import { createBoundedHistory, storyContextMessageFields } from '../tavern-plugin/lib/domain/bounded-history.js'
 import { lastTavernHelperVariables } from '../tavern-plugin/lib/domain/tavern-helper-context.js'
 
 function history(turns, variablesAt = () => true) {
@@ -44,49 +44,35 @@ test('无变量、短历史与旧存档的边界', async t => {
   assert.equal(await capped.forSession('s', { storyRows: 150 }), undefined)
 })
 
-// A view pinned to an older start reads back to it while background tasks keep writing:
-// a revision moving between reads is read again, never answered with no window.
-test('窗口补到起点时版本变了就重读，不返回空', async () => {
-  let count = 800, revision = 1, reads = 0
-  const readWindow = async (_id, { limit, before, revision: pinned }) => {
-    reads++
-    if (reads === 2) { count += 2; revision++ } // a background write lands mid-read
-    const end = before ?? count, start = Math.max(0, end - limit)
-    if (pinned !== undefined && pinned !== revision) return { revision, from: start, to: end - 1, messageCount: count, chat: { messages: [] } }
-    return { revision, from: start, to: end - 1, messageCount: count, chat: { messages: Array.from({ length: end - start }, (_, i) => ({ index: start + i })) } }
-  }
-  const window = await readRecentWindow(readWindow, 'c', { limit: 48, from: 700 })
-  assert.ok(window, '不应返回空')
-  assert.ok(window.from <= 700)
-  assert.equal(window.chat.messages.length, window.messageCount - window.from)
+test('story preparation projects the fields it needs without reading unrelated payloads', async t => {
+  const messages = history(5)
+  Object.assign(messages[9], { ts: 123, native: true, placeholder: true, tavernHidden: true, source: { kind: 'user', rpcId: 'r1' } })
+  Object.assign(messages[10], { damperState: [{ intimacy_trust: 80 }], stagePlaybackV1: { archive: 'unused' } })
+  const h = await store(t, { messages })
+  const need = { storyRows: 25, lastAssistant: true, lastVariables: true }
+  const { chat } = await h.bounded.forSession('s', { ...need, messageFields: storyContextMessageFields })
+  const { ts, native, placeholder, tavernHidden } = chat.messages[9]
+  assert.deepEqual({ ts, native, placeholder, tavernHidden }, { ts: 123, native: true, placeholder: true, tavernHidden: true })
+  assert.deepEqual(chat.messages[10].damperState, [{ intimacy_trust: 80 }])
+  assert.equal(chat.messages[10].stagePlaybackV1, undefined)
+  const index = await readFile(new URL('../tavern-plugin/lib/index.js', import.meta.url), 'utf8')
+  const body = index.slice(index.indexOf('async function storyContext('), index.indexOf('async function storyContext(') + 600)
+  assert.match(body, /messageFields: storyContextMessageFields/)
 })
 
-test('分组读取拒绝混用 revision 相同的两个存档快照', async () => {
-  const requests = []
-  const readWindow = async (_id, options) => {
-    requests.push(options)
-    const from = options.before - 1
-    return { revision: 8, stamp: from === 0 ? 'native:old' : 'native:replacement', from, to: from,
-      messageCount: 501, chat: { messages: [{ text: String(from) }] } }
-  }
-  assert.equal(await readRowsAt(readWindow, 'c', 8, [0, 500]), undefined)
-  assert.equal(requests[1].stamp, 'native:old')
-})
-
-test('原生分页按首个窗口的快照读取，并拒绝搭配不匹配的 revision', async t => {
-  const { p } = await store(t, { messages: history(250) })
-  const first = await p.readWindow('c', { limit: 1 })
-  let reads = 0
-  const selected = await readRowsAt(async (id, options) => {
-    if (++reads === 2) {
-      await p.patch(id, first.revision, [{ op: 'set', path: ['messages', 500, 'text'], value: '新正文' }])
-      assert.equal(options.stamp, first.stamp)
-    }
-    return p.readWindow(id, options)
-  }, 'c', first.revision, [0, 500])
-  assert.deepEqual(selected.chat.messages.map(row => row.text), ['开场', '正文 250'])
-  const current = await p.readWindow('c', { limit: 1 })
-  assert.equal(current.chat.messages[0].text, '新正文')
-  assert.equal(await p.readWindow('c', { limit: 1, revision: current.revision, stamp: first.stamp }), null)
-  assert.equal((await p.readRecentSummaries('c', 501, { revision: first.revision, stamp: first.stamp })).stamp, first.stamp)
+test('worldbook files can read the latest assistant turn without reading archived prose or variables', async t => {
+  const h = await store(t, {
+    cardPath: 'cards/example.json',
+    worldBookVirtualState: { scope: 's' },
+    messages: [...history(20), { role: 'user', text: '下一轮' }]
+  })
+  const { chat } = await h.bounded.forSession('s', {
+    lastAssistant: true, headerFields: ['cardPath', 'worldBookVirtualState'], messageFields: ['role', 'turn']
+  })
+  assert.equal(chat.cardPath, 'cards/example.json')
+  assert.deepEqual(chat.worldBookVirtualState, { scope: 's' })
+  assert.equal(chat.timeline.checkpoints, undefined)
+  assert.deepEqual(chat.messages.findLast(row => row?.role === 'assistant'), { role: 'assistant', turn: 21 })
+  assert.equal(h.windows.length, 1)
+  assert.equal(h.windows[0].limit, 10)
 })

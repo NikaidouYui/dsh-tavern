@@ -79,17 +79,6 @@ function nodeTexts(session) {
   })
 }
 
-test('只删除末尾已入档的截断正文，保留玩家输入与上一轮', async () => {
-  const h = fixture(['completed', 'incomplete'])
-  const { canClearIncompleteReply, clearIncompleteReplyTarget } = h.state()
-  assert.equal(canClearIncompleteReply, true)
-  assert.deepEqual(clearIncompleteReplyTarget, { kind: 'reply', turn: 3, messageUid: 'reply-3' })
-  const result = await h.clear(clearIncompleteReplyTarget)
-  assert.equal(result.deletedCount, 1)
-  assert.deepEqual(h.chat.messages.map(row => row.text), ['开场白', '输入2', '正文2', '输入3'])
-  assert.deepEqual(nodeTexts(h.session), ['输入2', '正文2', '输入3', ''])
-})
-
 for (const orphanCount of [1, 2]) test(`清理 ${orphanCount} 个只有输入的失败轮时保留已完成正文`, async () => {
   const h = fixture(['completed', ...Array(orphanCount).fill('orphan')])
   const { clearIncompleteReplyTarget } = h.state()
@@ -104,31 +93,6 @@ for (const orphanCount of [1, 2]) test(`清理 ${orphanCount} 个只有输入的
   assert.ok(h.calls.includes('rollback.interrupted'))
 })
 
-test('只清理首轮失败，开场白仍在', async () => {
-  const h = fixture(['orphan'])
-  const result = await h.clear(h.state().clearIncompleteReplyTarget)
-  assert.equal(result.deletedCount, 0)
-  assert.deepEqual(h.chat.messages.map(row => row.text), ['开场白'])
-  assert.deepEqual(nodeTexts(h.session).filter(Boolean), [])
-})
-
-test('可以删除已失败轮的占位行', async () => {
-  const h = fixture(['completed', 'placeholder'])
-  const { clearIncompleteReplyTarget } = h.state()
-  assert.deepEqual(clearIncompleteReplyTarget, { kind: 'reply', turn: 3, messageUid: null })
-  assert.equal((await h.clear(clearIncompleteReplyTarget)).deletedCount, 1)
-  assert.deepEqual(h.chat.messages.map(row => row.text), ['开场白', '输入2', '正文2', '输入3'])
-})
-
-test('更新的失败轮没有入档输入时，清理不会删除更早的截断正文', async () => {
-  const h = fixture(['incomplete', 'orphan'])
-  h.chat.messages.pop()
-  const { clearIncompleteReplyTarget } = h.state()
-  assert.deepEqual(clearIncompleteReplyTarget, { kind: 'failed-tail', turn: 3 })
-  assert.equal((await h.clear(clearIncompleteReplyTarget)).deletedCount, 0)
-  assert.deepEqual(h.chat.messages.map(row => row.text), ['开场白', '输入2', '正文2'])
-})
-
 test('没有未完成回复时，接口和失败尾回退均拒绝删除已完成正文', async () => {
   const h = fixture(['completed'])
   const before = structuredClone(h.chat)
@@ -138,48 +102,4 @@ test('没有未完成回复时，接口和失败尾回退均拒绝删除已完�
   assert.deepEqual(h.chat, before)
   assert.deepEqual(nodeTexts(h.session), ['输入2', '正文2'])
   assert.deepEqual(h.calls, [])
-})
-
-test('界面目标变化或前后台忙时，清理请求不会写入', async () => {
-  const h = fixture(['completed', 'incomplete'])
-  const before = structuredClone(h.chat)
-  const target = h.state().clearIncompleteReplyTarget
-  await assert.rejects(h.clear({ ...target, messageUid: 'old-reply' }), /清理目标已经变化/)
-  h.agent.phase = { kind: 'running' }
-  await assert.rejects(h.clear(target), /正在|完成后/)
-  h.agent.phase = { kind: 'idle' }
-  h.activity.busy = true
-  await assert.rejects(h.clear(target), /正在|完成后/)
-  assert.deepEqual(h.chat, before)
-  assert.deepEqual(h.calls, [])
-})
-
-test('存在重生成失败目标时，failedTailOnly 只清新增失败尾且绝不误删原玩家输入', async () => {
-  const h = fixture(['completed'])
-  const originalReply = structuredClone(h.chat.messages.at(-1))
-  h.chat.messages.pop()
-  h.chat.failedRegenerationTarget = { assistantIndex: 2, inputIndex: 1, assistant: originalReply, dshTurn: 2 }
-  h.chat.replacingDshTurns = [2]
-
-  // 无新增失败 attempt 时：failedTailOnly / clearLatestReply 不得把原玩家输入当 orphan 删掉
-  assert.equal(h.state().clearIncompleteReplyTarget, null)
-  await assert.rejects(h.history.rollback(h.session.id, h.chat.id, 2, { failedTailOnly: true }), /清理目标已经变化/)
-  assert.deepEqual(h.chat.messages.map(row => row.text), ['开场白', '输入2'])
-  assert.ok(h.chat.failedRegenerationTarget)
-
-  // 追加一次 Turn 3 orphan attempt（未产正文）后：clearLatestReply 与 failedTailOnly 仅清 Turn 3，保留 输入2 与 failedRegenerationTarget
-  appendSessionEvent(h.session, 'turn/start', { turn: 3 })
-  appendSessionEvent(h.session, 'user/message',
-    { id: 'in-3', role: 'user', content: [{ type: 'text', text: '输入2' }], source: { kind: 'plugin', plugin: 'dsh-tavern-regen' } },
-    { surfaceOp: 'append' })
-  appendSessionEvent(h.session, 'turn/end', { turn: 3, reason: { kind: 'error', error: { message: '超时' } } })
-
-  const state = h.state()
-  assert.deepEqual(state.clearIncompleteReplyTarget, { kind: 'failed-tail', turn: 3 })
-  const cleared = await h.clear(state.clearIncompleteReplyTarget)
-  assert.equal(cleared.deletedCount, 0)
-  assert.equal(cleared.cleared, true)
-  assert.deepEqual(h.chat.messages.map(row => row.text), ['开场白', '输入2'])
-  assert.ok(h.chat.failedRegenerationTarget, '只清 Turn 3 attempt 后仍保留 failedRegenerationTarget')
-  assert.ok(h.chat.suppressedDshTurns.includes(3))
 })

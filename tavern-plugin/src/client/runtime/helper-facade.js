@@ -11,16 +11,19 @@
 				contextReady.then(function () { if (eventId) waitingEvents.delete(eventId); onEvent(data); }, function (error) {
 					if (eventId) waitingEvents.delete(eventId);
 					// Without a usable context the handlers must not run; say so instead of going silent.
-					if (eventId) post({ type: "dsh-tavern-helper-event-complete", eventId: eventId, error: "上下文同步失败：" + String(error && error.message || error), errorCode: "TAVERN_HELPER_CONTEXT_FAILED", args: copy(data.args || []) });
+					if (eventId) post({ type: "dsh-tavern-helper-event-complete", eventId: eventId, error: (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperFacade.67f05c94", { p0: String(error && error.message || error) }) : ("上下文同步失败：" + String(error && error.message || error))), errorCode: "TAVERN_HELPER_CONTEXT_FAILED", args: copy(data.args || []) });
 				});
 			}
 			function post(message) { parent.postMessage(Object.assign({}, message, { token: token }), "*"); }
-			function request(method, args) {
+			function request(method, args, requestIdentity) {
 				// A card may replace its document; DOM listeners must be restored before RPC.
 				options.listen(receive);
 				return new Promise(function (resolve, reject) {
 					const requestId = String(nextId++);
-					const owner = identity();
+					const owner = { ...(requestIdentity || identity()) };
+					// A context refresh can precede the new handler. Its read targets
+					// the requested context, even while delayed writes still own the old event.
+					if (method === "getTavernHelperContext") owner.eventId = typeof args?.eventId === "string" ? args.eventId : "";
 					pending[requestId] = { resolve: resolve, reject: reject, method: method, owner: owner };
 					post(Object.assign({ type: "dsh-tavern-helper-call", requestId: requestId, method: method, args: copy(args || {}) }, owner));
 				});
@@ -49,7 +52,7 @@
                     catch (error) { task.reject(error); }
                 }
 				else {
-					const error = new Error(String(data.error || "Helper 调用失败"));
+					const error = new Error(String(data.error || (globalThis.__dshTavernT?.("helperFacade.60d3bf60") ?? "Helper 调用失败")));
 					if (typeof data.errorCode === "string" && data.errorCode) error.code = data.errorCode;
 					error.dshTavernScriptId = task.owner.scriptId;
 					error.dshTavernEventId = task.owner.eventId;
@@ -74,10 +77,11 @@
 			}
 			function listen(name, handler, position, once) {
 				name = eventName(name);
-				if (typeof handler !== "function") throw new TypeError("事件监听器必须是函数");
+				if (typeof handler !== "function") throw new TypeError((globalThis.__dshTavernT?.("common.7d23103f") ?? "事件监听器必须是函数"));
 				let items = listeners[name] || (listeners[name] = new Set());
-				let entry = Array.from(items).find(function (item) { return item.scriptId === currentScript().id && item.handler === handler; });
-				if (!entry) entry = { scriptId: currentScript().id, handler: handler, once: once === true };
+				const scriptId = currentScript().id;
+				let entry = Array.from(items).find(function (item) { return item.scriptId === scriptId && item.handler === handler; });
+				if (!entry) entry = { scriptId: scriptId, handler: handler, once: once === true };
 				if (position) items.delete(entry);
 				if (position === "first") listeners[name] = new Set([entry].concat(Array.from(items)));
 				else items.add(entry);
@@ -204,7 +208,7 @@
 					const actions = document.createElement("div");
 					actions.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:14px";
 					const close = document.createElement("button");
-					close.type = "button"; close.textContent = String(popup.options.okButton || "关闭");
+					close.type = "button"; close.textContent = String(popup.options.okButton || (globalThis.__dshTavernT?.("common.6c14bd7f") ?? "关闭"));
 					close.style.cssText = "border:1px solid rgba(255,255,255,.24);border-radius:9px;padding:7px 14px;background:#273241;color:#fff;cursor:pointer";
 					close.addEventListener("click", popup.completeAffirmative);
 					actions.appendChild(close);
@@ -212,7 +216,7 @@
 					const hasCancel = cancelButton === true || (typeof cancelButton === "string" && cancelButton !== "") || (type === "confirm" && cancelButton !== false);
 					if (hasCancel) {
 						const cancel = document.createElement("button");
-						cancel.type = "button"; cancel.textContent = typeof cancelButton === "string" && cancelButton ? cancelButton : "取消";
+						cancel.type = "button"; cancel.textContent = typeof cancelButton === "string" && cancelButton ? cancelButton : (globalThis.__dshTavernT?.("common.4d0b4688") ?? "取消");
 						cancel.style.cssText = "border:1px solid color-mix(in srgb,currentColor 24%,transparent);border-radius:9px;padding:7px 14px;background:none;color:inherit;cursor:pointer";
 						cancel.addEventListener("click", popup.completeNegative);
 						actions.appendChild(cancel);
@@ -330,15 +334,15 @@
 				lastRevision = revision;
 			}
 			function snapshot() {
-				if (!layoutMatches()) throw new Error("saveChat 不支持新增、删除、替换或重排历史消息");
+				if (!layoutMatches()) throw new Error((globalThis.__dshTavernT?.("helperFacade.952fc140") ?? "saveChat 不支持新增、删除、替换或重排历史消息"));
 				const messages = [], variableUpdates = [];
 				for (const row of rows) {
                     if (row.core.stub) continue;
-					for (const key of reserved) if (key !== "variables" && (own(row.view, key) !== own(row.core, key) || !same(row.view[key], row.core[key]))) throw new Error("saveChat 不支持修改正文、身份或消息版本: " + key);
+					for (const key of reserved) if (key !== "variables" && (own(row.view, key) !== own(row.core, key) || !same(row.view[key], row.core[key]))) throw new Error((globalThis.__dshTavernT ? globalThis.__dshTavernT("helperFacade.e0893fc7", { p0: key }) : ("saveChat 不支持修改正文、身份或消息版本: " + key)));
                     if (!same(row.view.variables, row.variablesBase)) {
                         const desired = row.view.variables, base = row.variablesBase, swipe = row.core.swipe_id || 0;
                         if (!Array.isArray(desired) || !Array.isArray(base) || desired.length !== base.length || !base[swipe]
-                            || desired.some((value, index) => index !== swipe && !same(value, base[index]))) throw new Error("saveChat 不支持删除变量历史或修改其他消息版本");
+                            || desired.some((value, index) => index !== swipe && !same(value, base[index]))) throw new Error((globalThis.__dshTavernT?.("helperFacade.312e565e") ?? "saveChat 不支持删除变量历史或修改其他消息版本"));
                         variableUpdates.push({message_id:row.core.message_id, swipe_id:swipe, stateRevision:row.variablesRevision, data:copy(desired[swipe])});
                     }
 					const data = pluginData(row.view);
@@ -352,13 +356,13 @@
 			function save() {
 				const requestedBinding = binding;
 				const task = tail.catch(function () {}).then(async function () {
-					if (binding !== requestedBinding) throw new Error("聊天已切换，已取消旧聊天的排队保存");
+					if (binding !== requestedBinding) throw new Error((globalThis.__dshTavernT?.("helperFacade.1953632c") ?? "聊天已切换，已取消旧聊天的排队保存"));
 					const submitted = snapshot();
 					if (!submitted.messages.length && !submitted.metadata && !submitted.variableUpdates?.length) return;
 					saving = true;
 					try {
 						const result = await request("saveTavernChatData", { request: submitted });
-						if (!result || result.updated !== true || !result.context) throw new Error("插件聊天数据未保存");
+						if (!result || result.updated !== true || !result.context) throw new Error((globalThis.__dshTavernT?.("helperFacade.cb13ec9e") ?? "插件聊天数据未保存"));
 						sync(result.context, submitted);
 					} finally {
 						saving = false;
@@ -370,7 +374,7 @@
 				return task;
 			}
 			function updateMetadata(values, reset) {
-				if (!values || typeof values !== "object" || Array.isArray(values)) throw new Error("聊天元数据必须是对象");
+				if (!values || typeof values !== "object" || Array.isArray(values)) throw new Error((globalThis.__dshTavernT?.("helperFacade.df0f2745") ?? "聊天元数据必须是对象"));
 				if (reset) reconcile(metadata, values);
 				else for (const key of Object.keys(values)) set(metadata, key, values[key]);
 			}
@@ -434,7 +438,7 @@
 				} else target[entry.name] = function () {
 					record(arguments);
 					if (entry.policy === "reject") {
-						const error = new Error("[unsupported] " + entry.id + " 尚未实现，操作未执行");
+						const error = new Error((globalThis.__dshTavernT ? globalThis.__dshTavernT("helperFacade.1f332dfd", { p0: entry.id }) : ("[unsupported] " + entry.id + " 尚未实现，操作未执行")));
 						error.code = "TAVERN_CAPABILITY_UNSUPPORTED";
 						throw error;
 					}
@@ -461,19 +465,19 @@
             async function saveChatData() {
                 const chatId = context().chatId, revision = context().lifecycleRevision;
                 await localVariables.flush();
-                if (context().chatId !== chatId || context().lifecycleRevision !== revision) throw new Error("聊天已切换或历史版本已变化，插件数据未保存");
+                if (context().chatId !== chatId || context().lifecycleRevision !== revision) throw new Error((globalThis.__dshTavernT?.("helperFacade.6cb01efe") ?? "聊天已切换或历史版本已变化，插件数据未保存"));
                 return chatData.save();
             }
 			const extensionSettings = Object.assign(Object.create(null), copy(context().extensionSettings || {}));
 			// Tavern applies enabled card regexes without ST's per-avatar opt-in.
 			// Project that host-owned permission without persisting a fabricated setting.
-			const visibleExtensionSettings = new Proxy(extensionSettings, {
+			const settingsView = (official = false) => new Proxy(extensionSettings, {
                 set: function (target, key, value) {
-                    target[key] = key === "mvu_settings" && options.normalizeMvuSettings ? options.normalizeMvuSettings(value, target[key]) : value;
+                    target[key] = key === "mvu_settings" && options.normalizeMvuSettings ? options.normalizeMvuSettings(value, target[key], official) : value;
                     return true;
                 },
 				get: function (target, key) {
-                    if (key === "mvu_settings" && options.projectMvuSettings) return options.projectMvuSettings(target[key]);
+                    if (key === "mvu_settings" && options.projectMvuSettings) return options.projectMvuSettings(target[key], official);
                     if (key === "regex" && !Array.isArray(target.regex)) return options.readGlobalRegexes ? options.readGlobalRegexes() : [];
 					if (key !== "character_allowed_regex") return target[key];
 					const allowed = Array.isArray(target[key]) ? target[key].slice() : [];
@@ -504,7 +508,7 @@
 				const task = settingsTail.catch(function () {}).then(async function () {
 					const submitted = JSON.parse(JSON.stringify(extensionSettings));
 					const result = await call("saveTavernExtensionSettings", { settings: submitted, expectedSettings: savedExtensionSettings });
-					if (!result || !result.extensionSettings || result.updated === false) throw new Error("插件设置未保存");
+					if (!result || !result.extensionSettings || result.updated === false) throw new Error((globalThis.__dshTavernT?.("helperFacade.e631644c") ?? "插件设置未保存"));
 					const remote = result.extensionSettings;
 					for (const key of new Set(Object.keys(submitted).concat(Object.keys(remote)))) {
 						// Edits made while the write was in flight stay dirty for the next call.
@@ -529,18 +533,13 @@
 			const helperNames = ["formatAsTavernRegexedString", "isCharacterTavernRegexesEnabled", "getMessageId", "getIframeName", "errorCatched", "retrieveDisplayedMessage", "initializeGlobal", "waitGlobalInitialized", "triggerSlash", "generateRaw", "injectPrompts", "uninjectPrompts", "getScriptId", "getScriptName", "getScriptInfo", "replaceScriptInfo", "getScriptButtons", "getAllEnabledScriptButtons", "replaceScriptButtons", "updateScriptButtonsWith", "appendInexistentScriptButtons", "getButtonEvent", "getCharData", "getCurrentCharacterName", "getCurrentMessageId", "getLastMessageId", "getChatMessages", "setChatMessages", "createChatMessages", "getVariables", "getAllVariables", "replaceVariables", "insertOrAssignVariables", "insertVariables", "updateVariablesWith", "deleteVariable", "getTavernRegexes", "replaceTavernRegexes", "updateTavernRegexesWith", "importRawTavernRegex", "replaceWorldbook", "createWorldbookEntries", "deleteWorldbookEntries", "setLorebookEntries", "createLorebookEntries", "deleteLorebookEntries", "getLorebooks", "getWorldbookNames", "getCharWorldbookNames", "getGlobalWorldbookNames", "getChatWorldbookName", "getWorldbook", "getLorebookEntries", "getCharLorebooks", "getCurrentCharPrimaryLorebook", "getLorebookSettings", "setLorebookSettings", "updateWorldbookWith", "getTavernHelperVersion", "substitudeMacros", "iframe_events", "tavern_events"];
 			for (const name of helperNames) Object.defineProperty(helper, name, { enumerable: true, configurable: true, get: function () { return window[name]; }, set: function (value) { window[name] = value; } });
 			window.TavernHelper = helper;
-			const eventSource = { on: window.eventOn, once: window.eventOnce, off: window.eventOff, removeListener: window.eventOff, makeFirst: window.eventMakeFirst, makeLast: window.eventMakeLast, emit: window.eventEmit };
 			const sillyTavern = {
-				TavernHelper: helper,
                 variables: Object.freeze({ local: localVariables.api }),
 				substituteParams: function (value) { return window.substitudeMacros(value); },
-				getContext: function () { return sillyTavern; },
-				eventSource: eventSource,
-				eventTypes: window.tavern_events,
 				Popup: HelperPopup,
 				POPUP_TYPE: Object.freeze({ DISPLAY: "display", TEXT: "text", CONFIRM: "confirm", INPUT: "input" }),
 				POPUP_RESULT: Object.freeze({ AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null, CUSTOM1: 2 }),
-				extensionSettings: visibleExtensionSettings,
+				extensionSettings: settingsView(),
 				// These ST rewriting/media restrictions are disabled in Tavern rendering.
 				powerUserSettings: Object.freeze({ auto_fix_generated_markdown: false, trim_sentences: false, forbid_external_media: false, encode_tags: false }),
 				get characters() {
@@ -567,14 +566,16 @@
 				isToolCallingSupported: function () { return false; },
 				canPerformToolCalls: function () { return false; },
 				registerFunctionTool: function (tool) {
-					if (!tool || typeof tool !== "object" || Array.isArray(tool)) throw new TypeError("Function Tool 定义无效");
+					if (!tool || typeof tool !== "object" || Array.isArray(tool)) throw new TypeError((globalThis.__dshTavernT?.("helperFacade.2b0dd865") ?? "Function Tool 定义无效"));
 					const name = String(tool.name || "").trim();
-					if (!name) throw new TypeError("Function Tool 名称不能为空");
-					if (typeof tool.action !== "function") throw new TypeError("Function Tool action 必须是函数");
-					if (!tool.parameters || typeof tool.parameters !== "object" || Array.isArray(tool.parameters)) throw new TypeError("Function Tool parameters 必须是 JSON Schema 对象");
+					if (!name) throw new TypeError((globalThis.__dshTavernT?.("helperFacade.32221432") ?? "Function Tool 名称不能为空"));
+					if (typeof tool.action !== "function") throw new TypeError((globalThis.__dshTavernT?.("helperFacade.26b407a6") ?? "Function Tool action 必须是函数"));
+					if (!tool.parameters || typeof tool.parameters !== "object" || Array.isArray(tool.parameters)) throw new TypeError((globalThis.__dshTavernT?.("helperFacade.dad802af") ?? "Function Tool parameters 必须是 JSON Schema 对象"));
 					functionTools.set(name, tool);
 				},
 				unregisterFunctionTool: function (name) { functionTools.delete(String(name || "")); },
+				// The SillyTavern routes card scripts call are answered in the page (modules/script-card-update.js).
+				getRequestHeaders: function () { return { "Content-Type": "application/json", "X-CSRF-Token": "dsh-tavern" }; },
 				getCurrentChatId: function () { return String(context().chatId || ""); },
 				getCurrentLocale: function () { return "zh-CN"; },
 				getCharacterCardFields: function () { const character = options.readCharacter ? options.readCharacter() : context().character; return copy(character && (character.data || character) || {}); },
@@ -587,9 +588,9 @@
 				},
 				saveWorldInfo: async function (name, document) {
 					const expected = nativeWorldInfoSnapshots.get(document) || nativeWorldInfoByName.get(String(name || "current"));
-					if (!expected) throw new Error("保存前请先读取世界书");
+					if (!expected) throw new Error((globalThis.__dshTavernT?.("helperFacade.0a1163d1") ?? "保存前请先读取世界书"));
 					const result = await call("saveTavernWorldInfo", { name: name, worldInfo: copy(document), expectedWorldInfo: copy(expected) });
-					if (!result || result.updated === false) throw new Error("世界书未保存");
+					if (!result || result.updated === false) throw new Error((globalThis.__dshTavernT?.("helperFacade.ac7f3b3c") ?? "世界书未保存"));
 					nativeWorldInfoSnapshots.set(document, copy(result.worldInfo));
 					nativeWorldInfoByName.set(String(name || "current"), copy(result.worldInfo));
 					context().worldbook = copy(result.worldbook);
@@ -615,16 +616,15 @@
 					catch (_) { return false; }
 				}
 			};
-			Object.defineProperties(sillyTavern, {
-				chatId: { enumerable: true, get: function () { return String(context().chatId || ""); } },
-				name1: { enumerable: true, get: function () { return String(context().playerName || "你"); } },
-				chat: { enumerable: true, get: chatData.chat },
-				chatMetadata: { enumerable: true, get: chatData.metadata },
-				name2: { enumerable: true, get: function () { return String(context().characterName || "角色"); } }
-			});
+			Object.defineProperty(sillyTavern, "chatMetadata", { enumerable: true, get: chatData.metadata });
+			options.installContext({ window, facade: sillyTavern, context, readChat: chatData.chat, readExtensionSettings: () => extensionSettings });
 			options.installCompatibility({ catalog: context().compatibilityCapabilities, surfaces: { TavernHelper: helper, SillyTavern: sillyTavern }, window: window, currentScript: options.currentScript, post: options.post });
 			window.SillyTavern = Object.freeze(sillyTavern);
-			window.getContext = sillyTavern.getContext;
+			const officialMvuContext = Object.freeze(Object.create(sillyTavern, {
+				extensionSettings: { value: settingsView(true) },
+				getContext: { value: () => officialMvuContext }
+			}));
+			window.__dshTavernOfficialMvuContext = officialMvuContext;
 			window.errorCatched = function (factory) { return function () { try { return factory.apply(this, arguments); } catch (error) { console.error(error); return {}; } }; };
 			// Trusted card scripts reach the displayed message like in SillyTavern.
 			window.retrieveDisplayedMessage = function (messageId) {

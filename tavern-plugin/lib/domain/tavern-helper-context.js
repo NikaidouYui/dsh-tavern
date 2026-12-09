@@ -1,18 +1,20 @@
 import { createIndexedArrayApi } from './indexed-array.js'
 import { freezeJson, createImmutableTurnFields } from './freeze-json.js'
+import { cloneJsonLike } from './copy-json-tree.js'
 const helperTurns = createImmutableTurnFields()
 const helperIndex = createIndexedArrayApi({valid: row => Boolean(row && !row.stub)})
 import { assertPluginJson } from './tavern-chat-plugin-data.js'
-import { projectAgentContent } from './runtime-content-projection.js'
+import { projectAgentContent, projectOpeningCommit } from './runtime-content-projection.js'
 import { projectProcessedReply } from './reply-presentation.js'
 import { plainReplyProse, writeReplyProse } from './reply-prose.js'
+import { hasUnloadedMessages } from './scoped-messages.js'
 
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
 }
 
-function clone(value) {
-  return value === undefined ? undefined : structuredClone(value)
+function clone(value, memo = null, preserveImmutable = false) {
+  return value === undefined ? undefined : cloneJsonLike(value, memo, preserveImmutable)
 }
 
 function selectedSwipe(message) {
@@ -33,20 +35,58 @@ export function normalizeMessageId(messages, value) {
   return messageId
 }
 
-/** Read the selected variable snapshot from the latest message that has one. */
-export function lastTavernHelperVariables(messages, chatVariables) {
-  const source = Array.isArray(messages) ? messages : []
-  for (let messageId = source.length - 1; messageId >= 0; messageId--) {
-    const message = source[messageId]
-    if (message && message.role === 'tavern-helper') continue
-    if (!message || !Array.isArray(message.variables) || message.variables.length === 0) continue
-    const swipeId = selectedSwipe(message)
-    const variables = message.variables[swipeId]
-    if (variables !== undefined) return clone(variables)
+function hasMvuSnapshot(value) {
+  return value?.stat_data !== undefined && value?.schema !== undefined
+}
+
+export function isHiddenMessageRow(message) {
+  return message?.tavernHidden === true || message?.is_hidden === true || message?.hidden === true
+}
+
+export function isExcludedVariableRow(message, { includeHidden = false, includePlaceholder = false } = {}) {
+  if (!message || message.stub === true || message.regenerationDiscarded === true) return true
+  if (!includeHidden && isHiddenMessageRow(message)) return true
+  if (!includePlaceholder && message.placeholder === true) return true
+  return false
+}
+
+export function tavernMessageVariableSnapshot(message) {
+  if (!Array.isArray(message?.variables)) return undefined
+  const swipe = selectedSwipe(message)
+  const variables = message.variables[swipe]
+  if (!variables || typeof variables !== 'object' || Array.isArray(variables)) return undefined
+  // A Helper-created player floor can hold MVU state. Other Helper floors
+  // often carry private UI data unrelated to the game's variable snapshot.
+  if (message.role === 'tavern-helper' && (message.tavernRole !== 'user' || !hasMvuSnapshot(variables))) return undefined
+  return { swipe, variables }
+}
+
+export function latestTavernMessageVariableSnapshot(messages, { before, statData = false, settled = false, includeHidden = false, includePlaceholder = false } = {}) {
+  const end = Math.min(before ?? Infinity, messages?.length ?? 0)
+  for (let index = end - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (isExcludedVariableRow(message, { includeHidden, includePlaceholder })) continue
+    if (settled && (message?.role !== 'assistant' || message.mvu?.pending === true ||
+      ['error', 'partial', 'stale', 'pending'].includes(message.mvu?.receipt?.status))) continue
+    const snapshot = tavernMessageVariableSnapshot(message)
+    if (snapshot && (!statData || (snapshot.variables.stat_data && typeof snapshot.variables.stat_data === 'object'))) {
+      return { ...snapshot, index, message }
+    }
   }
-  // A zero-message opening stores its MVU baseline in the existing chat scope.
-  if (chatVariables?.stat_data !== undefined && chatVariables?.schema !== undefined) return clone(chatVariables)
   return undefined
+}
+
+/** Detached variables for Helper/script callers. */
+export function lastTavernHelperVariables(messages, chatVariables, options) {
+  const snapshot = latestTavernMessageVariableSnapshot(messages, options)
+  if (snapshot) return clone(snapshot.variables)
+  // A zero-message opening stores its MVU baseline in the existing chat scope.
+  if (hasMvuSnapshot(chatVariables)) return clone(chatVariables)
+  return undefined
+}
+
+export function tavernPromptMessageVariables(chat) {
+  return lastTavernHelperVariables(chat?.promptTemplateInput?.message ? [chat.promptTemplateInput.message] : chat?.messages, chat?.variables)
 }
 
 /** How many trailing Helper floors keep full bodies on a cold getSession. */
@@ -59,21 +99,26 @@ function tavernHelperRole(source) {
 }
 
 /** Project one Chat floor into the synchronous Tavern Helper message shape. */
-export function projectTavernHelperMessage(source, messageId) {
+export function projectTavernHelperMessage(source, messageId, options = {}) {
   const swipeId = selectedSwipe(source)
   const swipes = Array.isArray(source.swipes) && source.swipes.length > 0
     ? source.swipes.map(str)
     : [str(source.projectionText ?? source.sourceText ?? source.text)]
-  const variables = Array.isArray(source.variables) ? clone(source.variables) : []
+  const immutable = options.immutable === true
+  const memo = immutable ? (options.memo || null) : null
+  const variables = Array.isArray(source.variables) ? clone(source.variables, memo, immutable) : []
+  const activeVariables = options.omitActiveVariables === true
+    ? {}
+    : (immutable ? (variables[swipeId] || {}) : clone(variables[swipeId] || {}))
   const projected = {
-    pluginData: clone(source.tavernPluginData || {}),
+    pluginData: clone(source.tavernPluginData || {}, memo, immutable),
     message_id: messageId,
     role: tavernHelperRole(source),
     message: swipes[swipeId] ?? swipes[0] ?? '',
     swipe_id: swipeId,
     swipes,
     swipes_data: variables,
-    variables: clone(variables[swipeId] || {})
+    variables: activeVariables
   }
   if (source.role === 'tavern-helper') {
     projected.is_hidden = source.tavernHidden === true
@@ -129,11 +174,14 @@ export function projectTavernHelperContext(chat, options = {}) {
     && helperIndex.info(previousMessages)?.complete && (previousMessages.length === sources.length || tailAppend)
     && options.previousContext.chatId === str(chat.id)
     && options.previousContext.lifecycleRevision === Math.max(0,Number(chat.tavernHelperLifecycleRevision)||0)
+  const omitActiveVariables = options.omitActiveVariables === true
+  const immutable = options.indexed === true
+  const memo = immutable ? new WeakMap() : null
   if (indexedReuse) {
     const turns = []
     messages = helperIndex.update(previousMessages,[...dirty].sort((a,b)=>a-b).map(id => {
       const source = sources[id]
-      const projected = freezeJson(projectTavernHelperMessage(source,id))
+      const projected = freezeJson(projectTavernHelperMessage(source,id,{omitActiveVariables,immutable,memo}))
       if (id >= previousMessages.length) {
         const mapping = {}
         rememberAssistantTurn(mapping, source, id, projected.role)
@@ -150,7 +198,7 @@ export function projectTavernHelperContext(chat, options = {}) {
     const messageId = messages.length
     if (messageId !== index) {
       // Sparse/invalid floors break dirty reuse; finish with a full project.
-      return projectTavernHelperContext(chat, { skeletonUntil })
+      return projectTavernHelperContext(chat, { skeletonUntil, omitActiveVariables })
     }
     let projected
     if (dirty && previousMessages && !dirty.has(index) && previousMessages[index] && previousMessages[index].message_id === index && previousMessages[index].stub !== true) {
@@ -158,7 +206,7 @@ export function projectTavernHelperContext(chat, options = {}) {
     } else if (index < skeletonUntil) {
       projected = projectTavernHelperMessageSkeleton(source, messageId)
     } else {
-      projected = projectTavernHelperMessage(source, messageId)
+      projected = projectTavernHelperMessage(source, messageId, { omitActiveVariables, immutable, memo })
     }
     messages.push(projected)
     rememberAssistantTurn(turnMessageIds, source, messageId, projected.role)
@@ -198,7 +246,7 @@ export function completeTavernHelperContext(context, payload) {
   for (let offset = 0; offset < payload.messages.length; offset++) {
     const row = payload.messages[offset], id = pending.from + offset
     if (!row || row.message_id !== id || row.stub || id < 0 || id >= source.length) return null
-    entries.push([id, freezeJson(structuredClone(row))])
+    entries.push([id, freezeJson(clone(row))])
   }
   const messages = helperIndex.update(helperIndex.info(source) ? source : helperIndex.from(source.map(freezeJson)), entries, source.length)
   if (!helperMessagesComplete(messages)) return null
@@ -230,9 +278,7 @@ export function appendTavernHelperMessages(chat, values, option = {}) {
   if (settings.refresh !== undefined && !['none', 'affected', 'all'].includes(settings.refresh)) {
     throw new Error('createChatMessages refresh 参数无效')
   }
-  if (!Array.isArray(chat.messages)) chat.messages = []
-  const created = []
-  for (const value of Array.isArray(values) ? values : []) {
+  const messages = (Array.isArray(values) ? values : []).map(value => {
     if (!value || typeof value !== 'object') throw new TypeError('createChatMessages 消息必须是对象')
     const role = str(value.role)
     if (!['system', 'assistant', 'user'].includes(role)) throw new TypeError('createChatMessages role 无效: ' + role)
@@ -248,10 +294,12 @@ export function appendTavernHelperMessages(chat, values, option = {}) {
       variables: [clone(value.data && typeof value.data === 'object' && !Array.isArray(value.data) ? value.data : {})]
     }
     if (str(value.name) !== '') message.name = str(value.name)
-    chat.messages.push(message)
-    created.push({ messageId: chat.messages.length - 1 })
-  }
-  return created
+    return message
+  })
+  if (!Array.isArray(chat.messages)) chat.messages = []
+  const start = chat.messages.length
+  for (const message of messages) chat.messages.push(message)
+  return messages.map((_, index) => ({ messageId: start + index }))
 }
 
 /** Apply one explicit Helper variable write without exposing Chat internals. */
@@ -341,7 +389,8 @@ export function replaceTavernHelperMessages(chat, patches, { regexScripts = [] }
     // rendered message with raw swipe text or replay stateful macros for it.
     if ((writesText || swipeId !== previousSwipeId) && Array.isArray(message.swipes) && message.swipes[swipeId] !== undefined) {
       const sourceText = message.swipes[swipeId]
-      const projection = message.bodyRegenerationProcessed === true ? projectProcessedReply(sourceText) : projectAgentContent(sourceText, { charName: chat.cardName, macroState: chat.macroState,
+      const project = message.greeting ? projectOpeningCommit : projectAgentContent
+      const projection = message.bodyRegenerationProcessed === true ? projectProcessedReply(sourceText) : project(sourceText, { charName: chat.cardName, macroState: chat.macroState,
         regexScripts, regexPlacement: 2, isEdit: false, depth: 0 })
       writeReplyProse(message, sourceText, projection)
       delete message.displayRuntime
@@ -354,5 +403,6 @@ export function replaceTavernHelperMessages(chat, patches, { regexScripts = [] }
 
 // Indexed production projections have a cached completeness aggregate.
 export function helperMessagesComplete(messages) {
-  return helperIndex.info(messages)?.complete ?? !messages.some(message=>message?.stub === true)
+  if (!Array.isArray(messages)) return false
+  return helperIndex.info(messages)?.complete ?? !hasUnloadedMessages(messages, 0)
 }

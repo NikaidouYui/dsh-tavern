@@ -1,18 +1,21 @@
 import { virtualWorldbookRestoreRefs } from '../domain/worldbook-virtual-surface.js'
 import { worldbookContextDelta } from '../domain/worldbook-context-delta.js'
-import { normalizeProviderOverflow } from '../domain/provider-overflow.js'
+import { isContextOverflow, normalizeProviderOverflow } from '../domain/provider-overflow.js'
 import { synchronizeBodyEdits } from '../domain/body-editor.js'
 import { randomUUID } from 'node:crypto'
 import { promptSection } from '../domain/prompt-section.js'
 import { lastRoundVariableChanges } from '../domain/foreground-variable-changes.js'
 import { synchronizeTemplateHistory } from '../domain/template-history.js'
+import { isWritingHostReminder } from '../domain/writing-system-reminders.js'
+import { isTimeContextMessage } from '../domain/message-source.js'
+import { isPlayMode } from '../domain/play-request-policy.js'
 
 // Appended once at the start of a reply, so it joins the history after the cached prefix.
 export function appendVariableChanges({ chat, payload, decision }) {
   if (!chat || decision.kind !== 'enter' || Number(payload.step) !== 1) return decision
   // The frozen regeneration frame already contains the target round's input
   // state. Live post-round variable changes belong to the old body, not this try.
-  if (chat.regenRecovery?.candidateFrame?.kind === 'foreground') return decision
+  if (chat.regenInProgress === true || chat.regenRecovery?.candidateFrame?.kind === 'foreground') return decision
   if (decision.messages.some(message => message.source?.form === 'variable-changes')) return decision
   const text = lastRoundVariableChanges(chat)
   if (!text) return decision
@@ -20,7 +23,7 @@ export function appendVariableChanges({ chat, payload, decision }) {
 }
 
 export async function appendWorldbookRecovery({ chat, payload, decision, project }) {
-  if (!chat || chat.worldbookStrategy !== 'native-skills' || decision.kind !== 'enter' || !project) return decision
+  if (!chat || !['story', 'script'].includes(chat.mode || 'story') || chat.requestMode === 'sillytavern' || decision.kind !== 'enter' || !project) return decision
   const state = chat.worldBookVirtualState
   const refs = virtualWorldbookRestoreRefs(payload.agent.session, state, decision.messages)
   if (!refs.length) return decision
@@ -41,10 +44,12 @@ export function registerRequestHooks({
   backgroundAgentRunner,
   gameModes,
   cardMemory,
+  workbenchTaskForChat,
   projectWorldbookRecovery,
   chatForSession,
+  chatHeaderForSession = chatForSession,
+  chatOverflowCompaction,
   ctx,
-  foregroundHandoff,
   foregroundStrategies,
   openingRequest,
   persistClearedBodyEdits,
@@ -61,28 +66,70 @@ export function registerRequestHooks({
     return await requestPerformance.run('generateRequest', sessionId, () => next())
   })
 
+  // 前台 story/script 上下文溢出时，在 Chat 侧直接执行强制压缩并触发重试，
+  // 不依赖 DSH 宿主检查 session.surface.replaceGeneration。
+  if (typeof chatOverflowCompaction === 'function') {
+    const overflowAttempts = new Map()
+    ctx.on('agent/request-error', async function (payload, next) {
+      const sessionId = payload?.agent?.session?.id
+      if (!sessionId || backgroundAgentRunner.owns(sessionId) || !isContextOverflow(payload?.failure)) return await next()
+      const head = await chatHeaderForSession(sessionId, ['mode'])
+      if (!head || !['story', 'script'].includes(head.mode)) return await next()
+      const key = `${sessionId}:${Number(payload.turn) || 0}`
+      const used = overflowAttempts.get(key) || 0
+      if (used >= 2) return await next()
+      overflowAttempts.set(key, used + 1)
+      if (overflowAttempts.size > 64) overflowAttempts.delete(overflowAttempts.keys().next().value)
+      try {
+        const result = await chatOverflowCompaction(sessionId, { agent: payload.agent, signal: payload.signal })
+        if (result?.changed) return { kind: 'retry' }
+      } catch (error) {
+        console.warn('dsh-tavern: Chat 侧溢出强制压缩失败', sessionId, error?.message || error)
+      }
+      return await next()
+    }, { prepend: true })
+  }
+
   ctx.on('agent/request-error', tavernRetryLimiter.handle, { prepend: true })
   // Registered last with prepend, so it runs first: the retry limiter and DSH's
   // overflow compaction both see the normalized code.
   ctx.on('agent/request-error', normalizeProviderOverflow, { prepend: true })
 
+  // Native clock and Skill hooks can append messages after the Tavern decision.
+  // Filter the clock before DSH commits the step to the session history.
+  ctx.on('agent/pre-step', async function (payload, next) {
+    const decision = await next()
+    if (decision.kind !== 'enter') return decision
+    const sessionId = payload.agent?.session?.id
+    const pureWriting = foregroundStrategies.pureWritingTurn?.(sessionId)
+    const chat = decision.messages.some(isTimeContextMessage)
+      ? await chatHeaderForSession(backgroundAgentRunner.requestContext?.(sessionId)?.parentSessionId || sessionId, ['mode'])
+      : undefined
+    const omitClock = chat && isPlayMode(chat.mode || 'story')
+    if (!pureWriting && !omitClock) return decision
+    return { ...decision, messages: decision.messages.filter(message =>
+      !(omitClock && isTimeContextMessage(message)) && !(pureWriting && isWritingHostReminder(message))) }
+  }, { prepend: true })
+
+  const stage = (name, operation) => requestPerformance ? requestPerformance.stage(name, operation) : operation()
   const prepareStep = async function (payload, next) {
     const sessionId = payload.agent && payload.agent.session ? payload.agent.session.id : ''
     // Tavern drives only game sessions; child agents (its own background
     // agents, plugin agents, DSH subagents) never get a turn frame or status.
     // parentSession alone does not mark a child: a native fork of a game also
     // carries it, but has its own Tavern chat.
-    if (backgroundAgentRunner.owns(sessionId) || (payload.agent.session.header?.parentSession && !await chatForSession(sessionId))) return next()
-    if (gameModes && ['story', 'script'].includes((await chatForSession(sessionId))?.mode) && await gameModes.active(sessionId)) throw new Error('本局由玩法插件接管，请在玩法面板中行动')
-    if (Number(payload.step) === 1) {
-      await openingRequest?.beforeFirstStep(sessionId)
-      await foregroundHandoff?.clearFailedTurns?.(sessionId)
-    }
+    if (backgroundAgentRunner.owns(sessionId)) return next()
+    const hasParent = Boolean(payload.agent.session.header?.parentSession)
+    const initialChat = (hasParent || gameModes) ? await chatHeaderForSession(sessionId, ['mode']) : null
+    if (hasParent && !initialChat) return next()
+    if (gameModes && ['story', 'script'].includes(initialChat?.mode) && await gameModes.active(sessionId)) throw new Error('本局由玩法插件接管，请在玩法面板中行动')
+    if (Number(payload.step) === 1) await openingRequest?.beforeFirstStep(sessionId)
     const decision = await next()
     if (decision.kind === 'reject') return decision
-    const chat = await chatForSession(sessionId)
-    if (chat) await synchronizeTemplateHistory(payload.agent.session, chat, session => sessionStore.flush(session))
-    if (chat) await synchronizeBodyEdits(payload.agent.session, chat, session => sessionStore.flush(session), persistClearedBodyEdits)
+    const chat = await stage('prep.chatRead', () => chatForSession(sessionId))
+    const playChat = Boolean(chat && isPlayMode(chat.mode || 'story'))
+    if (chat && !playChat) await stage('prep.variables', () => synchronizeTemplateHistory(payload.agent.session, chat, session => sessionStore.flush(session)))
+    if (chat && !playChat) await stage('prep.bodyEdits', () => synchronizeBodyEdits(payload.agent.session, chat, session => sessionStore.flush(session), persistClearedBodyEdits))
     const prepared = await foregroundStrategies.prepareStep({
       sessionId,
       payload,
@@ -90,12 +137,27 @@ export function registerRequestHooks({
       chat,
       requestId: requestIdForMessages(payload.messages)
     })
-    // prepareStep may render and persist a newer worldbook state. Restoring the
-    // pre-prepare header would append stale content after the fresh delta.
-    const recoveryChat = projectWorldbookRecovery ? await chatForSession(sessionId) : chat
-    const recovered = await appendWorldbookRecovery({ chat: recoveryChat, payload, decision: prepared, project: projectWorldbookRecovery })
-    const withChanges = appendVariableChanges({ chat, payload, decision: recovered })
-    try { return await cardMemory.appendRecall({ chat, payload, decision: withChanges }) }
+    if (foregroundStrategies.pureWritingTurn?.(sessionId)) return prepared
+    // Turn preparation waits for the preceding settlement and may also persist
+    // a new worldbook state. Both projections need the post-preparation snapshot.
+    const firstMvuStep = Number(payload.step) === 1 && chat?.mvu?.enabled === true
+    const offSurface = foregroundStrategies.keepsTransientFramesOffSurface?.(sessionId) === true
+    const currentChat = (!offSurface && projectWorldbookRecovery) || firstMvuStep ? await stage('prep.chatRead', () => chatForSession(sessionId)) : chat
+    // 前台游玩启用 off-surface 投影时，全量生效世界书已由当轮自包含投影提供，无需从旧 surface 恢复；
+    // variable-changes 同样暂存至当轮内存尾部注入，不写入原生 session.surface。
+    const recovered = offSurface
+      ? prepared
+      : await stage('prep.worldbookRecovery', () => appendWorldbookRecovery({ chat: currentChat, payload, decision: prepared, project: projectWorldbookRecovery }))
+    let withChanges = recovered
+    if (offSurface) {
+      const stagedVar = appendVariableChanges({ chat: currentChat, payload, decision: { kind: 'enter', messages: [] } })
+      if (stagedVar.messages.length > 0) foregroundStrategies.stageTurnContext?.(sessionId, stagedVar.messages)
+    } else {
+      withChanges = appendVariableChanges({ chat: currentChat, payload, decision: recovered })
+    }
+    if (chat?.mode === 'card' && Number(payload.step) === 1 &&
+        (await workbenchTaskForChat?.(chat))?.inherit.memory === false) return withChanges
+    try { return await stage('prep.cardMemory', () => cardMemory.appendRecall({ chat, payload, decision: withChanges })) }
     catch (error) { console.warn('[Tavern card memory] recall unavailable:', error.message); return withChanges }
   }
   ctx.on('agent/pre-step', async function (payload, next) {

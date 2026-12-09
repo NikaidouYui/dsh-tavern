@@ -30,7 +30,9 @@
 
 检查 `ctx.tavern.capabilities?.bodyGeneration === 1` 后注册。一个生成器同时处理正常发送、最新正文重生成和最新失败输入重试。插件组织自己的上下文、调用 DSH 模型或独立子代理、解析响应，返回最终正文；宿主负责采用、保存、原生会话同步、版本通知和结算。注册返回清理函数，插件卸载自动撤销并取消运行中的回调。
 
-用户在「设置 → DSH Tavern → 剧情」先选正文生成插件，再选择「插件直接生成」或「前台检索后由插件生成」。本局设置可以覆盖全局选择，也可以恢复跟随。生成器标识由宿主组成 `插件名:name`，仅允许当前游戏作用域内已启用的插件。插件注册不会自动改变用户的选择。
+生成器标识由宿主组成 `插件名:name`，仅允许当前游戏作用域内已启用的插件。全局插件可通过自己的面板设置默认生成器。STcontext 启用后，宿主会在生成前检查本局可用的预设和插件模型配置。配置就绪时默认由 STcontext 直接生成，停用或配置未就绪时由宿主生成。已有的生成方式和正则偏好可在「侧栏 → ＋ → 插件 → STcontext」调整。
+
+当 `ctx.tavern.capabilities?.bodyGenerationDefaults === 1` 时，全局插件可在自己的面板管理已注册生成器的默认设置。`await ctx.tavern.bodyGenerationDefaults({ name })` 返回 `{ mode, hostRegex }`。传入 `mode: 'plugin-direct' | 'plugin-tool-call'` 将本生成器设为默认，传入 `mode: 'host'` 则取消本生成器的默认选择。STcontext 会保留显式选择的宿主模式。设为默认时可同时传入布尔值 `hostRegex`，也可在本生成器已经是默认时单独更新它。更新从下一次生成操作生效。
 
 - **直接生成**：宿主准备人物、已激活世界书、输入和状态后直接调用插件；不额外请求前台模型。内部通过宿主工具完成原生回合收尾，插件无需调用该工具。
 - **前台检索后生成**：前台模型可以查询世界书，再调用宿主工具结束资料收集，宿主把成功查询结果加入材料并调用插件。该模式会产生额外的前台模型请求。
@@ -136,7 +138,7 @@ message 必须是适合玩家阅读的安全摘要（宿主最多保留 500 字�
 | `guidance` | 本次重生成指导；空字符串表示未提供 |
 | `outputProcessing?.hostRegex` | 本轮开始时选定的宿主正则开关。为 `true` 时，宿主在插件输出处理完成后应用自己的规则。旧宿主可能省略此字段。插件可用它说明处理顺序 |
 
-`context` 的世界书段已包含当轮有效设定和成功的查询补充。查询补充只接受本轮有效的 `worldbook_list/grep/search` 和宿主世界书文件的受限 `read`；失败、隐藏、其他轮次和任意文件读取结果不会传入。已保存材料不会在恢复时重新读文件或执行宏。
+`context` 的世界书段已包含当轮有效设定和成功的查询补充。游玩前台用 `query_lorebook` 读取、搜索或浏览。旧存档中的 `read_lorebook`、`list_lorebook`、`grep_lorebook` 和宿主世界书文件的受限 `read` 仍可识别。失败、隐藏、其他轮次和任意文件读取结果不会传入。已保存材料不会在恢复时重新读文件或执行宏。
 
 历史来自完整存档投影，不从压缩后的模型消息反推，也不重新执行历史宏。材料无法可靠恢复时明确失败；旧存档、已编辑输入或导入记录可能缺少必要快照。`context` 按宿主现有语义段拆分；旧人物快照中未单独保存的字段可能合并为一个人物段，不保证与 ST 原始人物字段逐项对应。
 
@@ -253,6 +255,8 @@ async function settle({ currentVariables, signal }) {
 
 该接口只接管变量，姿势与人物设计仍按原有开关运行，不改变现有对白处理。它不是 `replaceSettlement`，也不用于没有官方 MVU 状态的游戏。启用正式 MVU 变量结算仍需人物卡启用了官方 MVU，且游戏的后台变量结算开关开启。
 
+启用 `turnParagraphs` 能力的宿主也提供 `ctx.tavern.numberParagraphs(text)`，将试写文本按与回合一致的规则编号。
+
 ## `onTurnSettled(handler)`
 
 一轮正文写完、后台变量结算结束（成功或失败）后调用一次。同一个 `textVersion` 只通知一次；插件没加载时发生的轮次不补发；开场白不触发，需要时用 `getTurn` 读第 1 轮。
@@ -264,6 +268,7 @@ async function settle({ currentVariables, signal }) {
   gameId, turn, textVersion,
   greeting,      // 这一轮是不是开场白（onTurnSettled 里总是 false）
   text,          // 这一轮正文的纯文本（去掉了 HTML 标签与程序块，宏已展开）
+  paragraphs,    // 宿主展示顺序的正文段落，每项含从 1 开始的 para、kind 和 text
   rawText,       // 模型原始输出，保留未经展示处理的文本
   card: { id, name },  // id 是人物卡在库里的位置，卡被移动或改名后可能变化
   variables,     // 这一轮结算后的消息变量（副本），没有时为 null
@@ -279,12 +284,19 @@ async function settle({ currentVariables, signal }) {
 
 ## `beforeImagePlan({ gameId, turn, manual, signal })`、`beforeImageGenerate({ gameId, turn, subjects, manual, signal })`
 
-给场景配图类插件的两个放行口子（插件按 `typeof tavern.beforeImagePlan === 'function'` 判断，宿主没有就照旧）。宿主在这一轮还要先准备东西时，用它们让插件等：Tavern 的自动素材会给正文里新出场的人物建人物库记录、写外貌，再画人设图并设成记录的参考图，等到了再画，画出来的人才和立绘一致。
+给场景配图类插件的两个放行口子（插件按 `typeof tavern.beforeImagePlan === 'function'` 判断，宿主没有就照旧）。宿主在这一轮还要先准备东西时，用它们让插件等：Tavern 的自动素材会给正文里新出场的人物建人物库记录、写外貌，再画人设图登记在素材包里（插件用 `figurePictures` 读到），等到了再画，画出来的人才和立绘一致。
 
 - `beforeImagePlan`：规划这一轮的画面之前调用，返回后再规划（插件应重读这一轮）。这一轮新来的人物写好后返回；这张卡不用自动素材时立即返回。
-- `beforeImageGenerate`：出某一张图之前调用，`subjects` 是这张图规划出的人物 `[{ characterId, … }]`（最多 16 个）。其中关联了素材库人物、记录还没有参考图的，等他的人设图挂上；返回 `{}` 放行，或 `{ skip: true, reason }`：人设图画不出来，这张不出（不凭名字另画一个人），`reason` 给玩家看。
+- `beforeImageGenerate`：出某一张图之前调用，`subjects` 是这张图规划出的人物 `[{ characterId, … }]`（最多 16 个）。其中关联了素材库人物、素材包里还没有人设图、记录里也没有上传参考图的，等他的人设图画好；返回 `{}` 放行，或 `{ skip: true, reason }`：人设图画不出来，这张不出（不凭名字另画一个人），`reason` 给玩家看。
 
 两个口子都有上限（选角约 90 秒，人设图约 5 分钟），到时照常返回；`signal` 中止时立即返回。
+
+## `figurePictures({ figures })`、`readFigurePicture({ packId, figureId, id })`
+
+素材库人物的设定图只存在素材包里。配图类插件的人物记录关联了素材库人物（`figurePackId`、`figureId`）时，每次出图前按关联来这里读，不要把它们复制进记录：设定图在素材库里换掉或撤下，下一张图就跟着变。
+
+- `figurePictures({ figures: [{ packId, figureId }] })` 返回 `[{ packId, figureId, identity, outfits }]`：`identity` 是这个人的人设图；`outfits` 以服装 ID 为键，值是 `{ picture, borrowed }`，有服装设定图时就是它，没有时是借用的平静立绘（`borrowed: true`，记录里自己上传了图就用上传的）。每张图是参考图描述 `{ id, mediaType, byteLength, name }`，`id` 是内容的 SHA-256。已不在素材库里的人物不返回。素材库未启用时返回空数组。
+- `readFigurePicture` 返回其中一张的 `{ data: Uint8Array, mediaType }`；不是这个人物的图时报 `NOT_FOUND`。
 ## `getTurn({ gameId, turn })`
 
 读某一轮**当前显示版本**的同一份内容（含 `variables`，不含 `settledAt`）。这一轮不存在、或者是还没结算完的最新一轮时返回 `null`。用于插件自己的「手动生成」按钮。只读这一轮，不读整局历史，可以按需随时调用。
@@ -355,6 +367,10 @@ await ctx.tavern.setPlayerName({ gameId, playerName: '林岚' }) // 只修改这
 
 `lore` 是生成那一刻保存的快照，后来改世界书不影响已写完的轮次；是否与正文相关由插件自己按 `keys` 和 `constant` 判断。没有快照的旧轮次返回空数组。这一轮不可读时抛错。只读这一轮的设定材料，不读整局历史。
 
+## `getStorySettingPrefix({ gameId })`
+
+读取当前游玩对话的故事设定前缀。返回正文使用的人物卡、玩家人设和当前常驻世界书的带标签文本。独立的顾问或导演任务可以将其作为设定资料。它支持开场前的对话，也适用于仍在使用旧格式的存档。
+
 ## `getRequestContext({ gameId, turn })`（第 3 版）
 
 读 Tavern 为这一轮**正文请求**准备的本轮上下文，供导演、配图这类后台任务拿到和正文模型同一份材料，不用自己从人物卡、世界书里再拼一遍：
@@ -372,7 +388,7 @@ await ctx.tavern.setPlayerName({ gameId, playerName: '林岚' }) // 只修改这
 
 - `slot` 是这段在请求里的位置：`cardContext`（人物卡材料）、`activeWorldbook`（本轮世界书）、`currentStateProjection`（现场状态）、`scriptReference`（剧本）、`guide`、`writingRules`（写作要求）。
 - `origin` 说明来源：`tavern:<种类>` 是 Tavern 自己的，`preset` 来自预设，`plugin` 来自插件的 `turnSection` / `worldbookSource`（带 `plugin`、`name`）。
-- 只含**本轮上下文**，不含固定前缀（人物卡描述等，用 `getCard`、`getCardContext` 读）和历史消息（用 `getHistory`）。
+- 只含**本轮上下文**。固定设定用 `getStorySettingPrefix` 读取，历史消息用 `getHistory` 读取。
 - 是这一轮在当前剧情分支上**最近一次**准备的请求；Tavern 只保留最近 40 次准备，更早的轮次返回 `null`。重新生成后读到的是新请求的。
 
 ## `getCard({ gameId })`（第 2 版）
@@ -387,9 +403,9 @@ await ctx.tavern.setPlayerName({ gameId, playerName: '林岚' }) // 只修改这
 
 读第 `from` 到 `to` 轮已经写完的正文，一次最多 50 轮（省略 `to` 时读 50 轮）。返回 `[{ turn, input, text, rawText }]`：`input` 是玩家这一轮发的话（开场白为空），`text`、`rawText` 的含义同 `onTurnSettled`。还在生成、结算中的最新一轮不返回。只读要的那几轮，长局也不会读整局历史。
 
-## `getCharacterDesigns({ gameId })`、`saveCharacterDesign({ gameId, name, ... })`（第 2 版）
+## `getCharacterDesigns({ gameId })`、`readCharacterDesign({ gameId, name? })`、`saveCharacterDesign({ gameId, name, ... })`、`removeCharacterDesign({ gameId, name })`（第 2 版）
 
-这一局的人物设计档案（酒馆状态里的「人物设计档案」）：正文、结算和插件读同一份，生图插件画人物时用它，文字和图片的人物设定就不会各说各的。
+这一局的人物设计档案：正文、侧边导演和插件读同一份，生图插件画人物时用它，文字和图片的人物设定就不会各说各的。
 
 ```js
 const { characters } = await ctx.tavern.getCharacterDesigns({ gameId })
@@ -398,8 +414,10 @@ const look = characters.find(person => person.name === '林岚')?.sections.find(
 ```
 
 - `sections` 的 `key` 为 `identity`（身份）、`personality`（性格）、`appearance`（外貌）、`speechStyle`（说话方式）、`narrativeRole`（剧情作用），只列出有内容的项。还没有档案时 `characters` 为空数组。
-- `saveCharacterDesign` 新建或更新一个人物，规则和后台结算自己建档时相同：`name`、`identity`、`personality`、`appearance`、`speechStyle`、`narrativeRole` 都要写完整，`aliases` 可选；同名人物会被更新。保存后这个人物同步进本局世界书，后续正文和结算都会用到。适合生图插件根据参考图修订外貌后写回，让文字跟着同一份设定走。
-- 档案在后台结算时也会更新，需要最新内容时在 `onTurnSettled` 里重新读取。插件不在这一局生效时，保存会被拒绝。
+- `readCharacterDesign` 同时查询本局世界书与人物档案：不传 `name` 返回两者索引，传入姓名或别名返回匹配的世界书原文和已有档案详情。
+- `saveCharacterDesign` 新建或更新一个人物。`name`、`identity`、`personality`、`appearance`、`speechStyle`、`narrativeRole` 都要写完整，`aliases` 可选。同名人物会被更新，保存后同步进本局世界书。生图插件可以根据参考图修订外貌后写回，让文字沿用同一份设定。
+- `removeCharacterDesign` 删除本局已保存的某个人物档案，并移除本局自动生成且未被手动修改的世界书条目。
+- 玩家可以在侧边导演中点击「人物设计」由导演模型调用工具生成或修订档案。使用最新档案时重新读取。插件不在这一局生效时，写入与删除会被拒绝。
 
 ## `backgroundModel({ gameId })`
 
@@ -460,11 +478,44 @@ ctx.tavern.onTurnSettled(async ({ gameId, turn, textVersion, variables }) => {
 - `text` 是完整的新正文，请在 `rawText` 的基础上改；不要拿 `text` 字段去改，它去掉了 HTML 块，交回来会被拒绝。正文里的 HTML 块（状态栏、美化代码等）必须原样保留，只能改它们之间的文字，也不能在 HTML 块之间新增段落。
 - 改完后所有插件会再收到一次这一轮的 `onTurnSettled`（`textVersion` 是新的）。在 `onTurnSettled` 里改正文的插件，要先判断是不是已经改过，避免反复修改。
 
+## 重新生成最新一轮 `regenerateTurn({ gameId, turn, textVersion, guidance? })`
+
+检查 `ctx.tavern.capabilities?.regenerateTurn === 1` 后调用。和玩家点「重新生成」是同一条路：Tavern 用这一局现在的预设、世界书、人物卡和历史重新准备这一轮的请求，旧正文撤下，新正文写完后提交；回退、分叉、结算、`onTimelineChanged`（`regenerate`）、`onTurnSettled` 都和手动重新生成一样。插件只给修改意见，不经手请求和正文。
+
+```js
+const { turn, textVersion } = await ctx.tavern.getTurnState({ gameId })
+const next = await ctx.tavern.regenerateTurn({ gameId, turn, textVersion, guidance: '台词更口语，节奏放慢' })
+// next: { turn, textVersion }，textVersion 是新正文的版本
+```
+
+- `guidance` 就是重新生成面板里写的修改意见：宿主生成模式下，非空意见会和当前正文一起发给模型。启用插件正文生成器时，修改意见会交给当前生成器。留空按当前模式重新生成。最多 20000 字。
+- 只能用于**最新一轮**，`textVersion` 必须是这一轮当前显示的版本，否则报 `TAVERN_PLUGIN_STALE_VERSION`。不是最新一轮、是开场白、或者最新的是一条还没写出正文的输入时报 `TAVERN_PLUGIN_TURN_UNAVAILABLE`；前台正在写正文时报 `TAVERN_PLUGIN_BUSY`，稍后再试。不用等后台结算：这一轮还在结算时，和玩家点按钮一样先停下结算。插件在这一局被关闭时拒绝。
+
+## 列出对局、导出、诊断读取、提交输入与回退
+
+- `listGames({ includeWorkbench? })`：列出当前游玩对话 `[{ gameId, chatId, title, card, cardName, mode, updatedAt, createdAt }]`（卡内插件仅返回自身人物卡的对局）。`includeWorkbench: true` 时一并列出 `mode: 'card'` 的卡片工作台会话（工作台会话不可传给只认游玩局的接口）。
+- `exportGameMarkdown({ gameId, title? })`：按与界面导出一致的规则导出单局 Markdown（纯文本人读版），返回 `{ filename, text }`。
+- `exportGameSave({ gameId, images? })`：仅全局插件可用；导出完整 `.dshsave` 存档，返回 `{ filename, buffer, bytes, revisions, images }`（`images` 默认 `true`，可传 `false` 跳过场景插图；对局生成或结算中会拒绝）。
+- `readTranscript({ gameId, from?, to? })`：读取持久化对话原始记录（单次最多 100 轮），保留 `sourceText`、`text`、`projectionText` 及每轮 `variables`，返回 `{ gameId, chatId, rows }`。
+- `getTimeline({ gameId })`：读取当前分支元数据与各轮 swipe 列表，返回 `{ gameId, chatId, branchId, revision, turns: [{ turn, greeting, swipeId, swipeCount, swipes }] }`（仅反映当前分支及其各轮 swipe，不含跨回退分支的完整树）。
+- `readModelRequests({ gameId, turn? })`：读取实际模型请求与响应日志（已对传输/凭证键脱敏），返回 `{ chatId, availableTurns, keepTurns, keepBytes, requests }`。超窗已清理的条目保留索引与响应，正文为 `request: null` 且标有 `pruned: true` 与 `note`。
+- `readWorldbookRecall({ gameId, turn? })`：读取世界书召回审计日志（`slim` 后形态），返回 `{ log, availableTurns, message }`。
+- `readGameSnapshot({ gameId })`：读取本局当前快照态（整局一份，非按轮历史），返回 `{ gameId, chatId, card, cardName, cardSnapshotVersion, cardSnapshotDigest, presetPath, presetSnapshot, regexOverrides, macroState }`。
+- `readRegexComposition({ gameId })`：读取本局当前生效的组合正则（全局 + 预设快照 + 卡片扩展 + 覆盖），返回 `{ gameId, scripts }`。
+- `readRegexLibrary()`：仅全局插件可用；只读获取全局正则库 `{ revision, global }`。
+- `readDisplayRuntime({ gameId, turn? })`：读取前端 iframe 显示运行捕获（最多保留最近 20 轮）。传 `turn` 返回 `{ turn, capture, availableTurns }`，省略返回 `{ availableTurns, turns }`。
+- `readRuntimeHealth()`：仅全局插件可用；读取酒馆自身运行健康报告（最近慢请求分解、警告/报错日志、版本与环境）。
+- `sendPlayerInput({ gameId, text })`：以玩家发送输入的同一条路径向该局提交输入，返回 `{ requestId }`。前台正在生成时报 `TAVERN_PLUGIN_BUSY`；插件在本局关闭时拒绝。
+- `rollbackToTurn({ gameId, turn })`：回退到指定正整数轮次，返回 `{ turn }`。前台正在生成时报 `TAVERN_PLUGIN_BUSY`；启用了自定义玩法（`gameMode`）时拒绝。
+- 新正文提交后返回 `{ turn, textVersion }`。玩家在生成中点了停止报 `TAVERN_PLUGIN_ABORTED`；重新生成本身失败（模型报错等）照宿主的报错抛出。和手动重新生成一样，旧正文撤下后可以用重新生成按钮重试。宿主生成中途停止时，存档可能保留已经写出的部分正文。
+- 每次都是一次完整的正文请求，费用和玩家手动重新生成相同。每轮自动调用的插件请给玩家开关。
+- 重新生成写完同样会发「正文写完」（`reply-committed`）。在这个时刻调用的插件要认出是不是自己刚要的那一次，避免同一轮反复重新生成。
+
 ---
 
 ## 决策判定模型（`capabilities.decisionJudge === 1`）
 
-当 `ctx.tavern.capabilities?.decisionJudge === 1` 时，插件可以直接复用玩家在「插件 › 叙事阻尼器」面板里配置好的决策判定模型（`gemini` / `gemini-compatible` / `jev` / `openai` / `openai-compatible`），执行低延迟的是非概率、评分或单选枚举判定，无需自己管理 API Key 或端点地址。只要用户已配置有效的提供方与密钥，即使暂未开启叙事阻尼器本身的拦截开关，该开放接口仍可使用。
+当 `ctx.tavern.capabilities?.decisionJudge === 1` 时，插件可以直接复用玩家在「插件 › 叙事阻尼器」面板里配置好的决策判定模型（`gemini` / `gemini-compatible` / `jev` / `jev-compatible` / `openai` / `openai-compatible`），执行低延迟的是非概率、评分或单选枚举判定，无需自己管理 API Key 或端点地址。只要用户已配置有效的提供方与密钥，即使暂未开启叙事阻尼器本身的拦截开关，该开放接口仍可使用。
 
 ### `decisionJudgeStatus()`
 

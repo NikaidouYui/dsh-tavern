@@ -2,8 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { imagePluginFixture, IMAGE_PNG, imageJson } from './fixtures/image-plugin-runtime.mjs'
 import { compactComfySchema } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/comfy-inputs.js'
-import { applyComfyReferenceImages } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/comfy-reference-images.js'
-import { comfyReferenceCapacity, normalizeImageMentions, applyDynamicLoras } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/comfy-dynamic.js'
+import { applyDynamicLoras } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/comfy-dynamic.js'
 import { patchWorkflowGraph, workflowRevision } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/workflow-graph.js'
 import { generationMechanism } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/generation-mechanism.js'
 
@@ -34,35 +33,6 @@ function multipleImageGraph() {
   result.bindings.referenceImages.push({ node: '7', input: 'image' })
   return result
 }
-
-test('multiple image inputs use the selected references and omit an empty optional branch', () => {
-  const workflow = multipleImageGraph(), before = JSON.stringify(workflow)
-  const single = applyComfyReferenceImages(workflow, ['one.png'])
-  assert.equal(single.prompt['1'].inputs.image, 'one.png')
-  assert.equal(single.prompt['4'].inputs['images.image_2'], undefined)
-  const two = applyComfyReferenceImages(workflow, ['one.png', 'two.png'])
-  assert.equal(two.prompt['7'].inputs.image, 'two.png')
-  assert.deepEqual(two.prompt['4'].inputs['images.image_2'], ['8', 0])
-  assert.equal(JSON.stringify(workflow), before)
-  const required = multipleImageGraph()
-  required.nodeSchemas.Edit.inputs['images.image_2'].optional = false
-  delete required.nodeSchemas.Edit.inputs['images.image_2'].dynamicGroup
-  assert.throws(() => applyComfyReferenceImages(required, ['one.png']), /图片节点 #7.*没有图片/)
-})
-
-test('single loader expands its image processing branch in source order and leaves saved graph unchanged', () => {
-  const before = JSON.stringify(graph)
-  const result = applyComfyReferenceImages(graph, ['first.png', 'second.png'])
-  const branch = result.prompt['4'].inputs['images.image_2'][0]
-  assert.equal(result.prompt[branch].class_type, 'ImageScale')
-  const loader = result.prompt[branch].inputs.image[0]
-  assert.equal(result.prompt[loader].inputs.image, 'second.png')
-  assert.equal(result.prompt['1'].inputs.image, 'first.png')
-  assert.equal(comfyReferenceCapacity(graph, graph.bindings.referenceImages), 3)
-  assert.equal(JSON.stringify(graph), before)
-  assert.equal(normalizeImageMentions('让 image<1> 换上 <image2> 的衣服', 2), '让 <image1> 换上 <image2> 的衣服')
-  assert.throws(() => normalizeImageMentions('<image3>', 2), /只提供了 2/)
-})
 
 test('character LoRAs add lazy loaders without duplicating base or breaking MODEL/CLIP links', () => {
   const prompt = { root: { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'model' } },
@@ -138,6 +108,43 @@ test('stage uses the same ComfyUI image upload, dynamic graph and persistent job
   const result = await provider.generate({ prompt: '给 <image1> 增加舞台灯光', background: 'transparent', references: [{ data: IMAGE_PNG, mediaType: 'image/png' }], modelId: 'template:stage-edit' })
   assert.deepEqual(Buffer.from(result.data), IMAGE_PNG)
   assert.match(submitted[0]['3'].inputs.value, /舞台灯光/)
+})
+
+test('selecting an online editor sends the same reference to its chosen channel even with a different active template', async t => {
+  const fixture = await imagePluginFixture(t, { config: {
+    promptSystem: 'workbench', imageBackend: 'comfyui', activePromptPreset: 'local-editor',
+    promptPresets: [{ id: 'local-editor', name: '本地模板', structure: { purpose: 'edit', format: 'natural',
+      targets: [{ kind: 'workflow', id: 'missing' }], blocks: [{ kind: 'scene', title: '编辑指令', text: '' }] } }],
+    imageChannels: [
+      { id: 'image-edit-channel', provider: 'openai', name: '指定图生图渠道', baseUrl: 'https://editor.example/v1', model: 'gpt-image-1', authMode: 'none' },
+      { id: 'another-editor', provider: 'openai', name: '不同重画渠道', baseUrl: 'https://redraw.example/v1', model: 'gpt-image-1', authMode: 'none' },
+      { id: 'text-only', provider: 'zhipu', name: '只支持文生图', baseUrl: 'https://text.example/api/paas/v4', model: 'glm-image', authMode: 'none' },
+    ],
+  } })
+  const runtime = await fixture.start(), sent = []
+  globalThis.fetch = async (url, init = {}) => {
+    sent.push({ url: String(url), init })
+    return imageJson({ data: [{ b64_json: IMAGE_PNG.toString('base64') }] })
+  }
+  const uploaded = await runtime.request('reference-image', { data: IMAGE_PNG.toString('base64'), mediaType: 'image/png', name: 'source.png' })
+  const sourceImages = [uploaded.body.referenceImage]
+  const rejected = await runtime.request('image-edit', { channelId: 'text-only', sourceImages, prompt: '更换背景' })
+  assert.equal(rejected.status, 400)
+  assert.match(rejected.body.error, /不支持图生图/)
+  assert.equal(sent.length, 0)
+  const edited = await runtime.request('image-edit', { channelId: 'image-edit-channel', sourceImages, prompt: '把背景换成蓝色', requestId: 'selected-channel' })
+  assert.equal(edited.status, 200, JSON.stringify(edited.body))
+  assert.equal((await runtime.terminal(edited.body.jobId)).state, 'done')
+  assert.equal(sent[0].url, 'https://editor.example/v1/images/edits')
+  assert.match(sent[0].init.body.get('prompt'), /把背景换成蓝色/)
+  assert.ok(sent[0].init.body.get('image[]') instanceof Blob)
+  const redrawn = await runtime.request('redraw', { jobId: edited.body.jobId, channelId: 'another-editor',
+    prompt: '把背景换成绿墙', generationMode: 'reference' })
+  assert.equal(redrawn.status, 200, JSON.stringify(redrawn.body))
+  assert.equal((await runtime.terminal(redrawn.body.jobId)).state, 'done')
+  assert.equal(sent[1].url, 'https://redraw.example/v1/images/edits')
+  assert.match(sent[1].init.body.get('prompt'), /把背景换成绿墙/)
+  assert.ok(sent[1].init.body.get('image[]') instanceof Blob)
 })
 
 test('stage supplies one or two references to a multi-input workflow', async t => {

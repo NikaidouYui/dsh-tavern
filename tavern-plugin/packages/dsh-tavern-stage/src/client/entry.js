@@ -71,6 +71,7 @@ const stageClientPlugin = (() => {
             return {leaseScene,leaseCursor};
         }
         __STAGE_LEASE_HUD__
+        __STAGE_LEASE_BORROW__
         // The lease HUD's plugin boundary: a throwing card hud shows its fallback and is reported; the stage keeps going.
         function createStageLeaseBoundary(React,report) {
             return class StageLeaseBoundary extends React.Component {
@@ -105,6 +106,7 @@ const stageClientPlugin = (() => {
         __STAGE_MONOLOGUE__
         __STAGE_SCENE_CAMERA__
         __STAGE_SCENE_TEXTURES__
+        __STAGE_FIGURE_VIDEO__
         __STAGE_SCENE_GRAPHICS__
         __STAGE_EFFECTS__
         __STAGE_LOOKS__
@@ -142,6 +144,7 @@ const stageClientPlugin = (() => {
         __STAGE_GALLERY__
         __STAGE_PICTURES__
         __STAGE_STATUS_PANEL__
+        __STAGE_TOASTS__
         __STAGE_DEVICE__
         __STAGE_MIXER__
         __STAGE_SFX__
@@ -167,20 +170,9 @@ const stageClientPlugin = (() => {
             __STAGE_CLIP_RENDER__
             return mountClipReplay;
         }
-        // The asset-pack pages (asset-pack-{gen,card,engine}-ui.js, mod-manager.js) are part of the core's createAssetPackUI closure in
-        // source form: they run here over that closure's names (core = packUi.stageScope.names, asset-pack-ui.js) and the core binds
-        // the names it uses from them (stageScope.bind). Both lists are exact.
-        function createStageAssetPackViews(core) {
-            const {useFigureLook, CastVoiceList, useReadingPointers, VoicePicker, VoiceRowPlay, VoiceAddDialog, VoiceLangChip, VoiceOptionPick, VoiceLoading, VoiceLoadError, defaultCastVoices, voiceErrorText, CommitInput, useVoicePreview, useVoiceReadiness, useVoiceWriter, figureVoiceSpec, voiceSourceId, figureVoiceLanguage, sampleText, voiceServiceName, voiceLanguageName, primaryLanguage, openVoiceSettings, voiceSourceUnset, React, Actions, BustArt, Button, CAST_FACE, CardCover, CardImportSheet, CatAddTile, CatBand, CatSheet, CatSub, ConfirmDialog, ErrorBox, FigureCastFace, Glyph, Help, HintLine, IconButton, ImageFramer, KIND_ORDER, KindSortTools, LampMenu, Loading, MOD_GLYPHS, MenuItem, ModEntries, Modal, NewFigurePage, PackImageView, PackList, PackModal, PackRow, PackSearchBox, Popover, RevealImg, STAGE_NAMES, Silhouette, StageItemsPage, StageModPage, StageModSection, StageOpenings, StageSection, StageSetupWizard, SubpageHead, SwitchRow, Thumb, UploadButton, VOICE_PROVIDERS, catBusyLabel, cellMenuTrigger, clone, downloadPackMedia, emotionMapped, emotionState, errorText, figureAvatar, figureEditorEmotions, figureOutfitView, globalFirst, glyphs, h, holdMedia, keywordProblem, kindGlyphs, kinds, loadPackDetail, loadPackRows, newResourceKey, openingMenuFocus, openingMenuKeys, orderPacks, outfitEmotionRows, outfitHead, outfitImageId, packCount, packFilter, packRowClick, splitKeywords, spriteSlotTakesStill, stageMissing, stageSetupCardPack, stageSetupReady, standInValue, stateBust, subpageKeys, switchRowClick, useLoad, usePackScope, usePackSort, useStageFold, useStageSetupAutoOpen, useVoiceLoad, useVoiceRefresh, validDraft, voiceIssueText, voiceNeedle, voiceMatches,
-                EmptyState, InlineAdd, InlineField, InlineGrid, InlineRow, OverrideDot, ResetButton, ScopeSwitch, Segmented, Spinner, Switch, TextArea, browserSpeechVoiceList, directorCommands, playerErrorText, selectFigureAvatar, selectPackAvatar} = core;
-            // dsh-presentation-protocol card-stage-mode.cjs, the card page's `// @include-protocol` (the core bundle no longer includes it).
-            __STAGE_CARD_STAGE_MODE__
-            __STAGE_ASSET_PACK_GEN_UI__
-            __STAGE_ASSET_PACK_CARD_UI__
-            __STAGE_ASSET_PACK_ENGINE_UI__
-            __STAGE_MOD_MANAGER__
-            return {CandidateArt, CandidateImageView, DshCardExportSheet, EnginePage, FigureGenTab, GEN_ART_ROLE, GEN_CELL_WORDS, GEN_PROBLEMS, GEN_REASONS, GEN_REF_LIMIT, GEN_SHEET_FACES, GenCellStatus, GenDialog, GenFaceCandidate, GenFaceMarks, GenGateNote, GenOutfitTool, GenRefChip, GenSheet, GenStageCandidate, GenStageWait, GenTileDecide, ManagedModSection, ModManager, ModManagerEntry, PackPreviews, PromptAt, PromptCatalogue, PromptOps, PromptPieces, PromptTools, ReadingsEditor, STAGE_RETURN_KEY, StageAvatar, StageKindJump, StagePage, StagePanel, catalogueEntries, commandInfo, directorPieceName, directorPromptRow, directorPromptRows, directorWire, genBasis, genCell, genFailText, genKey, genMenuKeys, genOutfitPlan, genOwnSprite, genPromptFor, genReadUpload, judgeDraftProblem, judgePromptRows, judgeWithProvider, modSwitchWord, promptHeadClick, promptJson, promptJsonText, promptPackScope, promptSources, promptTokenEstimate, promptToolDefs, stageActive, stageBytesText, stageEnable, stageFigure, stageFigureRows, stageKindPacks, stagePackBytes, stagePatch, stagePrefs, stageSwitchPatch, stageSwitchTag, storyPromptRows, unbindPatch, useAssetGen, useElapsed, useGenNote, useManagedModControls, useStageWriter, writeStageReturn};
-        }
+        // The asset-pack workbench pages (asset-pack-{gen,card,engine}-ui.js, mod-manager.js) live in their own lazy chunk
+        // (stage-asset-pack-ui.mjs) so normal stage playback never downloads or parses them.
+        let stageAssetPackChunk = null;
         __STAGE_FEATURES__
         const plugin = ({
         name: 'dsh-tavern-stage',
@@ -209,7 +201,8 @@ const stageClientPlugin = (() => {
                     cleanups.push(()=>theme.remove());
                     theme.dataset.plugin='dsh-tavern-stage';
                     theme.dataset.pluginCss='dsh-tavern-stage/themes.css';
-                    cleanups.push(createStageThemeSheet({style:theme,theme:__STAGE_THEME_PARTS__,document,MutationObserver:window.MutationObserver}));
+                    cleanups.push(createStageThemeSheet({style:theme,theme:__STAGE_THEME_PARTS__,document,MutationObserver:window.MutationObserver,external:window.__dshStageThemeFamilies||null,loadFamilies:()=>import('/api/dsh-tavern/client-assets/stage-theme-families.mjs')}));
+                    cleanups.push(createStageOutlineFilters({document,MutationObserver:window.MutationObserver,ResizeObserver:window.ResizeObserver,getComputedStyle:node=>window.getComputedStyle(node)}));
                     const anchor=document.querySelector('[data-plugin-css="dsh-tavern-plugin/features-after-stage.css"]');
                     document.head.insertBefore(theme,anchor);
                     const style=document.createElement('style');
@@ -233,10 +226,15 @@ const stageClientPlugin = (() => {
                     const progress = createStageProgress({React:options.React, ...options.admission});
                     own(progress.store);
                     const admission = own(createStageAdmission({React:options.React, window, document, loader, StageLoadLine:progress.Line, ...options.admission}));
-                    const configFields = own(createStageConfigFields({React:options.React, ...options.configFields}));
+                    // CONFIG 文字's font rows draw the stage's own picker (config-fields.cjs createStageFontPicker).
+                    const FontPicker = createStageFontPicker({React:options.React, ...options.fontPicker});
+                    const configFields = own(createStageConfigFields({React:options.React, ...options.configFields, FontPicker}));
                     const textViews = createStageText({React:options.React, document, ...options.text});
-                    const configText = own(createStageConfigText({React:options.React, fields:configFields, Typewriter:textViews.Typewriter, ...options.configText, themes:STAGE_THEMES}));
-                    const configAppearance = own(createStageConfigAppearance({React:options.React, window, document, fields:configFields, ...options.configAppearance, prefetch:skinResources.prefetch, themes:STAGE_THEMES, frameRate:(...args)=>sceneMath.galFrameRate(...args), handheld:()=>views.device.handheld()}));
+                    const configText = own(createStageConfigText({React:options.React, fields:configFields, Typewriter:textViews.Typewriter, ...options.configText, FontPicker, themes:STAGE_THEMES}));
+                    // The device profile, and the 画质 in force on it (the setting store resolved by the device).
+                    const device = own(createStageDevice({React:options.React, window, ...options.device}));
+                    const quality = device.quality(options.configAppearance?.quality);
+                    const configAppearance = own(createStageConfigAppearance({React:options.React, window, document, fields:configFields, ...options.configAppearance, quality, prefetch:skinResources.prefetch, themes:STAGE_THEMES, frameRate:(...args)=>sceneMath.galFrameRate(...args), handheld:()=>views.device.handheld()}));
                     const mixer = own(createStageMixer({React:options.React, fields:configFields, ...options.mixer}));
                     const music = own(createStageMusic(options.music));
                     const skinShape=own(createStageSkinShape({React:options.React,window,document,...options.skinDecoration}));
@@ -275,6 +273,7 @@ const stageClientPlugin = (() => {
                     const figureTap=own(createStageFigureTap({document,geometry:figureGeometry}));
                     const entranceContract=stageEntranceContract();
                     const video=own(createStageVideo(options.video));
+                    const figureVideos=own(createStageFigureVideos({document,acquire:video.acquire,foreground:options.video?.foreground}));
                     const entranceMedia=own(createStageEntranceMedia({...options.entranceMedia,files:entranceContract?.stageEntranceFiles}));
                     const entranceRendererScope=own(createStageEntranceRenderer({window,contractFactory:stageEntranceContract,renderer:entranceRenderer,frames:entrancePlateFrames,loop:entranceLoop}));
                     const entrance=own(createStageEntrancePresentation({React:options.React,window,renderer:entranceRendererScope,media:entranceMedia,video,contract:entranceContract,...options.entrance}));
@@ -287,7 +286,7 @@ const stageClientPlugin = (() => {
                     const ambience=own(createAmbience({...options.ambience, session:getSession,owner:getResourceOwner,player:() => createSoundscapePlayer(options.soundscape)}));
                     const speech=own(createStageSpeech({...options.speech,allowed:options.runtimeProtocol?.phoneBeatKernel?.phoneModAutoVoiceAllowed}));
                     const displayConsumers=own(createStageDisplayConsumers({React:options.React,displays,sfx,ambience,voice:speech}));
-                    const views = {resources:stageResources,speech,sceneMath,runtimeKernel,displays,displayConsumers,sessionRuntime:own(createStageSessionRuntime({kernel:runtimeKernel,displays,createObservation:inputs=>createStageSessionObservation({...inputs,voice:speech,media:{...inputs.media,music:views.bgm,ambience}}),createResourceModule:createStageResourceRunnerModule,resourceDependencies:{...options.resourceDependencies,stageResourceMatches:stageResources.stageResourceMatches,stageRuntimeErrorText:runtimeKernel.stageRuntimeErrorText},createDirectorModule:createStageDirectorModule,directorCommands:options.directorCommands,createStoreModule:createStageRuntimeStoreModule,createSessionModule:createStageSessionModule})),figurePose:own(createStageFigurePose({resolve:options.figureMetrics?.resolve,flatLayout:sceneMath.galFlatLayout,actionAt:sceneMath.galFlatActAt,ease:visualMath.ease})),castLayout:own(createStageCastLayout({calculate:sceneMath.galFigureLayout,mix:sceneMath.galFrameMix})),cast:own(createStageCast()),figureAppearance:own(createStageFigureAppearance({graphics:sceneGraphics,spring:sceneMath.galSpring,springValue:sceneMath.galSpringValue,light:figureLight})),figureLight,figureBlink:own(createStageFigureBlink({...options.figureBlink,clockwork:{blinkUrls,blinkPlacement,blinkTimingFor,createBlinkScheduler}})),callViews:own(createStageCallViews({...options.callViews,cover:sceneMath.galCover,canvasTexture:sceneGraphics.canvasTexture})),bust:own(createStageBust({...visualMath,framedHead:sceneMath.galFramedHead})),monologue:own(createStageMonologue({canvasTexture:sceneGraphics.canvasTexture})),backgrounds,sceneCamera:createStageSceneCamera(visualMath),sceneTextures:own(createStageSceneTextures({Image:window.Image,now:()=>window.performance.now()})),spineFigures,figureAssets,sceneGraphics,entrance,skinPresentation:own(createStageSkinPresentation({React:options.React,Event:window.Event,...options.skinPresentation,files:stageResources.getStageBundleFiles,skin})),skinResources,skin,effects,lookUi:own(createStageLookUi({React:options.React})),looks,effectColors,weather,emotes,figureMotion,figureGeometry,figureIdle,figureWarp,figureTap,choices,choiceLayout,regenerate:own(createStageRegenerate({React:options.React,window,document,...options.regenerate})),backlogView,backlogPaging,backlogHistory,backlogVoice, transcriptOutfits:own(createStageTranscriptOutfits(options.transcriptOutfits)), skinFrame, skinCursor:own(createStageSkinCursor({React:options.React, ...options.skinCursor})), backlogRows, configAppearance, configText, configScreen:own(createStageConfigScreen({React:options.React, window, document, Sound:mixer.Sound, Text:configText.Text, Appearance:configAppearance.Appearance, Looks:configFields.Looks, ...options.configScreen})), configFields, widgets:own(createStageWidgets({React:options.React, window, document, device:()=>views.sourceDevice, adjust:(...args)=>views.sourceDevice?.useAdjust(...args) ?? null, ...options.widgets})), cg:own(createStageCg({React:options.React, window, ...options.cg})), gallery:own(createStageGallery({React:options.React, window, document, ...options.gallery,owner:getResourceOwner})), pictures:createStagePictures({React:options.React}), device:own(createStageDevice({React:options.React, ...options.device})), mixer, sfx, transitions:own(createStageTransitions({React:options.React, window, ...options.transitions,ease:skin.stageSkinTxEase})), speaker:createStageSpeaker(options.speaker || {}), chatEntry:own(createStageChatEntry({React:options.React, ...options.chatEntry})), menu:own(createStageMenu({React:options.React, window, document, ...options.menu,getSession,ransom:labels})), position:own(createStagePosition({React:options.React, window, ...options.position,sameAnchor:runtimeKernel.sameAnchor,navigate:(...args)=>sessions?.owner?.navigate(...args)})), subtitles:createStageSubtitles({React:options.React, document, window, ...options.subtitles}), controls, loader, admission, progress, notices:own(createStageNotices({React:options.React, document, ...options.notices, shortcuts:controls.shortcuts, live2d:live2d?{Entry:live2d.Entry,runtime:live2d.store}:null})), hints:own(createStageHints({React:options.React, window, document, music, voice:options.speech?.player, ...options.hints})), music, bgm:own(createBgmPlayer({...options.bgm, music,session:getSession,owner:getResourceOwner})), ambience, video,
+                    const views = {resources:stageResources,speech,sceneMath,runtimeKernel,displays,displayConsumers,sessionRuntime:own(createStageSessionRuntime({kernel:runtimeKernel,displays,createObservation:inputs=>createStageSessionObservation({...inputs,voice:speech,media:{...inputs.media,music:views.bgm,ambience}}),createResourceModule:createStageResourceRunnerModule,resourceDependencies:{...options.resourceDependencies,stageResourceMatches:stageResources.stageResourceMatches,stageRuntimeErrorText:runtimeKernel.stageRuntimeErrorText,lookahead:()=>quality.get()==="high"?Infinity:3},createDirectorModule:createStageDirectorModule,directorCommands:options.directorCommands,createStoreModule:createStageRuntimeStoreModule,createSessionModule:createStageSessionModule})),figurePose:own(createStageFigurePose({resolve:options.figureMetrics?.resolve,flatLayout:sceneMath.galFlatLayout,actionAt:sceneMath.galFlatActAt,ease:visualMath.ease})),castLayout:own(createStageCastLayout({calculate:sceneMath.galFigureLayout,mix:sceneMath.galFrameMix})),cast:own(createStageCast()),figureAppearance:own(createStageFigureAppearance({graphics:sceneGraphics,spring:sceneMath.galSpring,springValue:sceneMath.galSpringValue,light:figureLight})),figureLight,figureBlink:own(createStageFigureBlink({...options.figureBlink,clockwork:{blinkUrls,blinkPlacement,blinkTimingFor,createBlinkScheduler}})),callViews:own(createStageCallViews({...options.callViews,cover:sceneMath.galCover,canvasTexture:sceneGraphics.canvasTexture})),bust:own(createStageBust({...visualMath,framedHead:sceneMath.galFramedHead})),monologue:own(createStageMonologue({canvasTexture:sceneGraphics.canvasTexture})),backgrounds,sceneCamera:createStageSceneCamera(visualMath),sceneTextures:own(createStageSceneTextures({Image:window.Image,now:()=>window.performance.now()})),figureVideos,spineFigures,figureAssets,sceneGraphics,entrance,skinPresentation:own(createStageSkinPresentation({React:options.React,Event:window.Event,...options.skinPresentation,files:stageResources.getStageBundleFiles,skin})),skinResources,skin,effects,lookUi:own(createStageLookUi({React:options.React})),looks,effectColors,weather,emotes,figureMotion,figureGeometry,figureIdle,figureWarp,figureTap,choices,choiceLayout,regenerate:own(createStageRegenerate({React:options.React,window,document,...options.regenerate})),backlogView,backlogPaging,backlogHistory,backlogVoice, transcriptOutfits:own(createStageTranscriptOutfits(options.transcriptOutfits)), skinFrame, skinCursor:own(createStageSkinCursor({React:options.React, ...options.skinCursor})), backlogRows, configAppearance, configText, configScreen:own(createStageConfigScreen({React:options.React, window, document, Sound:mixer.Sound, Text:configText.Text, Appearance:configAppearance.Appearance, Looks:configFields.Looks, Items:configFields.Items, ...options.configScreen})), configFields, widgets:own(createStageWidgets({React:options.React, window, document, device:()=>views.sourceDevice, adjust:(...args)=>views.sourceDevice?.useAdjust(...args) ?? null, ...options.widgets})), cg:own(createStageCg({React:options.React, window, ...options.cg})), gallery:own(createStageGallery({React:options.React, window, document, ...options.gallery,owner:getResourceOwner})), pictures:createStagePictures({React:options.React}), device, quality, mixer, sfx, transitions:own(createStageTransitions({React:options.React, window, ...options.transitions,ease:skin.stageSkinTxEase})), speaker:createStageSpeaker(options.speaker || {}), chatEntry:own(createStageChatEntry({React:options.React, ...options.chatEntry})), menu:own(createStageMenu({React:options.React, window, document, ...options.menu,getSession,ransom:labels})), position:own(createStagePosition({React:options.React, window, ...options.position,sameAnchor:runtimeKernel.sameAnchor,navigate:(...args)=>sessions?.owner?.navigate(...args)})), subtitles:createStageSubtitles({React:options.React, document, window, ...options.subtitles}), controls, loader, admission, progress, notices:own(createStageNotices({React:options.React, document, ...options.notices, shortcuts:controls.shortcuts, live2d:live2d?{Entry:live2d.Entry,runtime:live2d.store}:null})), hints:own(createStageHints({React:options.React, window, document, music, voice:options.speech?.player, ...options.hints})), music, bgm:own(createBgmPlayer({...options.bgm, music,session:getSession,owner:getResourceOwner,leases:host.stageLeases||null})), ambience, video,
                         ...createStageSkinButtons({React:options.React, ...options.presentation}),
                         ...createStagePresentation({React:options.React, document, ...options.presentation}),
                         ...createStagePortraits({React:options.React, document, window, ...options.portraits,emoteDataUrl:emotes.dataUrl,cssColor:effectColors.css}),
@@ -297,19 +296,26 @@ const stageClientPlugin = (() => {
                     views.input=own(createStageInput({React:options.React,window,document,clock:options.sceneServices?.foreground,controls,navigation:options.navigation}));
                     views.playback=own(createStagePlayback({React:options.React,clock:options.sceneServices?.foreground,player:options.speech?.player,subtitles:views.subtitles,timing:options.playbackTiming,handoffDelay:views.handoffAutoDelay}));
                     views.runtimeUi=own(createStageRuntimeUi({React:options.React,sessions:views.sessionRuntime,kernel:runtimeKernel,performances:options.performances,skipShows:stageFeatures.skipShows}));
-                    views.scene=own(createStageScene({React:options.React,window,document,math:sceneMath,modules:views,services:options.sceneServices,figureScale:options.sceneFigureProtocol,lighting:options.sceneLighting,lookMath:options.looks?.math,reading:options.entrance?.reading,quality:options.configAppearance?.quality}));
+                    views.figureVideos=figureVideos;
+                    views.scene=own(createStageScene({React:options.React,window,document,math:sceneMath,modules:views,services:options.sceneServices,figureScale:options.sceneFigureProtocol,lighting:options.sceneLighting,lookMath:options.looks?.math,reading:options.entrance?.reading,quality}));
                     // Live2D figures draw through the scene's figure renderer seam; the module itself loads with the first Cubism Core a scene names.
                     if(live2d){const live2dFigures=own(createStageLive2dFigures({window,math:sceneMath,idle:figureIdle,tap:figureTap,lipSync:options.sceneServices?.lipSync,runtime:live2d.runtime,measure:options.live2d.measure}));own({dispose:views.scene.figureRenderers.register('live2d',live2dFigures.renderer)});}
                     stageFeatures.mount({options,views,own,window,document,getResourceOwner});
                     views.sourceWidgets=own(createStageSourceWidgets({React:options.React,window,document,...options.sourceWidgets,views,sessions:()=>sessions}));
                     views.modSurface=own(createStageModSurface({React:options.React,window,document,...options.modSurface,sessions:()=>sessions,scene:()=>views.scene,runtime:views.sessionRuntime,core:options.performances?.core}));
-                    if(options.statusPanel)views.statusPanel=own(createStageStatusPanel({React:options.React,window,document,...options.statusPanel,fillInput:choices.fill,stageEnterPage:controls.stageEnterPage,useFaces:views.sourceWidgets.useFaces}));
+                    views.toasts=own(createStageToasts({React:options.React,window}));
+                    // 故事里借舞台 (lease-borrow.cjs): a card plugin's stage panel plays a written scene as a lease on this stage.
+                    const borrows=host.stageLeases?own(createStageBorrows({leases:host.stageLeases,shown:{is:sessionId=>options.navigation.galActive.get()===sessionId,subscribe:changed=>options.navigation.galActive.subscribe(changed)},resolve:async(sessionId,backgrounds)=>(await options.sourceWidgets.rpc('resolveStageBorrowBackgrounds',{sessionId,backgrounds})).backgrounds})):null;
+                    if(options.statusPanel)views.statusPanel=own(createStageStatusPanel({React:options.React,window,document,...options.statusPanel,sfx,fillInput:choices.fill,toast:views.toasts.push,stageEnterPage:controls.stageEnterPage,useFaces:views.sourceWidgets.useFaces,borrows}));
                     // 舞台借用: the host's in-memory stageLeases (a gameMode view with presentation 'stage'); the controller reads a
                     // session's lease and mounts its HUD. The clip export host lends none.
                     if(host.stageLeases){
                         const leases=host.stageLeases,characters=options.sourceWidgets.characters;
                         const {leaseScene,leaseCursor}=createStageLeaseScene(options.sourceWidgets.figureResolution);
-                        const hud=createStageLeaseHud({React:options.React,Boundary:createStageLeaseBoundary(options.React,host.report),PackImage:options.backlogView.PackImage,placeholderFace:views.placeholderFace});
+                        // a game's own sound effect plays as the stage's SE (its volume, mute and the one-shot cap: sfx.cjs)
+                        const hud=createStageLeaseHud({React:options.React,ReactDOM:options.ReactDOM,Boundary:createStageLeaseBoundary(options.React,host.report),PackImage:options.backlogView.PackImage,
+                            playSound:(url,sound)=>sfx.play(url,undefined,undefined,undefined,1,{...(sound?.loudness?{loudness:sound.loudness}:{}),...(Number.isFinite(sound?.gainDb)?{gainDb:sound.gainDb}:{}),...(Number.isFinite(sound?.volume)?{volume:sound.volume}:{}),layer:sound?.layer==='ui'?'ui':'sfx',trace:{reason:'lease'}}),
+                            searchFigures:async query=>(await options.sourceWidgets.rpc('searchStageFigures',{query})).figures});
                         views.lease={subscribe:(sessionId,changed)=>leases.subscribe(sessionId,changed),get:sessionId=>leases.get(sessionId),
                             // emotions through the stage's one mood resolver (bubbleMood over the card's mood list); unknown: none
                             scene:(scene,{rows,config})=>leaseScene(scene,{rows,normalizeEmotion:raw=>characters.mood(raw,characters.moods(config))?.id}),
@@ -323,18 +329,35 @@ const stageClientPlugin = (() => {
                                 if(signal.aborted)return null;
                                 return getResourceOwner().prepare(result.value,authority,{signal});
                             },
-                            cursor:leaseCursor,Hud:hud.StageLeaseHud};
+                            cursor:leaseCursor,Hud:hud.StageLeaseHud,Input:hud.StageLeaseInput,inputKey:hud.leaseInputKey,borrows};
                     }
                     views.sessions=sessions=own(createStageSessions({views,navigation:options.navigation,clock:options.sceneServices?.foreground,window,document,startLifetime:startStageClientLifetime,textIndex}));
                     views.controller=own(createStageController({React:options.React,window,document,views,navigation:options.navigation,services:{...(options.controller || {dialogue:{},figures:{}}),ClipStatus:clipExport?.ClipStatus},legacy:options.controllerLegacy || {},options}));
-                    // Each mounted session's stage attaches as the consumer of its lease (and detaches on unmount, a stage failure
-                    // included): while none is attached the game keeps its page view.
-                    const ControllerStage=views.controller.Stage,leases=host.stageLeases;
-                    const GalStage=leases?function StageLeaseConsumer(props){options.React.useEffect(()=>leases.attach(props.sessionId),[props.sessionId]);return options.React.createElement(ControllerStage,props);}:ControllerStage;
-                    Object.assign(views,own(createStageViews({...options,GalStage,useGalEntryLoader:admission.useLoader,usePages:views.statusPanel?.usePages})));
+                    // A session's stage is the consumer of its lease while it can show that game (views.cjs StageStandby), open or
+                    // not: while none is attached (stage off for the card, not loaded, failed) the game keeps its page view.
+                    Object.assign(views,own(createStageViews({...options,GalStage:views.controller.Stage,leases:host.stageLeases||null,useGalEntryLoader:admission.useLoader,usePages:views.statusPanel?.usePages,portable:views.device.portable})));
                     if(options.globalSettings)views.GlobalSettings=createStageSettingsModule({React:options.React,...options.globalSettings,CubismCoreEntry:live2d?.Entry}).TavernStageSettingsSection;
-                    // 素材库 / 舞台 tab pages: built over the core asset-pack closure and bound into it for this activation.
-                    if(options.assetPack){views.assetPack=createStageAssetPackViews(options.assetPack.names);if(live2d)views.assetPack.live2dKit=live2d.previews;own({dispose:options.assetPack.bind(views.assetPack)});}
+                    // 素材库 / 舞台 tab pages: loaded on demand from stage-asset-pack-ui.mjs only when a workbench view mounts.
+                    if(options.assetPack){
+                        let boundStop=null,loading=null,active=true;
+                        const attach=chunk=>{
+                            if(!active||boundStop)return;
+                            views.assetPack=chunk.createStageAssetPackViews(options.assetPack.names);
+                            if(live2d)views.assetPack.live2dKit=live2d.previews;
+                            boundStop=options.assetPack.bind(views.assetPack);
+                        };
+                        const load=()=>{
+                            if(!active||boundStop)return;
+                            const preloaded=stageAssetPackChunk||(typeof window!=='undefined'&&window.__dshStageAssetPackViews?{createStageAssetPackViews:window.__dshStageAssetPackViews}:null);
+                            if(preloaded){stageAssetPackChunk=preloaded;attach(preloaded);return;}
+                            loading||=import('/api/dsh-tavern/client-assets/stage-asset-pack-ui.mjs').then(chunk=>{
+                                stageAssetPackChunk=chunk;
+                                attach(chunk);
+                            },error=>{loading=null;host.report?.(error);});
+                        };
+                        const stopDemand=typeof options.assetPack.onDemand==='function'?options.assetPack.onDemand(load):(load(),null);
+                        own({dispose(){active=false;stopDemand?.();boundStop?.();boundStop=null;}});
+                    }
                     activeViews=views;
                     return views;
                 })});

@@ -5,9 +5,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createBackgroundAgentRunner } from '../tavern-plugin/lib/background-agent-runner.js'
-import { SCRIPT_READ_TOOL } from '../tavern-plugin/lib/domain/candidate-generation.js'
+import { CANDIDATE_SUBMIT_TOOL, SCRIPT_POINT_TOOL, SCRIPT_READ_TOOL } from '../tavern-plugin/lib/domain/candidate-generation.js'
+import { createContextPlanner } from '../tavern-plugin/lib/domain/context-planner.js'
 import { sessionEvents } from '../tavern-plugin/lib/domain/session-events.js'
 import { registerWorldbookFileTools } from '../tavern-plugin/lib/tools/worldbook-files.js'
+import { createSettlementItems } from '../tavern-plugin/lib/domain/background-pipeline.js'
+import { HISTORY_RECALL_TOOL } from '../tavern-plugin/lib/domain/history-recall.js'
+import { CHARACTER_DESIGN_READ_TOOL, CHARACTER_DESIGN_REUSE_TOOL, CHARACTER_DESIGN_SAVE_TOOL } from '../tavern-plugin/lib/domain/character-design-document.js'
 
 test('原生后台按需检索与重启保持缓存前缀且不复制前台召回正文', { skip: !process.env.DSH_BOOT_MODULE, timeout: 30000 }, async t => {
   const bootUrl = pathToFileURL(process.env.DSH_BOOT_MODULE)
@@ -22,27 +26,41 @@ test('原生后台按需检索与重启保持缓存前缀且不复制前台召�
     await rm(root, { recursive: true, force: true })
   })
   const config = join(root, 'host.yml')
-  const toolExecutor = await import(new URL('../../dsh-tool-executor-native/lib/index.js', bootUrl)).then(() => ['dsh-tool-executor-native'], () => [])
+  const toolExecutor = await import(new URL('../../dsh-tool-registry-native/lib/index.js', bootUrl)).then(() => ['dsh-tool-registry-native'], () =>
+    import(new URL('../../dsh-tool-executor-native/lib/index.js', bootUrl)).then(() => ['dsh-tool-executor-native'], () => []))
   const packages = ['dsh-system-prompt', 'dsh-tools', ...toolExecutor, 'dsh-agent', 'dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-session-persistence-jsonl', 'dsh-token-meter', 'dsh-agent-loop']
   await writeFile(config, packages.map(name => '- id: ' + name + '\n  name: ' + new URL('../../' + name + '/lib/index.js', bootUrl).href +
     (name === 'dsh-session-persistence-jsonl' ? '\n  config:\n    root: ' + join(root, 'sessions') + '\n    compression: none' : '')).join('\n'))
   ctx = await boot('background-worldbook-native-test', config)
   const requests = []
-  let searchPhase = null
+  let searchPhase = null, directLookup = false, designLookup = false, pointScript = false
   const searchCalls = []
   const worldbookPath = join(root, '少林.md')
   await writeFile(worldbookPath, '少林门规原文')
   const worldbookProjections = []
+  let worldbook = { prefixContext: '常驻：旅店规矩', foregroundContext: '' }
   class Model extends LlmAdapter {
     async resolveModel(provider, model) { return { provider, id: model, name: model } }
     async *stream(input) {
       requests.push(structuredClone({ system: input.messages.filter(message => message.role === 'system').flatMap(message => message.content).map(block => block.text || '').join('\n\n'), messages: input.messages, tools: input.tools }))
       const lookup = searchPhase === null ? null : searchPhase++
-      if (lookup !== null) assert.ok(input.tools.some(tool => tool.name === 'worldbook_grep' && tool.parameters.properties.query))
-      const block = lookup === 0 || lookup === 1
-        ? { type: 'tool-call', id: 'lookup-' + requests.length, name: lookup === 0 ? 'worldbook_grep' : 'read',
-          arguments: JSON.stringify(lookup === 0 ? { query: '少林' } : { file_path: worldbookPath }) }
-        : { type: 'text', text: '结算完成' }
+      if (lookup !== null) {
+        const readTool = input.tools.find(tool => tool.name === 'query_lorebook')
+        assert.match(readTool?.description, /一个连续字符串/)
+        assert.match(readTool.parameters.properties.query.description, /保留标题中的空格.*候选 ID 单独填写/)
+      }
+      let block = { type: 'text', text: '结算完成' }
+      if (pointScript) {
+        pointScript = false
+        block = { type: 'tool-call', id: 'point-' + requests.length, name: SCRIPT_POINT_TOOL.name, arguments: '{"position":3}' }
+      } else if (directLookup && lookup === 0) {
+        block = { type: 'tool-call', id: 'lookup-' + requests.length, name: 'query_lorebook', arguments: JSON.stringify({ action: 'read', query: '少林' }) }
+      } else if (!directLookup && (lookup === 0 || lookup === 1)) {
+        block = { type: 'tool-call', id: 'lookup-' + requests.length, name: 'query_lorebook',
+          arguments: JSON.stringify({ action: lookup === 0 ? 'search' : 'read', query: '少林' }) }
+      } else if (designLookup && lookup === 2) {
+        block = { type: 'tool-call', id: 'lookup-' + requests.length, name: 'character_design_read', arguments: '{}' }
+      }
       yield { type: 'block-start', index: 0, blockType: block.type }
       yield { type: 'block-end', index: 0, block }
       yield { type: 'finish', reason: { kind: block.type === 'tool-call' ? 'tool-calls' : 'stop' } }
@@ -51,9 +69,13 @@ test('原生后台按需检索与重启保持缓存前缀且不复制前台召�
   ctx.llm.registerAdapter(['filter-fixture'], new Model())
   registerWorldbookFileTools(ctx.tools, {
     listFiles: async () => ({ files: [{ path: worldbookPath }] }),
+    async readByKeyword({ keyword }, { scope }) {
+      searchCalls.push({ keyword, owner: runner.activeRequestContext(scope.session.id)?.parentSessionId })
+      return { status: 'found', id: 'shaolin', title: keyword, text: '少林门规原文' }
+    },
     async searchFiles({ query }, { scope }) {
       searchCalls.push({ query, owner: runner.activeRequestContext(scope.session.id)?.parentSessionId })
-      return { matches: [{ path: worldbookPath, line: 1, text: '少林' }] }
+      return [{ id: 'shaolin', title: '少林', line: 3, text: '少林门规' }]
     }
   })
   ctx.tools.register({
@@ -72,9 +94,21 @@ test('原生后台按需检索与重启保持缓存前缀且不复制前台召�
   })
   const selection = { provider: 'filter-fixture', model: 'scripted' }
   parent = await ctx.agents.create({ sessionId: 'parent', agentOptions: selection })
-  const makeRunner = () => createBackgroundAgentRunner({ agents: ctx.agents, backgroundTools: [],
+  let pluginAvailable = true, pluginLoaded = true
+  const pluginTool = { name: 'plugin_fixture_sync', description: 'Fixture settlement tool', parameters: { type: 'object', properties: {} } }
+  const settlementItems = createSettlementItems({ plugins: () => pluginLoaded ? {
+    tools: () => [pluginTool],
+    sections: async () => [],
+    toolNames: async () => ({ available: pluginAvailable ? [pluginTool.name] : [], unavailable: pluginAvailable ? [] : [pluginTool.name] }),
+    calls: () => async () => '{"ok":true}',
+    has: name => name === pluginTool.name
+  } : null })
+  const makeRunner = () => createBackgroundAgentRunner({ agents: ctx.agents, backgroundTools: [CANDIDATE_SUBMIT_TOOL, SCRIPT_READ_TOOL, SCRIPT_POINT_TOOL,
+    ...['mvu_submit_update', 'ledger_submit'].map(name => ({ name, description: name, parameters: { type: 'object' } }))],
+    sharedTools: [{ tool: HISTORY_RECALL_TOOL, execute: async () => 'fixture history' }],
+    settlementItems: () => settlementItems,
     resolveWorldbookSkills: async () => true,
-    resolveCurrentWorldbook: async input => { worldbookProjections.push(input.task); return { prefixContext: '常驻：旅店规矩', foregroundContext: '' } },
+    resolveCurrentWorldbook: async input => { worldbookProjections.push(input.task); return worldbook },
     resolveForegroundWorldbookReads: async input => input.task === 'settlement' ? '【前台本轮完整查阅的世界书资料】\n少林门规只读快照' : '',
     resolveStablePrefix: async () => '固定背景：雨夜旅店', flushSession: session => ctx.sessions.flush(session) })
   runner = makeRunner()
@@ -98,13 +132,14 @@ test('原生后台按需检索与重启保持缓存前缀且不复制前台召�
   const currentText = request => request.messages.filter(m => m.role === 'user').at(-1).content.map(b => b.text || '').join('')
   const normalized = request => request.messages.filter(m => m.content?.length).map(({role,content}) => ({role,content}))
   // Exercise script-window references through the same native append pipeline.
-  const heading = '【剧本候选参考 · 游标 1 / 3】'
-  const scriptText = heading + '\n[chunk-1]\n' + 'script-body-'.repeat(2000)
+  const planner = createContextPlanner({ prompt: () => '' })
+  const plan = await planner.plan({ purpose: 'candidate', chat: {}, card: {}, scriptWindow: {
+    total: 3, cursor: 0, chunks: [{ text: 'script-body-'.repeat(2000) }, { text: '第二段的原文。' }]
+  } })
   const candidateInput = { sessionId: 'parent', task: 'candidate', persistent: true, selection,
-    persistentSessionId: first.traceSessionId, messages: [], tools: [SCRIPT_READ_TOOL],
-    turnContext: '当前指导\n\n' + scriptText,
-    candidateScriptWindow: { heading, text: scriptText, positions: [1] },
-    onToolCall: async () => JSON.stringify({ chunks: [{ text: scriptText }] }) }
+    persistentSessionId: first.traceSessionId, messages: [], tools: [SCRIPT_READ_TOOL, SCRIPT_POINT_TOOL, CANDIDATE_SUBMIT_TOOL],
+    turnContext: '当前指导\n\n' + plan.dynamicText,
+    candidateScriptWindow: plan.candidateScriptWindow }
   await runner.run(candidateInput)
   await ctx.sessions.flush(runner.requestSession(first.traceSessionId))
   await runner.dispose()
@@ -112,9 +147,19 @@ test('原生后台按需检索与重启保持缓存前缀且不复制前台召�
   await runner.run(candidateInput)
   await runner.run(candidateInput)
   const scriptFirst = requests.at(-3), scriptSecond = requests.at(-2), scriptThird = requests.at(-1)
-  assert.match(currentText(scriptFirst), /script-body-/)
+  for (const request of requests) {
+    const names = request.tools.map(tool => tool.name)
+    assert.ok(names.includes('query_lorebook'))
+    for (const name of ['posture_submit', 'read', 'list_lorebook', 'grep_lorebook', 'read_lorebook', 'mvu_submit_update', 'ledger_submit', 'character_design_read']) {
+      assert.ok(!names.includes(name), name + ' must stay out of unrelated tasks')
+    }
+  }
+  assert.deepEqual(scriptFirst.tools.map(tool => tool.name).sort(), ['candidate_submit_choices', 'query_lorebook', 'tavern_point_script', 'tavern_read_script', 'tavern_recall_history'])
+  assert.ok(!requests[0].tools.some(tool => tool.name === SCRIPT_POINT_TOOL.name))
+  assert.match(currentText(scriptFirst), /<script_reference>\n共 3 段\n第 1 段\nscript-body-[\s\S]+?\n\n第 2 段\n第二段的原文。\n<\/script_reference>/)
   assert.doesNotMatch(currentText(scriptSecond), /script-body-/)
-  assert.match(currentText(scriptSecond), /tavern_read_script/)
+  assert.match(currentText(scriptSecond), /<script_reference>\n共 3 段\n沿用上次给出的第 1、2 段。若原文已省略，可按段号重读。\n<\/script_reference>/)
+  assert.doesNotMatch(currentText(scriptFirst) + currentText(scriptSecond), /script_version|剧本窗口版本|tavern_read_script/)
   assert.deepEqual(normalized(scriptThird).slice(0, normalized(scriptSecond).length), normalized(scriptSecond))
   assert.deepEqual(normalized(scriptSecond).slice(0, normalized(scriptFirst).length), normalized(scriptFirst))
   assert.equal(scriptSecond.system, scriptFirst.system)
@@ -123,16 +168,91 @@ test('原生后台按需检索与重启保持缓存前缀且不复制前台召�
   assert.deepEqual(scriptThird.tools, scriptSecond.tools)
   assert.ok(Buffer.byteLength(currentText(scriptSecond)) < 1200)
   console.log('script-window task bytes:', Buffer.byteLength(currentText(scriptFirst)), Buffer.byteLength(currentText(scriptSecond)))
+  pointScript = true
+  const points = []
+  await runner.run({ ...candidateInput, onToolCall: async call => {
+    points.push(call)
+    return '候选提交后从第 3 段续写。'
+  } })
+  assert.deepEqual(points, [{ name: SCRIPT_POINT_TOOL.name, arguments: { position: 3 } }])
+  const choices = {
+    ...candidateInput, system: 'Submit one candidate following the story.', candidateScriptWindow: undefined, tools: [CANDIDATE_SUBMIT_TOOL],
+    turnContext: '门仍关着',
+    messages: [{ role: 'assistant', content: [{ type: 'text', text: '旅人在钟楼里听雨。' }] }]
+  }
+  await runner.run({ ...choices, candidateRequest: { text: 'First request', guideText: '展现沉默的压力' } })
+  await runner.run({ ...choices, candidateRequest: { text: 'Regenerate', guideText: '用简短对白推进', guidance: '弟弟已经登场' } })
+  assert.deepEqual(requests.at(-1).tools.map(tool => tool.name).sort(), ['candidate_submit_choices', 'query_lorebook', 'tavern_recall_history'])
+  const regenerated = currentText(requests.at(-1))
+  assert.match(regenerated, /<recent_task>\nTask type: choice generation\n\[Story\]\n旅人在钟楼里听雨。\n<\/recent_task>/)
+  assert.match(regenerated, /<candidate_directions>[\s\S]*用简短对白推进[\s\S]*<regeneration_guidance>\n弟弟已经登场/)
+  assert.doesNotMatch(regenerated, /展现沉默的压力/)
   for (const task of ['settlement', 'candidate', 'character-design']) {
     searchPhase = 0
-    await runner.run({ sessionId: 'parent', task, persistent: true, selection, persistentSessionId: first.traceSessionId,
-      messages: [{ role: 'user', content: [{ type: 'text', text: '读取少林资料' }] }], tools: [] })
-    assert.ok(searchPhase >= 3)
+    directLookup = task === 'settlement'
+    designLookup = task === 'character-design'
+    const trace = await runner.run({ sessionId: 'parent', task, selection,
+      ...(designLookup ? { operationId: 'manual-design', system: '独立人物设计指引',
+        tools: [CHARACTER_DESIGN_READ_TOOL, CHARACTER_DESIGN_REUSE_TOOL, CHARACTER_DESIGN_SAVE_TOOL],
+        onToolCall: async ({ name }) => { assert.equal(name, 'character_design_read'); return '档案只供本次设计' } }
+        : { persistent: true, persistentSessionId: first.traceSessionId, tools: [] }),
+      messages: [{ role: 'user', content: [{ type: 'text', text: '读取少林资料' }] }] })
+    if (designLookup) {
+      assert.notEqual(trace.traceSessionId, first.traceSessionId)
+      assert.match(currentText(requests.at(-1)), /独立人物设计指引/)
+      assert.deepEqual(requests.at(-1).tools.map(tool => tool.name).sort(), ['character_design_read', 'character_design_reuse', 'character_design_save', 'query_lorebook'])
+      assert.match(JSON.stringify(requests.at(-1).messages), /档案只供本次设计/)
+      assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /展现沉默的压力|用简短对白推进/)
+    }
+    assert.equal(searchPhase, designLookup ? 4 : directLookup ? 2 : 3)
     assert.match(JSON.stringify(requests.at(-1).messages), /少林门规原文/)
+    if (directLookup) {
+      const event = sessionEvents(runner.requestSession(first.traceSessionId)).findLast(event => event.type === 'tool/result')
+      assert.deepEqual(event.data.meta?.worldbookRead, { id: 'shaolin', title: '少林' })
+    }
   }
-  assert.deepEqual(searchCalls, Array.from({ length: 3 }, () => ({ query: '少林', owner: 'parent' })))
+  assert.deepEqual(searchCalls, [
+    { keyword: '少林', owner: 'parent' },
+    ...Array.from({ length: 2 }, () => [{ query: '少林', owner: 'parent' }, { keyword: '少林', owner: 'parent' }]).flat()
+  ])
+  searchPhase = null
+  assert.ok(requests[0].tools.some(tool => tool.name === pluginTool.name))
+  for (const [loaded, enabled] of [[true, false], [true, true], [false, false]]) {
+    pluginLoaded = loaded
+    pluginAvailable = enabled
+    assert.equal((await run(first.traceSessionId)).traceSessionId, first.traceSessionId)
+    assert.equal(requests.at(-1).tools.some(tool => tool.name === pluginTool.name), enabled)
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)), /独立人物设计指引|character_design_|档案只供本次设计/)
+  }
   const descriptors = sessionEvents(runner.requestSession(first.traceSessionId)).filter(event => event.type === 'subagent/descriptor')
   assert.equal(descriptors.length, 1)
   assert.equal(descriptors[0].data.label, '酒馆后台 Agent')
   assert.equal(descriptors[0].data.mode, 'continuable')
+
+  // Runtime snapshots change in the task history while the system prefix stays reusable.
+  const staticPrefix = worldbook.prefixContext
+  const project = snapshots => ({ staticPrefix, snapshots, prefixContext: [staticPrefix, snapshots].filter(Boolean).join('\n\n') })
+  worldbook = project('<status_current_variables>门已锁</status_current_variables>')
+  await run(first.traceSessionId)
+  const locked = requests.at(-1)
+  assert.match(currentText(locked), /<lorebook_current_snapshot>[\s\S]*门已锁/)
+  assert.doesNotMatch(locked.system, /status_current_variables/)
+  worldbook = project('<status_current_variables>门已开</status_current_variables>')
+  await run(first.traceSessionId)
+  const opened = requests.at(-1)
+  assert.equal(opened.system, locked.system)
+  assert.match(currentText(opened), /<lorebook_current_snapshot>[\s\S]*门已开/)
+  assert.doesNotMatch(currentText(opened), /门已锁/)
+  await run(first.traceSessionId)
+  const unchanged = requests.at(-1)
+  assert.doesNotMatch(currentText(unchanged), /门已开|<lorebook_(?:current_snapshot|snapshot_reference)>/)
+  assert.match(JSON.stringify(unchanged.messages.slice(0, -1)), /门已开/)
+  worldbook = project('')
+  await run(first.traceSessionId)
+  const cleared = requests.at(-1)
+  assert.equal(cleared.system, locked.system)
+  assert.match(currentText(cleared), /<lorebook_current_snapshot>[\s\S]*There is no current dynamic lorebook snapshot/)
+  assert.match(JSON.stringify(cleared.messages.slice(0, -1)), /门已开/)
+  await run(first.traceSessionId)
+  assert.doesNotMatch(currentText(requests.at(-1)), /<lorebook_(?:current_snapshot|snapshot_reference)>|There is no current dynamic lorebook snapshot/)
 })

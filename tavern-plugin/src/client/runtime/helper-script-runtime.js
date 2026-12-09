@@ -10,6 +10,14 @@
 			const mutationCoalesceMs = Math.max(0, options && options.mutationCoalesceMs !== undefined && options.mutationCoalesceMs !== null ? Number(options.mutationCoalesceMs) : 400);
 			const onReady = options && typeof options.onReady === "function" ? options.onReady : function () {};
 			const onMvuLoadState = options && options.onMvuLoadState || function () {};
+			const onButtons = options && options.onButtons || function () {};
+			let buttonSignature = "[]";
+			function publishButtons(buttons) {
+				const signature = JSON.stringify(buttons);
+				if (signature === buttonSignature) return;
+				buttonSignature = signature;
+				onButtons(buttons);
+			}
 			const initializationTimeoutMs = Math.max(1000, Number(options && options.initializationTimeoutMs) || 15000);
 			const companionTimeoutMs = Math.max(1000, Number(options && options.companionTimeoutMs) || 30000);
 			const eventTimeoutMs = Math.max(10, Number(options && options.eventTimeoutMs) || 15000);
@@ -32,6 +40,7 @@
 			let eventSequence = 0;
 			let readinessKey = "";
 			let announcedReadinessKey = "";
+			let supersededOpening = null;
 			let suppressedCompactMutations = 0;
 			function clone(value) { return value === undefined ? undefined : JSON.parse(JSON.stringify(value)); }
 			function token() { return hostWindow.crypto && typeof hostWindow.crypto.randomUUID === "function" ? hostWindow.crypto.randomUUID() : String(Date.now()) + ":" + String(Math.random()); }
@@ -104,12 +113,14 @@
 				if (Array.from(records.values()).some(function (record) { return !record.loaded || record.reloading || (!record.subscriptionsReady && !record.initializationFailed); })) return;
 				announcedReadinessKey = readinessKey;
 				const readySessionId = activeSessionId;
+				const readyRecord = records.get("shared"), readyDocument = readyRecord.token;
+				const stillReady = () => records.get("shared") === readyRecord && readyRecord.token === readyDocument;
 				const refreshAfterSuppress = suppressedCompactMutations > 0;
 				suppressedCompactMutations = 0;
 				for (const record of records.values()) record.suppressCompactViewRefresh = false;
 				Promise.resolve(onReady(readySessionId))
-					.then(function () { announceMountedScriptLayers(readySessionId); })
-					.catch(function (error) { reportError("人物卡脚本初始化", error); });
+					.then(function () { if (stillReady()) announceMountedScriptLayers(readySessionId); })
+					.catch(function (error) { if (stillReady()) reportError((globalThis.__dshTavernT?.("helperScriptRuntime.75e95462") ?? "人物卡脚本初始化"), error); });
 				if (readySessionId && refreshAfterSuppress) {
 					clearPendingMutation(readySessionId);
 					notifyMutation(readySessionId, "initialization-ready", null);
@@ -125,10 +136,10 @@
 					record.suppressCompactViewRefresh = false;
 					const unfinished = Array.from(record.scripts.values()).filter(function (script) { return !script.subscriptionsReady && !script.initializationFailed; });
 					for (const script of unfinished) { script.initializationFailed = true; script.initializationError = String(error && error.message || error).slice(0, 4000); }
-					const message = String(error && error.message || error || "初始化失败");
+					const message = String(error && error.message || error || (globalThis.__dshTavernT?.("helperScriptRuntime.e2d656f9") ?? "初始化失败"));
 					if (message !== record.lastRuntimeError) {
 						record.lastRuntimeError = message;
-						const source = unfinished.length === 1 ? "人物卡脚本「" + unfinished[0].name + "」" : "人物卡共享脚本沙箱";
+						const source = unfinished.length === 1 ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.7d171941", { p0: unfinished[0].name }) : ("人物卡脚本「" + unfinished[0].name + "」")) : (globalThis.__dshTavernT?.("helperScriptRuntime.b6e3aa74") ?? "人物卡共享脚本沙箱");
 						reportError(source, new Error(message));
 					}
 				}
@@ -149,8 +160,8 @@
 					if (context[key] === undefined && previous[key] !== undefined) context[key] = clone(previous[key]);
 				}
 				if (!context.scriptVariables || typeof context.scriptVariables !== "object") context.scriptVariables = clone(previous.scriptVariables || {});
-				context.playerName = String(context.playerName || "你");
-				context.characterName = String(context.characterName || context.character && context.character.name || "角色");
+				context.playerName = String(context.playerName || (globalThis.__dshTavernT?.("common.5630b886") ?? "你"));
+				context.characterName = String(context.characterName || context.character && context.character.name || (globalThis.__dshTavernT?.("common.6b26695e") ?? "角色"));
 				for (const message of Array.isArray(context.messages) ? context.messages : []) {
 					message.is_user = message.role === "user";
 					message.is_system = message.role === "system";
@@ -169,8 +180,8 @@
 				context.character = character;
                 context.characterResourceAccess = view && view.cardResourceAccess || null;
 				context.chatId = String(view && view.chatId || "");
-				context.playerName = String(view && view.playerName || "你");
-				context.characterName = String(character && character.name || "角色");
+				context.playerName = String(view && view.playerName || (globalThis.__dshTavernT?.("common.5630b886") ?? "你"));
+				context.characterName = String(character && character.name || (globalThis.__dshTavernT?.("common.6b26695e") ?? "角色"));
 				if (!Object.prototype.hasOwnProperty.call(context, "worldbook")) context.worldbook = clone(view && view.tavernHelperWorldbook || null);
 				return decorateHelperContext(context);
 			}
@@ -215,32 +226,6 @@
 				if (after.latestVariables !== before.latestVariables) return [{ name: "mag_variable_update_ended", args: [] }];
 				return [];
 			}
-			function removeExternalCardUiArtifacts(record) {
-				if (!record || !record.trustedCardMode || !hostDocument) return;
-				const candidates = typeof hostDocument.querySelectorAll === "function"
-					? Array.from(hostDocument.querySelectorAll('[id^="improved-phone-shadow-host-"], [id^="improved-phone-floating-button-"]'))
-					: [];
-				for (const scriptId of record.scripts.keys()) {
-					for (const prefix of ["improved-phone-shadow-host-", "improved-phone-floating-button-"]) {
-						const targetId = prefix + scriptId;
-						const matches = candidates.filter(function (item) { return item && item.id === targetId; });
-						const single = !matches.length && typeof hostDocument.getElementById === "function" ? hostDocument.getElementById(targetId) : null;
-						if (single) matches.push(single);
-						for (const node of matches) {
-							const ownerSessionId = node.getAttribute && node.getAttribute(TAVERN_CARD_PHONE_SESSION);
-							if (ownerSessionId && record.sessionId && ownerSessionId !== record.sessionId) continue;
-							if (typeof node.remove === "function") node.remove();
-						}
-					}
-				}
-				for (const id of ["auto-message-notification-container", "auto-message-notification-styles"]) {
-					const node = typeof hostDocument.getElementById === "function" ? hostDocument.getElementById(id) : null;
-					if (!node) continue;
-					const ownerSessionId = node.getAttribute && node.getAttribute(TAVERN_CARD_PHONE_SESSION);
-					if (ownerSessionId && record.sessionId && ownerSessionId !== record.sessionId) continue;
-					if (typeof node.remove === "function") node.remove();
-				}
-			}
 			function flushCompatibility(record) {
 				if (record.compatibilityTimer) hostWindow.clearTimeout(record.compatibilityTimer);
 				record.compatibilityTimer = null;
@@ -265,16 +250,6 @@
                 }
                 record.helperGenerations?.clear();
             }
-			function disposeRecordFrame(record) {
-				if (record.frameDisposed) return;
-				record.frameDisposed = true;
-				if (record.trustedCardMode) releaseTavernHostJQueryHandlers(hostWindow, record.frame.contentWindow);
-				if (record.releaseStorage) record.releaseStorage();
-				record.releaseStorage = null;
-				record.frame.remove();
-				if (record.hostArtifacts) record.hostArtifacts.dispose();
-				removeExternalCardUiArtifacts(record);
-			}
 			function removeRecord(id) {
 				const record = records.get(id);
 				if (!record) return;
@@ -286,12 +261,13 @@
 					if (pending.deferTimer) hostWindow.clearTimeout(pending.deferTimer);
 					closeEventId(eventId);
 					pendingEvents.delete(eventId);
-					pending.reject(new Error("人物卡脚本运行时已重置，事件未完成"));
+					pending.reject(new Error((globalThis.__dshTavernT?.("helperScriptRuntime.25d8be04") ?? "人物卡脚本运行时已重置，事件未完成")));
 				}
 				if (record.initializationTimer) hostWindow.clearTimeout(record.initializationTimer);
 				clearCompanionDeadline(record);
-				disposeRecordFrame(record);
+				record.frameResources.dispose();
 				records.delete(id);
+				publishButtons([]);
 				announcedReadinessKey = "";
 			}
 			function closeRecordUi() {
@@ -308,9 +284,14 @@
 			}
 			function mvuInitializationError(record) {
 				const core = record && record.scripts.get("__dsh_official_mvu__");
-				return core && core.initializationFailed ? "MVU 模块加载失败：" + (core.initializationError || "初始化未完成") + "\n请刷新页面或重启酒馆后重试。" : record && record.mvuDataError || "";
+				return core && core.initializationFailed ? (globalThis.__dshTavernT?.("helperScriptRuntime.a4412bc2") ?? "MVU 模块加载失败：") + (core.initializationError || (globalThis.__dshTavernT?.("helperScriptRuntime.49d11306") ?? "初始化未完成")) + (globalThis.__dshTavernT?.("helperScriptRuntime.62d3ba12") ?? "\n请刷新页面或重启酒馆后重试。") : record && record.mvuDataError || "";
+			}
+			function failedMvuCompanion(record) {
+				if (!record.scripts.has("__dsh_official_mvu__")) return undefined;
+				return Array.from(record.scripts.values()).find(script => script.requiredForMvu && script.initializationFailed);
 			}
             function mvuDataReady(record) {
+                if (failedMvuCompanion(record)) return false;
                 // A blank opening has no floor yet; MVU initializes it in the chat scope.
                 const initial = record.context?.chatVariables;
                 if (!record.context?.messages?.length) return initial?.stat_data !== undefined && initial?.schema !== undefined;
@@ -355,7 +336,7 @@
                         const next = applyTavernVariableReceipt(record.context, context.contextDelta);
                         if (next === null) {
                             const snapshot = await invoke("getTavernHelperContext", {eventId:hostEventId}, record.sessionId);
-                            if (records.get(record.id) !== record || record.token !== documentToken || record.reloading) throw new Error("脚本运行时已失效");
+                            if (records.get(record.id) !== record || record.token !== documentToken || record.reloading) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.6265b65d") ?? "脚本运行时已失效"));
                             record.context = decorateHelperContext(snapshot.context, record.context);
                             post(record,{type:"dsh-tavern-helper-context",context:record.context});
                         } else {
@@ -367,7 +348,7 @@
                         post(record, { type: "dsh-tavern-helper-context", context: record.context });
                     }
 				}
-				if (name !== "DSH_VARIABLE_EDIT" && !record.subscriptions.has(String(name))) return Promise.resolve(args);
+				if (name !== "DSH_VARIABLE_EDIT" && name !== "DSH_MVU_PARSE_MESSAGE" && !record.subscriptions.has(String(name))) return Promise.resolve(args);
 				const eventId = String(hostEventId || "") || "host-event-" + (++eventSequence);
 				const startedAt = now();
 				return new Promise(function (resolve, reject) {
@@ -386,12 +367,12 @@
                             pendingEvents.delete(eventId);
                             closeEventId(eventId);
                             const script = record.scripts.get(String(pending.activeScriptId || ""));
-                            const source = script ? "人物卡脚本「" + script.name + "」" : "共享脚本沙箱";
-                            const error = new Error(source + "处理事件「" + String(name) + "」时沙箱失联，状态尚未确认");
+                            const source = script ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.7d171941", { p0: script.name }) : ("人物卡脚本「" + script.name + "」")) : (globalThis.__dshTavernT?.("helperScriptRuntime.e806e5bb") ?? "共享脚本沙箱");
+                            const error = new Error((globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.10e126e0", { p0: source, p1: String(name) }) : (source + "处理事件「" + String(name) + "」时沙箱失联，状态尚未确认")));
                             error.code = "TAVERN_SCRIPT_RUNTIME_UNREACHABLE";
-                            if (pending.writeError) { error.cause = pending.writeError; error.message += "；此前宿主调用失败：" + pending.writeError.message; }
+                            if (pending.writeError) { error.cause = pending.writeError; error.message += (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.7081d4b9", { p0: pending.writeError.message }) : ("；此前宿主调用失败：" + pending.writeError.message)); }
                             if (diagnostics && diagnostics.length < 50) diagnostics.push({ kind: "runtime-unreachable", name: String(name), causeCode: String(pending.writeError?.code || ""), elapsedMs: now() - startedAt });
-                            reportError(script ? source : "人物卡共享脚本沙箱", error);
+                            reportError(script ? source : (globalThis.__dshTavernT?.("helperScriptRuntime.b6e3aa74") ?? "人物卡共享脚本沙箱"), error);
                             reject(error);
                             return;
                         }
@@ -427,6 +408,7 @@
 				previous = null;
 				readinessKey = "";
 				announcedReadinessKey = "";
+				supersededOpening = null;
 				closedEventIds.clear();
 				closedEventOrder.length = 0;
 				onMvuLoadState(null);
@@ -452,7 +434,7 @@
 					id: "shared",
 					sessionId: sessionId,
 					scriptInputs: scripts,
-					name: "共享脚本沙箱",
+					name: (globalThis.__dshTavernT?.("helperScriptRuntime.e806e5bb") ?? "共享脚本沙箱"),
 					trustedCardMode: trustedCardMode,
 					startedAt: Date.now(),
 					fingerprint: fingerprint,
@@ -464,7 +446,6 @@
 					compatibilityPending: new Map(),
 					compatibilityTail: Promise.resolve(),
 					compatibilityTimer: null,
-					hostArtifacts: trustedCardMode ? createTavernHostArtifactScope({ document: hostDocument, sessionId: sessionId }) : null,
 					frame: frame,
 					loaded: false,
 					context: context,
@@ -473,11 +454,14 @@
 					initializationFailed: false,
 					initializationTimer: null,
 					lastRuntimeError: "",
-					scripts: new Map(scripts.map(function (script) { return [String(script.id), { id: String(script.id), name: String(script.name || script.id), loaded: false, subscriptionsReady: false, initializationFailed: false }]; }))
+					scripts: new Map(scripts.map(function (script) { return [String(script.id), {
+						id: String(script.id), name: String(script.name || script.id), loaded: false,
+						subscriptionsReady: false, initializationFailed: false,
+						requiredForMvu: !viewer && findCardScriptPatch(String(script.content || ""))?.requiredForMvu === true
+					}]; }))
 				};
 				frame.__dshTavernSessionId = sessionId;
-                frame.__dshTavernHostArtifacts = record.hostArtifacts;
-				frame.title = "人物卡共享脚本沙箱";
+				frame.title = (globalThis.__dshTavernT?.("helperScriptRuntime.b6e3aa74") ?? "人物卡共享脚本沙箱");
 				if (trustedCardMode) {
 					// Keep the shared load and its callbacks alive when a card iframe is replaced.
 					frame.__dshTavernPrepareTrustedHost = async function () {
@@ -486,24 +470,24 @@
 					};
 				} else frame.sandbox = "allow-scripts";
 				frame.referrerPolicy = "no-referrer";
-				record.storage = forkFrameStorage.capability({ sessionId: sessionId, cardPath: context.frameStorageScope && context.frameStorageScope.cardPath }, hostWindow); // owner-only storage grant
-				frame.srcdoc = buildTavernHelperScriptDocument({ frameStorage: record.storage, token: record.bootstrapToken, scripts: scripts, context: context, trustedCardMode: trustedCardMode, deferContext: true });
+				const storage = forkFrameStorage.capability({ sessionId: sessionId, cardPath: context.frameStorageScope && context.frameStorageScope.cardPath }, hostWindow); // owner-only storage grant
+				frame.srcdoc = buildTavernHelperScriptDocument({ frameStorage: storage, token: record.bootstrapToken, scripts: scripts, context: context, trustedCardMode: trustedCardMode, deferContext: true });
 				frame.addEventListener("load", function () {
 					if (records.get(record.id) === record && !record.loaded && !record.initializationTimer) armInitializationDeadline(record);
 				});
-				container.appendChild(frame);
-				record.releaseStorage = forkFrameStorage.register(frame, record.storage); // contentWindow exists only after insertion
+				record.frameResources = createTavernCardFrameResources({ hostWindow, hostDocument, frame, sessionId, trustedCardMode, storage,
+					legacyPhoneScriptIds: Array.from(record.scripts.keys()), visible: foreground });
+				record.frameResources.mount(container);
 				records.set(record.id, record);
-                if (record.hostArtifacts) record.hostArtifacts.setVisible(foreground);
 				return record;
 			}
 			function armInitializationDeadline(record) {
 				record.initializationTimer = hostWindow.setTimeout(function () {
-					settleInitialization(record, new Error("初始化超时（" + String(initializationTimeoutMs) + "ms）"));
+					settleInitialization(record, new Error((globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.4cb26e8c", { p0: String(initializationTimeoutMs) }) : ("初始化超时（" + String(initializationTimeoutMs) + "ms）"))));
 				}, initializationTimeoutMs);
 			}
 			function activateDocument(record, documentToken) {
-				const frame = record.frame, reloaded = record.loaded;
+				const reloaded = record.loaded;
 				if (record.initializationTimer) hostWindow.clearTimeout(record.initializationTimer);
 				record.initializationTimer = null;
 				clearCompanionDeadline(record);
@@ -524,16 +508,10 @@
 						if (pending.deferTimer) hostWindow.clearTimeout(pending.deferTimer);
 						closeEventId(eventId);
 						pendingEvents.delete(eventId);
-						if (eventId.indexOf(mvuWorkEventPrefix) === 0) pending.reject(new Error("人物卡脚本沙箱已重新加载，事件未完成"));
+						if (eventId.indexOf(mvuWorkEventPrefix) === 0) pending.reject(new Error((globalThis.__dshTavernT?.("helperScriptRuntime.690f7cf9") ?? "人物卡脚本沙箱已重新加载，事件未完成")));
 						else pending.resolve(clone(pending.envelope && pending.envelope.args || []));
 					}
-					if (record.hostArtifacts) {
-						record.hostArtifacts.dispose();
-						record.hostArtifacts = createTavernHostArtifactScope({ document: hostDocument, sessionId: record.sessionId });
-						frame.__dshTavernHostArtifacts = record.hostArtifacts;
-						record.hostArtifacts.setVisible(foreground);
-					}
-					removeExternalCardUiArtifacts(record);
+					record.frameResources.reload();
 					record.subscriptions.clear();
 					record.subscriptionsReady = false;
 					record.initializationFailed = false;
@@ -553,10 +531,6 @@
 				}
 				record.loaded = true;
 				for (const script of record.scripts.values()) script.loaded = true;
-				if (reloaded && record.storage) {
-					if (record.releaseStorage) record.releaseStorage();
-					record.releaseStorage = forkFrameStorage.register(frame, record.storage);
-				}
 				post(record, { type: "dsh-tavern-helper-context", context: record.context });
 				if (!record.initializationFailed) armInitializationDeadline(record);
 			}
@@ -576,11 +550,11 @@
 				const deadline = { script: pending, timer: hostWindow.setTimeout(function () {
 					if (records.get(record.id) !== record || record.companionDeadline !== deadline || record.reloading) return;
 					record.companionDeadline = null;
-					const error = "人物卡配套脚本「" + pending.name + "」初始化超时（" + companionTimeoutMs / 1000 + " 秒）";
+					const error = (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.20c4f042", { p0: pending.name, p1: companionTimeoutMs / 1000 }) : ("人物卡配套脚本「" + pending.name + "」初始化超时（" + companionTimeoutMs / 1000 + " 秒）"));
 					record.reloading = true;
 					record.suppressCompactViewRefresh = false;
 					cancelRecordGenerations(record);
-					disposeRecordFrame(record);
+					record.frameResources.dispose();
 					// Keep settlement paused. A retry starts a fresh document, so the
 					// stalled script can never resume after the timeout.
 					record.mvuLoadState = { phase: "companion-timeout", canRetry: true, error: error };
@@ -595,7 +569,7 @@
 				if (mvu && mvu.owner === "official" && mvu.assetUrl) {
 					scripts.unshift({
 						id: "__dsh_official_mvu__",
-						name: "官方 MVU Core",
+						name: (globalThis.__dshTavernT?.("helperScriptRuntime.eec01c45") ?? "官方 MVU Core"),
 						system: "official-mvu",
 						assetUrl: String(mvu.assetUrl),
 						content: 'await import(new URL(' + JSON.stringify(String(mvu.assetUrl)) + ', document.baseURI).href);',
@@ -624,18 +598,20 @@
 				const nextSessionId = String(sessionId || "");
 				if (activeSessionId && activeSessionId !== nextSessionId) clear();
 				activeSessionId = nextSessionId;
+				const source = view?.tavernHelper;
+				if (supersededOpening && (!source || (view.chatId === supersededOpening.chatId && source.lifecycleRevision < supersededOpening.lifecycleRevision))) return;
+				supersededOpening = null;
 				const scripts = scriptsForView(view);
 				const viewer = Boolean(view && view.tavernScriptRuntimeMode === "viewer");
 				const trustedCardMode = Boolean(view && view.tavernRuntimePolicy && view.tavernRuntimePolicy.trustedCardMode);
 				readinessKey = scripts.length === 0 ? "" : nextSessionId + "\n" + scripts.map(function (script) { return script.id + "\n" + script.content; }).join("\n---\n") + "\ntrusted=" + String(trustedCardMode) + "\nviewer=" + String(viewer);
 				if (scripts.length === 0) { clear(); activeSessionId = nextSessionId; return; }
                 let record = records.get("shared");
-                const source = view?.tavernHelper;
                 const sourceIndex = createSessionViewReader.indexApi;
                 const sourceChanges = record && source && record.sourceHelper
                     && view.chatId === record.context.chatId
-                    && String(view.playerName || "你") === record.committedContext?.playerName
-                    && String(view.card?.name || "角色") === record.committedContext?.characterName
+                    && String(view.playerName || (globalThis.__dshTavernT?.("common.5630b886") ?? "你")) === record.committedContext?.playerName
+                    && String(view.card?.name || (globalThis.__dshTavernT?.("common.6b26695e") ?? "角色")) === record.committedContext?.characterName
                     && Array.isArray(source.messages) && Array.isArray(record.sourceHelper.messages)
                     && record.sourceHelper.lifecycleRevision === source.lifecycleRevision
                     && record.sourceHelper.messages.length <= source.messages.length
@@ -660,7 +636,13 @@
 					? detectedEvents.filter(function (event) { return event.name === "GENERATION_STARTED" || event.name === "GENERATION_ENDED"; })
 					: detectedEvents;
 				const fingerprint = scripts.map(function (script) { return script.id + "\n" + script.content; }).join("\n---\n") + "\ntrusted=" + String(trustedCardMode) + "\nviewer=" + String(viewer) + "\ncard=" + String(context.frameStorageScope && context.frameStorageScope.cardPath || "");
-				if (record && record.fingerprint !== fingerprint) { removeRecord("shared"); record = null; }
+				const previousOpening = record?.sourceHelper?.openingHost;
+				const changedOpening = previousOpening && source?.openingHost && previousOpening.version !== source.openingHost.version
+					&& source.lifecycleRevision > record.sourceHelper.lifecycleRevision;
+				if (record && (record.fingerprint !== fingerprint || (changedOpening && officialOwner))) {
+					removeRecord("shared");
+					record = null;
+				}
 				if (!record) record = createRecord(nextSessionId, scripts, context, trustedCardMode, viewer);
 				else {
                     if (record.context.transaction && pendingEvents.has(record.context.transaction.eventId)
@@ -688,13 +670,17 @@
 				const data = event && event.data;
 				if (!data || !data.token) return;
 				const record = records.get("shared");
-				if (!record || record.frameDisposed || event.source !== record.frame.contentWindow) return;
+				if (!record || record.frameResources.disposed || event.source !== record.frame.contentWindow) return;
 				if (data.type === "dsh-tavern-helper-document") {
 					if (data.token === record.bootstrapToken && typeof data.documentToken === "string" && data.documentToken
 						&& record.token !== data.documentToken) activateDocument(record, data.documentToken);
 					return;
 				}
 				if (record.token !== data.token || record.reloading) return;
+				if (data.type === "dsh-tavern-embedded-image") {
+					replyToTavernEmbeddedImage(event, () => records.get("shared") === record && record.token === data.token && !record.reloading, hostWindow);
+					return;
+				}
 				if (data.type === "dsh-tavern-mvu-load-diagnostic") { recordMvuLoadDiagnostic(record, data.diagnostic); return; }
 				if (data.type === "dsh-tavern-mvu-load-state") {
 					const core = record.scripts.get("__dsh_official_mvu__");
@@ -707,8 +693,8 @@
 					if (record.initializationTimer) hostWindow.clearTimeout(record.initializationTimer);
 					record.initializationTimer = null;
 					record.mvuLoadState = { phase: state.phase, canRetry: state.phase === "failed", attempt: Number(state.attempt) || 0, error: String(state.error || "").slice(0, 4000) };
-					if (state.phase === "failed") invoke("recordMvuRuntimeDiagnostic", { diagnostic: { level: "error", scriptId: core.id, message: "MVU 下载重试耗尽，等待手动重新加载：" + record.mvuLoadState.error } }, record.sessionId).catch(function () {});
-					if (state.phase === "evaluating") record.initializationTimer = hostWindow.setTimeout(function () { settleInitialization(record, new Error("MVU 初始化超时")); }, initializationTimeoutMs);
+					if (state.phase === "failed") invoke("recordMvuRuntimeDiagnostic", { diagnostic: { level: "error", scriptId: core.id, message: (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.83480415", { p0: record.mvuLoadState.error }) : ("MVU 下载重试耗尽，等待手动重新加载：" + record.mvuLoadState.error)) } }, record.sessionId).catch(function () {});
+					if (state.phase === "evaluating") record.initializationTimer = hostWindow.setTimeout(function () { settleInitialization(record, new Error((globalThis.__dshTavernT?.("helperScriptRuntime.f109adc7") ?? "MVU 初始化超时"))); }, initializationTimeoutMs);
 					onMvuLoadState(record.mvuLoadState);
 					return;
 				}
@@ -735,6 +721,7 @@
 				}
 				if (data.type === "dsh-tavern-helper-reloading") {
 					record.reloading = true;
+					publishButtons([]);
 					clearCompanionDeadline(record);
 					return;
 				}
@@ -748,7 +735,7 @@
 						if (!script) continue;
 						script.subscriptionsReady = status.ready === true;
 						script.initializationFailed = status.failed === true;
-						if (script.subscriptionsReady && !script.initializationFailed) resolveError("人物卡脚本「" + script.name + "」", record.startedAt);
+						if (script.subscriptionsReady && !script.initializationFailed) resolveError((globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.7d171941", { p0: script.name }) : ("人物卡脚本「" + script.name + "」")), record.startedAt);
 						if (script.id === "__dsh_official_mvu__" && (script.subscriptionsReady || script.initializationFailed)) {
                             // the core deadline must not time out companion imports or variable RPCs.
                             if (record.initializationTimer) hostWindow.clearTimeout(record.initializationTimer);
@@ -767,8 +754,24 @@
 					syncCompanionDeadline(record);
 					if (data.ready === true) {
 						record.initializationFailed = Boolean(record.scripts.get("__dsh_official_mvu__")?.initializationFailed);
-						record.subscriptionsReady = !record.initializationFailed;
-						if (!record.initializationFailed) resolveError("人物卡共享脚本沙箱", record.startedAt);
+						const failedCompanion = !record.initializationFailed && failedMvuCompanion(record);
+						record.subscriptionsReady = !record.initializationFailed && !failedCompanion;
+						if (failedCompanion && record.mvuLoadState?.phase !== "companion-failed") {
+							const error = failedCompanion.name + "：" + (failedCompanion.initializationError || (globalThis.__dshTavernT?.("helperScriptRuntime.e2d656f9") ?? "初始化失败"));
+							record.mvuLoadState = { phase: "companion-failed", canRetry: true, error: error };
+							recordMvuLoadDiagnostic(record, { phase: "companion-failed", failureStep: "companion-module", scriptId: failedCompanion.id, message: error });
+							onMvuLoadState(record.mvuLoadState);
+						}
+						if (record.subscriptionsReady) resolveError((globalThis.__dshTavernT?.("helperScriptRuntime.b6e3aa74") ?? "人物卡共享脚本沙箱"), record.startedAt);
+						const buttons = [];
+						if (record.subscriptionsReady) for (const script of record.scripts.values()) {
+							const entries = data.buttons?.[script.id];
+							if (!script.subscriptionsReady || script.initializationFailed || !Array.isArray(entries)) continue;
+							for (const entry of entries) if (typeof entry?.button_name === "string" && entry.button_name.trim()) {
+								buttons.push({ scriptId: script.id, name: entry.button_name });
+							}
+						}
+						publishButtons(buttons);
 						settleInitialization(record);
 					}
 					syncMvuDataReadiness(record);
@@ -819,11 +822,11 @@
 						const completeData = pending.completeData || data;
 						if (completeData.error) {
 							const script = record.scripts.get(String(completeData.scriptId || pending.activeScriptId || ""));
-							const prefix = script ? "人物卡脚本「" + script.name + "」" : "共享脚本沙箱";
-							const error = new Error(prefix + "处理事件「" + pending.name + "」失败：" + String(completeData.error));
+							const prefix = script ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.7d171941", { p0: script.name }) : ("人物卡脚本「" + script.name + "」")) : (globalThis.__dshTavernT?.("helperScriptRuntime.e806e5bb") ?? "共享脚本沙箱");
+							const error = new Error((globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.19c737f2", { p0: prefix, p1: pending.name, p2: String(completeData.error) }) : (prefix + "处理事件「" + pending.name + "」失败：" + String(completeData.error))));
 							if (typeof completeData.errorCode === "string" && completeData.errorCode) error.code = completeData.errorCode;
 							if (pending.diagnostics && pending.diagnostics.length < 50) pending.diagnostics.push({ kind: "event-error", name: pending.name, scriptId: String(completeData.scriptId || pending.activeScriptId || ""), errorCode: String(error.code || "") });
-							reportError(script ? "人物卡脚本「" + script.name + "」" : "人物卡共享脚本沙箱", error);
+							reportError(script ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.7d171941", { p0: script.name }) : ("人物卡脚本「" + script.name + "」")) : (globalThis.__dshTavernT?.("helperScriptRuntime.b6e3aa74") ?? "人物卡共享脚本沙箱"), error);
 							pending.reject(error);
 						} else if (pending.writeError) pending.reject(pending.writeError);
 						else pending.resolve(clone(Array.isArray(completeData.args) ? completeData.args : []));
@@ -863,14 +866,14 @@
 					return;
 				}
 				if (data.type === "dsh-tavern-helper-bootstrap-failed") {
-					const message = String(data.message || "人物卡脚本依赖加载失败");
+					const message = String(data.message || (globalThis.__dshTavernT?.("common.82c3e268") ?? "人物卡脚本依赖加载失败"));
 					if (!record.subscriptionsReady && !record.initializationFailed) settleInitialization(record, new Error(message), "initialization-failed");
 					return;
 				}
 				if (data.type === "dsh-tavern-helper-script-runtime") {
-					const message = String(data.message || "人物卡脚本运行失败");
+					const message = String(data.message || (globalThis.__dshTavernT?.("helperScriptRuntime.7260ee8a") ?? "人物卡脚本运行失败"));
 					const script = record.scripts.get(String(data.scriptId || ""));
-					const source = script ? "人物卡脚本「" + script.name + "」" : "人物卡" + record.name;
+					const source = script ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.7d171941", { p0: script.name }) : ("人物卡脚本「" + script.name + "」")) : (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.8a6caaa8", { p0: record.name }) : ("人物卡" + record.name));
 					if (script && !script.subscriptionsReady) script.initializationError = message.slice(0, 4000);
 					invoke("recordMvuRuntimeDiagnostic", { diagnostic: { level: "error", scriptId: String(data.scriptId || ""), message: message.slice(0, 4000), moduleFailure: data.moduleFailure } }, activeSessionId).catch(function () {});
 					const errorKey = String(data.scriptId || "") + "\n" + message;
@@ -895,12 +898,12 @@
                     // Wait for earlier persistence, but do not put generation on the
                     // RPC tail: its MVU events must be able to issue their own writes.
                     Promise.resolve(record.rpcTail).catch(function () {}).then(function () {
-                        if (!foreground || !currentDocument()) throw new Error("对话已切换，人物卡命令未执行；请返回原对话重试");
-                        if (data.lifecycleRevision !== undefined && Number(data.lifecycleRevision) !== Number(record.context?.lifecycleRevision || 0)) throw new Error("存档版本已变化，人物卡命令未执行");
+                        if (!foreground || !currentDocument()) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.a8159597") ?? "对话已切换，人物卡命令未执行；请返回原对话重试"));
+                        if (data.lifecycleRevision !== undefined && Number(data.lifecycleRevision) !== Number(record.context?.lifecycleRevision || 0)) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.6794a16a") ?? "存档版本已变化，人物卡命令未执行"));
                         if (data.eventId && (closedEventIds.has(String(data.eventId)) || pendingEvents.get(String(data.eventId))?.finishing)) {
-                            throw Object.assign(new Error("事件已经结束，人物卡命令未执行"), { code: "TAVERN_SCRIPT_EVENT_CLOSED" });
+                            throw Object.assign(new Error((globalThis.__dshTavernT?.("helperScriptRuntime.f4fe589c") ?? "事件已经结束，人物卡命令未执行")), { code: "TAVERN_SCRIPT_EVENT_CLOSED" });
                         }
-                        if (typeof options.executeSlash !== "function") throw new Error("当前对话命令入口尚未就绪");
+                        if (typeof options.executeSlash !== "function") throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.c249d923") ?? "当前对话命令入口尚未就绪"));
                         return options.executeSlash(String(data.args?.line || ""), record.sessionId, data.eventId ? { waitForCompletion: false } : undefined);
                     }).then(function (result) {
                         reply({ ok: true,
@@ -913,21 +916,21 @@
                 }
                 if (data.method === "submitTavernHelperInput") {
                     Promise.resolve().then(function () {
-                        if (!foreground || !currentDocument()) throw new Error("对话已切换，开局消息未发送；请返回原对话重试");
-                        if (data.lifecycleRevision !== undefined && Number(data.lifecycleRevision) !== Number(record.context?.lifecycleRevision || 0)) throw new Error("存档版本已变化，开局消息未发送");
-                        if (typeof options.executeSlash !== "function") throw new Error("当前对话发送入口尚未就绪");
+                        if (!foreground || !currentDocument()) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.d8302dc1") ?? "对话已切换，开局消息未发送；请返回原对话重试"));
+                        if (data.lifecycleRevision !== undefined && Number(data.lifecycleRevision) !== Number(record.context?.lifecycleRevision || 0)) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.3d53872c") ?? "存档版本已变化，开局消息未发送"));
+                        if (typeof options.executeSlash !== "function") throw new Error((globalThis.__dshTavernT?.("common.813577fe") ?? "当前对话发送入口尚未就绪"));
                         return options.executeSlash("", record.sessionId, { inputText: String(data.args?.text || "") });
                     }).then(function (result) {
                         reply({ ok:true, result:result });
                     }, function (error) {
-                        if (currentDocument()) reportError("人物卡发送消息", error);
+                        if (currentDocument()) reportError((globalThis.__dshTavernT?.("helperScriptRuntime.11a63eb0") ?? "人物卡发送消息"), error);
                         reply({ ok:false, error:String(error.message || error) });
                     });
                     return;
                 }
                 if (!allowedMethods.has(data.method)) {
                     reply({ ok: false,
-                        error: "当前人物卡不支持 Helper 方法: " + String(data.method || ""), errorCode: "UNSUPPORTED_HELPER_METHOD" });
+                        error: (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperScriptRuntime.b401b7ef", { p0: String(data.method || "") }) : ("当前人物卡不支持 Helper 方法: " + String(data.method || ""))), errorCode: "UNSUPPORTED_HELPER_METHOD" });
                     return;
                 }
                 if (data.method === "stopTavernHelperGeneration" || data.method === "stopAllTavernHelperGeneration") {
@@ -943,7 +946,7 @@
                     }
                     if (all) stopArgs.pendingGenerations = (stopArgs.pendingGenerations || []).concat(pendingGenerations);
                     Promise.resolve().then(() => {
-                        if (!currentDocument()) throw new Error("脚本运行时已失效");
+                        if (!currentDocument()) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.6265b65d") ?? "脚本运行时已失效"));
                         return invoke(data.method, stopArgs, record.sessionId);
                     }).then(function (result) {
                         reply({ ok:true,
@@ -954,10 +957,11 @@
                     return;
                 }
 				if (data.eventId && (closedEventIds.has(String(data.eventId)) || pendingEvents.get(String(data.eventId))?.finishing)) {
-					reply({ ok: false, error: "事件已经结束，已拒绝迟到写入", errorCode: "TAVERN_SCRIPT_EVENT_CLOSED" });
+					reply({ ok: false, error: (globalThis.__dshTavernT?.("helperScriptRuntime.ec9f16c2") ?? "事件已经结束，已拒绝迟到写入"), errorCode: "TAVERN_SCRIPT_EVENT_CLOSED" });
 					return;
 				}
 					let mutationArgs = Object.assign({}, data.args || {}, { apiCallOrigin: { scriptId: String(data.scriptId || ""), scriptName: String(record.scripts.get(String(data.scriptId || ""))?.name || ""), eventId: String(data.eventId || ""), requestId: String(data.requestId || "") } });
+					if (data.method === "createTavernHelperMessages") delete mutationArgs.dispatchCreatedMessages;
 					if (data.method === "updateTavernHelperPrompts" || data.method === "updateTavernHelperVariables" || data.method === "updateTavernHelperMessages" || data.method === "createTavernHelperMessages") {
 						mutationArgs = Object.assign({}, mutationArgs, {
 							eventId: String(data.eventId || ""),
@@ -972,21 +976,21 @@
                     const config = mutationArgs.config || {}, generationId = String(config.generation_id || "dsh-rpc-" + token());
                     mutationArgs = Object.assign({}, mutationArgs, {generationToken:mutationArgs.generationToken || token(), config:Object.assign({}, config, {generation_id:generationId})});
                     const jobs = record.helperGenerations || (record.helperGenerations = new Map());
-                    if (jobs.has(generationId)) rpcTask = Promise.reject(new Error("生成编号正在使用: " + generationId));
+                    if (jobs.has(generationId)) rpcTask = Promise.reject(new Error((globalThis.__dshTavernT ? globalThis.__dshTavernT("common.8b78d93a", { p0: generationId }) : ("生成编号正在使用: " + generationId))));
                     else {
                         let rejectCancelled;
                         const cancelled = new Promise(function (_resolve, reject) { rejectCancelled = reject; });
                         const job = {started:false, cancelled:false, generationToken:mutationArgs.generationToken, cancel:function () {
                             if (job.cancelled) return;
                             job.cancelled = true;
-                            rejectCancelled(new Error("生成已取消"));
+                            rejectCancelled(new Error((globalThis.__dshTavernT?.("common.de66444a") ?? "生成已取消")));
                         }};
                         jobs.set(generationId, job);
                         // Respect earlier mutations, but don't put a long model job
                         // in the mutation queue: cancellation must reach it immediately.
                         const generation = (record.rpcTail || Promise.resolve()).catch(function () {}).then(function () {
-                            if (job.cancelled || !currentDocument()) throw new Error("生成已取消");
-                            if (data.lifecycleRevision !== undefined && Number(data.lifecycleRevision) !== Number(record.context?.lifecycleRevision || 0)) throw new Error("存档版本已变化，生成已取消");
+                            if (job.cancelled || !currentDocument()) throw new Error((globalThis.__dshTavernT?.("common.de66444a") ?? "生成已取消"));
+                            if (data.lifecycleRevision !== undefined && Number(data.lifecycleRevision) !== Number(record.context?.lifecycleRevision || 0)) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.b16dde89") ?? "存档版本已变化，生成已取消"));
                             job.started = true;
                             return invoke(data.method, mutationArgs, record.sessionId);
                         });
@@ -1002,8 +1006,8 @@
 					if (batch) mutationArgs.operation = { kind: "batch", operations: batch.operations };
 					rpcTask = (record.rpcTail || Promise.resolve()).catch(function () {}).then(function () {
 						if (record.queuedPromptBatch === batch) record.queuedPromptBatch = null;
-						if (!currentDocument()) throw new Error("脚本运行时已失效");
-						if (data.eventId && closedEventIds.has(String(data.eventId))) throw Object.assign(new Error("事件已经结束，已拒绝迟到写入"), { code: "TAVERN_SCRIPT_EVENT_CLOSED" });
+						if (!currentDocument()) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.6265b65d") ?? "脚本运行时已失效"));
+						if (data.eventId && closedEventIds.has(String(data.eventId))) throw Object.assign(new Error((globalThis.__dshTavernT?.("helperScriptRuntime.ec9f16c2") ?? "事件已经结束，已拒绝迟到写入")), { code: "TAVERN_SCRIPT_EVENT_CLOSED" });
 						return Promise.resolve(invoke(data.method, mutationArgs, record.sessionId)).then(async function (result) {
                             if (!result || !result.contextDelta || !currentDocument()) return result;
                             const next = applyTavernVariableReceipt(record.context, result.contextDelta);
@@ -1024,7 +1028,7 @@
 				if (writeOwner && writeOwner.record === record) {
 					if (!writeOwner.writes) writeOwner.writes = new Set();
 					const receipt = rpcTask.then(function (result) {
-						if (result && result.stale) throw new Error("聊天已变化，事件写入未保存");
+						if (result && result.stale) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.567b727d") ?? "聊天已变化，事件写入未保存"));
 					}).catch(function (error) { if (!writeOwner.writeError) writeOwner.writeError = error; });
 					writeOwner.writes.add(receipt);
 					receipt.then(function () { writeOwner.writes.delete(receipt); });
@@ -1032,6 +1036,17 @@
 				}
 
 				rpcTask.then(function (result) {
+					const openingMvuWrite = data.scriptId === "__dsh_official_mvu__" && record.scripts.has(data.scriptId)
+						&& record.sourceHelper?.openingHost && (!data.eventId || writeOwner?.envelope.name === "CHAT_CHANGED");
+					if (data.method === "updateTavernHelperVariables" && openingMvuWrite && result?.stale && currentDocument()
+						&& result.context?.chatId === record.context.chatId && result.context.lifecycleRevision > mutationArgs.expectedLifecycleRevision) {
+						// The new opening has replaced the initialization's target. End the
+						// old sandbox and wait for the committed opening before running scripts again.
+						supersededOpening = { chatId: result.context.chatId, lifecycleRevision: result.context.lifecycleRevision };
+						removeRecord(record.id);
+						notifyMutation(record.sessionId, data.method, result);
+						return;
+					}
 					if (currentDocument() && result && !result.stale) {
 						const pending = pendingEvents.get(String(data.eventId || ""));
 						if (pending && pending.record === record) {
@@ -1055,12 +1070,32 @@
 			hostWindow.addEventListener("message", receive);
 			return Object.freeze({
 				sync: sync,
-                setForeground: function (value) { foreground = value; for (const record of records.values()) if (record.hostArtifacts) record.hostArtifacts.setVisible(value); },
+                setForeground: function (value) { foreground = value; for (const record of records.values()) record.frameResources.setVisible(value); },
 				emit: emit,
+				async parseMvuMessage(message, baseline, lifecycleRevision) {
+					const record = records.get("shared");
+					const core = record?.scripts.get("__dsh_official_mvu__");
+					if (!core || !record.loaded || record.reloading || !record.subscriptionsReady || core.initializationFailed) {
+						throw new Error((globalThis.__dshTavernT?.("common.505fc751") ?? "MVU 解析器尚未就绪"));
+					}
+					if (typeof message !== "string" || !baseline || typeof baseline !== "object" || Array.isArray(baseline)) {
+						throw new TypeError((globalThis.__dshTavernT?.("helperScriptRuntime.879de404") ?? "MVU 需要消息文本和变量表"));
+					}
+					const chatId = record.context.chatId;
+					function checkContext() {
+						if (records.get("shared") !== record || record.context.chatId !== chatId
+							|| Number(record.context.lifecycleRevision || 0) !== lifecycleRevision) throw new Error((globalThis.__dshTavernT?.("common.66c9ac5c") ?? "会话已变化，请重新读取变量"));
+						if (record.context.transaction) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.dad154f1") ?? "变量正在结算，请稍后重试"));
+					}
+					checkContext();
+					const [parsed] = await emitToRecord(record, "DSH_MVU_PARSE_MESSAGE", [message, baseline]);
+					checkContext();
+					return parsed ?? undefined;
+				},
 				retryMvuLoad: function () {
 					const record = records.get("shared");
 					if (!record || !record.mvuLoadState || !record.mvuLoadState.canRetry) return false;
-						if (record.mvuLoadState.phase === "companion-timeout") {
+						if (["companion-timeout", "companion-failed"].includes(record.mvuLoadState.phase)) {
 							removeRecord(record.id);
 							const next = createRecord(record.sessionId, record.scriptInputs, record.context, record.trustedCardMode, false);
 							next.sourceHelper = record.sourceHelper;
@@ -1077,7 +1112,7 @@
 				flushCompatibilityDiagnostics: function () { return Promise.all(Array.from(records.values()).map(flushCompatibility)); },
 				triggerButton: function (scriptId, name) {
 					const record = records.get("shared");
-					if (!record || !record.scripts.has(String(scriptId))) return Promise.reject(new Error("人物卡脚本尚未运行"));
+					if (!record || !record.scripts.has(String(scriptId))) return Promise.reject(new Error((globalThis.__dshTavernT?.("common.d62b4a33") ?? "人物卡脚本尚未运行")));
 					return emitToRecord(record, buttonEvent(scriptId, name), [], record.context);
 				},
                 // An overdue probe means the page itself stalled; the watchdog re-probes before judging.
@@ -1092,7 +1127,7 @@
                         lifecycleRevision:Number(baseline.lifecycleRevision)||0,messageCount:(baseline.messages||[]).length,
                         transaction:baseline.transaction,historyWindowVersion:baseline.historyAccess?1:undefined,complete:!baseline.messagesPending && (applyTavernVariableReceipt.indexApi.info(baseline.messages)?.complete ?? false)} : {workContextVersion:1,full:true};
                     return { contextBaseline:contextBaseline, sessionId: activeSessionId, documentToken: record && !record.reloading ? record.token : undefined,
-                        frameCount: record && !record.frameDisposed ? 1 : 0, scriptIds: scripts.map(function (script) { return script.id; }), scripts: scripts,
+                        frameCount: record && !record.frameResources.disposed ? 1 : 0, scriptIds: scripts.map(function (script) { return script.id; }), scripts: scripts,
                         ...(record && record.scripts.has("__dsh_official_mvu__") ? { mvuDataReady: mvuDataReady(record) } : {}),
                         ...(record && record.mvuLoadState ? { mvuLoadState: record.mvuLoadState } : {}),
                         ...(initializationError ? { initializationError: initializationError } : {}) };

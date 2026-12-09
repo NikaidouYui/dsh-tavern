@@ -193,7 +193,8 @@ test('control exposes provider kinds, external service status, base voices and k
   ]
   try {
     const kinds = await control('providerKinds')
-    assert.deepEqual(kinds.map(k => k.kind),['qwen','azure','fish-audio','volcengine','minimax','openai-compatible']) // add-flow order
+    assert.deepEqual(kinds.filter(k => k.category !== 'music').map(k => k.kind),['qwen','azure','fish-audio','volcengine','minimax','openai-compatible']) // add-flow order
+    assert.deepEqual(kinds.filter(k => k.category === 'music').map(k => k.kind),['lyria'])
     assert.deepEqual((await control('listModels',{serviceId:'local-service'})).models,[])
     assert.equal((await control('listVoices',{serviceId:'local-service'})).voices.length,2)
     assert.equal(kinds.find(k => k.kind === 'qwen').fields.find(f => f.secret).key,'key')
@@ -208,8 +209,9 @@ test('control exposes provider kinds, external service status, base voices and k
     assert.equal((await raw('providerVoices',{serviceId:'missing'})).status,400)
     assert.equal((await raw('providerVoices',{serviceId:'../x'})).status,400)
     const probe = await control('probeService',{kind:'qwen',config:{region:'cn'}})
-    assert.equal(probe.status,'error'); assert.match(probe.message,/API Key/)
-    assert.equal(probes.length,1); assert.equal(probes[0].options.headers.Authorization,undefined)
+    // no key: the same refusal as 添加, before any request (no 可用 first)
+    assert.equal(probe.status,'credentials-required'); assert.match(probe.message,/API Key/)
+    assert.equal(probes.length,0)
     assert.equal((await control('probeService',{kind:'azure',config:{region:'Bad Region'}})).status,'invalid')
   } finally { globalThis.fetch = fetch; for (const off of offProviders) off(); await plugin.dispose(); await ctx.fiber.dispose() }
 })

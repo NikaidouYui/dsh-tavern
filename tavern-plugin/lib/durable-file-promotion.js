@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
+import replacement from '../packages/dsh-asset-library/lib/shared/replace-file.cjs'
 
-const TRANSIENT_RENAME_ERRORS = new Set(['EACCES', 'EBUSY', 'EPERM'])
-const RENAME_RETRY_DELAYS_MS = [25, 75, 150]
-const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1600, 2000]
+const { replaceFile, renameRetryDelays: retryDelaysFor } = replacement
 const PENDING_MARKER = '.pending-'
 const WRITE_LOCK_SUFFIX = '.write-lock'
 const WRITE_LOCK_STALE_MS = 60_000
@@ -21,7 +20,7 @@ export function createDurableFilePromotion(options = {}) {
   const removeFile = options.remove ?? rm
   const sleep = options.sleep ?? ((delay) => new Promise((resolve) => setTimeout(resolve, delay)))
   const platform = options.platform ?? process.platform
-  const renameRetryDelays = platform === 'win32' ? WINDOWS_RENAME_RETRY_DELAYS_MS : RENAME_RETRY_DELAYS_MS
+  const renameRetryDelays = retryDelaysFor(platform)
   const writerId = options.writerId ?? randomUUID()
   const writeLockStaleMs = Number.isFinite(options.writeLockStaleMs) ? Math.max(1, Number(options.writeLockStaleMs)) : WRITE_LOCK_STALE_MS
   const writeQueues = new Map()
@@ -35,7 +34,7 @@ export function createDurableFilePromotion(options = {}) {
     for (let attempt = 0; ; attempt += 1) {
       try { await removeFile(lockPath, { force: true }); return } catch (error) {
         const delay = renameRetryDelays[attempt]
-        if (!TRANSIENT_RENAME_ERRORS.has(error?.code) || delay === undefined) throw error
+        if (!replacement.TRANSIENT_RENAME_ERRORS.has(error?.code) || delay === undefined) throw error
         await sleep(delay)
       }
     }
@@ -137,16 +136,7 @@ export function createDurableFilePromotion(options = {}) {
   }
   const readTarget = target => inspectTarget(target, file => readFile(file))
 
-  async function replaceTarget(temporary, target) {
-    for (let attempt = 0; ; attempt += 1) {
-      try { await renameFile(temporary, target); return } catch (error) {
-        const delay = renameRetryDelays[attempt]
-        if (!TRANSIENT_RENAME_ERRORS.has(error?.code)) throw error
-        if (delay === undefined) { error.dshTavernRenameRetriesExhausted = true; throw error }
-        await sleep(delay)
-      }
-    }
-  }
+  const replaceTarget = (temporary, target) => replaceFile(temporary, target, { rename: renameFile, sleep, platform })
 
   async function cleanupPending(target, exceptPath) {
     let names
@@ -183,8 +173,10 @@ export function createDurableFilePromotion(options = {}) {
       published = true
       // A reader always prefers pending files. Retire older snapshots while
       // the newest one still has its pending name.
-      await cleanupPending(target, pending)
-      if (snapshots.length > 0) await syncDirectory(path.dirname(target))
+      if (snapshots.length > 0) {
+        await cleanupPending(target, pending)
+        await syncDirectory(path.dirname(target))
+      }
       await replaceTarget(pending, target)
       await syncDirectory(path.dirname(target))
       return { status: 'promoted', revision }
@@ -215,6 +207,24 @@ export function createDurableFilePromotion(options = {}) {
     },
     async size(target) { return await inspectTarget(path.resolve(target), async file => (await stat(file)).size) ?? 0 },
     async read(target) { return readTarget(path.resolve(target)) },
+    async readWithVersion(target) {
+      return await inspectTarget(path.resolve(target), async (file, revision) => {
+        const handle = await open(file, 'r')
+        try {
+          const before = await handle.stat({ bigint: true })
+          const data = await handle.readFile()
+          const after = await handle.stat({ bigint: true })
+          const stable = before.dev === after.dev && before.ino === after.ino
+            && before.size === after.size && before.mtimeNs === after.mtimeNs
+            && Number(after.size) === data.length
+          if (!stable) return { bytes: data, version: '' }
+          const identity = [after.dev, after.ino, after.size, after.mtimeNs].join(':')
+          return { bytes: data, version: revision === undefined ? identity : `pending:${revision}:${identity}` }
+        } finally {
+          await handle.close().catch(function () {})
+        }
+      })
+    },
     // Newline-framed diagnostic logs: ordinary commits append and fsync only
     // the new frame. Creation, rotation and torn-tail recovery use the same
     // durable promotion protocol as snapshots, under the same writer lock.

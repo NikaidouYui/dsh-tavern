@@ -1,3 +1,5 @@
+import { diffJson } from '../../../domain/json-mutation.js'
+
 /** Own a session's complete template work, including persistence before receipt.
  * The plugin protects upstream global state; connection protects save ordering;
  * dispatch protects remote leases. This queue owns orchestration between them.
@@ -22,20 +24,35 @@ export function createTemplateSessionTasks({ connection, plugin, dispatch }) {
   async function project(operation, input) {
     if (operation === 'renderMany') {
       const results = []
+      if (!input.items?.length) return results
       let scopes = input.context?.scopes
+      // Refresh authoritative host state once before the batch. Read-only
+      // entries share that snapshot (each restores its scopes in project());
+      // only an actual host write or failed render forces a fresh host sync.
+      await refreshed()
+      let needsRefresh = false
       for (const item of input.items) {
-        // Batch transport, not evaluation: each entry keeps its refresh,
-        // prepare event and persistence boundary. Failed renders do not pass
-        // speculative scopes to the next entry. Save/transport errors abort
-        // the batch; already executed entries must never be replayed.
-        const result = await project('render', {
+        if (needsRefresh) {
+          await refreshed()
+          needsRefresh = false
+        }
+        const beforeWrites = connection.writeCount?.() ?? 0
+        const result = await settled(() => plugin.project('render', {
           template: item.template,
           context: { ...input.context, scopes, randomRef: item.randomRef }
-        })
-        if (result.ok) scopes = structuredClone(result.scopes)
-        // Scopes feed the next browser evaluation, not the host's completed
-        // projection. Do not retain/upload one full variable tree per entry.
-        const { scopes: _scopes, ...receipt } = result
+        }))
+        const wrote = (connection.writeCount?.() ?? 0) !== beforeWrites
+        const { scopes: nextScopes, ...receipt } = result
+        if (result.ok) {
+          // The host may need to replay each controller's writes on a later
+          // activation pass. Send changes without copying unchanged scopes.
+          if (input.context?.captureScopeChanges) receipt.scopeChanges = diffJson(scopes, nextScopes)
+          scopes = nextScopes
+          if (wrote) needsRefresh = true
+          else connection.resetLocal?.()
+        } else {
+          needsRefresh = true
+        }
         results.push(receipt)
       }
       return results

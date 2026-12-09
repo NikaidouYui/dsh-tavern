@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildStructuredReferenceText, referencePlannerGuidance, referenceScopedDefinitions, resolveImageReferences } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/reference-images.js'
-import { compileChannelJob, compileJob, expandRosterCalls } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/index.js'
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { buildStructuredReferenceText, referenceScopedDefinitions, resolveImageReferences } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/reference-images.js'
+import { compileChannelJob, expandRosterCalls } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/index.js'
 import { imagePluginFixture, imageJson, IMAGE_PNG } from './fixtures/image-plugin-runtime.mjs'
 
 test('默认规则升级接口预览并按指纹更新，陈旧预览不覆盖编辑', async t => {
@@ -37,44 +39,81 @@ test('世界书编辑格式自动保存并在重启后保留，生图格式不�
   assert.equal(state.body.worldbookFormat, 'natural')
 })
 
+test('规则组拖拽保存真实条目顺序，旧快照无法覆盖现有规则', async t => {
+  const runtime = await (await imagePluginFixture(t)).start()
+  const read = async () => (await runtime.request('worldbook?format=structured')).body.worldbookBooks.find(book => book.key === 'main').entries
+  const entries = await read()
+  const move = { format: 'structured', book: 'main', index: 0, moveTo: 2,
+    orderSnapshot: entries.map(entry => [entry.comment, entry.content]) }
+  assert.equal((await runtime.request('worldbook-entry', move)).status, 200)
+  assert.deepEqual((await read()).slice(0, 3).map(entry => entry.comment), [entries[1], entries[2], entries[0]].map(entry => entry.comment))
+  assert.equal((await runtime.request('worldbook-entry', move)).status, 400)
+  const current = await read()
+  const staleEdit = { format: 'structured', book: 'main', index: 0, expectedEntry: entries[0] }
+  assert.equal((await runtime.request('worldbook-entry', { ...staleEdit, patch: { content: '旧窗口草稿' } })).status, 400)
+  assert.equal((await runtime.request('worldbook-entry', { ...staleEdit, remove: true })).status, 400)
+  assert.deepEqual(await read(), current)
+  assert.equal((await runtime.request('worldbook-entry', { ...staleEdit, expectedEntry: current[0], patch: { content: '当前条目' } })).status, 200)
+})
+
+test('play gallery returns older images as summaries and loads the full prompt on demand', async t => {
+  const fixture = await imagePluginFixture(t)
+  const file = join(fixture.pluginRoot, 'gallery-fixture.png')
+  await writeFile(file, IMAGE_PNG)
+  const jobs = Object.fromEntries(Array.from({ length: 65 }, (_, index) => {
+    const id = 'play-' + index
+    return [id, { id, file, state: 'done', createdAt: 1000 + index, byteLength: IMAGE_PNG.byteLength, mediaType: 'image/png',
+      favorite: index === 0, trashedAt: index === 1 ? 1100 : null, positive: 'full-prompt-' + index }]
+  }))
+  await writeFile(join(fixture.pluginRoot, 'jobs-store.json'), JSON.stringify(jobs))
+  const runtime = await fixture.start()
+  const gallery = (await runtime.request('history?source=play&view=gallery')).body.jobs
+  assert.equal(gallery.length, 64)
+  assert.ok(gallery.some(job => job.id === 'play-0' && job.hasImage && !Object.hasOwn(job, 'positive')))
+  assert.equal((await runtime.request('history?source=play')).body.jobs.length, 60)
+  assert.deepEqual((await runtime.request('history?source=play&view=gallery&gallery=favorite')).body.jobs.map(job => job.id), ['play-0'])
+  assert.equal((await runtime.request('jobs?id=play-0')).body.job.positive, 'full-prompt-0')
+})
+
+test('global resolution and negative opt-out reach a custom single-prompt channel from the workbench', async t => {
+  const fixture = await imagePluginFixture(t, {
+    config: {
+      imageBackend: 'custom', activeImageChannel: 'relay', generationMode: 'text', promptMode: 'structured',
+      imageChannels: [{ id: 'relay', provider: 'custom', baseUrl: 'https://relay.example.test/v1', model: 'gpt-image-1',
+        options: { apiProtocol: 'openai', size: '1024x1536' } }],
+    },
+    definitions: { characters: [{ id: 'mira', name: 'Mira', traits: { face: 'black hair', negative: 'green lipstick' } }] },
+  })
+  const runtime = await fixture.start()
+  const requests = []
+  globalThis.fetch = async (_url, init) => {
+    requests.push(JSON.parse(init.body))
+    return imageJson({ data: [{ b64_json: IMAGE_PNG.toString('base64') }] })
+  }
+  const input = {
+    text: 'Mira reads in the library. <negative>purple scarf</negative>',
+    negative: 'oversaturated colors', size: '832x1216',
+  }
+  const before = await runtime.request('prompt-preview', input)
+  assert.equal(before.status, 200, JSON.stringify(before.body))
+  assert.match(before.body.result.negative, /green lipstick/)
+  const saved = await runtime.request('config', { imageStoryResolution: '1216×832', negativePromptEnabled: false })
+  assert.equal(saved.body.state.config.imageStoryResolution, '1216x832')
+  assert.equal(saved.body.state.config.negativePromptEnabled, false)
+  const preview = await runtime.request('prompt-preview', input)
+  assert.equal(preview.status, 200, JSON.stringify(preview.body))
+  assert.equal(preview.body.result.negative, '')
+  assert.match(preview.body.result.combined, /black hair/)
+  assert.doesNotMatch(preview.body.result.combined, /green lipstick|purple scarf|oversaturated colors/)
+  const sent = await runtime.request('prompt-tryout', { ...input, token: preview.body.result.token, requestId: 'b'.repeat(32) })
+  assert.equal(sent.status, 200, JSON.stringify(sent.body))
+  assert.equal((await runtime.terminal(sent.body.job.id)).state, 'done')
+  assert.equal(requests[0].size, '1536x1024')
+  assert.equal(requests[0].prompt, preview.body.result.combined)
+})
+
 const image = { id: 'a'.repeat(64), mediaType: 'image/png', byteLength: IMAGE_PNG.length, name: '身份.png' }
 const defs = { characters: [{ id: 'jiang', name: '江铭', traits: { face: '旧外貌不应注入' }, referenceImage: image, outfits: [] }], outfits: [] }
-
-test('结构化绑定按实际类型生成，不输出ID，不改用户的一致性补充', () => {
-  const selected = resolveImageReferences({ subjects: [{ characterId: 'jiang' }], definitions: defs })
-  selected.references[0].consistencyText = '保留[眉间痣]。\n不要改变黑发。'
-  const text = buildStructuredReferenceText(selected.references)
-  assert.equal(text, '人物的面部特征、发型和体型比例依据对应身份参考图及随附说明。\n\n参考图1 → 江铭（身份参考）：保留[眉间痣]。\n不要改变黑发。')
-  assert.doesNotMatch(text, /服装图|characterId|outfitId/)
-  assert.ok(text.includes(selected.references[0].consistencyText))
-  assert.equal(buildStructuredReferenceText([]), '')
-  assert.throws(() => buildStructuredReferenceText([{ ...selected.references[0], index: 2 }]))
-})
-
-test('身份参考规划禁止复述年龄性别，仍保留无身份图人物和剧情变化', () => {
-  const guidance = referencePlannerGuidance(defs, { structured: true })
-  assert.match(guidance, /不再描述年龄、性别、面部、发型或固有体型等固定身份属性/)
-  assert.match(guidance, /不用“年轻男性”“青年男子”等概括词重新定义身份/)
-  assert.match(guidance, /剧情明确的外观变化与用户明确的一致性补充仍须保留/)
-  assert.match(guidance, /只有服装图或没有身份图的人物仍用库内文字与正文描述可见外貌/)
-  assert.match(guidance, /不另设人物及参考图对应分节/)
-  assert.doesNotMatch(referencePlannerGuidance(defs), /不用“年轻男性”/)
-})
-
-test('最终参考说明不携带无关状态示例，真实变化与用户补充保持原样', () => {
-  const selected = resolveImageReferences({ subjects: [{ characterId: 'jiang' }], definitions: defs })
-  const referenceText = buildStructuredReferenceText(selected.references)
-  assert.doesNotMatch(referenceText, /换装|湿衣|破损|优先于|年轻男性|青年男子/)
-  assert.match(referenceText, /参考图1 → 江铭（身份参考）$/)
-  assert.doesNotMatch(referenceText, /以本张描述为准|一致性补充/)
-  const raw = '【人物与表情】\n江铭眉头微蹙。\n\n【服装】\n上衣湿透，左袖破损。'
-  const output = compileChannelJob({ params: { tag: raw, rawTag: raw, referenceText }, definitions: {},
-    config: { promptMode: 'structured', imageBackend: 'atlascloud' }, channel: { provider: 'atlascloud' } })
-  assert.ok(output.positive.includes(raw), 'actual scene changes must not be filtered as template words')
-  assert.ok(output.positive.startsWith('【参考图对应与一致性】\n' + referenceText + '\n\n'))
-  selected.references[0].consistencyText = '用户指定：保留破损的耳饰。'
-  assert.match(buildStructuredReferenceText(selected.references), /用户指定：保留破损的耳饰。/)
-})
 
 test('旧快照占位标记经结构化编译清除，但保留姓名、无图人物资料和自定义分节', () => {
   const library = structuredClone(defs)
@@ -93,30 +132,6 @@ test('旧快照占位标记经结构化编译清除，但保留姓名、无图�
   assert.ok(output.positive.includes('保留[文字]和 (记号:1.2)。'))
   assert.equal((output.positive.match(/参考图1 →/g) || []).length, 1)
   assert.match(legacy.characters[0].traits.face, /characterId/, 'old snapshot is immutable')
-})
-
-test('同名人物宏、服装归属与绑定使用同一短称呼；同图不同对象不合并', () => {
-  const library = { characters: ['a', 'b'].map(id => ({ id, name: '江铭', referenceImage: image, outfits: [{ id: 'o', name: '常服', referenceImage: image }] })) }
-  const selected = resolveImageReferences({ subjects: ['a', 'b'].map(characterId => ({ characterId, outfitId: 'o' })), definitions: library })
-  assert.equal(selected.references.length, 4)
-  const scoped = referenceScopedDefinitions(library, selected.references, { subjects: selected.subjects, markers: false })
-  const expanded = expandRosterCalls('${"name":"a","angle":"左侧"}$\n${"name":"b","angle":"右侧"}$', scoped, 'sfw', { style: 'structured' })
-  assert.match(expanded, /人物“江铭（对象1）”：左侧/)
-  assert.match(expanded, /人物“江铭（对象3）”：右侧/)
-  const bindings = buildStructuredReferenceText(selected.references)
-  assert.match(bindings, /参考图2 → 江铭（对象1）／常服/)
-  assert.match(bindings, /参考图4 → 江铭（对象3）／常服/)
-  assert.match(bindings, /江铭（对象3）／常服（服装参考）/)
-  assert.doesNotMatch(bindings, /characterId|outfitId/)
-  const onlyOutfits = selected.references.filter(r => r.kind === 'outfit').map((r, index) => ({ ...r, index: index + 1 }))
-  assert.doesNotMatch(buildStructuredReferenceText(onlyOutfits), /身份图/)
-})
-
-test('结构化Comfy编译保留组装来源', () => {
-  const output = compileJob({ workflow: { id: 'wf', prompt: { '1': { inputs: { text: '' } } }, bindings: { positive: [{ node: '1', input: 'text' }] } },
-    config: { promptMode: 'structured', imageBackend: 'comfyui' }, params: { tag: '【人物】\n陈安' }, definitions: { characters: [{ name: '陈安', traits: { face: '黑发' } }] } })
-  assert.equal(output.promptAssembly.version, 2)
-  assert.match(output.promptAssembly.definitionAdditions.join('\n'), /黑发/)
 })
 
 test('行内引用不重复朝向，独立宏保留朝向，歧义别名不改写', () => {

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, writeFile, readdir, rm, mkdir, copyFile } from 'node:fs/promises'
-import { join, dirname } from 'node:path'
+import { mkdtemp, readFile, writeFile, readdir, rm, mkdir, copyFile, realpath } from 'node:fs/promises'
+import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createServer, request as httpRequest } from 'node:http'
 import { imagePluginFixture, IMAGE_PNG as PNG, imageJson as json } from './fixtures/image-plugin-runtime.mjs'
@@ -12,6 +12,7 @@ import { imageDimensions } from '../tavern-plugin/packages/dsh-tavern-image-bund
 import { expandRosterCalls } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/index.js'
 
 const b64 = PNG.toString('base64'), dataUrl = 'data:image/png;base64,' + b64
+const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64')
 const png = () => new Response(PNG, { headers: { 'content-type': 'image/png' } })
 const own = { agent: { session: { id: 'card-session-a' } } }
 // 测试里需要「一次拿到图」的地方走异步提交和查询，
@@ -44,7 +45,7 @@ async function studio(t, options = {}) {
   let registered
   const complete = new Promise(resolve => { registered = resolve })
   const fixture = await imagePluginFixture(t, { definitions: { characters: [], outfits: [] }, ...options,
-    tools: { register(tool) { tools.set(tool.name, tool); if (tools.size === 7) registered(); return () => tools.delete(tool.name) } },
+    tools: { register(tool) { tools.set(tool.name, tool); if (tool.name === 'gen_image_status') registered(); return () => tools.delete(tool.name) } },
     tavern: { toolModes(value) { scopes.push(value); return () => {} }, skillSource(value) { skills.push(value); return () => {} },
       registerGalleryProvider(value) { galleries.push(value); return () => {} }, ...options.tavern },
   })
@@ -58,9 +59,9 @@ test('workbench tools are scoped to card mode and do not install a global prompt
   const f = await studio(t)
   globalThis.fetch = async () => { calls++; throw new Error('should stay local') }
   const config = await f.tools.get('read_image_config').execute({})
-  assert.equal(f.scopes.length, 7)
-  assert.ok(f.scopes.every(item => item.modes.join() === 'card'))
-  assert.ok(config.channels.some(item => item.provider === 'atlascloud'))
+  assert.equal(f.scopes.filter(item => item.modes.join() === 'card').length, 7)
+  assert.deepEqual(f.scopes.filter(item => item.modes.join() !== 'card'), [])
+  assert.ok(config.channels.some(item => item.id === 'atlas'))
   assert.doesNotMatch(JSON.stringify(config), /PRIVATE|TEST_SECRET/)
   assert.equal(calls, 0)
   const state = await f.runtime.request('/dsh-tavern-gen/api/state')
@@ -70,6 +71,80 @@ test('workbench tools are scoped to card mode and do not install a global prompt
   assert.doesNotMatch(JSON.stringify(state.body), /TEST_SECRET/)
   const referenceRoot = join(f.pluginRoot, 'skills/image-prompt/references')
   assert.match(await readFile(join(referenceRoot, 'INDEX.md'), 'utf8'), /generated\/rule-/)
+  assert.equal((await f.runtime.request('config', { imageEnabled: false })).status, 200)
+  await assert.rejects(f.tools.get('gen_image_submit').execute({ prompt: 'a station' }, own), /生图插件已关闭/)
+  assert.equal(calls, 0, '关闭总开关后，卡片任务也不会提交到渠道')
+  f.runtime.close()
+  assert.equal(f.tools.size, 0)
+})
+
+test('find_prompt lists themes, searches candidates and samples materials without replacement', async t => {
+  const book = { version: 3, buckets: [
+    { id: 'library', label: '素材表', intro: '按需查询的素材', entries: [
+      { id: 'alpha', title: '示例甲', mode: 'lookup', content: '# 示例甲\n\n**第一条素材**（行内说明）\n`sample,alpha`\n\n**第二条素材**\n`sample,beta`\n' },
+      { id: 'gamma', title: '示例乙', mode: 'lookup', content: '**第三条素材**\n`other,gamma`\n' },
+    ] },
+    { id: 'notes', label: '写法', entries: [{ id: 'rule', title: '规则', content: '**不该被查到**\n`never,hit`\n' }] },
+  ] }
+  const f = await studio(t, { files: { 'card-worldbook.json': book } })
+  const tool = f.tools.get('find_prompt')
+  assert.deepEqual(Object.keys(tool.parameters.properties), ['mode', 'text', 'count', 'query', 'category', 'table', 'limit'])
+  assert.ok(!tool.parameters.required?.includes('mode'))
+  assert.deepEqual(await tool.execute({}), {
+    categories: [{ table: '素材表', category: '示例甲' }, { table: '素材表', category: '示例乙' }],
+  })
+  assert.deepEqual(await tool.execute({ query: 'sample', table: 'library', category: '甲', limit: 1 }), {
+    matched: 2, hits: [{ table: '素材表', category: '示例甲', name: '第一条素材', tags: 'sample,alpha' }],
+  })
+
+  const list = await tool.execute({ mode: 'list' })
+  assert.equal(list.matched, 2, '只列 lookup 档的条目')
+  assert.deepEqual(list.items, [{ table: '素材表', category: '示例甲', count: 2 }, { table: '素材表', category: '示例乙', count: 1 }])
+  assert.equal(list.count, 2)
+  assert.equal(list.truncated, undefined)
+
+  const one = await tool.execute({ mode: 'list', count: 1 })
+  assert.equal(one.items.length, 1)
+  assert.equal(one.truncated, true)
+  assert.match(one.note, /还有 1 个题材没列出/)
+
+  const byTheme = await tool.execute({ mode: 'list', text: '乙' })
+  assert.deepEqual(byTheme.items.map(item => item.category), ['示例乙'])
+
+  const search = await tool.execute({ mode: 'search', text: 'alpha' })
+  assert.equal(search.matched, 1)
+  assert.deepEqual(search.items, [{ table: '素材表', category: '示例甲', name: '第一条素材', tags: 'sample,alpha' }], '行内说明不影响解析')
+
+  const byCategory = await tool.execute({ mode: 'search', text: '示例乙' })
+  assert.deepEqual(byCategory.items.map(item => item.name), ['第三条素材'])
+
+  assert.equal((await tool.execute({ mode: 'search', text: '示例 alpha' })).matched, 1, '多个词可以分别落在名字与题材上')
+  const none = await tool.execute({ mode: 'search', text: 'sample other' })
+  assert.equal(none.matched, 0)
+  assert.match(none.note, /没有含「sample other」的素材/)
+
+  const paged = await tool.execute({ mode: 'search', text: '素材', count: 1 })
+  assert.equal(paged.matched, 3)
+  assert.equal(paged.items.length, 1)
+  assert.equal(paged.truncated, true)
+  assert.match(paged.note, /还有 2 条没列出/)
+
+  const picked = await tool.execute({ mode: 'random', count: 2 })
+  assert.equal(picked.matched, 3)
+  assert.equal(picked.items.length, 2)
+  assert.equal(new Set(picked.items.map(item => item.name)).size, 2, '不放回地抽')
+  assert.match(picked.note, /不要改写标签/)
+
+  const overflow = await tool.execute({ mode: 'random', count: 9 })
+  assert.equal(overflow.items.length, 3, '候选不足时全部给出')
+  assert.match(overflow.note, /候选只有 3 条/)
+
+  const clamped = await tool.execute({ mode: 'random', count: 50 })
+  assert.equal(clamped.count, 20)
+  assert.match(clamped.note, /上限 20/)
+
+  await assert.rejects(tool.execute({ mode: 'search' }), { code: 'INVALID_ARGUMENT' })
+  await assert.rejects(tool.execute({ mode: 'nope' }), { code: 'INVALID_ARGUMENT' })
   f.runtime.close()
   assert.equal(f.tools.size, 0)
 })
@@ -113,13 +188,21 @@ test('card tool returns reachable absolute image Markdown on CLI HTTP, including
   assert.equal(Number(head.headers['content-length']), PNG.length)
   const range = await read(image.url, { range: 'bytes=0-7' })
   assert.equal(range.status, 206); assert.deepEqual(range.bytes, PNG.subarray(0, 8))
+  const jobImage = () => origin + '/plugins/dsh-tavern-image/jobs?id=' + image.jobId + '&image=1'
+  assert.deepEqual((await read(jobImage())).bytes, PNG)
+  assert.deepEqual((await read(jobImage(), { range: 'bytes=0-7' })).bytes, PNG.subarray(0, 8))
   assert.equal((await read(image.url, {}, 'DELETE')).status, 405)
   assert.equal((await read(origin + '/dsh-tavern-gen/img/not-a-gallery-file.png')).status, 404)
   assert.equal((await read(origin + '/dsh-tavern-gen/api/gallery', { origin: 'https://evil.invalid', 'sec-fetch-site': 'cross-site' })).status, 403)
+  assert.equal((await f.runtime.request('/dsh-tavern-gen/api/gallery-delete', { id: image.jobId })).body.removed, 1)
+  assert.equal((await f.runtime.request('job-detail?id=' + image.jobId)).body.job.hasImage, false)
+  assert.equal((await read(jobImage())).status, 404)
   origin = 'http://127.0.0.1:' + servers[1].address().port
   const next = await draw(f, { prompt: 'second traveler' }, own)
   assert.equal(new URL(next.images[0].url).origin, origin, 'read the current listener address for each tool call')
   assert.equal((await read(next.images[0].url)).status, 200)
+  assert.equal((await f.runtime.request('delete-job', { jobId: next.images[0].jobId })).body.removed, 1)
+  assert.deepEqual((await f.runtime.request('/dsh-tavern-gen/api/gallery')).body.items, [])
   assert.ok((await f.runtime.request('/dsh-tavern-gen/api/gallery')).body.items.every(item => item.url.startsWith('/')), 'saved gallery paths survive port changes')
   assert.equal(calls, 2)
 })
@@ -256,6 +339,45 @@ test('workbench saves share the live definitions store and reject stale versions
   assert.equal(f.tools.size, 0)
   assert.equal((await f.runtime.request('/dsh-tavern-gen/api/tools-enabled', { enabled: true })).body.enabled, true)
   assert.equal(f.tools.size, 7)
+})
+
+test('clearing migrated outfit fields survives a save and a restart', async t => {
+  const f = await studio(t, { definitions: { characters: [], outfits: [{ id: 'coat', name: 'Coat', body: 'blue wool', bodyBack: 'belt' }] } })
+  const state = (await f.runtime.request('/dsh-tavern-gen/api/state')).body.outfits
+  const [outfit] = state.outfits
+  assert.equal(outfit.upper, 'blue wool')
+  assert.equal(outfit.back, 'belt')
+  const saved = await f.runtime.request('/dsh-tavern-gen/api/save', { target: 'outfits', content: { revision: state.revision, outfits: [{ ...outfit, upper: '', back: '' }] } })
+  assert.equal(saved.status, 200)
+  f.runtime.close()
+  const runtime = await f.start()
+  const [reloaded] = (await runtime.request('/dsh-tavern-gen/api/state')).body.outfits.outfits
+  assert.equal(reloaded.upper, '')
+  assert.equal(reloaded.back, '')
+  assert.equal(reloaded.body, 'blue wool')
+})
+
+test('single-record workbench edits preserve other fields and reject malformed collections', async t => {
+  const f = await studio(t, { definitions: { characters: [
+    { id: 'a', name: 'A', traits: { face: 'green eyes' }, outfits: [{ id: 'coat', name: 'Coat', upper: 'blue wool' }] },
+    { id: 'b', name: 'B' },
+  ] } })
+  const state = async () => (await f.runtime.request('/dsh-tavern-gen/api/state')).body.characters
+  const before = await state()
+  const save = (item, revision = before.revision) => f.runtime.request('/dsh-tavern-gen/api/save', { target: 'characters', content: { item, revision } })
+  for (const item of [{ id: 'a', traits: null }, { id: 'a', outfits: {} }, { id: 'a', outfits: [{}] }]) {
+    assert.equal((await save(item)).status, 400)
+  }
+  assert.deepEqual(await state(), before)
+  const updated = await save({ id: 'a', traits: { faceBack: 'long hair' }, outfits: [{ id: 'coat', lower: 'black trousers' }] })
+  assert.equal(updated.status, 200)
+  const [person, other] = updated.body.characters.characters
+  assert.equal(person.traits.face, 'green eyes')
+  assert.equal(person.traits.faceBack, 'long hair')
+  assert.equal(person.outfits[0].upper, 'blue wool')
+  assert.equal(person.outfits[0].lower, 'black trousers')
+  assert.deepEqual(other, before.characters[1])
+  assert.equal((await save({ id: 'a', note: 'stale' })).status, 409)
 })
 
 test('read_character gives the macro instead of traits and full traits only on request', async t => {
@@ -419,6 +541,39 @@ test('card requests and story images share the configured concurrency limit', as
   assert.equal(calls, 3)
 })
 
+test('the saved concurrency setting and workbench batch both accept 100 images', { timeout: 30000 }, async t => {
+  const f = await studio(t, { config: { imageBackend: 'openai', activeImageChannel: 'openai', imageChannels: [channel('openai')] } })
+  const configured = await f.runtime.request('config', { imageConcurrency: 100 })
+  assert.equal(configured.body.state.config.imageConcurrency, 100)
+  assert.equal((await f.read('config.json')).imageConcurrency, 100)
+
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  t.after(release)
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    await gate
+    return json({ data: [{ b64_json: b64 }] })
+  }
+  const submit = f.tools.get('gen_image_submit'), status = f.tools.get('gen_image_status')
+  await assert.rejects(submit.execute({ prompt: 'over the limit', count: 101 }, own), /1–100/)
+  const batch = await submit.execute({ prompt: 'a traveler', count: 100 }, own)
+  assert.equal(batch.jobs.length, 100)
+  const jobIds = batch.jobs.map(job => job.jobId)
+  const ordinary = await f.runtime.request('jobs', { tag: 'queued behind the batch' })
+  try {
+    for (let i = 0; calls < 100 && i < 1200; i++) await new Promise(resolve => setTimeout(resolve, 5))
+    assert.equal(calls, 100, 'all 100 jobs reach the provider while the next stays queued')
+    const pending = await status.execute({ jobIds, wait: 0 }, own)
+    assert.deepEqual(pending.jobs.map(job => job.jobId), jobIds)
+  } finally {
+    release()
+    await Promise.all([...jobIds, ordinary.body.id].map(id => f.runtime.terminal(id)))
+  }
+  assert.equal(calls, 101)
+})
+
 test('async card tools return at once and hand back each picture as it lands', { timeout: 30000 }, async t => {
   const f = await studio(t, { config: { imageBackend: 'openai', activeImageChannel: 'relay-a', imageConcurrency: 2,
     imageChannels: [channel('openai', {}, { id: 'relay-a', name: 'relay a' }), channel('openai', {}, { id: 'relay-b', name: 'relay b' })] } })
@@ -525,8 +680,9 @@ test('async status separates a definitive failure from an ambiguous one', { time
 
 test('card and play galleries stay separate while task history, reload and legacy records preserve both pictures', async t => {
   const f = await studio(t, { config: { imageBackend: 'openai', activeImageChannel: 'openai', imageChannels: [channel('openai')] } })
-  globalThis.fetch = async () => json({ data: [{ b64_json: b64 }] })
+  globalThis.fetch = async () => json({ data: [{ b64_json: gif.toString('base64') }] })
   const card = await draw(f, { prompt: 'card portrait' }, own)
+  globalThis.fetch = async () => json({ data: [{ b64_json: b64 }] })
   const play = await f.runtime.request('jobs', { tag: 'story scene', key: 'play-scene', sessionId: 'play-session' })
   await f.runtime.terminal(play.body.id)
   const cardId = card.images[0].jobId
@@ -543,23 +699,32 @@ test('card and play galleries stay separate while task history, reload and legac
     await new Promise(resolve => setTimeout(resolve, 5))
   }
   assert.equal(saved[cardId].source, 'card')
+  const galleryDir = join(f.pluginRoot, '../../image-cache/dsh-tavern-gen')
+  const cacheDir = join(f.pluginRoot, 'cache')
+  assert.equal(await realpath(saved[cardId].file), await realpath(join(galleryDir, 'images', cardId + '.gif')))
+  assert.deepEqual(await readFile(saved[cardId].file), gif)
+  assert.deepEqual(await readdir(cacheDir), [play.body.id + '.img'], 'new card output does not write a second file to cache')
   f.runtime.close()
   delete saved[cardId].source; delete saved[play.body.id].source
   const legacyId = '11111111-2222-4333-8444-555555555555'
-  const legacyFile = join(dirname(saved[cardId].file), legacyId + '.png')
+  const legacyFile = join(cacheDir, legacyId + '.img')
   await copyFile(saved[cardId].file, legacyFile)
-  await createCardGallery(join(f.pluginRoot, '../../image-cache/dsh-tavern-gen')).add({ jobId: legacyId, file: legacyFile, mediaType: 'image/png', prompt: 'older card portrait' }, { sessionId: 'card-session-a' })
+  await createCardGallery(galleryDir).add({ jobId: legacyId, file: legacyFile, mediaType: 'image/gif', prompt: 'older card portrait' }, { sessionId: 'card-session-a' })
   saved[legacyId] = { ...saved[cardId], id: legacyId, file: legacyFile, key: 'card-older-version' }
+  saved[cardId].file = join(galleryDir, 'old-images', cardId + '.gif')
   await writeFile(join(f.pluginRoot, 'jobs-store.json'), JSON.stringify(saved))
   const restarted = await f.start()
   assert.deepEqual((await restarted.request('history?source=play')).body.jobs.map(job => job.id), [play.body.id])
   assert.deepEqual(new Set((await restarted.request('history?source=card')).body.jobs.map(job => job.id)), new Set([cardId, legacyId]), 'pre-fix UUID card jobs are recognized without deleting or regenerating them')
+  assert.equal((await restarted.request('job-detail?id=' + cardId)).body.job.hasImage, true, 'restore finds a relocated GIF')
   assert.equal((await restarted.request('/dsh-tavern-gen/api/gallery')).body.items.length, 2)
   restarted.close()
   await writeFile(join(f.pluginRoot, 'jobs-store.json'), '{}')
   const recovered = await f.start()
   assert.deepEqual((await recovered.request('history?source=play')).body.jobs.map(job => job.id), [play.body.id])
-  assert.deepEqual(new Set((await recovered.request('history?source=card')).body.jobs.map(job => job.id)), new Set([cardId, legacyId]), 'cache-only recovery retains card sources for prefixed IDs and old gallery UUIDs')
+  const recoveredCards = (await recovered.request('history?source=card')).body.jobs
+  assert.deepEqual(new Set(recoveredCards.map(job => job.id)), new Set([cardId, legacyId]), 'disk recovery retains card sources for prefixed IDs and old gallery UUIDs')
+  assert.ok(recoveredCards.every(job => job.hasImage && job.mediaType === 'image/gif'))
 })
 
 test('cancelling a status call stops only the wait, never the job or a second paid request', async t => {
@@ -651,6 +816,10 @@ test('gallery writes do not lose concurrent additions and remove compares stable
   assert.equal((await gallery.list('a')).length, 19)
   assert.equal(await gallery.remove('job-4', 'b'), false)
   await assert.rejects(gallery.file('../output.png'))
+  const staleTarget = join(root, 'gallery', 'images', 'output.png')
+  await writeFile(staleTarget, 'stale bytes')
+  await gallery.add({ jobId: 'output', file, mediaType: 'image/png' })
+  assert.deepEqual((await gallery.read('output')).data, PNG, 'equal basenames in different directories still require a copy')
 })
 
 test('gallery favorites and trash are record flags, and bulk delete only touches the ids it is given', async t => {
@@ -715,6 +884,12 @@ test('card gallery exposes favorite and trash routes so both gallery views share
 
   const again = await f.runtime.request('/dsh-tavern-gen/api/gallery-item', { id: keepId, operation: 'trash' })
   assert.ok(again.body.item.trashedAt > 0)
+  assert.equal((await f.runtime.request('/dsh-tavern-gen/api/gallery-delete', { ids: [keepId], direct: true })).status, 400)
+  const direct = await draw(f, { prompt: 'direct deletion portrait' }, own)
+  const directId = direct.images[0].jobId
+  assert.deepEqual((await f.runtime.request('/dsh-tavern-gen/api/gallery-delete', { ids: [directId], direct: true })).body,
+    { ok: true, deleted: [directId], failed: [] })
+  assert.deepEqual((await gallery()).body.items.map(item => item.id), [keepId])
   const restored = await f.runtime.request('/dsh-tavern-gen/api/gallery-item', { id: keepId, operation: 'restore' })
   assert.equal(restored.body.item.trashedAt, null)
   assert.equal(restored.body.item.favorite, true, '恢复回收站不动收藏标记')
@@ -755,6 +930,9 @@ test('worldbook projections preserve Unicode identities, reject stale saves and 
   const edited = structuredClone(book); edited.buckets[0].entries[0].content = '新规则'
   await store.save(edited)
   await assert.rejects(store.save(book), { code: 'REVISION_CONFLICT' })
+  const lookup = await store.updateEntry('rules', '角色甲', { mode: 'lookup' })
+  assert.equal(lookup.entry.content, '新规则')
+  assert.equal((await readdir(join(root, 'skills/image-prompt/references/generated'))).filter(file => file.endsWith('.md')).length, 1)
   const invalid = await store.load(); invalid.buckets[0].id = '../outside'
   await assert.rejects(store.save(invalid), /分册 ID/)
   await writeFile(join(root, 'card-worldbook.json'), '{ broken JSON')
@@ -777,4 +955,29 @@ test('card worldbook entry routes add, edit and remove a rule without changing o
   const removed = await f.runtime.request('/dsh-tavern-gen/api/worldbook-entry', { bucket, id, remove: true })
   assert.equal(removed.status, 200)
   assert.deepEqual(removed.body.book.buckets, before.buckets)
+})
+
+test('card worldbook buckets can be added and removed, and custom tiers survive the round trip', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'card-worldbook-buckets-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await writeFile(join(root, 'card-worldbook.default.json'), JSON.stringify({ buckets: [{ id: 'common', label: '常规', entries: [{ id: 'a', title: '甲', content: '甲规则', mode: 'always' }] }] }))
+  const store = createCardWorldbook(root)
+  const before = await store.load()
+  const added = await store.addBucket({ label: '用NAI生图前读' })
+  assert.equal(added.book.buckets.length, 2)
+  const bucket = added.book.buckets.at(-1)
+  assert.match(bucket.id, /^bucket-[a-z0-9]+$/)
+  assert.equal(bucket.label, '用NAI生图前读')
+  // 自定义档位原样保存，并按名字出现在投影索引里：没有代码语义，名字就是读它的时机。
+  const { entry } = await store.addEntry(bucket.id, { title: 'NAI 写法', content: '先标签后一句自然语言', mode: '用NAI生图前读' })
+  assert.equal(entry.mode, '用NAI生图前读')
+  assert.match(await readFile(join(root, 'skills/image-prompt/references/INDEX.md'), 'utf8'), /- 用NAI生图前读 · 用NAI生图前读 · NAI 写法/)
+  // 写入非法档位直接报错，不静默退回 always 吞掉意图。
+  await assert.rejects(store.updateEntry(bucket.id, entry.id, { mode: 'x'.repeat(30) }), /档位名/)
+  await assert.rejects(store.updateEntry(bucket.id, entry.id, { mode: '   ' }), /档位名/)
+  // 有条目时删册必须显式确认；最后一册不能删。
+  await assert.rejects(store.removeBucket(bucket.id), /还有 1 条/)
+  const removed = await store.removeBucket(bucket.id, { force: true })
+  assert.deepEqual(removed.book.buckets, before.buckets)
+  await assert.rejects(store.removeBucket('common'), /至少要留一个分册/)
 })

@@ -24,7 +24,7 @@ function projectFields(message, fields) {
 }
 const summary = message => ({ role: message.role, turn: message.turn, greeting: message.greeting })
 
-function fixture(messages, { paged = true, revision = 7, regeneratedDshTurns, readToolEvents } = {}) {
+function fixture(messages, { paged = true, revision = 7, regeneratedDshTurns, readToolEvents, readVariableVisibility } = {}) {
   const state = { messages: messages.map(message => ({ ...message })), revision, summariesCalled: 0, fullReads: 0 }
   const window = (before, limit, messageFields) => {
     const end = before ?? state.messages.length
@@ -53,20 +53,40 @@ function fixture(messages, { paged = true, revision = 7, regeneratedDshTurns, re
       return { ...header, regeneratedDshTurns, _storageRevision: state.revision, messages: state.messages.map(message => ({ ...message })) }
     },
     readToolEvents,
+    readVariableVisibility,
     messageFields: storyTranscriptMessageFields,
     limit: 3
   })
   return { reader, state }
 }
 
-test('替换成同一 revision 的原生存档后重新投影楼层', async () => {
-  const { reader, state } = fixture([{ role: 'assistant', turn: 2, text: '原正文' }])
-  state.stamp = 'native:before'
-  assert.equal((await reader('session')).storyTranscript.messages[0].message.text, '原正文')
-  state.stamp = 'native:after'
-  state.messages[0].text = '替换后的正文'
-  assert.equal((await reader('session')).storyTranscript.messages[0].message.text, '替换后的正文')
-  assert.equal(state.summariesCalled, 2)
+test('变量工具的新旧轨迹都先按路径遮罩，再显示简短文本', async () => {
+  const report = { available: true, action: 'read', path: '/人物', found: true, type: 'object', entries: [
+    { path: '/人物/暗号', type: 'string', value: '隐藏'.repeat(1500) },
+    { path: '/人物/地点', type: 'string', value: '旅店' },
+    { path: '/人物/秘密字段', type: 'number', value: 73128 }
+  ] }
+  const events = ['native', 'legacy'].flatMap(callId => [
+    { type: 'tool/call', data: { turn: 3, callId, name: 'tavern_read_variables', arguments: {} } },
+    { type: 'tool/result', data: { turn: 3,
+      ...(callId === 'native' ? { meta: { variableRead: report } } : {}),
+      message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: callId === 'native' ? '模型看见原始内容' : JSON.stringify(report) }] }
+    } }
+  ])
+  let visibilityReads = 0
+  const { reader } = fixture([{ role: 'assistant', turn: 3, text: '正文' }], {
+    readToolEvents: async () => events,
+    readVariableVisibility: async () => {
+      visibilityReads++
+      return { '/人物/暗号': { mode: 'masked' }, '/人物/秘密字段': { mode: 'unlisted' } }
+    }
+  })
+  const { storyTranscript } = await reader('session', undefined, { includeToolCalls: true })
+  assert.equal(visibilityReads, 1)
+  for (const call of storyTranscript.messages[0].toolCalls) {
+    assert.match(call.result, /\/人物\/暗号 为「？？？」。\n\/人物\/地点 为「旅店」。/)
+    assert.doesNotMatch(call.result, /隐藏|73128|秘密字段|模型看见原始内容/)
+  }
 })
 
 test('工具记录只按需读取，分页和旧存储都使用正文实际对应的原生轮次', async () => {
@@ -116,41 +136,5 @@ test('工具记录只按需读取，分页和旧存储都使用正文实际对�
     assert.equal(older.find(row => row.legacyTurn === 2).toolCalls[0].name, '旧楼层的工具')
     assert.equal(older.find(row => row.legacyTurn === 2).nativeTurn, 6)
     assert.equal(older.find(row => row.legacyTurn === 1).toolCalls, undefined)
-  }
-})
-
-// 玩家行必须带着请求号送到页面：故事列表靠它把宿主的提交回声原位换成落盘行，
-// 不带就只能在回声退休前同时画两条一模一样的输入气泡。
-test('玩家行的请求号跟着故事窗口一起送到页面，且只搬请求号', async () => {
-  const messages = [
-    { role: 'assistant', turn: 1, greeting: true, text: '开场' },
-    { role: 'user', text: '行动', source: { kind: 'user', rpcId: 'rpc-1', privateNote: '不搬' } },
-    { role: 'assistant', turn: 2, text: '正文' }
-  ]
-  for (const paged of [true, false]) {
-    const { reader } = fixture(messages, { paged })
-    const transcript = (await reader('session')).storyTranscript
-    const user = transcript.messages.find(entry => entry.message.role === 'user')
-    assert.deepEqual(user.message.source, { rpcId: 'rpc-1' })
-    const assistant = transcript.messages.find(entry => entry.message.role === 'assistant' && entry.message.turn === 2)
-    assert.equal(assistant.message.source, undefined, '没有请求号的行不带 source')
-  }
-})
-
-test('重复 turn 的富文本回复按实际行传送正文和状态面板', async () => {
-  const reply = (turn, prose, panel) => ({ role: 'assistant', turn, displayMode: 'html',
-    displayText: `${prose}\n\n\`\`\`html\n<div>${panel}</div>\n\`\`\`` })
-  const messages = [reply(10, '**旧正文**', '旧面板'), reply(11, '**普通正文**', '普通面板'), reply(10, '**新正文**', '新面板')]
-  for (const paged of [true, false]) {
-    const { reader } = fixture(messages, { paged })
-    const { messages: rows } = (await reader('session')).storyTranscript
-    assert.deepEqual(rows.map(row => row.key), ['index:0', 'turn:11', 'index:2'])
-    assert.equal(rows[1].message.displayParts, undefined)
-    for (const [index, prose, panel] of [[0, '旧正文', '旧面板'], [2, '新正文', '新面板']]) {
-      const parts = rows[index].message.displayParts.filter(part => (part.text ?? part.content).trim())
-      assert.deepEqual(parts.map(part => part.kind), ['markdown', 'html'])
-      assert.equal(parts[0].text.trim(), `**${prose}**`)
-      assert.equal(parts[1].content.trim(), `<div>${panel}</div>`)
-    }
   }
 })

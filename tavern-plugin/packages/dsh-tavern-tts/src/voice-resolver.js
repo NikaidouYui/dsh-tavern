@@ -1,24 +1,30 @@
+import {usesOfficialFish, activeSourceId} from './shared/voice-schema.js'
+
 export function sourceProvider(voice, binding) {
-  return binding.source === null ? null : voice.sources[binding.source ?? voice.defaultSource].provider
+  const sourceId = activeSourceId(voice, binding)
+  return sourceId === null ? null : voice.sources[sourceId].provider
 }
-// A source names its own service instance. An installed compatible serviceId wins; otherwise the sole compatible
-// service speaks it; several without a named one is ambiguous (undefined → SERVICE_REQUIRED).
+// A portable official Fish voice (no serviceId) speaks through the service the settings name for it (`portable`; settings.js
+// portableFishId, which the page's catalog marks too); other services of the kind take no part, whatever their address.
 export function chooseService(source, services) {
   const compatible = services.filter(s => s.kind === source.provider)
-  return compatible.find(s => s.id === source.serviceId) ?? (compatible.length === 1 ? compatible[0] : undefined)
+  if (usesOfficialFish(source)) return compatible.find(s => s.portable)
+  return source.serviceId ? compatible.find(s => s.id === source.serviceId) : compatible.length === 1 ? compatible[0] : undefined
 }
 // every 配音来源 can be chosen before it is set up. The chosen source then
-// reports what it still lacks and stays silent; nothing falls back to another source.
+// reports what it still lacks and stays silent; nothing falls back to another source. VOICE_UNSET: no voice picked yet
+// (the figure's own setting to finish), never SERVICE_REQUIRED (the 语音后端's).
 export function sourceUnsetIssue(source) {
   const missing = source.kind === 'reference-list' ? !source.references.length && 'MISSING_REFERENCE'
-    : source.kind === 'voice-id' ? source.voiceId === undefined && 'VOICE_NOT_FOUND'
-    : source.voiceName === undefined && 'VOICE_NOT_FOUND'
+    : source.kind === 'voice-id' ? source.voiceId === undefined && 'VOICE_UNSET'
+    : source.voiceName === undefined && 'VOICE_UNSET'
   return missing ? {effective:null,issues:[{code:missing}]} : null
 }
 // Trusted, already validated pack data. This projection never mutates the binding.
 export function resolveVoiceSpec({voice, binding, mood = 'default', emotions = [], defaults = {}}) {
-  if (binding.source === null) return {effective:null,issues:[]}
-  const sourceId = binding.source ?? voice.defaultSource, source = voice.sources[sourceId]
+  const sourceId = activeSourceId(voice, binding)
+  if (sourceId === null) return {effective:null,issues:[]}
+  const source = voice.sources[sourceId]
   const unset = sourceUnsetIssue(source)
   if (unset) return unset
   const selectedEmotion=voice.emotions?.[emotions.find(row=>row.id===mood)?.voiceEmotion];

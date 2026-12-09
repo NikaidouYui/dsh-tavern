@@ -58,12 +58,17 @@ function createStageRuntimeState() {
         // the opened stage is on screen - its loading veil or 入场演出
         // has ended (STAGE_REVEAL). A consumer without a loader opens revealed (STAGE_OPEN).
         revealed: true,
+        voiceAvailable: true,
+        // the voiced page whose automatic voice waits for its coming direction (stageVoiceDirectionComing):
+        // {key (stageVoiceWaitKey), token, expired}; expired once STAGE_VOICE_DIRECTION_WAIT_MS passed (VOICE_WAIT_DUE).
+        voiceWait: null,
         // The session's performance kind declarations (stage-performance-kinds.cjs) once the stage publishes core and the
         // installed managed mods' (SESSION_INPUTS performanceKinds); null reads as the core kinds.
         performanceKinds: null,
-        // the session reconciled to no round at all (a new chat started without an opening);
-        // the first-entry veil has nothing to wait for then (gal-entry.js).
-        empty: false
+        // the session reconciled to no round at all (a new chat started without an opening): its context
+        // {sessionId, authorityEpoch}, else null. The first-entry veil has nothing to wait for then (admission.cjs), and the
+        // card skin's bundle is read under this authority, since there is no source to carry one (skin-resources.cjs).
+        empty: null
     };
 }
 
@@ -174,6 +179,9 @@ function stageRuntimeIndicators(state) {
         drops: stageNoDrops,
         // Auto holds here; manual paging never does.
         awaitingDirection: stageAwaitingDirection(state),
+        // this page's voice waits (at most STAGE_VOICE_DIRECTION_WAIT_MS) for its coming direction; auto holds, so the
+        // page's dwell counts from its voice, not from the page turn.
+        awaitingVoiceDirection: stageAwaitingVoiceDirection(state),
         // a one-shot of this page is still preparing or playing (an SE still sounds, a text card still shows) or
         // a performance ritual still plays; the story timer counts it as a caption (timer-stage.js). Skip never waits for it.
         performing: Object.values(state.ledger).some(entry => entry.status === 'pending' || entry.status === 'playing'),
@@ -195,6 +203,19 @@ function stageRoundPhase(state) {
 const stageRoundStaging = round => !round.complete && ['running', 'partial'].includes(round.phase);
 // The live page's paragraph has no director prefix yet although one is coming (body still streaming or director
 // running). Off/error/done, history and cancelled turns never wait; auto and skip both hold here.
+// A voiced page's automatic voice follows its line, not the director: the director only lines the page's performance up
+// with it. When the paragraph's direction is on its way (the round not read yet, its director running, its body still
+// streaming) the voice waits for it at most STAGE_VOICE_DIRECTION_WAIT_MS, then speaks anyway. A direction that is not
+// coming (done short of the page, off, error, missing on the host, cancelled, interrupted) is never waited for.
+const STAGE_VOICE_DIRECTION_WAIT_MS = 1500;
+function stageVoiceDirectionComing(state, para) {
+    const director = state.director;
+    if (state.settings?.config?.stage?.director !== true || state.interrupted || director.complete || director.through >= para) return false;
+    if (['running', 'partial'].includes(director.phase) || director.phase === 'unknown' && director.revision < 0) return true;
+    return state.cursor.mode === 'live' && (state.pending.director || state.pending.text || state.text.streaming);
+}
+const stageVoiceWaitKey = state => state.cursor.anchor ? JSON.stringify([state.cursor.visitId, state.cursor.anchor.paragraphId, state.cursor.anchor.offset]) : null;
+const stageAwaitingVoiceDirection = state => !!state.voiceWait && !state.voiceWait.expired && state.voiceWait.key === stageVoiceWaitKey(state);
 function stageAwaitingDirection(state) {
     const anchor = state.cursor.anchor, config = state.settings?.config;
     if (!state.source || !anchor || state.cursor.mode !== 'live' || state.interrupted) return false;
@@ -434,6 +455,17 @@ function reduceStageRuntime(previous, event) {
         patch({ledger: {...state.ledger, [key]: {status: eligible ? 'pending' : 'skipped', token, descriptor, ...(reason ? {reason} : {}), ...(dwell ? {dwell: true} : {})}}});
         if (eligible) effect('prepare-one-shot', {token, descriptor});
     }
+    function endVoiceWait() {
+        if (!state.voiceWait) return;
+        if (!state.voiceWait.expired) effect('cancel-timer', {token: state.voiceWait.token});
+        patch({voiceWait: null});
+    }
+    function startVoiceWait(key) {
+        endVoiceWait();
+        const token = {id: nextId(), source: state.source};
+        patch({voiceWait: {key, token, expired: false}});
+        effect('schedule-voice-wait', {token, delay: STAGE_VOICE_DIRECTION_WAIT_MS});
+    }
     function scanEvents(late = false) {
         if (!state.cursor.anchor || state.replay?.phase === 'baseline') return;
         for (const entry of state.director.entries) {
@@ -457,7 +489,13 @@ function reduceStageRuntime(previous, event) {
         }
         const page = pageAt(state.text, state.cursor.anchor);
         // Voice starts only after the mounted consumer opens the stage, never during closed-session observation.
-        if (state.opened && page?.voice && (!page.voice.narration || state.settings?.config?.narrator) && phoneBeatKernel.phoneModAutoVoiceAllowed(state.director,page.anchor.para,state.settings?.config?.stage?.director===true)) {
+        // A page a source mod shows (the phone) never speaks on the stage; any other voiced page speaks once its coming
+        // direction arrived or its wait expired (stageVoiceDirectionComing).
+        if (state.opened && state.voiceAvailable && page?.voice && (!page.voice.narration || state.settings?.config?.narrator) &&
+            phoneBeatKernel.phoneModAutoVoiceAllowed(state.director,page.anchor.para,state.settings?.config?.stage?.director===true,true)) {
+            const waitKey = stageVoiceWaitKey(state), wait = state.voiceWait?.key === waitKey ? state.voiceWait : null;
+            if (stageVoiceDirectionComing(state, page.anchor.para) && !wait?.expired) { if (!wait) startVoiceWait(waitKey); return; }
+            endVoiceWait();
             // narration speaks per page (stageVoiceDescriptor); a line once per paragraph, its subtitle cards sharing the clip.
             // A line held for its 配音补译 (silent under the plain key) plays once its voice text, or the fallback, arrives.
             const key = JSON.stringify([sourceKey(state.source), 'voice', page.anchor.paragraphId, state.cursor.visitId, ...(page.voice.narration ? [page.anchor.offset] : []),
@@ -490,7 +528,7 @@ function reduceStageRuntime(previous, event) {
         patch({source, text: nextText, director: emptyDirector(), carry: null, carryRequest: null, ledger, liveStreamSeen: mode === 'live' && (!!generating || nextText.streaming),
             visitStaged: mode === 'live' && follow, replay: replay ? {phase: 'baseline', request: null} : null,
             cursor: {mode, anchor: anchor || nextText.pages[0]?.anchor || null, visitId: state.cursor.visitId + 1, readThrough: still ? anchor?.offset || 0 : 0, skipping: state.cursor.skipping, firstPageEligible: eligible && !still, afterEligible: eligible && !still, still, dwell: null},
-            interrupted: false, retryable: false, empty: false,
+            interrupted: false, retryable: false, empty: null,
             pending: {text: !!generating || nextText.streaming, director: false, projection: false, resources: false, error: null}});
         if (mode === 'live') patch({latestSource: source});
         patch({round});
@@ -640,7 +678,7 @@ function reduceStageRuntime(previous, event) {
     }
     case 'SESSION_EMPTY':
         selectSource(null, 'live', emptyText(), null, false);
-        patch({empty: true});
+        patch({empty: {sessionId: event.sessionId, authorityEpoch: event.authorityEpoch}});
         break;
     case 'SEND':
     case 'SEND_ACK':
@@ -701,6 +739,13 @@ function reduceStageRuntime(previous, event) {
         if (!event.text.streaming && previous.text.streaming) { requestRead(); requestCarry(); }
         break;
     }
+    case 'SEND_RECOVERED':
+        if (scoped() && state.retryable) {
+            patch({interrupted: false, retryable: false});
+            pending({error: null, text: state.text.streaming});
+            requestRead();
+        }
+        break;
     case 'SEND_FAILED':
     case 'SEND_CANCELLED':
         if (state.round && sameSource(event.source, state.round.source)) dropRound();
@@ -796,6 +841,11 @@ function reduceStageRuntime(previous, event) {
         if (round.dirty) readRound(); else settleRound();
         break;
     }
+    case 'VOICE_WAIT_DUE':
+        if (event.token?.id !== state.voiceWait?.token.id || state.voiceWait.expired) break;
+        patch({voiceWait: {...state.voiceWait, expired: true}});
+        scanEvents();
+        break;
     case 'READ_TIMER':
         if (event.token?.id === state.observation.timer?.id && sameSource(event.token?.source, state.source)) {
             observation({timer: null}); requestRead();
@@ -807,7 +857,8 @@ function reduceStageRuntime(previous, event) {
         if (event.visible) { requestRead(); readRound(); }
         break;
     case 'STAGE_OPEN':
-        patch({opened: event.opened, revealed: event.opened && event.revealed !== false});
+        patch({opened: event.opened, revealed: event.opened && event.revealed !== false,
+            ...(event.voiceAvailable !== undefined ? {voiceAvailable: event.voiceAvailable} : {})});
         effect('playback-policy', {opened:event.opened});
         if (event.opened) {
             // opening a settled stream is an explicit restore, not a late delta.
@@ -824,6 +875,12 @@ function reduceStageRuntime(previous, event) {
             cancelPlayback('stage-closed');
             patch({cursor: {...state.cursor, firstPageEligible: false, afterEligible: false}});
             scheduleRead();
+        }
+        break;
+    case 'STAGE_VOICE_AVAILABLE':
+        if (state.voiceAvailable !== event.available) {
+            patch({voiceAvailable: event.available});
+            if (event.available) scanEvents();
         }
         break;
     case 'READ_PENDING':
@@ -972,7 +1029,7 @@ function reduceStageRuntime(previous, event) {
             effect('release-one-shot', {token: event.token}); break;
         }
         // The line's voice is prepared early and waits here for the page's sequencing point (stageBeatHold, releaseBeats).
-        if (entry.descriptor.kind === 'voice' && stageBeatHold(state)) { patch({ledger: {...state.ledger, [event.token.key]: {...entry, ready: true}}}); break; }
+        if (entry.descriptor.kind === 'voice' && (!state.voiceAvailable || stageBeatHold(state))) { patch({ledger: {...state.ledger, [event.token.key]: {...entry, ready: true}}}); break; }
         patch({ledger: {...state.ledger, [event.token.key]: {...entry, status: 'playing'}}});
         effect('play-one-shot', {token: event.token, descriptor: entry.descriptor});
         break;
@@ -1015,7 +1072,7 @@ function reduceStageRuntime(previous, event) {
     if (!state.disposed) {
         let ready = null;
         for (const [key, entry] of Object.entries(state.ledger)) if (entry.ready && entry.status === 'pending') (ready ||= []).push(key);
-        if (ready && !state.cursor.skipping && !stageBeatHold(state)) {
+        if (ready && state.voiceAvailable && !state.cursor.skipping && !stageBeatHold(state)) {
             const ledger = {...state.ledger};
             for (const key of ready) {
                 const {ready: _ready, ...entry} = ledger[key];

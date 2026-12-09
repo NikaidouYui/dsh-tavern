@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isNewTurnInput } from './session-turn-input.js'
 
 function clone(value) {
   return value === undefined ? undefined : structuredClone(value)
@@ -34,6 +35,26 @@ export function conversationForkReceipt(chat, replayed = {}) {
     lastTurn: Math.max(0, Number(replayed.lastTurn) || 0),
     messageCount: Math.max(0, Number(replayed.messageCount) || 0)
   }
+}
+
+// Workbench replies live in the host log. Rebuild the Tavern preview from the
+// same prefix, including for old workbench saves whose rows have no turn ID.
+export function cardWorkbenchForkPoint(events, messageId) {
+  const messages = []
+  const text = message => (message.content || []).filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
+  let input = null, replies = []
+  for (const event of events) {
+    if (event.type === 'turn/start') { input = null; replies = [] }
+    if (!input && isNewTurnInput(event)) input = event
+    if (event.type === 'assistant/message' && event.data.message?.source?.kind === 'model') replies.push(event)
+    if (event.type !== 'turn/end' || event.data.reason?.kind !== 'completed' || !replies.length) continue
+    const closing = replies.at(-1)
+    if (input) messages.push({ role: 'user', text: text(input.data), ts: input.time, native: true })
+    messages.push({ role: 'assistant', text: replies.map(reply => text(reply.data.message)).filter(Boolean).join('\n\n'),
+      ts: closing.time, native: true })
+    if (closing.data.message.id === messageId) return { atSeq: event.seq, turn: event.data.turn, messages }
+  }
+  throw new Error('找不到可分支的已完成回复，请刷新后重试')
 }
 
 /** Create an independent game aggregate at the source Chat's committed head. */
@@ -117,14 +138,13 @@ export function forkConversationChat(source, options = {}) {
   return chat
 }
 
-export function assertConversationForkable(chat, options = {}) {
-  const verb = options.duplicate ? '复制' : '分叉'
-  if (!chat) throw new Error('找不到要' + verb + '的对话')
-  if (!['story', 'script'].includes(str(chat.mode) || 'story')) throw new Error('只有游玩对话可以' + verb)
+function assertConversationIdle(chat, options, action) {
+  if (!chat) throw new Error('找不到要' + action + '的对话')
+  if (!['story', 'script'].includes(str(chat.mode) || 'story')) throw new Error('只有游玩对话可以' + action)
   // A historical snapshot may have been saved while the source was regenerating a later
   // turn (its pre-regeneration checkpoint). Its content up to the fork turn is settled; only
   // the live source's in-flight work blocks forking.
-  if (options.historical !== true && (options.agentRunning === true || chat.regenInProgress === true)) throw new Error('当前正文仍在生成，请等待完成后再' + verb)
+  if (options.historical !== true && (options.agentRunning === true || chat.regenInProgress === true)) throw new Error('当前正文仍在生成，请等待完成后再' + action)
   const timeline = object(chat.timeline)
   // Only a live foreground Agent advances a body operation. A body still marked
   // 'running' while nothing runs is an aborted round (page reloaded, host
@@ -135,18 +155,34 @@ export function assertConversationForkable(chat, options = {}) {
   const unfinished = options.historical === true ? undefined : Object.values(object(timeline.operations)).find(function (operation) {
     if (!operation) return false
     if (operation.kind === 'body') {
-      if (operation.status === 'running') return live
+      if (operation.status === 'running') return live && operation.bodyGeneration?.status !== 'failed'
       return operation.status === 'completed' && ['pending', 'running'].includes(str(object(operation.background).phase))
     }
     return operation.status === 'running'
   })
-  if (unfinished) throw transientForkError('当前轮次尚未完成生成或状态结算，请等待完成后再' + verb)
+  if (unfinished) throw transientForkError('当前轮次尚未完成生成或状态结算，请等待完成后再' + action)
+}
+
+export function assertConversationExportable(chat, { agentRunning, settlementRunning } = {}) {
+  // The save preserves deferred MVU opening initialization. A legacy settlement
+  // status can outlive its job, so export checks the live job and timeline.
+  assertConversationIdle(chat, { agentRunning }, '导出存档')
+  if (settlementRunning) throw new Error('当前轮次尚未完成状态结算，请等待完成后再导出存档')
+}
+
+export function assertConversationForkable(chat, options = {}) {
+  const verb = options.duplicate ? '复制' : '分叉'
+  assertConversationIdle(chat, options, verb)
   if (['pending', 'running'].includes(str(chat.settleStatus))) throw transientForkError('当前轮次尚未完成状态结算，请等待完成后再' + verb)
-  if (chat.mvu?.enabled === true && chat.mvu?.openingInitialization?.status === 'pending') {
+  if (options.historical !== true && chat.mvu?.enabled === true && chat.mvu?.openingInitialization?.status === 'pending') {
     throw transientForkError('MVU 开局状态尚未初始化完成，请等待完成后再' + verb)
   }
-  const messages = Array.isArray(chat.messages) ? chat.messages : []
-  const last = messages[messages.length - 1]
-  if (last && last.role === 'user') throw new Error('当前玩家输入尚未产生正文，不能' + verb)
+  if (options.allowUnansweredTail !== true) {
+    const messages = Array.isArray(chat.messages) ? chat.messages : []
+    const last = messages[messages.length - 1]
+    if (last && (last.role === 'user' || (last.role === 'assistant' && last.placeholder === true && last.regenerationDiscarded !== true))) {
+      throw new Error('当前玩家输入尚未产生正文，不能' + verb)
+    }
+  }
   return true
 }

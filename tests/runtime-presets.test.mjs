@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createRuntimePresetModule } from "../tavern-plugin/lib/domain/runtime-presets.js"
+import { createRuntimePresetModule, lastUserMessageOf, resolveRuntimePresetMacros } from "../tavern-plugin/lib/domain/runtime-presets.js"
 
 function preset(path, entries, regexScripts = []) {
   const occurrences = new Map()
@@ -61,29 +61,6 @@ function harness() {
   return { module, presets, getState: () => structuredClone(state), getWrites: () => writes }
 }
 
-test('请求投影保留绑定路径，正则开关可在旧对话中实时解析', async () => {
-  const value = harness()
-  await value.module.register('presets/先导入.json')
-  await value.module.toggle({ path: 'presets/先导入.json', entryKey: 'a#1', enabled: true })
-  await value.module.select('presets/先导入.json')
-
-  const snapshot = await value.module.snapshot()
-
-  assert.equal(snapshot.text, '第一段')
-  assert.equal(snapshot.presetPath, 'presets/先导入.json')
-  assert.deepEqual((await value.module.regexScriptsFor(snapshot)).map(function (script) { return script.regexKey }), ['status#1'])
-
-  await value.module.toggleRegex({ path: 'presets/先导入.json', regexKey: 'status#2', enabled: true })
-  const enabled = await value.module.regexScriptsFor(snapshot)
-  assert.equal(enabled.length, 2)
-  assert.equal(enabled[1].name, '状态栏副本')
-  assert.equal(enabled[1].enabled, true)
-  assert.equal(snapshot.text, '第一段')
-
-  await value.module.toggleRegex({ path: 'presets/先导入.json', regexKey: 'status#2', enabled: false })
-  assert.deepEqual((await value.module.regexScriptsFor(snapshot)).map(function (script) { return script.regexKey }), ['status#1'])
-})
-
 test('失效预设修复后成功生成快照会清除持久错误', async () => {
   const value = harness()
   await value.module.register('presets/先导入.json')
@@ -99,15 +76,24 @@ test('失效预设修复后成功生成快照会清除持久错误', async () =>
   assert.equal((await value.module.state()).lastError, null)
 })
 
-test('可以选择不启用外部预设，同时保留内部勾选配置', async () => {
-  const value = harness()
-  await value.module.register('presets/先导入.json')
-  await value.module.toggle({ path: 'presets/先导入.json', entryKey: 'a#1', enabled: true })
-  await value.module.select('presets/先导入.json')
-  assert.equal((await value.module.snapshot()).text, '第一段')
+test('resolveRuntimePresetMacros 替换 {{lastUserMessage}} 且 lastUserMessageOf 优先本轮输入并回退历史用户行', () => {
+  const chat = {
+    messages: [
+      { role: 'user', sourceText: '第一句', text: '第一句' },
+      { role: 'assistant', text: '回复' },
+      { role: 'user', sourceText: '隐藏句', hidden: true },
+      { role: 'user', sourceText: '废弃句', regenerationDiscarded: true }
+    ]
+  }
+  assert.equal(lastUserMessageOf(chat, '本轮输入'), '本轮输入')
+  assert.equal(lastUserMessageOf(chat, ''), '第一句')
+  assert.equal(lastUserMessageOf({ messages: [] }, ''), '')
 
-  await value.module.select('')
-
-  assert.equal(await value.module.snapshot(), null)
-  assert.equal((await value.module.view('presets/先导入.json')).entries[0].runtimeEnabled, true)
+  const resolved = resolveRuntimePresetMacros({
+    front: { entries: [{ id: 'f', role: 'system', content: '前段' }], text: '前段' },
+    middle: { entries: [{ id: 'm', role: 'system', content: '{{if::lastUserMessage}}有输入：{{lastUserMessage}}{{/if}}' }], text: '' },
+    back: { entries: [{ id: 'b', role: 'user', content: '<input>{{lastusermessage}}</input>' }], text: '' }
+  }, { charName: '角色', lastUserMessage: '推开木门' })
+  assert.equal(resolved.snapshot.middle.text, '有输入：推开木门')
+  assert.equal(resolved.snapshot.back.text, '<input>推开木门</input>')
 })

@@ -1,13 +1,12 @@
 import { createScopedMessages } from './scoped-messages.js'
 import { lastTavernHelperVariables } from './tavern-helper-context.js'
 
-// Story preparation, worldbook prefilter and plugin task context only. Template
-// executors and request hooks retain their own complete-message readers.
 export const storyContextMessageFields = Object.freeze([
-  'role', 'turn', 'greeting', 'text', 'sourceText', 'projectionText', 'source',
+  'role', 'tavernRole', 'turn', 'greeting', 'text', 'sourceText', 'projectionText', 'source',
   'swipeId', 'swipes', 'variables',
+  'ts', 'native', 'placeholder', 'tavernHidden', 'damperState',
   // A new foreground capability epoch reuses the last director's judge result.
-  'stageDirectionAssetPacks.stats.judge.probabilities'
+  'stageDirectionAssetPacks.stats.judge.probabilities', 'stageDirectionAssetPacks.end.cast'
 ])
 
 const legacyStory = chat => Object.values(chat?.timeline?.operations || {}).some(operation =>
@@ -47,9 +46,12 @@ export function scannedStoryRows(rows, depth) {
  * depth, or a window above `maxRows`.
  */
 export function createBoundedHistory({ links, readWindow, pageSize = 48, maxRows = 2000 }) {
-  async function read(chatId, sessionId, { storyRows = 0, lastAssistant = false, lastVariables = false, enough = () => true, include = [], revision, messageFields } = {}) {
+  async function read(chatId, sessionId, { storyRows = 0, lastAssistant = false, lastVariables = false, enough = () => true, include = [], revision, headerFields, messageFields } = {}) {
     const projection = messageFields === undefined ? {} : { messageFields }
-    const first = await readWindow(chatId, { limit: pageSize, includeCheckpoints: true, ...projection })
+    const headerProjection = headerFields === undefined ? {} : {
+      fields: [...new Set(['id', 'sessionId', 'backgroundConfigVersion', 'conversationFeaturesVersion', 'timeline.operations', ...headerFields])]
+    }
+    const first = await readWindow(chatId, { limit: pageSize, includeCheckpoints: true, ...headerProjection, ...projection })
     const head = first?.chat
     if (!head || (revision !== undefined && first.revision !== revision) || (sessionId !== undefined && head.sessionId !== sessionId) || head.backgroundConfigVersion !== 1
       || head.conversationFeaturesVersion !== 1 || legacyStory(head)) return undefined
@@ -73,7 +75,7 @@ export function createBoundedHistory({ links, readWindow, pageSize = 48, maxRows
         if (position >= from) return undefined
         const page = await readPinnedWindow(readWindow, chatId, snapshot, { limit: 1, before: position + 1, fields: ['_storageRevision'], ...projection })
         const row = page?.chat.messages[0]
-        if (!row || row.role === 'tavern-helper' || lastTavernHelperVariables([row]) === undefined) return undefined
+        if (!row || lastTavernHelperVariables([row]) === undefined) return undefined
         entries.unshift([position, row])
       }
     }
@@ -128,8 +130,12 @@ export async function readRowsAt(readWindow, chatId, revision, indices) {
 /** The latest `limit` floors, extended on the same revision back to `from` when
  * the reader has already viewed older history. `requirePartial` keeps the old
  * contract of returning null for a history the window would cover entirely. */
-export async function readRecentWindow(readWindow, chatId, { limit, from, requirePartial = false, messageFields } = {}) {
-  const projection = messageFields === undefined ? {} : { messageFields }
+export async function readRecentWindow(readWindow, chatId, { limit, from, requirePartial = false, fields, messageFields, readOnly } = {}) {
+  const projection = {
+    ...(fields === undefined ? {} : { fields }),
+    ...(messageFields === undefined ? {} : { messageFields }),
+    ...(readOnly === undefined ? {} : { readOnly })
+  }
   const extended = Number.isSafeInteger(from) && from >= 0
   // Background tasks write several times a turn: a revision moving under the extension is
   // read again, never answered with "no window" (which turns the view into the whole history).
@@ -142,7 +148,7 @@ export async function readRecentWindow(readWindow, chatId, { limit, from, requir
     }
     let stitched = true
     while (window && extended && window.from > from) {
-      const page = await readPinnedWindow(readWindow, chatId, windowSnapshot(window), { limit: Math.min(500, window.from - from), before: window.from, fields: ['_storageRevision'], ...projection })
+      const page = await readPinnedWindow(readWindow, chatId, windowSnapshot(window), { ...projection, limit: Math.min(500, window.from - from), before: window.from, fields: ['_storageRevision'] })
       if (!page || page.to !== window.from - 1) { stitched = false; break }
       window = { ...window, from: page.from, chat: { ...window.chat, messages: page.chat.messages.concat(window.chat.messages) } }
     }

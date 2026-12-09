@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {execFile} from 'node:child_process'
+import {promisify} from 'node:util'
 import {mkdtemp, mkdir, writeFile, readFile, readdir, realpath, symlink, rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -45,6 +47,57 @@ test('design exact Chinese Fish request and redacted receipt; successful request
   assert.deepEqual(await readdir(root),['voice-pilot-budget.json','voice-pilot-receipts'])
   assert.equal(receipt.includes(key),false)
   assert.equal(JSON.parse(await readFile(join(root,'voice-pilot-budget.json'),'utf8')).reserved,10000000)
+})
+
+test('a pilot asks the optional spend guard per request: a refusal stops before any request, a service refusal gives the hold back', async t => {
+  const calls = []
+  const guard = refuse => async () => ({
+    async check(request) { calls.push(['check', request]); if (refuse) throw Object.assign(new Error('over the limit'), {code:'API_SPEND_DAILY_LIMIT'}); return {id:'hold-1'} },
+    async release(id) { calls.push(['release', id]) }
+  })
+  let requests = 0
+  const refused = createVoicePilot({budgetRoot:(await fixture(t)).root,loadSpend:guard(true),fetch:async () => { requests++; return success() }})
+  const stopped = await refused(args('design'),provider,async () => key)
+  assert.equal(requests,0); assert.equal(stopped.complete,false); assert.equal(stopped.receipt.stopReason,'API_SPEND_DAILY_LIMIT')
+  assert.deepEqual(calls.map(c => c[0]),['check']); assert.equal(calls[0][1].category,'other'); assert.equal(calls[0][1].budget,0.5)
+  calls.length = 0
+  const rejected = createVoicePilot({budgetRoot:(await fixture(t)).root,loadSpend:guard(false),fetch:async () => Response.json({},{status:400})})
+  await rejected(args('design'),provider,async () => key)
+  assert.deepEqual(calls.map(c => c[0]),['check','release']); assert.equal(calls[1][1],'hold-1')
+})
+
+test('first local pilot creates host storage only on confirm', async t => {
+  const {base} = await fixture(t), root = join(base,'profile-data','tts')
+  const local = {id:'fish-local',kind:'fish-audio',config:{url:'http://127.0.0.1:9884'}}
+  const plan = {language:'ja',rows:[{id:'line',text:'Test line.',reference:{file:'samples/reference.wav',text:'Reference.',audioBase64:audio.toString('base64')}}]}
+  const run = createVoicePilot({budgetRoot:root,fetch:async url => url.endsWith('/v1/info')
+    ? Response.json({models:[{id:'drama-3'}],capabilities:{}})
+    : new Response(Buffer.alloc(8820))})
+  const request = {action:'pilot',serviceId:local.id,plan}
+  await run({...request,dryRun:true},local,async () => key)
+  await assert.rejects(readdir(root),{code:'ENOENT'})
+  const result = await run({...request,confirm:true},local,async () => key)
+  assert.equal(result.complete,true,result.receipt.stopReason)
+  assert.equal(JSON.parse(await readFile(result.receipt.receiptFile,'utf8')).accounting,'local-free')
+})
+
+test('a pilot leaves a live owner alone and reclaims a lock left by a dead process', async t => {
+  const {root} = await fixture(t), lock = join(root,'voice-pilot-budget.lock')
+  let calls = 0
+  const run = createVoicePilot({budgetRoot:root,fetch:async () => {calls++; return success()}})
+  const live = `owner-${process.pid}-${Date.now()}-a`
+  await mkdir(lock)
+  await writeFile(join(lock,live),'')
+  await assert.rejects(run(args('design'),provider,async () => key), {code:'PILOT_BUSY'})
+  assert.equal(calls,0)
+  assert.deepEqual(await readdir(lock),[live])
+
+  const {stdout} = await promisify(execFile)(process.execPath,['-p','process.pid'],{windowsHide:true})
+  await rm(join(lock,live))
+  await writeFile(join(lock,`owner-${Number(stdout)}-${Date.now()}-b`),'')
+  assert.equal((await run(args('design'),provider,async () => key)).complete,true)
+  assert.equal(calls,1)
+  assert.ok(!(await readdir(root)).includes('voice-pilot-budget.lock'))
 })
 
 test('only Fish cloud, zh and approved fields; saved service shares secrets(p): stored key wins, env key is the fallback', async t => {
@@ -223,7 +276,7 @@ test('voiceSynth speaks one short line through the service adapter with the voic
   const result = await services.voiceSynth({serviceId:provider.id, params:{referenceId:'abc123'}, text:'你好。'})
   assert.equal(requests.length, 1)
   assert.equal(requests[0].url, 'https://api.fish.audio/v1/tts')
-  assert.equal(requests[0].model, 's2.1-pro-free')
+  assert.equal(requests[0].model, 's3-pro-free')
   assert.equal(requests[0].body.reference_id, 'abc123')
   assert.equal(requests[0].authorization, 'Bearer ' + key)
   assert.equal(result.durationMs, 1000); assert.equal(result.peak, 0.5); assert.equal(result.kind, 'fish-audio')

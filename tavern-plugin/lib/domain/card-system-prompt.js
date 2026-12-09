@@ -1,13 +1,13 @@
 import { promptSection } from './prompt-section.js'
 import { createHash } from 'node:crypto'
-import { sessionEvents } from './session-events.js'
+import { sessionSurfaceEvents } from './session-events.js'
 import { sessionStablePrefixSections, stableSectionBody } from './session-stable-prefix.js'
 import { isProducerSource } from './message-source.js'
 
 // Prompt prose source. Keys are stable; interpolation arguments are data.
 export const PROMPT_PROSE = Object.freeze({
-  p001: "The card system prompt is now empty; all earlier card system prompts are void.",
-  p002: (value0, value1) => `Card system prompt update · ${value0}\nThis is the complete current version. It replaces the opening card system prompt and all earlier updates, and applies only to writing story and choice text; background tasks still follow this turn's task protocol.\n${value1}`
+  p001: "The card system prompt is now empty. Discard earlier versions.",
+  p002: text => `Use this card system prompt in place of earlier versions when writing story or choices.\n${text}`
 })
 
 
@@ -23,8 +23,7 @@ export function cardSystemPromptText(text) {
  * was rewound or compacted away must be resent.
  */
 export function liveContextUpdate(session, field, pendingMessages = []) {
-  const events = new Map(sessionEvents(session).map(event => [event.seq, event]))
-  const messages = (session?.surface?.nodes || []).map(seq => events.get(seq))
+  const messages = sessionSurfaceEvents(session)
     .filter(event => event?.type === 'user/message').map(event => event.data).concat(pendingMessages)
   let live = null
   for (const message of messages) {
@@ -45,7 +44,7 @@ export function cardSystemPromptSnapshot(session, text, pendingMessages = [], op
   if (live) previousText = live.text
   if (previousText === text) return null
   const version = createHash('sha256').update(text).digest('hex').slice(0, 16)
-  const rendered = promptSection('card_system_update', PROMPT_PROSE.p002(version, text || PROMPT_PROSE.p001))
+  const rendered = promptSection('card_system_update', text ? PROMPT_PROSE.p002(text) : PROMPT_PROSE.p001)
   return { schemaVersion: 1, text, version, rendered }
 }
 

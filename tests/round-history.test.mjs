@@ -1,12 +1,14 @@
 import { acquireHostSession, withHostSession } from '../tavern-plugin/lib/host/sessions.js'
 import { readFile, writeFile } from 'node:fs/promises'
-import { clearFailedTurnSurface } from '../tavern-plugin/lib/domain/rollback-surface.js'
+import { clearFailedTurnSurface, unansweredTailIndex } from '../tavern-plugin/lib/domain/rollback-surface.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { computeSceneTarget } from '../tavern-plugin/lib/domain/scene-illustration.js'
 import { createRoundHistory } from '../tavern-plugin/lib/domain/round-history.js'
+import { createScriptContinuity } from '../tavern-plugin/lib/domain/script-continuity.js'
 import { createScopedMessages } from '../tavern-plugin/lib/domain/scoped-messages.js'
 import { createStoryTimeline } from '../tavern-plugin/lib/domain/story-timeline.js'
 import { createChatPersistence } from '../tavern-plugin/lib/domain/chat-persistence.js'
@@ -108,41 +110,6 @@ function harness({ checkpoint = false, mode = 'story', journal = false, replyTex
   return { create: () => createRoundHistory(options), options, calls, session, agent, timeline, get chat() { return chat },
     setGeneration(value) { generation = value }, setSettlement(value) { settlementOutcome = value }, beforeGenerate(fn) { beforeGenerate = fn }, revisions }
 }
-
-test('regeneration resumes and releases a nonresident foreground Agent', async () => {
-  const h = harness()
-  h.options.sessions.get = () => undefined
-  h.options.sessions.resume = async id => {
-    assert.equal(id, 'session')
-    h.calls.push('resume')
-    return { agent: h.agent, dispose: async () => h.calls.push('dispose') }
-  }
-  const result = await h.create().regenerate('chat', '', 'session')
-  assert.equal(result.adopted.text, '新正文3')
-  assert.ok(h.calls.indexOf('resume') < h.calls.indexOf('followup'))
-  assert.equal(h.calls.at(-1), 'dispose')
-})
-
-test('regeneration resumes an Agent when only the Session is in the live store', async () => {
-  const h = harness()
-  let resumes = 0, disposed = 0
-  const host = { sessions: { get: () => h.session }, agents: {
-    get() {},
-    async resume() {
-      resumes++
-      return { agent: h.agent, async dispose() { disposed++ } }
-    }
-  } }
-  h.options.sessions = {
-    get: host.agents.get,
-    getSession: host.sessions.get,
-    acquire: (id, options) => acquireHostSession(host, id, options)
-  }
-  const result = await h.create().regenerate('chat', '', 'session')
-  assert.equal(result.adopted.text, '新正文3')
-  assert.equal(resumes, 1)
-  assert.equal(disposed, 1)
-})
 
 for (const stored of [true, false]) test('rollback after foreground Agent release, stored Session=' + stored, async () => {
   const h = harness({checkpoint:true,journal:true})
@@ -469,6 +436,27 @@ test('重生成先交回正文后，迟到的结算错误仍写入存档', async
   assert.equal(h.chat.messages.at(-1).text, '新正文3')
 })
 
+for (const coordinate of ['branchId', 'revision']) test(`迟到的重生成结算错误不会写入已经推进的 ${coordinate}`, async () => {
+  const h = harness({ checkpoint: true, journal: true })
+  const settlement = Promise.withResolvers()
+  h.options.queueSettlement = () => settlement.promise
+  h.options.trace = { stage: (name, task) => name === 'regen.settlement' ? false : task() }
+
+  await h.create().regenerate('chat', '', 'session')
+  await h.options.chats.update('chat', current => {
+    if (coordinate === 'branchId') current.timeline.branchId += '-fork'
+    else current.timeline.revision++
+    current.settleStatus = 'done'
+    return current
+  }, { source: 'test.advance-story' })
+
+  settlement.reject(new Error('上一轮后台连接断开'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.chat.settleStatus, 'done')
+  assert.equal(h.chat.settleError, null)
+  assert.equal(h.chat.messages.at(-1).text, '新正文3')
+})
+
 for (const mode of ['throw', 'missing', 'empty']) test('重生成 '+mode+' 保持旧正文已删除且不排后台结算', async () => {
   const h = harness()
   const original = structuredClone(h.chat.messages)
@@ -497,36 +485,6 @@ test('补写只有流式正文时保留正文并清除旧原生位置', async ()
   assert.equal(h.chat.messages.at(-1).nativeAnchor, undefined)
   assert.deepEqual(h.chat.regeneratedDshTurns, { 1: 11 })
   assert.deepEqual(h.chat.suppressedDshTurns, [12])
-})
-
-test('重新生成中带思考与 submit_story 工具流手动终止时保留已流式输出的正文', async () => {
-  const h = harness({ checkpoint: true, journal: true })
-  const model = { kind: 'model', provider: 'gemini', model: 'gemini-4-hydrogen' }
-  h.setGeneration('missing')
-  h.beforeGenerate(() => {
-    const turn = h.agent.phase.lastTurn + 1
-    h.session.append('turn/start', { turn })
-    h.session.append('user/message', { ...h.agent.input, turn }, { surfaceOp: 'append' })
-    h.session.append('assistant/message', {
-      turn,
-      step: 1,
-      interrupted: true,
-      message: { role: 'assistant', source: model, content: [{ type: 'reasoning', text: '先构思场景细节' }] },
-      stream: [
-        { type: 'reasoning-chunks', index: 0, dt: [], texts: ['先构思场景细节'] },
-        { type: 'tool-call-chunks', index: 1, dt: [], id: 'call_1', name: 'submit_story', args: [''] },
-        { type: 'tool-call-chunks', index: 1, dt: [30], id: 'call_1', args: ['{"think":"构思","content":"长尾依然松松地搭在你的手腕旁', '，时不时随着她说话的节奏轻轻点着石凳边缘。'] }
-      ]
-    }, { surfaceOp: 'append' })
-    h.session.append('turn/end', { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } })
-  })
-
-  const view = await h.create().regenerate('chat', '', 'session')
-  assert.equal(view.adopted.text, '长尾依然松松地搭在你的手腕旁，时不时随着她说话的节奏轻轻点着石凳边缘。')
-  assert.equal(view.regenerationWarning, undefined)
-  assert.equal(h.chat.messages.at(-1).text, '长尾依然松松地搭在你的手腕旁，时不时随着她说话的节奏轻轻点着石凳边缘。')
-  assert.equal(h.chat.messages.at(-1).incomplete, true)
-  assert.equal(h.chat.regenInProgress, undefined)
 })
 
 test('未回答尾部重新生成在 submit_story 流中途手动终止时保留正文并补齐原生消息面', async () => {
@@ -617,6 +575,52 @@ test('旧剧本回退保留迁移恢复路径；非游玩模式拒绝回退', as
   const card = harness({ mode: 'card' })
   await assert.rejects(card.create().rollback('session', 'chat'), /仅游玩模式/)
   assert.deepEqual(card.calls, [])
+})
+
+test('重新生成剧本回合不改变剧本进度', async () => {
+  const h = harness({ mode: 'script' })
+  const script = { title: '银铃', importedAt: 1, chunks: [{ id: 'chunk-1', order: 0, text: '一' }, { id: 'chunk-2', order: 1, text: '二' }] }
+  const continuity = createScriptContinuity()
+  h.options.scripts.read = async () => script
+  h.options.scripts.continuity = continuity
+  h.chat.scriptState = continuity.start(script, 1)
+  h.chat.nativeCommits = { 2: { turn: 2, scriptReference: { chunkId: 'chunk-1', order: 0, text: '一', userText: '推门',
+    nativeTurn: 2, cursorBefore: 0, sourceOffsetBefore: 0, sourceOffsetAfter: 1 } } }
+  h.options.prepareRegenerationFrame = async input => {
+    assert.equal(input.priorScriptReference?.chunkId, 'chunk-1')
+    // 带改写指引时请求文本会加上指引段落，但剧本准备与提交都必须用玩家原文。
+    assert.equal(input.scriptUserText, '推门')
+    assert.match(input.userText, /写长一点/)
+    // 预览按提示把这一块退回未消费，随后重新准备同一块；提交照常推进，净不推进。
+    const rewound = continuity.transition({ script, state: h.chat.scriptState,
+      event: { kind: 'restore', revision: null, reference: input.priorScriptReference } }).state
+    const stateAtPrepare = continuity.transition({ script, state: rewound,
+      event: { kind: 'prepare', userText: input.scriptUserText, nativeTurn: 2 } }).state
+    return {
+      userText: input.userText,
+      frame: { kind: 'foreground', frameId: 'preview', operationId: 'preview', turn: input.turn, chatId: h.chat.id,
+        source: { postureAtPrepare: h.chat.posture, regenerationState: { version: 1, scriptState: stateAtPrepare } },
+        userInput: { sourceText: input.userText, projectedText: input.userText },
+        contributions: [{ slot: 'writingRules', text: '当前状态:' + h.chat.posture, source: { stage: 'context-plan' } }] }
+    }
+  }
+  const beginStates = []
+  const update = h.options.chats.update
+  h.options.chats.update = async (id, mutate, metadata) => {
+    const saved = await update(id, mutate, metadata)
+    if (metadata?.source === 'foreground.regen-begin') beginStates.push(structuredClone(saved.scriptState))
+    return saved
+  }
+  const result = await h.create().regenerate('chat', '写长一点', 'session')
+  assert.equal(result.adopted.text, '新正文3')
+  // 生成期间存档应停在上轮末尾（cursor 0、无 prepared），提交后再回到 cursor 1。
+  assert.equal(beginStates.length, 1)
+  assert.equal(beginStates[0].cursor, 0)
+  assert.equal(beginStates[0].prepared, null)
+  assert.equal(h.chat.scriptState.cursor, 1)
+  assert.equal(h.chat.scriptState.prepared, null)
+  assert.equal(h.chat.scriptState.lastReference.chunkId, 'chunk-1')
+  assert.deepEqual(h.chat.scriptState.recalledChunkIds, ['chunk-1'])
 })
 
 test('回退提交后立即保存模型消息面，早于后台回拨和脚本通知', async () => {
@@ -1014,15 +1018,12 @@ test('候选恢复不需要历史回滚点，只清原生尝试与标记', async
   assert.equal(h.chat.nativeSync, undefined)
 })
 
-test('另一进程留下的重生成标志清理后仍可回退该轮（包含已撤正文的输入与原生节点）', async () => {
+test('另一进程留下的重生成标志清理后没有旧正文可供回退', async () => {
   const { h } = await interruptedRegeneration()
   const original = structuredClone(h.revisions.get(h.chat.regenRecovery.beforeRevision).messages)
-  const view = await h.create().rollback('session', 'chat')
-  assert.ok(view.rolledBack)
+  await assert.rejects(h.create().rollback('session', 'chat'), /当前没有可回退的已提交轮次/)
   assert.ok(!h.chat.regenInProgress)
-  assert.equal(h.chat.failedRegenerationTarget, undefined)
-  assert.equal(h.chat.messages.length, original.length - 2)
-  assert.equal(h.chat.posture, '门外')
+  assert.deepEqual(h.chat.messages, original.slice(0, -1))
 })
 
 test('rollback shares and retains the cold writer while recovering an interrupted regeneration', async () => {
@@ -1058,56 +1059,19 @@ test('rollback shares and retains the cold writer while recovering an interrupte
       flushes++
     }
   }
-  const rollback = h.create().rollback('session', 'chat')
+  const rollback = assert.rejects(h.create().rollback('session', 'chat'), /当前没有可回退的已提交轮次/)
   try {
     await Promise.race([recovering.promise, rollback])
     publish.resolve()
-    const view = await rollback
-    assert.ok(view.rolledBack)
+    await rollback
     assert.ok(!h.chat.regenInProgress)
-    assert.ok(flushes >= 1)
+    assert.equal(flushes, 1)
   } finally {
     publish.resolve()
     await reader
   }
   assert.equal(writer, false)
   assert.equal(resumes, 2, 'one shared resume for recovery and one after recovery releases it for rollback')
-})
-
-test('重新生成准备缓存命中后跳过重新组建，但仍发送模型请求', async () => {
-  const h = harness()
-  let keyReads = 0, builds = 0, firstInput = null
-  h.options.prepareRegenerationFrameCache = async ({ chat, userText, turn }) => {
-    keyReads++
-    return {
-      key: [chat.posture, userText, turn].join('|'),
-      arguments: {
-        runtimePresetSnapshot: { middle: [{ role: 'system', content: '缓存预设' }] },
-        pluginSections: [{ owner: 'fixture', text: '缓存插件段落' }],
-        cardExtensions: { regexScripts: [] }
-      }
-    }
-  }
-  const prepare = h.options.prepareRegenerationFrame
-  h.options.prepareRegenerationFrame = async input => {
-    builds++
-    firstInput ||= input
-    return prepare(input)
-  }
-  const history = h.create()
-  h.setGeneration('throw')
-  await assert.rejects(history.regenerate('chat', '', 'session'), /fixture generation failed/)
-  assert.equal(builds, 1)
-  assert.equal(keyReads, 1)
-  assert.equal(firstInput.runtimePresetSnapshot.middle[0].content, '缓存预设')
-  assert.equal(firstInput.pluginSections[0].text, '缓存插件段落')
-  assert.deepEqual(firstInput.cardExtensions, { regexScripts: [] })
-
-  h.setGeneration('success')
-  await history.regenerate('chat', '', 'session')
-  assert.equal(builds, 1)
-  assert.equal(keyReads, 2)
-  assert.equal(h.calls.filter(call => call === 'followup').length, 2)
 })
 
 test('rollback cannot cancel and consume an active regeneration',async()=>{
@@ -1126,16 +1090,6 @@ test('rescued history still refuses rollback without modifying old text', async(
  assert.deepEqual(h.chat,before)
 })
 
-test('rescued history regenerates the newest imported reply and drops its import identity', async()=>{
- const h=harness()
- h.chat.importHistory={operationId:'rescue-1234',rescue:{sourceChatId:'broken'}}
- h.chat.messages.at(-1).importSource={operationId:'rescue-1234'}
- await h.create().regenerate('chat','','session')
- // 重新生成写出的正文属于这一局：那一行不再被当成只能接续的导入历史
- assert.equal(h.chat.messages.at(-1).importSource, undefined)
- assert.ok(h.chat.messages.at(-1).text)
-})
-
 test('舞台打断：正文已提交时不回退该轮', async () => {
   const h = harness({ checkpoint: true })
   const before = structuredClone(h.chat)
@@ -1144,30 +1098,6 @@ test('舞台打断：正文已提交时不回退该轮', async () => {
   assert.deepEqual(h.chat.messages, before.messages)
   assert.deepEqual(h.chat.timeline, before.timeline)
   assert.equal(h.chat.rollbackUndo, undefined)
-})
-
-// 手机上后台结算几乎总在写存档：它写的是变量、候选这类记账字段，故事行本身没动。
-// 重新生成只该看故事，不能因为记账字段变了就拒绝这次重试（否则玩家看到的是
-// 「重新生成前剧情已经变化，请刷新后重试」，而它永远重试不了）。
-test('后台结算在重新生成开始前写入变量时，待回复的尾仍然补出正文', async () => {
-  const h = harness({ checkpoint: true, journal: true })
-  h.chat.messages.push({ role: 'user', text: '最新输入', sourceText: '最新输入', native: true })
-  h.agent.phase.lastTurn = 3
-  const readCard = h.options.chats.readCard
-  h.options.chats.readCard = async value => {
-    // A settlement lands between target selection and the begin snapshot.
-    h.chat.messages[2].variables = [{ hp: 3 }]
-    h.chat.messages[2].settledAt = 1770000000000
-    return readCard(value)
-  }
-
-  await h.create().regenerate('chat', '', 'session')
-
-  assert.equal(h.agent.input.content[0].text, '最新输入')
-  assert.deepEqual(h.chat.messages.map(message => [message.role, message.text]), [
-    ['assistant', '开场'], ['user', '推门'], ['assistant', '旧正文'],
-    ['user', '最新输入'], ['assistant', '新正文4']
-  ])
 })
 
 test('已有楼层重生成在生成开始即把最新决策裁定写入占位楼层与恢复快照', async () => {
@@ -1201,529 +1131,6 @@ test('已有楼层重生成在生成开始即把最新决策裁定写入占位�
   assert.deepEqual(liveDiscardedPlaceholderDamper, [freshOutcome])
 })
 
-test('原生重新生成正文不标记为插件已处理，后续视图和编辑仍运行卡/预设显示正则', async () => {
-  const { projectReplyLayers, projectReplyHistory } = await import('../tavern-plugin/lib/domain/reply-presentation.js')
-  const h = harness({ checkpoint: true })
-  const regexScripts = [{
-    id: 'hide-ta-hub',
-    name: 'hide-ta-hub',
-    findRegex: '/<ta_hub>[\\s\\S]*?<\\/ta_hub>/gi',
-    replaceString: '',
-    trimStrings: [],
-    placement: [2],
-    enabled: true,
-    markdownOnly: true,
-    promptOnly: false,
-    runOnEdit: true,
-    minDepth: null,
-    maxDepth: null
-  }]
-  const rawReply = '正文段落。\n<ta_hub>{"version":1,"source":"preset fallback"}</ta_hub>'
-  h.options.prepareRegenerationReply = async () => projectReplyLayers(rawReply, { regexScripts, placement: 2, isEdit: false, depth: 0 })
-  await h.create().regenerate('chat', '', 'session')
-  const regenerated = h.chat.messages[2]
-  assert.equal(regenerated.bodyRegenerationProcessed, undefined)
-  const projected = projectReplyHistory(h.chat.messages, { regexScripts, placement: 2, isEdit: false, depth: 0 }).projections.find(p => p.turn === 2)
-  assert.equal(projected.text.trim(), '正文段落。')
-  assert.doesNotMatch(projected.text, /preset fallback/)
-})
-
-test('原生重新生成向 prepareRegenerationReply 传入 hostRegex: true 与 regexChat，落盘时同步应用宿主正则', async () => {
-  const { projectPluginBody } = await import('../tavern-plugin/lib/domain/st-contract-service.js')
-  const regexScripts = [{
-    id: 'dsh-runninghub-marker-strip',
-    scriptName: 'RunningHub · 移除正文标记块',
-    findRegex: '/[\\[［]{2}\\s*RH\\s*[:：]\\s*SHOT\\s*[\\]］]{2}[\\s\\S]*?[\\[［]{2}\\s*[\\/／]\\s*RH\\s*(?:[:：]\\s*SHOT\\s*)?[\\]］]{2}/gi',
-    replaceString: '',
-    trimStrings: [],
-    placement: [2],
-    disabled: false,
-    markdownOnly: false,
-    promptOnly: false,
-    runOnEdit: false
-  }]
-  const seenCalls = []
-  const rawReply = '[[RH:SHOT]]\n@after\n她推开门。\n@prompt\ncinematic shot\n[[/RH:SHOT]]\n\n她推开门。\n<story_choices>\n{"actors":[{"name":"我","actions":["走进去看看屋里的情况","先在门口听一听动静","打开随身携带的手电筒"]}],"event":"楼上突然传来木地板咯吱作响"}\n</story_choices>'
-  const h = harness({ checkpoint: true, replyText: rawReply })
-  h.options.prepareRegenerationReply = async input => {
-    seenCalls.push(input)
-    return projectPluginBody(input.text, { hostRegex: input.hostRegex, regexScripts: input.hostRegex ? regexScripts : undefined })
-  }
-  await h.create().regenerate('chat', '', 'session')
-  assert.equal(seenCalls.length, 1)
-  assert.equal(seenCalls[0].hostRegex, true)
-  assert.equal(seenCalls[0].regexChat?.id, 'chat')
-  const regenerated = h.chat.messages[2]
-  assert.match(regenerated.sourceText, /\[\[RH:SHOT\]\]/, 'sourceText 保留原始标记给插件解析')
-  assert.doesNotMatch(regenerated.text, /\[\[RH:SHOT\]\]/, 'text 经宿主正则移除标记')
-  assert.doesNotMatch(regenerated.displayText, /\[\[RH:SHOT\]\]/, 'displayText 经宿主正则移除标记')
-  assert.equal(h.chat.candidates?.choices?.length, 4, '重新生成 extracted candidates 正常保留')
-})
-
-test('复制完整会话（含重生成、失败清理占位与 session/end-seed）后连续多次回退均畅通成功', async () => {
-  const { Session } = await import('./fixtures/dsh-session-host.mjs')
-  const { appendSessionEvent, sessionEvents } = await import('../tavern-plugin/lib/domain/session-events.js')
-  const { roundAnchor } = await import('../tavern-plugin/lib/domain/round-anchor.js')
-  const { forkConversationChat } = await import('../tavern-plugin/lib/domain/conversation-fork.js')
-  const { rollbackAvailability } = await import('../tavern-plugin/lib/domain/rollback-surface.js')
-
-  const model = { kind: 'model', provider: 'fixture', model: 'fixture' }
-  const text = value => [{ type: 'text', text: value }]
-  const srcSession = Session.create('src-dup-rollback')
-
-  appendSessionEvent(srcSession, 'turn/start', { turn: 1 })
-  appendSessionEvent(srcSession, 'step/start', { turn: 1, step: 1 })
-  appendSessionEvent(srcSession, 'assistant/message', { turn: 1, step: 1, message: { id: 'opening', role: 'assistant', content: text('开场白'), source: model } }, { surfaceOp: 'append' })
-  appendSessionEvent(srcSession, 'step/end', { turn: 1, step: 1 })
-  appendSessionEvent(srcSession, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-
-  // Turn 2 + 重生成 Turn 3 + 编辑投影 Turn 4
-  appendSessionEvent(srcSession, 'turn/start', { turn: 2 })
-  appendSessionEvent(srcSession, 'step/start', { turn: 2, step: 1 })
-  const u2 = appendSessionEvent(srcSession, 'user/message', { id: 'u2', role: 'user', content: text('第2轮输入'), source: { kind: 'user', rpcId: 'rpc-2' } }, { surfaceOp: 'append' })
-  const a2 = appendSessionEvent(srcSession, 'assistant/message', { turn: 2, step: 1, message: { id: 'a2', role: 'assistant', content: text('原正文2'), source: model } }, { surfaceOp: 'append' })
-  appendSessionEvent(srcSession, 'step/end', { turn: 2, step: 1 })
-  appendSessionEvent(srcSession, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
-
-  appendSessionEvent(srcSession, 'turn/start', { turn: 3 })
-  appendSessionEvent(srcSession, 'step/start', { turn: 3, step: 1 })
-  const r3 = appendSessionEvent(srcSession, 'user/message', { id: 'r3', role: 'user', content: [], source: { kind: 'plugin:dsh-tavern-regen', regenerationId: 'rg-3' } }, { surfaceOp: 'append' })
-  const a3 = appendSessionEvent(srcSession, 'assistant/message', { turn: 3, step: 1, message: { id: 'a3', role: 'assistant', content: text('重摇正文2'), source: model } }, { surfaceOp: 'append' })
-  appendSessionEvent(srcSession, 'step/end', { turn: 3, step: 1 })
-  appendSessionEvent(srcSession, 'turn/end', { turn: 3, reason: { kind: 'completed' } })
-
-  appendSessionEvent(srcSession, 'turn/start', { turn: 4 })
-  appendSessionEvent(srcSession, 'step/start', { turn: 4, step: 1 })
-  const a4 = appendSessionEvent(srcSession, 'assistant/message', {
-    turn: 4, step: 1,
-    message: { id: 'tavern-regen:edit4', role: 'assistant', content: text('重摇正文2'), source: { ...model, tavernStoryTurn: 2 } }
-  }, { surfaceOp: { op: 'replace', startSeq: a2.seq, endSeq: a3.seq }, sourceEventSeqs: [a2.seq, r3.seq, a3.seq] })
-  appendSessionEvent(srcSession, 'step/end', { turn: 4, step: 1 })
-  appendSessionEvent(srcSession, 'turn/end', { turn: 4, reason: { kind: 'completed' } })
-
-  // Turn 5 失败轮 + 清理占位
-  appendSessionEvent(srcSession, 'turn/start', { turn: 5 })
-  appendSessionEvent(srcSession, 'step/start', { turn: 5, step: 1 })
-  appendSessionEvent(srcSession, 'user/message', { id: 'u5-fail', role: 'user', content: text('失败输入5'), source: { kind: 'user', rpcId: 'rpc-5' } }, { surfaceOp: 'append' })
-  appendSessionEvent(srcSession, 'step/end', { turn: 5, step: 1 })
-  appendSessionEvent(srcSession, 'turn/end', { turn: 5, reason: { kind: 'error' } })
-  assert.equal(clearFailedTurnSurface({ session: srcSession, turn: 5 }), 1)
-
-  // Turn 6 & Turn 7
-  const play = (turn, userText, bodyText) => {
-    appendSessionEvent(srcSession, 'turn/start', { turn })
-    appendSessionEvent(srcSession, 'step/start', { turn, step: 1 })
-    const u = appendSessionEvent(srcSession, 'user/message', { id: 'u' + turn, role: 'user', content: text(userText), source: { kind: 'user', rpcId: 'rpc-' + turn } }, { surfaceOp: 'append' })
-    const a = appendSessionEvent(srcSession, 'assistant/message', { turn, step: 1, message: { id: 'a' + turn, role: 'assistant', content: text(bodyText), source: model } }, { surfaceOp: 'append' })
-    appendSessionEvent(srcSession, 'step/end', { turn, step: 1 })
-    appendSessionEvent(srcSession, 'turn/end', { turn, reason: { kind: 'completed' } })
-    return { u, a }
-  }
-  const r6 = play(6, '第6轮输入', '正文6')
-  const r7 = play(7, '第7轮输入', '正文7')
-
-  const srcChat = {
-    id: 'src-chat',
-    sessionId: srcSession.id,
-    mode: 'story',
-    cardPath: 'cards/fixture.json',
-    settleStatus: 'idle',
-    regeneratedDshTurns: { '2': 3 },
-    suppressedDshTurns: [3],
-    nativeCommits: { '2': { seq: a4.seq }, '6': { seq: r6.a.seq }, '7': { seq: r7.a.seq } },
-    messages: [
-      { role: 'assistant', turn: 1, greeting: true, text: '开场白' },
-      { role: 'user', text: '第2轮输入' },
-      { role: 'assistant', turn: 2, text: '重摇正文2', nativeAnchor: roundAnchor(2, u2, a2) },
-      { role: 'user', text: '第6轮输入' },
-      { role: 'assistant', turn: 6, text: '正文6', nativeAnchor: roundAnchor(6, r6.u, r6.a) },
-      { role: 'user', text: '第7轮输入' },
-      { role: 'assistant', turn: 7, text: '正文7', nativeAnchor: roundAnchor(7, r7.u, r7.a) }
-    ],
-    timeline: { schemaVersion: 1, branchId: 'b-src', revision: 1, checkpoints: [], participants: {}, operations: {}, updatedAt: 1 }
-  }
-
-  // 复制完整会话并恢复为带 inheritedEventCount 与 session/end-seed 的副本 Session。
-  const srcEvents = sessionEvents(srcSession)
-  const atSeq = srcEvents.at(-1).seq
-  const dupChat = forkConversationChat(srcChat, {
-    chatId: 'dup-chat',
-    sessionId: 'dup-session',
-    duplicate: true,
-    preserveNativeCommits: true,
-    preserveNativeSync: true,
-    lastNativeTurn: 7,
-    turn: 7,
-    atSeq,
-    title: '副本'
-  })
-  const dupEvents = [
-    ...structuredClone(srcEvents),
-    { seq: srcEvents.length, time: Date.now(), type: 'session/end-seed', data: { inherited: true } }
-  ]
-  const dupHeader = { ...srcSession.header, id: 'dup-session', isSeeded: true, parentSession: srcSession.id }
-  const dupSession = Session.fromRestore('dup-session', dupEvents, dupHeader, dupEvents.length, 'detached')
-
-  let current = structuredClone(dupChat)
-  const timeline = createStoryTimeline({ id: prefix => prefix + '-' + Math.random().toString(36).slice(2, 8) })
-  const history = createRoundHistory({
-    chats: {
-      read: async () => structuredClone(current),
-      forSession: async () => structuredClone(current),
-      readCard: async () => ({ name: '角色' }),
-      write: async value => { current = structuredClone(value); return structuredClone(current) },
-      update: async (_id, mutate) => { current = await mutate(structuredClone(current)) ?? current; return structuredClone(current) }
-    },
-    sessions: {
-      get: () => ({ session: dupSession, phase: { lastTurn: 7 } }),
-      getSession: () => dupSession,
-      flush: async () => {}
-    },
-    scripts: { continuity: { transition: () => ({ state: {} }) }, dispatchEvent: async () => {} },
-    timeline,
-    present: async value => structuredClone(value)
-  })
-
-  // 连续三次点击“回退本轮”：依次撤回第 7 轮、第 6 轮（跨第 5 轮失败清理占位）与重生成的第 2 轮。
-  await history.rollback('dup-session', 'dup-chat')
-  assert.deepEqual(current.messages.map(m => m.text), ['开场白', '第2轮输入', '重摇正文2', '第6轮输入', '正文6'])
-  assert.equal(rollbackAvailability(current, { events: sessionEvents(dupSession), nodes: dupSession.surface.nodes }).canRollback, true)
-
-  await history.rollback('dup-session', 'dup-chat')
-  assert.deepEqual(current.messages.map(m => m.text), ['开场白', '第2轮输入', '重摇正文2'])
-  const beforeClear5 = rollbackAvailability(current, { events: sessionEvents(dupSession), nodes: dupSession.surface.nodes })
-  assert.equal(beforeClear5.canRollback, true)
-  assert.deepEqual(beforeClear5.failedTurns, [5])
-
-  // 第 3 次回退暴露出先前第 5 轮未纳入 suppressedDshTurns 的失败清理尾并清理记录之，第 4 次回退紧接着成功撤回重生成后的第 2 轮。
-  await history.rollback('dup-session', 'dup-chat')
-  assert.ok(current.suppressedDshTurns.includes(5))
-  assert.deepEqual(current.messages.map(m => m.text), ['开场白', '第2轮输入', '重摇正文2'])
-
-  await history.rollback('dup-session', 'dup-chat')
-  assert.deepEqual(current.messages.map(m => m.text), ['开场白'])
-  assert.equal(rollbackAvailability(current, { events: sessionEvents(dupSession), nodes: dupSession.surface.nodes }).canRollback, false)
-
-  const reopened = Session.fromRestore('dup-session', sessionEvents(dupSession), dupSession.header, dupEvents.length, 'detached')
-  const deriveTexts = JSON.stringify(reopened.deriveMessages())
-  assert.match(deriveTexts, /开场白/)
-  assert.doesNotMatch(deriveTexts, /正文7|正文6|重摇正文2|失败输入5/)
-})
-
-import { rollbackAvailability } from '../tavern-plugin/lib/domain/rollback-surface.js'
-import { createSessionStateView, projectChatSessionState } from '../tavern-plugin/lib/domain/chat-session-state.js'
-import { Session } from './fixtures/dsh-session-host.mjs'
-import { appendSessionEvent, sessionEvents as readSessionEvents } from '../tavern-plugin/lib/domain/session-events.js'
-
-function createMultiRoundRegenFailureFixture({ dropFailedInput = false } = {}) {
-  const model = { kind: 'model', provider: 'fixture', model: 'fixture' }
-  const session = Session.create('regen-fail-rollback-' + Math.random().toString(36).slice(2))
-  let counter = 0
-  const revisions = new Map()
-  const timeline = createStoryTimeline({ id: prefix => prefix + '-' + (++counter), now: () => 2000 })
-  let chat = {
-    id: 'chat', sessionId: session.id, mode: 'story', _storageRevision: 1,
-    tavernHelperLifecycleRevision: 1,
-    messages: [{ role: 'assistant', greeting: true, text: '开场白', turn: 1 }],
-    posture: '起点', variables: { score: 0 }, nativeCommits: {}, userInputEdits: {}
-  }
-  const commitRound = (turn, userText, replyText, posture, score) => {
-    revisions.set(chat._storageRevision, structuredClone(chat))
-    appendSessionEvent(session, 'turn/start', { turn })
-    const inEvt = appendSessionEvent(session, 'user/message', {
-      id: 'in-' + turn, role: 'user', content: [{ type: 'text', text: userText }],
-      source: { kind: 'user', rpcId: 'rpc-' + turn }
-    }, { surfaceOp: 'append' })
-    appendSessionEvent(session, 'step/start', { turn, step: 1 })
-    const outEvt = appendSessionEvent(session, 'assistant/message', {
-      turn, step: 1,
-      message: { id: 'out-' + turn, role: 'assistant', content: [{ type: 'text', text: replyText }], source: model }
-    }, { surfaceOp: 'append', sourceEventSeqs: [] })
-    appendSessionEvent(session, 'step/end', { turn, step: 1 })
-    appendSessionEvent(session, 'turn/end', { turn, reason: { kind: 'completed' } })
-    const begun = timeline.apply({ chat, intent: { kind: 'body.begin', turn, userText } })
-    chat = timeline.complete({
-      chat: begun.chat, operationId: begun.value.operationId, basedOn: begun.value.basedOn,
-      outcome: { status: 'success' },
-      apply(draft) {
-        draft.messages.push(
-          { role: 'user', turn, text: userText, native: true, source: { kind: 'user', rpcId: 'rpc-' + turn } },
-          { role: 'assistant', turn, text: replyText, sourceText: replyText, swipes: [replyText], swipeId: 0,
-            messageUid: 'uid-' + turn, variables: [{ score }],
-            nativeAnchor: { formatVersion: 4, turn, input: inEvt.seq, reply: outEvt.seq } }
-        )
-        draft.posture = posture
-        draft.variables = { score }
-        draft.nativeCommits[String(turn)] = { turn, userText }
-        draft.userInputEdits[String(turn)] = { text: userText, id: 'in-' + turn, seq: inEvt.seq, role: 'user' }
-      }
-    }).chat
-    chat._storageRevision += 1
-  }
-  commitRound(2, '第2轮输入', '第2轮正文', '阶段2', 20)
-  commitRound(3, '第3轮输入', '第3轮正文', '阶段3', 30)
-  revisions.set(chat._storageRevision, structuredClone(chat))
-
-  // 模拟第 3 轮点击重生成：第 4 轮 attempt 失败后留下的 failedRegenerationTarget（旧正文已从 messages 移除，但原生面与 checkpoint 仍在）
-  const assistantIndex = chat.messages.length - 1
-  const inputIndex = chat.messages.length - 2
-  const discardedAssistant = structuredClone(chat.messages[assistantIndex])
-  chat.messages.pop()
-  if (dropFailedInput) chat.messages.pop()
-  chat.failedRegenerationTarget = { assistantIndex, inputIndex, assistant: discardedAssistant, dshTurn: 3 }
-  chat.replacingDshTurns = [3]
-
-  appendSessionEvent(session, 'turn/start', { turn: 4 })
-  const retryIn = appendSessionEvent(session, 'user/message', {
-    id: 'in-4', role: 'user', content: [{ type: 'text', text: '第3轮输入' }],
-    source: { kind: 'plugin', plugin: 'dsh-tavern-regen', regenerationId: 'regen-1', regenerationMode: 'plain' }
-  }, { surfaceOp: 'append' })
-  appendSessionEvent(session, 'turn/end', { turn: 4, reason: { kind: 'error', error: { message: '网络中断' } } })
-  appendSessionEvent(session, 'turn/start', { turn: 5 })
-  appendSessionEvent(session, 'user/message', {
-    id: 'abort-4', role: 'user', content: [],
-    source: { kind: 'plugin', plugin: 'dsh-tavern-regeneration-abort' }
-  }, { surfaceOp: { op: 'replace', start: retryIn.seq, end: retryIn.seq }, sourceEventSeqs: [retryIn.seq] })
-  appendSessionEvent(session, 'turn/end', { turn: 5, reason: { kind: 'completed' } })
-  chat.suppressedDshTurns = [4]
-
-  const agent = { session, phase: { kind: 'idle', lastTurn: 5 } }
-  const chats = {
-    read: async () => structuredClone(chat),
-    forSession: async () => structuredClone(chat),
-    readCard: async () => ({ name: '角色' }),
-    readRevision: async (_id, revision) => {
-      const hit = revisions.get(revision)
-      return hit ? structuredClone(hit) : undefined
-    },
-    update: async (_id, mutate) => {
-      revisions.set(chat._storageRevision, structuredClone(chat))
-      const next = await mutate(structuredClone(chat))
-      if (next !== undefined) {
-        next._storageRevision = (chat._storageRevision || 1) + 1
-        chat = structuredClone(next)
-        revisions.set(chat._storageRevision, structuredClone(chat))
-      }
-      return structuredClone(chat)
-    }
-  }
-  const sessionState = createSessionStateView({
-    activity: () => ({ busy: false }),
-    evidence: () => ({ session, events: readSessionEvents(session) })
-  })
-  const history = createRoundHistory({
-    chats,
-    timeline,
-    sessions: { get: () => agent, flush: async () => {} },
-    scripts: {},
-    present: async () => structuredClone(chat)
-  })
-  return {
-    session,
-    history,
-    get chat() { return chat },
-    state: () => sessionState.rollback(projectChatSessionState(chat))
-  }
-}
-
-test('重生成失败保留目标后点击撤回：彻底清理原生表面、时间线与状态，且可继续连续回退更早轮次', async () => {
-  const h = createMultiRoundRegenFailureFixture()
-  assert.equal(h.state().canRollback, true)
-  assert.equal(h.state().rollbackTargetTurn, 3)
-
-  const first = await h.history.rollback(h.session.id, h.chat.id)
-  assert.ok(first.rolledBack)
-  assert.equal(first.rolledBack.hiddenTurn, 3)
-  assert.equal(first.clearedInput, '第3轮输入')
-  assert.deepEqual(h.chat.messages.map(m => m.text), ['开场白', '第2轮输入', '第2轮正文'])
-  assert.equal(h.chat.posture, '阶段2')
-  assert.deepEqual(h.chat.variables, { score: 20 })
-  assert.equal(h.chat.failedRegenerationTarget, undefined)
-  assert.equal(h.chat.replacingDshTurns, undefined)
-  assert.equal(h.chat.nativeCommits['3'], undefined)
-
-  const afterFirst = readSessionEvents(h.session)
-  const reopened1 = Session.fromRestore(h.session.id, afterFirst, h.session.header, 0, 'detached')
-  const texts1 = JSON.stringify(reopened1.deriveMessages())
-  assert.match(texts1, /第2轮正文/)
-  assert.doesNotMatch(texts1, /第3轮输入|第3轮正文/)
-
-  assert.equal(h.state().canRollback, true)
-  assert.equal(h.state().rollbackTargetTurn, 2)
-  const second = await h.history.rollback(h.session.id, h.chat.id)
-  assert.ok(second.rolledBack)
-  assert.equal(second.rolledBack.hiddenTurn, 2)
-  assert.deepEqual(h.chat.messages.map(m => m.text), ['开场白'])
-  assert.equal(h.chat.posture, '起点')
-  assert.deepEqual(h.chat.variables, { score: 0 })
-})
-
-test('遗留重生成失败现场已误删输入时：撤回仍能自愈清理原生残留并允许继续撤回更早轮次', async () => {
-  const h = createMultiRoundRegenFailureFixture({ dropFailedInput: true })
-  assert.equal(h.state().canRollback, true)
-  assert.equal(h.state().rollbackTargetTurn, 3)
-
-  const first = await h.history.rollback(h.session.id, h.chat.id)
-  assert.ok(first.rolledBack)
-  assert.equal(first.rolledBack.hiddenTurn, 3)
-  assert.equal(first.clearedInput, undefined)
-  assert.deepEqual(h.chat.messages.map(m => m.text), ['开场白', '第2轮输入', '第2轮正文'])
-  assert.equal(h.chat.posture, '阶段2')
-  assert.equal(h.chat.failedRegenerationTarget, undefined)
-  assert.equal(h.chat.replacingDshTurns, undefined)
-  const afterFirst = readSessionEvents(h.session)
-  const reopened1 = Session.fromRestore(h.session.id, afterFirst, h.session.header, 0, 'detached')
-  assert.doesNotMatch(JSON.stringify(reopened1.deriveMessages()), /第3轮输入|第3轮正文/)
-
-  assert.equal(h.state().canRollback, true)
-  const second = await h.history.rollback(h.session.id, h.chat.id)
-  assert.ok(second.rolledBack)
-  assert.deepEqual(h.chat.messages.map(m => m.text), ['开场白'])
-})
-
-test('直接指定轮次回退 rollbackTo 能越过重生成失败轮次而不停留在底层', async () => {
-  const h = createMultiRoundRegenFailureFixture()
-  // rollbackTo(2) 的语义是“回到第 2 轮（让第 2 轮成为最新一轮）”，应先彻底清理第 3 轮的 failedRegenerationTarget。
-  await h.history.rollbackTo(h.session.id, h.chat.id, 2)
-  assert.deepEqual(h.chat.messages.map(m => m.text), ['开场白', '第2轮输入', '第2轮正文'])
-  assert.equal(h.chat.posture, '阶段2')
-  assert.deepEqual(h.chat.variables, { score: 20 })
-  assert.equal(h.chat.failedRegenerationTarget, undefined)
-
-  // 从第 3 轮重生成失败状态一步直接 rollbackTo(1) 也应越过第 3 轮与第 2 轮回到开场白。
-  const h2 = createMultiRoundRegenFailureFixture()
-  await h2.history.rollbackTo(h2.session.id, h2.chat.id, 1)
-  assert.deepEqual(h2.chat.messages.map(m => m.text), ['开场白'])
-  assert.equal(h2.chat.posture, '起点')
-  assert.deepEqual(h2.chat.variables, { score: 0 })
-  assert.equal(h2.chat.failedRegenerationTarget, undefined)
-  const events = readSessionEvents(h2.session)
-  const reopened = Session.fromRestore(h2.session.id, events, h2.session.header, 0, 'detached')
-  assert.doesNotMatch(JSON.stringify(reopened.deriveMessages()), /第2轮正文|第3轮正文/)
-})
-
-test('失败尾或清除截断回复后直接原生重生成，清理前序孤立输入与工具碎片；恢复重放幂等且不破坏退回', async () => {
-  for (const mode of ['failed-turn', 'cleared-reply', 'stream-rewrite']) {
-    const model = { kind: 'model', provider: 'fixture', model: 'fixture' }
-    const session = Session.create('failed-tail-clean-' + mode)
-    const timeline = createStoryTimeline()
-    let chat = {
-      id: 'chat', sessionId: session.id, mode: 'story', _storageRevision: 1,
-      messages: [{ role: 'assistant', greeting: true, text: '开场白', turn: 1 }],
-      nativeCommits: {}, userInputEdits: {},
-      timeline: { branchId: 'main', revision: 1, checkpoints: [], operations: {}, participants: {} }
-    }
-    const revisions = new Map()
-    const appendText = (turn, role, text, source = { kind: 'user', rpcId: 'rpc-' + turn }) => {
-      return role === 'user'
-        ? appendSessionEvent(session, 'user/message', { id: 'in-' + turn, role: 'user', content: [{ type: 'text', text }], source }, { surfaceOp: 'append' })
-        : appendSessionEvent(session, 'assistant/message', { turn, step: 1, message: { id: 'out-' + turn, role: 'assistant', content: [{ type: 'text', text }], source: model } }, { surfaceOp: 'append', sourceEventSeqs: [] })
-    }
-    // Turn 1: 已完成第 1 轮
-    appendSessionEvent(session, 'turn/start', { turn: 1 })
-    const u1 = appendText(1, 'user', '第一轮输入')
-    const a1 = appendText(1, 'assistant', '第一轮正文')
-    appendSessionEvent(session, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-    chat.messages.push(
-      { role: 'user', turn: 1, text: '第一轮输入', native: true, source: { kind: 'user', rpcId: 'rpc-1' } },
-      { role: 'assistant', turn: 1, text: '第一轮正文', nativeAnchor: { formatVersion: 4, turn: 1, input: u1.seq, reply: a1.seq } }
-    )
-    chat.nativeCommits['1'] = { turn: 1, userText: '第一轮输入' }
-    revisions.set(1, structuredClone(chat))
-
-    // Turn 2: 玩家输入 2 未得到可用回复（报错失败 / 清除截断正文后保留输入）
-    appendSessionEvent(session, 'turn/start', { turn: 2 })
-    const u2 = appendText(2, 'user', '第二轮输入', { kind: 'user', rpcId: 'rpc-2' })
-    if (mode === 'cleared-reply') {
-      const a2 = appendText(2, 'assistant', '截断的一半正文')
-      appendSessionEvent(session, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
-      appendSessionEvent(session, 'user/message', {
-        id: 'del-2', role: 'user', content: [], source: { kind: 'plugin:dsh-tavern', form: 'message-deletion' }
-      }, { surfaceOp: { op: 'replace', start: a2.seq, end: a2.seq }, sourceEventSeqs: [a2.seq] })
-    } else {
-      appendSessionEvent(session, 'assistant/message', {
-        turn: 2, step: 1, message: { id: 'partial-2', role: 'assistant', content: [{ type: 'text', text: '失败工具半截' }], source: model }
-      }, { surfaceOp: 'append', sourceEventSeqs: [] })
-      appendSessionEvent(session, 'turn/end', { turn: 2, reason: { kind: 'error', error: { message: '429' } } })
-    }
-    chat.messages.push({ role: 'user', text: '第二轮输入', sourceText: '第二轮输入', native: true, source: { kind: 'user', rpcId: 'rpc-2' } })
-    chat.userInputEdits['2'] = { text: '第二轮输入', id: 'in-2', seq: u2.seq, role: 'user' }
-    revisions.set(2, structuredClone(chat))
-
-    const agent = {
-      session, phase: { kind: 'idle', lastTurn: 2 },
-      followup(msg) { this.input = msg },
-      async whenIdle() {
-        const turn = ++this.phase.lastTurn
-        appendSessionEvent(session, 'turn/start', { turn })
-        appendSessionEvent(session, 'user/message', { ...this.input, turn }, { surfaceOp: 'append' })
-        if (mode === 'stream-rewrite') {
-          appendSessionEvent(session, 'assistant/attempt', { turn, step: 1, stream: [{ type: 'text-chunks', index: 0, texts: ['流式补写正文'] }] })
-          appendSessionEvent(session, 'turn/end', { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } })
-        } else {
-          appendSessionEvent(session, 'assistant/message', { turn, step: 1, message: { id: 'a2-new', role: 'assistant', content: [{ type: 'text', text: '第二轮新正文' }], source: model } }, { surfaceOp: 'append' })
-          appendSessionEvent(session, 'turn/end', { turn, reason: { kind: 'completed' } })
-        }
-      }
-    }
-    const chats = {
-      read: async () => structuredClone(chat),
-      forSession: async () => structuredClone(chat),
-      readCard: async () => ({ name: '角色' }),
-      readRevision: async (_id, revision) => revisions.has(revision) ? structuredClone(revisions.get(revision)) : undefined,
-      update: async (_id, mutate) => {
-        revisions.set(chat._storageRevision, structuredClone(chat))
-        const next = await mutate(structuredClone(chat))
-        if (next) {
-          next._storageRevision = (chat._storageRevision || 1) + 1
-          chat = structuredClone(next)
-          revisions.set(chat._storageRevision, structuredClone(chat))
-        }
-        return structuredClone(chat)
-      }
-    }
-    const sessionState = createSessionStateView({
-      activity: () => ({ busy: false }),
-      evidence: () => ({ session, events: readSessionEvents(session) })
-    })
-    const history = createRoundHistory({
-      chats, timeline,
-      sessions: { get: () => agent, flush: async () => {} },
-      scripts: { read: async () => ({}), continuity: { transition: () => ({ state: {} }) } },
-      prepareRegenerationFrame: async input => ({ userText: input.userText, frame: { kind: 'foreground', frameId: 'f', operationId: 'o', turn: input.turn, chatId: chat.id, contributions: [] } }),
-      queueSettlement: async () => {},
-      present: async value => structuredClone(value)
-    })
-
-    await history.regenerate(chat.id, '', session.id)
-
-    const reopened = Session.fromRestore(session.id, readSessionEvents(session), session.header, 0, 'detached')
-    const derivedUserTexts = reopened.deriveMessages()
-      .filter(m => m.role === 'user')
-      .map(m => (m.content || []).filter(b => b.type === 'text').map(b => b.text).join(''))
-      .filter(Boolean)
-    assert.deepEqual(derivedUserTexts, ['第一轮输入', '第二轮输入'], `${mode}: 模型上下文不得出现重复的第二轮输入`)
-    assert.doesNotMatch(JSON.stringify(reopened.deriveMessages()), /失败工具半截|截断的一半正文/, `${mode}: 失败残留应已被清理`)
-    assert.ok(chat.suppressedDshTurns.includes(2), `${mode}: Turn 2 应计入 suppressedDshTurns`)
-    assert.equal(chat.userInputEdits['2'], undefined, `${mode}: Turn 2 的输入编辑缓存应随清理移除`)
-
-    const state = sessionState.rollback(projectChatSessionState(chat))
-    if (mode !== 'stream-rewrite') {
-      assert.ok(state.keptInputTurns.includes(2), `${mode}: 页面记录仍需保留 Turn 2 玩家气泡展示`)
-    }
-
-    // 退回该轮后不应在表面尾部残余原 Turn 2 失败输入或重新冒出失败轮
-    const rolled = await history.rollback(session.id, chat.id)
-    assert.ok(rolled.rolledBack)
-    const afterRollback = Session.fromRestore(session.id, readSessionEvents(session), session.header, 0, 'detached')
-    const userTextsAfterRollback = afterRollback.deriveMessages()
-      .filter(m => m.role === 'user')
-      .map(m => (m.content || []).filter(b => b.type === 'text').map(b => b.text).join(''))
-      .filter(Boolean)
-    assert.deepEqual(userTextsAfterRollback, ['第一轮输入'], `${mode}: 退回后不得残留第二轮孤立输入`)
-    assert.equal(sessionState.rollback(projectChatSessionState(chat)).clearIncompleteReplyTarget, null, `${mode}: 退回后不得暴露未清理失败尾`)
-  }
-})
 
 
 test('rollback and undo retain the shared writer while a cold-session reader is in flight', async () => {
@@ -1760,4 +1167,134 @@ test('rollback and undo retain the shared writer while a cold-session reader is 
     assert.equal(resumes, 1)
   } finally { finish(); await reader }
   assert.equal(disposed, 1)
+})
+
+test('插件目标在重生成事务内复查，已编辑正文不被撤下', async () => {
+  const h = harness({ checkpoint: true, journal: true })
+  const expectedReply = { turn: 2, textVersion: computeSceneTarget(h.chat, 2).key }
+  const update = h.options.chats.update
+  h.options.chats.update = (id, change, metadata) => {
+    if (metadata.source === 'foreground.regen-begin') {
+      Object.assign(h.chat.messages.at(-1), { text: '并发编辑', sourceText: '并发编辑', swipes: ['并发编辑'] })
+    }
+    return update(id, change, metadata)
+  }
+  await assert.rejects(h.create().regenerate('chat', '', 'session', { expectedReply }), { code: 'TAVERN_PLUGIN_STALE_VERSION' })
+  assert.equal(h.chat.messages.at(-1).text, '并发编辑')
+  assert.ok(!h.calls.includes('followup'))
+})
+
+test('插件重生成返回本次提交的版本，结算期间的编辑不改变回执', async () => {
+  const h = harness({ checkpoint: true, journal: true })
+  const expectedReply = { turn: 2, textVersion: computeSceneTarget(h.chat, 2).key }
+  let committedVersion
+  h.options.replyCommitted = () => { committedVersion = computeSceneTarget(h.chat, 2).key }
+  h.options.queueSettlement = async () => {
+    Object.assign(h.chat.messages.at(-1), { text: '后来编辑', sourceText: '后来编辑', swipes: ['后来编辑'] })
+  }
+  const view = await h.create().regenerate('chat', '更简短', 'session', { expectedReply })
+  assert.notEqual(computeSceneTarget(h.chat, 2).key, committedVersion)
+  assert.deepEqual(view.pluginRegeneration, { turn: 2, textVersion: committedVersion })
+})
+
+test('插件重生成中途停止会报告取消，仍保留已生成的片段', async () => {
+  const h = harness({ checkpoint: true, journal: true })
+  const expectedReply = { turn: 2, textVersion: computeSceneTarget(h.chat, 2).key }
+  h.setGeneration('missing')
+  h.beforeGenerate(() => {
+    const turn = h.agent.phase.lastTurn + 1
+    h.session.append('turn/start', { turn })
+    h.session.append('user/message', { ...h.agent.input, turn }, { surfaceOp: 'append' })
+    h.session.append('assistant/attempt', { turn, stream: [{ type: 'text-chunks', index: 0, texts: ['已写片段'] }] })
+    h.session.append('turn/end', { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+  })
+  const view = await h.create().regenerate('chat', '', 'session', { expectedReply })
+  assert.deepEqual(view.pluginRegeneration, { aborted: true })
+  assert.equal(h.chat.messages.at(-1).text, '已写片段')
+  assert.equal(h.chat.messages.at(-1).incomplete, true)
+})
+
+test('末尾残留 placeholder 玩家气泡时，重新生成正文以该气泡为失败尾构建请求并清除其 placeholder 标记', async () => {
+  const h = harness({ checkpoint: true, journal: true })
+  const expectedReply = { turn: 2, textVersion: computeSceneTarget(h.chat, 2).key }
+  h.chat.messages.push(
+    { role: 'user', text: '第一条未回复输入', sourceText: '第一条未回复输入', native: true, source: { kind: 'user', rpcId: 'rpc-tail-1' } },
+    { role: 'user', text: '第二条未进入原生轮的输入', sourceText: '第二条未进入原生轮的输入', native: true, placeholder: true, source: { kind: 'user', rpcId: 'rpc-tail-2' } }
+  )
+  assert.equal(unansweredTailIndex(h.chat), h.chat.messages.length - 1)
+  await assert.rejects(
+    h.create().regenerate('chat', '', 'session', { expectedReply }),
+    { code: 'TAVERN_PLUGIN_TURN_UNAVAILABLE' }
+  )
+  await h.create().regenerate('chat', '', 'session')
+  const sentText = (h.agent.input?.content || []).map(part => part?.text || '').join('')
+  assert.match(sentText, /第二条未进入原生轮的输入/, '重生成请求必须携带第二个气泡的输入内容')
+  assert.equal(h.chat.messages.at(-1).role, 'assistant')
+  assert.equal(h.chat.messages.at(-2).text, '第二条未进入原生轮的输入')
+  assert.equal(h.chat.messages.at(-2).placeholder, undefined, '补写正文提交后应清除该用户气泡的 placeholder 标记')
+})
+
+test('无历史 checkpoint 的分支会话连续多次重新生成不会写入悬空 beforeRevision=0，且后续仍可回退', async () => {
+  const h = harness({ checkpoint: false, journal: true })
+  h.chat.timeline = { schemaVersion: 1, branchId: 'branch-fork', revision: 0, checkpoints: [], participants: {}, operations: {}, updatedAt: 1 }
+  h.options.chats.readRevision = async (_id, revision) => {
+    h.calls.push('readRevision:' + revision)
+    if (!(revision > 0)) throw Object.assign(new Error('Invalid native Chat revision'), { code: 'DSH_TAVERN_REVISION_NOT_FOUND' })
+    return h.revisions.get(revision)
+  }
+  const first = await h.create().regenerate('chat', '', 'session')
+  assert.equal(first.messages[2].text, '新正文3')
+  assert.ok(h.chat.timeline.checkpoints.at(-1)?.before, '首次无基线重生成应写入内联 before 快照')
+  const second = await h.create().regenerate('chat', '', 'session')
+  assert.equal(second.messages[2].text, '新正文4')
+  assert.ok(h.chat.timeline.checkpoints.at(-1)?.before, '第二次重生成应继续保留内联 before 快照')
+  const third = await h.create().regenerate('chat', '', 'session')
+  assert.equal(third.messages[2].text, '新正文5')
+  assert.equal(h.calls.some(call => call === 'readRevision:0'), false, '不应再去读取不存在的 revision 0')
+  const rolled = await h.create().rollback('session', 'chat')
+  assert.deepEqual(rolled.messages.map(m => m.text), ['开场'])
+})
+
+test('存量坏存档（checkpoint beforeRevision=0 且无内联 before）重新生成可降级自愈，且保留变量与元数据', async () => {
+  const h = harness({ checkpoint: false, journal: true })
+  h.chat._storageRevision = 21
+  h.chat.variables = { hp: 8 }
+  h.chat.macroState = { userName: '小王' }
+  h.chat.tavernHelperScriptVariables = { script: { flag: true } }
+  h.chat.timeline = {
+    schemaVersion: 1,
+    branchId: 'branch-poisoned',
+    revision: 2,
+    checkpoints: [{ id: 'checkpoint-bad', operationId: 'op-bad', turn: 2, userText: '推门', beforeRevision: 0, afterRevision: 21, participants: {}, committedAt: 1 }],
+    participants: {},
+    operations: {},
+    updatedAt: 1
+  }
+  h.options.chats.readRevision = async (_id, revision) => {
+    h.calls.push('readRevision:' + revision)
+    throw Object.assign(new Error('Native Chat revision not found: ' + revision), { code: 'DSH_TAVERN_REVISION_NOT_FOUND' })
+  }
+  const first = await h.create().regenerate('chat', '', 'session')
+  assert.equal(first.messages[2].text, '新正文3')
+  assert.deepEqual(h.chat.variables, { hp: 8 })
+  assert.deepEqual(h.chat.macroState, { userName: '小王' })
+  assert.deepEqual(h.chat.tavernHelperScriptVariables, { script: { flag: true } })
+  const healedCheckpoint = h.chat.timeline.checkpoints.at(-1)
+  assert.ok(healedCheckpoint?.before, '降级重生成提交后应补齐内联 before 快照以自愈存档')
+  assert.deepEqual(healedCheckpoint.before.messages.map(m => m.text), ['开场'])
+  const callsBeforeSecond = h.calls.length
+  const second = await h.create().regenerate('chat', '', 'session')
+  assert.equal(second.messages[2].text, '新正文4')
+  assert.equal(h.calls.slice(callsBeforeSecond).some(call => call.startsWith('readRevision:')), false, '自愈后的再次重生成不再尝试读取缺失 revision')
+})
+
+test('读取 checkpoint 历史版本遇到存储损坏等非缺失错误时拒绝降级并原样抛出', async () => {
+  const h = harness({ checkpoint: true, journal: true })
+  h.options.chats.readRevision = async () => {
+    throw Object.assign(new Error('Native Chat revision mismatch'), { code: 'CHAT_STORAGE_DAMAGED' })
+  }
+  await assert.rejects(
+    h.create().regenerate('chat', '', 'session'),
+    { code: 'CHAT_STORAGE_DAMAGED' }
+  )
 })

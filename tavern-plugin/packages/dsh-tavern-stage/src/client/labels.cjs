@@ -3,6 +3,8 @@
 function stageTtsMessages() {
     return typeof ttsErrorMessage === 'function' ? {ttsErrorMessage} : require('../../../dsh-presentation-protocol/src/tts-messages.cjs');
 }
+// The resolver's answers for a voice the figure has not finished (dsh-tts sourceUnsetIssue): fixed on her 声音 page.
+const GAL_FIGURE_VOICE_CODES = new Set(["VOICE_UNSET", "MISSING_REFERENCE"]);
 function createStageLabels({React, Icon, document, getComputedStyle, ResizeObserver, requestAnimationFrame, cancelAnimationFrame}) {
 // HUD change moments. One step per render for a top-left label
 // (place or track): the first value, a cleared label, a new session or a change outside live playback (history,
@@ -35,7 +37,7 @@ function GalHudLabels(props) {
     // separate stage entries; the stage holds both halves in one .fork-gal-hud-line (entryDock), the track still times its
     // change moment from the place it is given.
     const placeLabel = props.only === "track" ? null : place || sceneChip ? h(sceneChip ? "button" : "span", { key: "place:" + placeHud.key, className: "fork-gal-place" + (placeHud.animate ? " is-changing" : "") + (sceneChip ? " fork-bg-chip" : ""),
-            ...(sceneChip ? { ref: sceneChip.ref, type: "button", title: "背景", "aria-label": "背景" + (place ? "：" + place : ""), "aria-haspopup": "dialog", "aria-expanded": sceneChip.open, onClick: sceneChip.toggle,
+            ...(sceneChip ? { ref: sceneChip.ref, type: "button", title: (globalThis.__dshTavernT?.("common.b13d33a5") ?? "背景"), "aria-label": (globalThis.__dshTavernT ? globalThis.__dshTavernT("stageLabels.8a90a6ae", { p0: place ? "：" + place : "" }) : ("背景" + (place ? "：" + place : ""))), "aria-haspopup": "dialog", "aria-expanded": sceneChip.open, onClick: sceneChip.toggle,
                 onKeyDown: event => { if (event.key === "Enter" || event.key === " ") event.stopPropagation(); } } : null) },
             sceneChip ? h(Icon, { name: "image", size: 15 }) : null, place ? h("span", { className: "fork-gal-place-name" }, place) : null, from(placeHud)) : null;
     const trackLabel = props.only === "place" ? null : track || chip ? h(chip ? "button" : "span", { key: "track:" + trackHud.key, className: "fork-gal-track" + (trackHud.animate ? " is-changing" : "") + (chip ? " fork-bgm-chip" + (chip.paused ? " is-paused" : "") : ""),
@@ -48,7 +50,8 @@ function GalHudLabels(props) {
 
 // Name plate of the text box: the name (classic: 【名字】 unless in film mode), the mood tag (other themes) and,
 // only when the line is voiced, a small replay button right after the name (V does the same).
-// props: { name, mood, classic, film, voiceState ("" | ready | loading | playing | paused | error), voiceError, onReplay() }.
+// props: { name, mood, classic, film, voiceState ("" | ready | loading | playing | paused | error), voiceError, onReplay(),
+// onOpenVoice() (opens this figure's 声音 page; absent when the stage cannot) }.
 // a name as [family lead, family rest, given lead, given rest] - the
 // given name is the longest of the figure's other names (aliases) that ends the name; without one the name is all family.
 function galNameParts(name, character) {
@@ -133,12 +136,16 @@ function GalNamePlate(props) {
         return () => { live = false; if (frame !== null) cancelAnimationFrame(frame); observer?.disconnect(); };
     }, [props.name, state]);
     // The player-facing sentence for the failure code (the 语音服务 message authority); a code without one stays generic.
-    const reason = state === "error" ? stageTtsMessages().ttsErrorMessage(props.voiceError) : null;
-    const label = state === "error" ? (reason ? "配音失败：" + reason.replace(/。$/, "") + "；点击重试" : "配音失败，点此重试") : state === "loading" ? "语音准备中" : "重播这一句";
-    const voice = state ? h("button", { type: "button", className: "fork-gal-voice", "data-state": state, title: state === "loading" ? label : label + "（V）", "aria-label": label, "aria-keyshortcuts": "V",
-        onClick: event => { event.stopPropagation(); props.onReplay(); },
+    // A voice not set up on the figure itself (GAL_FIGURE_VOICE_CODES) is no failure to retry: it says what to pick and the
+    // button opens her 声音 page.
+    const reason = state === "error" ? stageTtsMessages().ttsErrorMessage(props.voiceError, { name: props.name }) : null;
+    const unset = state === "error" && GAL_FIGURE_VOICE_CODES.has(props.voiceError), open = unset && props.onOpenVoice;
+    const label = unset ? (open ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("stageLabels.8264d4e3", { p0: reason.replace(/。$/, "") }) : (reason.replace(/。$/, "") + "（点击打开）")) : reason)
+        : state === "error" ? (reason ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("stageLabels.a88f3a96", { p0: reason.replace(/。$/, "") }) : ("配音失败：" + reason.replace(/。$/, "") + "；点击重试")) : (globalThis.__dshTavernT?.("stageLabels.2a3c7e7b") ?? "配音失败，点此重试")) : state === "loading" ? (globalThis.__dshTavernT?.("stageLabels.243d4063") ?? "语音准备中") : (globalThis.__dshTavernT?.("stageLabels.d1c5835f") ?? "重播这一句");
+    const voice = state ? h("button", { type: "button", className: "fork-gal-voice", "data-state": state, title: state === "loading" || open ? label : label + "（V）", "aria-label": label, "aria-keyshortcuts": "V",
+        onClick: event => { event.stopPropagation(); if (open) props.onOpenVoice(); else props.onReplay(); },
         // Enter / Space activate the focused button instead of turning the page (the stage listens on window).
-        onKeyDown: event => { if (event.key === "Enter" || event.key === " ") event.stopPropagation(); } }, state === "error" ? "⚠ 配音" : h("b", { className: "fork-gal-voice-glyph", "data-figure-ink": "4.5", "aria-hidden": true }, "\uE900")) : null;
+        onKeyDown: event => { if (event.key === "Enter" || event.key === " ") event.stopPropagation(); } }, state === "error" ? (globalThis.__dshTavernT?.("stageLabels.5f391ac1") ?? "⚠ 配音") : h("b", { className: "fork-gal-voice-glyph", "data-figure-ink": "4.5", "aria-hidden": true }, "\uE900")) : null;
     // The glyph stands right after the name, measured: centred on the name's ink and GAL_VOICE_GAP name em from it (galVoiceAlign).
     const plateRef = React.useRef(null);
     (React.useLayoutEffect || React.useEffect)(function () {
@@ -173,7 +180,9 @@ function GalNamePlate(props) {
     const parts = props.parts ? props.parts.map((text, index) => text ? h("i", { key: index, "data-np": ["lead", "rest", "given-lead", "given-rest"][index] }, text) : null) : props.name;
     // art.nameplate.latin (bauhaus C01): the speaker's Latin alias as a decorative layer (theme.css «art name latin»); none without one.
     const latin = props.latin ? h("i", { className: "fork-gal-name-latin", "aria-hidden": true }, props.latin) : null;
-    return h("div", { ref: plateRef, className: "fork-gal-name", "data-figure-plate": "4.5" }, h("i", { className: "fork-gal-name-gem", "aria-hidden": true }), h("b", { ref: nameRef, "data-figure-ink": "4.5", "data-text": props.name }, parts), voice, props.mood ? h("span", { "data-figure-plate": "4.5", "data-figure-ink": "4.5" }, props.mood) : null, latin);
+    return h("div", { ref: plateRef, className: "fork-gal-name", "data-figure-plate": "4.5" }, h("i", { className: "fork-gal-name-gem", "aria-hidden": true }), h("b", { ref: nameRef, "data-figure-ink": "4.5", "data-text": props.name }, parts), voice, props.mood ? h("span", { "data-figure-plate": "4.5", "data-figure-ink": "4.5" }, props.mood) : null,
+        // a game lease line's tag (lines[].tag: 「狼队密谈」「遗言」), after the mood
+        props.tag ? h("span", { className: "fork-gal-name-tag" }, props.tag) : null, latin);
 }
 
 // The replay glyph against the name (skin checklist「语音按钮」: the icon must sit right after the name, its middle on the name's middle):

@@ -32,7 +32,7 @@ test('public library, channel, prompt and injected generation imports need neith
   const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: fileURLToPath(packageRoot), env: { ...process.env, NODE_OPTIONS: '' }, windowsHide: true, encoding: 'utf8', timeout: 15000,
   })
-  assert.deepEqual(JSON.parse(output), ['a', 1, 9, 'natural', 1])
+  assert.deepEqual(JSON.parse(output), ['a', 1, 11, 'natural', 1])
 })
 
 test('model discovery uses one snapshot, does not read credentials and isolates channel edits at generation', async () => {
@@ -133,10 +133,11 @@ test('frontend build is reproducible and rejects stale or invalid sources before
   t.after(() => rm(directory, { recursive: true, force: true }))
   await mkdir(join(directory, 'lib/client'), { recursive: true })
   await cp(new URL('src', packageRoot), join(directory, 'src'), { recursive: true })
-  for (const file of ['lib/client/transport.js', 'lib/image-provider-capabilities.js', 'lib/library-prompts.js', 'lib/prompt-entry-catalog.js', 'client.js']) await cp(new URL(file, packageRoot), join(directory, file))
+  for (const file of ['lib/client/transport.js', 'lib/image-provider-capabilities.js', 'lib/outfit-parts.js', 'lib/library-prompts.js', 'lib/prompt-entry-catalog.js', 'lib/job-limits.js', 'lib/draw-strategy-options.js', 'client.js']) await cp(new URL(file, packageRoot), join(directory, file))
   const target = join(directory, 'client.js'), original = await readFile(target, 'utf8')
   await writeFile(join(directory, 'src/client/settings.js'), '\nfunction broken( {')
-  await assert.rejects(buildImageClient({ packageRoot: fixture }), SyntaxError)
+  await assert.rejects(buildImageClient({ packageRoot: fixture }), error =>
+    error instanceof SyntaxError || error.errors?.some(item => item.location?.file === 'dsh-tavern-image/client.js'))
   assert.equal(await readFile(target, 'utf8'), original)
   await cp(new URL('src/client/settings.js', packageRoot), join(directory, 'src/client/settings.js'))
   await writeFile(target, 'old artifact')
@@ -147,15 +148,16 @@ test('frontend build is reproducible and rejects stale or invalid sources before
   await assert.rejects(assembleImageClient(fixture), /Incomplete/)
 })
 
-test('runtime manifests retain independent SDK entries and the browser artifact, excluding frontend source fragments', async t => {
+test('runtime manifests retain executable SDK entries and the browser artifact, excluding development files', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'image-modular-manifest-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   for (const name of ['android', 'bin', 'config', 'presets', 'patches', 'tavern-plugin']) await mkdir(join(directory, name))
   for (const name of ['pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.patch.yml', 'install.ps1', 'install.sh']) await writeFile(join(directory, name), '')
   await writeFile(join(directory, 'package.json'), JSON.stringify({ version: '3.10.0' }))
   const base = 'tavern-plugin/packages/dsh-tavern-image-bundled/'
-  const included = ['client.js', 'lib/model-provider.js', 'lib/library-provider.js', 'lib/library-prompts.js', 'lib/api/generation.d.ts', 'lib/client/transport.js']
-  for (const name of [...included, 'src/client/main.js', 'src/client/settings.js']) {
+  const included = ['client.js', 'lib/model-provider.js', 'lib/library-provider.js', 'lib/library-prompts.js', 'lib/outfit-parts.js', 'lib/client/transport.js']
+  const excluded = ['lib/api/generation.d.ts', 'src/client/main.js', 'src/client/settings.js']
+  for (const name of [...included, ...excluded]) {
     const target = join(directory, base + name)
     await mkdir(join(target, '..'), { recursive: true }); await writeFile(target, 'fixture')
   }
@@ -164,6 +166,6 @@ test('runtime manifests retain independent SDK entries and the browser artifact,
   })
   const manifest = JSON.parse(await readFile(join(directory, 'dsh-tavern-runtime.json'), 'utf8'))
   const paths = new Set(manifest.files.map(file => file.path))
-  for (const name of included) assert.ok(paths.has(base + name))
-  assert.equal([...paths].some(name => name.startsWith(base + 'src/')), false)
+  for (const name of included) assert.ok(paths.has(base + name), `missing runtime file: ${name}`)
+  for (const name of excluded) assert.equal(paths.has(base + name), false, `unexpected development file: ${name}`)
 })

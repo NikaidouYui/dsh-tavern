@@ -72,12 +72,19 @@ test('写锁靠文件存在互斥；崩溃后缺少属主记录的旧锁按年�
   assert.equal((await readdir(root)).includes('head.json.write-lock'), false)
 
   // A live writer's lock with its owner record still excludes others.
-  let release
-  const held = promotion.update(target, () => new Promise(resolve => { release = resolve }))
-  while (!(await readdir(root)).includes('head.json.write-lock')) await new Promise(resolve => setImmediate(resolve))
-  await assert.rejects(createDurableFilePromotion({ writeLockStaleMs: Number.MAX_SAFE_INTEGER }).write(target, 'other'), { code: 'DSH_TAVERN_WRITE_CONFLICT' })
-  release(undefined)
-  await held
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const held = promotion.update(target, () => {
+    entered.resolve()
+    return release.promise
+  })
+  await Promise.race([entered.promise, held])
+  try {
+    await assert.rejects(createDurableFilePromotion({ writeLockStaleMs: Number.MAX_SAFE_INTEGER }).write(target, 'other'), { code: 'DSH_TAVERN_WRITE_CONFLICT' })
+  } finally {
+    release.resolve()
+    await held
+  }
   assert.equal(await readFile(target, 'utf8'), 'saved')
 })
 
@@ -97,4 +104,25 @@ test('a durable write fsyncs its data but not the write-lock owner record', asyn
   for (let index = 0; index < 3; index++) await promotion.write(path.join(root, 'chat.json'), JSON.stringify({ index }))
   assert.equal(callers.filter(caller => caller === 'writeTarget').length, 3, 'each write fsyncs its data')
   assert.equal(callers.filter(caller => caller === 'withWriteLock').length, 0, 'the lock owner record is not fsynced')
+})
+
+test('readWithVersion matches version() across missing, promoted, and pending files', async function (t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-tavern-read-version-'))
+  t.after(async function () { await rm(root, { recursive: true, force: true }) })
+  const target = path.join(root, 'novel.txt')
+  const files = createDurableFilePromotion({ writerId: 'writer-a' })
+
+  assert.equal(await files.readWithVersion(target), undefined)
+
+  await files.write(target, 'first')
+  const first = await files.readWithVersion(target)
+  assert.equal(first.bytes.toString('utf8'), 'first')
+  assert.equal(first.version, await files.version(target))
+  assert.ok(first.version.length > 0)
+
+  await files.write(target, 'second version')
+  const second = await files.readWithVersion(target)
+  assert.equal(second.bytes.toString('utf8'), 'second version')
+  assert.equal(second.version, await files.version(target))
+  assert.notEqual(second.version, first.version)
 })

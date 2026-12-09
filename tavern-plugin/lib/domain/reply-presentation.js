@@ -5,6 +5,10 @@ export { editableReplyParts, projectDisplayParts, hasHtmlCodeBlock, displayModeO
 import { visibleTemplateDisplay, annotateTemplateStatusParts } from './template-variable-display.js'
 import { createHash } from 'node:crypto'
 import { applyTavernRegexText } from './tavern-regex-display.js'
+import { encodeOpeningIdentity, replaceOpeningIdentities } from './opening-identity.js'
+import { mvuStatusConfirmed } from './status-view-declaration.js'
+import { stripStyleReferenceMarkup } from './style-reference-protocol.cjs'
+import { mobileScaled } from './mobile-runtime.js'
 
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
@@ -12,9 +16,9 @@ function str(value) {
 
 /** Display refreshes resolve identity only; never replay stateful/random macros. */
 export function resolveDisplayIdentityMacros(value, options = {}) {
-  return str(value).replace(/\{\{\s*(user|char)\s*\}\}|<(user|char)>/gi, (token, macro, legacy) => {
-    if ((macro || legacy).toLowerCase() === 'user') return str(options.macroState?.userName) || '你'
-    return str(options.charName) || token
+  return replaceOpeningIdentities(str(value), (name, syntax, token) => {
+    const value = name === 'user' ? str(options.macroState?.userName) || '你' : str(options.charName)
+    return value ? encodeOpeningIdentity(value, syntax) : token
   })
 }
 
@@ -30,8 +34,9 @@ function targetOptions(options, isMarkdown) {
 /** A provider already resolved its output. Only split display parts; never run macros or regexes. */
 export function projectProcessedReply(value) {
   const text = str(value)
-  const display = projectDisplayParts(text)
-  return { sourceText: text, projectionText: text, sessionText: text, displayText: text,
+  const displayText = stripStyleReferenceMarkup(text)
+  const display = projectDisplayParts(displayText)
+  return { sourceText: text, projectionText: text, sessionText: text, displayText,
     displayMode: display.parts.some(part => part.kind === 'html') ? 'html' : 'markdown',
     displayParts: display.parts, warnings: display.warnings, applied: { session: [], display: [] } }
 }
@@ -55,23 +60,25 @@ export function projectReplyLayers(value, options = {}) {
   const scripts = Array.isArray(options.regexScripts) ? options.regexScripts : []
   const session = applyTavernRegexText(projectionText, scripts, targetOptions(options, false))
   const displayOptions = targetOptions(options, true)
-  let display = applyTavernRegexText(projectionText, scripts, displayOptions)
+  const displayScripts = options.displayRegexScripts || scripts
+  let display = applyTavernRegexText(projectionText, displayScripts, displayOptions)
   // Some cards encode dialogue inside now_plot. Recover an omitted wrapper
   // only when that card's own active renderer recognizes the repaired text.
   // Never persist this display repair into model context or editable source.
   if (projectionText.split('\n').some(line => /^\s*@bubble:/.test(stripBubbleCodeQuote(line))) && !/<\/?now_plot\b/i.test(projectionText)) {
-    const candidates = scripts.filter(script =>
+    const candidates = displayScripts.filter(script =>
       str(script.findRegex).includes('<now_plot>') &&
       str(script.replaceString).includes('@bubble')
     )
     const wrapped = '<now_plot>\n' + projectionText + '\n</now_plot>'
     const probe = applyTavernRegexText(wrapped, candidates, displayOptions)
     if (probe.applied.length > 0) {
-      display = applyTavernRegexText(wrapped, scripts, displayOptions)
+      display = applyTavernRegexText(wrapped, displayScripts, displayOptions)
       display.warnings.push('气泡显示：已为卡片渲染规则补齐缺失的 now_plot 标签（仅显示）')
     }
   }
   if (options.resolveIdentity !== false) display.text = resolveDisplayIdentityMacros(display.text, options)
+  display.text = stripStyleReferenceMarkup(display.text)
   const displayProjection = projectDisplayParts(display.text)
   const displayMode = displayProjection.parts.some(part => part.kind === 'html') ? 'html' : 'markdown'
 
@@ -116,14 +123,27 @@ function isDegenerateTemplateDisplay(html, sourceText, options = {}) {
   return stripHtmlTags(html) === expected
 }
 
+// Existing formatting may already contain the card's warning. Replace only the
+// exact fragment for this gate, without replaying templates or other rewrites.
+function restoreMvuStatusDisplay(text, options) {
+  const displayOptions = targetOptions(options, true)
+  for (const marker of options.mvuStatusGates.markers) {
+    const warning = applyTavernRegexText(marker, options.regexScripts, displayOptions).text.trim()
+    if (!warning || !text.includes(warning)) continue
+    const panel = applyTavernRegexText(marker, options.mvuStatusGates.rules, displayOptions).text.trim()
+    if (panel !== warning) text = text.replaceAll(warning, () => resolveDisplayIdentityMacros(panel, options))
+  }
+  return text
+}
+
 /** Bound retained projection data as well as entry count; oversized replies bypass caching. */
-export function createReplyHistoryProjector({ maxCacheBytes = 16 * 1024 * 1024, maxCacheEntries = 2048 } = {}) {
+export function createReplyHistoryProjector({ maxCacheBytes = mobileScaled(16, 8) * 1024 * 1024, maxCacheEntries = mobileScaled(2048, 512) } = {}) {
   const cache = new Map()
   let bytes = 0, hits = 0, misses = 0, copies = 0
   function digest(value) { return createHash('sha256').update(value).digest('hex') }
-  function projectCached(sourceText, projectionText, options, signature) {
+  function projectCached(sourceText, projectionText, options, signature, confirmed = false) {
     const key = createHash('sha256').update(signature).update(String(sourceText.length) + ':')
-      .update(sourceText).update(String(projectionText.length) + ':').update(projectionText).digest('hex')
+      .update(sourceText).update(String(projectionText.length) + ':').update(projectionText).update(confirmed ? '1' : '0').digest('hex')
     let item = cache.get(key)
     if (item) {
       hits++
@@ -131,7 +151,8 @@ export function createReplyHistoryProjector({ maxCacheBytes = 16 * 1024 * 1024, 
       cache.set(key, item)
     } else {
       misses++
-      const projected = projectReplyLayers(sourceText, Object.assign({}, options, { projectionText }))
+      const projected = projectReplyLayers(sourceText, { ...options, projectionText,
+        displayRegexScripts: confirmed ? options.mvuStatusGates.rules : undefined })
       const value = { displayText: projected.displayText, displayMode: projected.displayMode,
         displayParts: projected.displayParts, warnings: projected.warnings }
       // This is a conservative payload estimate, not a measurement of V8 heap usage.
@@ -173,6 +194,8 @@ export function createReplyHistoryProjector({ maxCacheBytes = 16 * 1024 * 1024, 
       const projectionText = Object.prototype.hasOwnProperty.call(message, 'projectionText')
         ? str(message.projectionText)
         : sourceText
+      const confirmed = options.mvuStatusGates?.markers.some(marker => projectionText.includes(marker)) && mvuStatusConfirmed(message)
+        && !/<\/?UpdateVariable(?:variable)?>/i.test(projectionText)
 
       const templateDisplay = message.tavernPluginData?.template_display
       const validDisplay = templateDisplay && templateDisplay.source === sourceText && templateDisplay.swipe === (message.swipeId || 0)
@@ -183,9 +206,10 @@ export function createReplyHistoryProjector({ maxCacheBytes = 16 * 1024 * 1024, 
       // zero-regex ordinaryDisplay path instead of discarding its HTML conversion.
       const frozenHostRegex = message.bodyHostRegexApplied === true || message.bodyPluginProjection === true
       if (frozenHostRegex || message.bodyRegenerationProcessed === true && !ordinaryDisplay) {
-        const displayText = frozenHostRegex ? str(message.displayText ?? projectionText) : projectionText
+        let displayText = frozenHostRegex ? str(message.displayText ?? projectionText) : projectionText
+        if (confirmed && !message.bodyPluginProjection) displayText = restoreMvuStatusDisplay(displayText, options)
         const processed = projectProcessedReply(displayText)
-        projections.push({ version: 2, turn, text: displayText,
+        projections.push({ version: 2, turn, text: processed.displayText,
           mode: processed.displayMode,
           parts: ordinaryDisplay ? annotateTemplateStatusParts(processed.displayParts, templateDisplay.html) : processed.displayParts,
           warnings: frozenHostRegex && Array.isArray(message.projectionWarnings) ? [...message.projectionWarnings] : [...processed.warnings] })
@@ -213,8 +237,9 @@ export function createReplyHistoryProjector({ maxCacheBytes = 16 * 1024 * 1024, 
         continue
       }
       const projected = ordinaryDisplay
-        ? projectCached(sourceText, templateDisplay.formattingText, { ...options, regexScripts: [] }, signatureOf({ ...options, regexScripts: [] }))
-        : projectCached(sourceText, projectionText, options, signature)
+        ? projectCached(sourceText, confirmed ? restoreMvuStatusDisplay(templateDisplay.formattingText, options) : templateDisplay.formattingText,
+          { ...options, regexScripts: [] }, signatureOf({ ...options, regexScripts: [] }))
+        : projectCached(sourceText, projectionText, options, signature, confirmed)
       // Copy emitted projections; callers must never mutate cached parts.
       copies++
       projections.push({

@@ -1,20 +1,19 @@
-import { promptSection } from './prompt-section.js'
 import { scriptForState } from './script-layout.js'
+import { scriptPassagesText } from './script-read-text.js'
 import { projectAgentContent, projectAgentMessageText } from './runtime-content-projection.js'
 import { createBackgroundTaskCoordinator } from './background-task-coordinator.js'
-import { CHARACTER_DESIGN_READ_TOOL, CHARACTER_DESIGN_SAVE_TOOL } from './character-design-document.js'
+import { sessionEvents } from './session-events.js'
+import { storyEventTurn } from './session-upgrade-references.js'
+import { isDeepStrictEqual } from 'node:util'
+import { buildGuideRequest } from './turn-guides.js'
 
-// Prompt prose source: task-specific additions, unchanged in phase 1.
+// Prompt prose source: task-specific additions.
 const TASK_PROMPT_PROSE = Object.freeze({
-  p001: "\n\nExtra user requirements:\n",
-  p002: "\n\nThe extra requirements don't change the ",
-  p003: "script direction, 1-choice count or type rules.",
-  p004: "actor grouping, per-tab count, featured combination or global event/scene rules.",
-  p005: "\n\nChoice point: story revision ",
-  p006: "; latest story turn ",
-  p007: ". Continue from the end of the latest story text with its current identities, names, place and time; don't roll renamed or finished plot back to the card's opening.",
+  p006: "\nAdvance the story from the latest story turn ",
+  p007: " (stay faithful to the story's genre and tone, and avoid repeating recent turns' circling or low-movement reactions).",
   p008: "\nPlayer's name in this session: ",
-  p009: " (if the story has clearly renamed them, the latest story wins)."
+  p009: " (if the story has clearly renamed them, the latest story wins).",
+  p010: "\nThis is a fresh retry for the same turn. Avoid repeating or paraphrasing these earlier rejected directions—offer genuinely different angles, bigger strides, or fresher developments fitting the story's tone:\n"
 })
 
 
@@ -22,7 +21,7 @@ const TASK_PROMPT_PROSE = Object.freeze({
 export const PROMPT_PROSE = Object.freeze({
   // the background session is persistent, so a repeat request at the same choice point
   // sees its earlier accepted submission; the model must not treat that as already done.
-  p001: "Generate the choices by the rules above. This is a new request: submit with candidate_submit_choices now, even if this session already submitted choices before — earlier submissions were for earlier requests and don't count for this one."
+  p001: "Submit new choices for this request with candidate_submit_choices."
 })
 
 
@@ -148,9 +147,12 @@ function validatedChoices(source, scriptMode, logger) {
   return actions.slice(0, 4).concat(scenes.slice(0, 1))
 }
 
-function parseSubmittedChoices(args, { card, chat, scriptMode = false, lenientGlobal = false, logger } = {}) {
+function parseSubmittedChoices(args, { card, chat, scriptMode = false, expanded, lenientGlobal = false, logger } = {}) {
   const payload = args !== null && typeof args === 'object' ? args : {}
   if (Array.isArray(payload.actors) && payload.actors.length > 0) {
+    if (!scriptMode && expanded === false && !lenientGlobal) {
+      throw new Error('少量候选请提交 actions（4 条行动）和 scene（1 条场景切换）')
+    }
     const seenTexts = new Set()
     const actorMap = new Map()
     for (const entry of payload.actors) {
@@ -212,6 +214,11 @@ function parseSubmittedChoices(args, { card, chat, scriptMode = false, lenientGl
     for (const [name, actions] of actorMap.entries()) {
       if (actions.length > 0) groups.push({ name, actions })
     }
+    // An in-flight or older foreground reply can still carry the grouped format.
+    if (expanded === false) {
+      const actions = groups.flatMap(group => group.actions.map(item => ({ type: 'action', ...item })))
+      return validatedChoices(actions.concat(scenes.map(item => ({ type: 'scene', ...item }))), false, logger)
+    }
     const featuredChoices = []
     const rawFeatured = Array.isArray(payload.featured) ? payload.featured : []
     for (const entry of rawFeatured) {
@@ -272,6 +279,9 @@ function parseSubmittedChoices(args, { card, chat, scriptMode = false, lenientGl
     return choices
   }
 
+  if (!scriptMode && expanded === true && !lenientGlobal) {
+    throw new Error('大量候选请提交 actors、event、scene 和多角色精选 featured')
+  }
   const rawActions = Array.isArray(payload.actions) ? payload.actions : []
   const actions = rawActions.map(function (item) {
     const text = typeof item === 'string' ? item : str(item && item.text)
@@ -287,22 +297,88 @@ function parseSubmittedChoices(args, { card, chat, scriptMode = false, lenientGl
   return validatedChoices(items, scriptMode, logger)
 }
 
-function buildMessages(chat, card, selection, now, limit = 3) {
-  const source = [], history=chat.messages || []
-  for(let index=history.length-1;index>=0 && source.length<Math.max(1,Number(limit)||3);index--){
-    const message=history[index]
-    if(message?.role!=='assistant')continue
-    const text=messageText(message,card,chat)
-    if(text!=='')source.unshift({message,text})
+const MAX_CANDIDATE_USER_CHARS = 600
+const MAX_RETRY_AVOID_CHOICES = 5
+const MAX_RETRY_CHOICE_CHARS = 50
+
+function previousChoicesForSameReply(chat, messageId) {
+  const saved = chat?.candidates
+  const currentId = str(messageId).trim()
+  if (!saved || currentId === '' || str(saved.messageId).trim() !== currentId) return []
+  const raw = Array.isArray(saved.choices) ? saved.choices : []
+  if (raw.length === 0) return []
+  // 大量模式优先列出精选与全局项，少量模式取前几条，控制重试提示体积。
+  const featured = raw.filter(item => item?.type === 'featured')
+  const globals = raw.filter(item => item?.type === 'event' || item?.type === 'scene')
+  const prioritized = featured.length > 0 ? featured.concat(globals) : raw
+  const out = []
+  for (const item of prioritized) {
+    if (out.length >= MAX_RETRY_AVOID_CHOICES) break
+    const text = str(item?.text).replace(/\s+/g, ' ').trim()
+    if (!text) continue
+    const clipped = text.length > MAX_RETRY_CHOICE_CHARS ? text.slice(0, MAX_RETRY_CHOICE_CHARS) + '…' : text
+    if (!out.includes(clipped)) out.push(clipped)
+  }
+  return out
+}
+
+function isHiddenHistoryMessage(message) {
+  return message?.tavernHidden === true || message?.is_hidden === true || message?.hidden === true
+}
+
+function buildMessages(chat, card, selection, now, limit = 3, { includeUser = false } = {}) {
+  const history = chat.messages || []
+  const maxAssistants = Math.max(1, Number(limit) || 3)
+  const assistantIndices = []
+  for (let index = history.length - 1; index >= 0 && assistantIndices.length < maxAssistants; index--) {
+    const message = history[index]
+    if (message?.role !== 'assistant' || isHiddenHistoryMessage(message)) continue
+    const text = messageText(message, card, chat)
+    if (text !== '') assistantIndices.unshift({ index, text })
+  }
+  const source = []
+  if (includeUser && assistantIndices.length > 0) {
+    let start = assistantIndices[0].index
+    // 包含最早入选正文之前紧邻的玩家输入，帮助模型识别前几轮已经尝试过的方向。
+    for (let index = start - 1; index >= 0; index--) {
+      const candidate = history[index]
+      if (isHiddenHistoryMessage(candidate)) continue
+      const role = candidate?.role
+      if (role === 'assistant') break
+      if (role === 'user') {
+        start = index
+        break
+      }
+    }
+    const assistantByIndex = new Map(assistantIndices.map(item => [item.index, item.text]))
+    const end = assistantIndices[assistantIndices.length - 1].index
+    for (let index = start; index <= end; index++) {
+      const message = history[index]
+      if (isHiddenHistoryMessage(message)) continue
+      if (message?.role === 'assistant') {
+        const text = assistantByIndex.get(index)
+        if (text) source.push({ role: 'assistant', text })
+      } else if (message?.role === 'user') {
+        const text = messageText(message, card, chat).trim()
+        if (text !== '') {
+          const clipped = text.length > MAX_CANDIDATE_USER_CHARS ? text.slice(0, MAX_CANDIDATE_USER_CHARS) + '…' : text
+          source.push({ role: 'user', text: clipped })
+        }
+      }
+    }
+  } else {
+    for (const item of assistantIndices) source.push({ role: 'assistant', text: item.text })
   }
   const messages = []
   for (let index = 0; index < source.length; index++) {
     const item = source[index]
     messages.push({
       id: 'm' + index + '-' + now().toString(36),
-      role: 'assistant',
+      role: item.role,
       content: [{ type: 'text', text: item.text }],
-      source: { kind: 'model', provider: selection.provider, model: selection.model }
+      source: item.role === 'assistant'
+        ? { kind: 'model', provider: selection.provider, model: selection.model }
+        : { kind: 'user' }
     })
   }
   return messages
@@ -311,28 +387,43 @@ function buildMessages(chat, card, selection, now, limit = 3) {
 export const FOREGROUND_CHOICES_OPEN_TAG = '<story_choices>'
 export const FOREGROUND_CHOICES_CLOSE_TAG = '</story_choices>'
 
+const FOREGROUND_CANDIDATE_GUIDE = 'Apply the current Guide to the directions and wording of the choices. Start from the state reached in the completed prose. An event proposed by the Guide that has yet to play out can be a next-turn possibility.'
+
 export const FOREGROUND_CANDIDATES_PROMPT = [
   '<foreground_story_candidates>',
   'After finishing the story prose for this turn, append a `<story_choices>` block at the very end on a new line (inside `submit_story` `content` if using tool submission, or at the end of your text reply):',
   '<story_choices>',
   '{"actors":[{"name":"...","actions":["...","...","..."]},{"name":"...","actions":["...","...","..."]}],"event":"...","scene":"...","featured":[{"actors":["...","..."],"event":false,"scene":false,"text":"..."}]}',
   '</story_choices>',
+  FOREGROUND_CANDIDATE_GUIDE,
   'Requirements for the choices (~40 characters each for individual items, ~50–70 characters for featured combinations, in the story\'s language):',
+  '- Advance the story meaningfully while staying strictly faithful to its genre and tone (never force artificial conflict or intrigue where it does not belong): every choice should bring a clear next beat, decision, discovery, relationship step, or fresh shift—avoid pure micro-expressions, posture tweaks, passive waiting, or circling on recent turns\' back-and-forth.',
   '- `actors` lists the active characters in the scene, placing the current focal counterpart / spotlight partner FIRST:',
   '  - Follow the story\'s narrative perspective: if a first-person player avatar (`我`) is in the scene, include `"我"` with 3 actions; if the story is third-person or has no `"我"`, use actual character names and do not invent `"我"`.',
   '  - Include up to 3 active non-player characters currently in the scene or poised to intervene: 3 actions when 1 other character is present, or 2 actions each when 2–3 other characters are present (in pure third-person ensemble prose without a single player avatar, list 1–3 main present characters: 3 actions each for 1–2 characters, or 3 for the focal character and 2 each for the others when 3 characters are present).',
-  '  - State the acting character clearly in every action and span distinct angles (escalate momentum, shift initiative or posture, verbal/emotional tension, physical or environmental detail) with no overlap.',
-  '- `event` holds 1 sudden interaction, external interruption, or multi-party situation shift within the current scene.',
-  '- `scene` holds 1 scene-change direction transitioning to a new time, location, or incoming situation.',
-  '- `featured` holds 2–4 curated ensemble combinations for the default Featured tab: pick compatible intentions across different `actors` (and optionally `event` or `scene`), then blend and smooth them into ONE concise, cohesive, causal staging line instead of mechanically concatenating separate lines; combine at least 2 elements per item (2–3 characters from `actors`, or 1+ character with `event: true` or `scene: true`; omit or keep fewer only when a single character is completely alone).',
+  '  - State the acting character clearly in every action and vary both direction and stride with no overlap (mix direct forward progress, an unexpected/interesting angle true to the character, and introducing a fresh topic, detail, desire, or initiative).',
+  '- `event` holds 1 genre-fitting fresh development, sudden interaction, outside arrival, or unexpected shift within the current scene that adds real momentum.',
+  '- `scene` holds 1 substantive scene transition wrapping up a spent beat and moving to a new time, location, or next situation.',
+  '- `featured` holds 2–4 curated ensemble combinations for the default Featured tab: pick compatible, momentum-building intentions across different `actors` (and `event` or `scene`), then blend and smooth them into ONE concise, cohesive, causal staging line instead of mechanically concatenating separate lines; combine at least 2 elements per item (2–3 characters from `actors`, or 1+ character with `event: true` or `scene: true`; omit or keep fewer only when a single character is completely alone); span different strides and flavors (mix clear forward progress, a fresh turn or `event: true` development, and—when 3–4 items—a clean `scene: true` jump or surprising character-driven opening).',
   '- When `<plot_compass>` is active in context, you may optionally include `routeTags` (array aligned with `actions` on an actor group) and `routeTag` (on `featured` items) with the short 2–6 char route label.',
   '- Write as concrete director staging instructions matching the current tone and rating (both SFW and explicit NSFW are fully supported). Do not write anything after `</story_choices>`.',
   '</foreground_story_candidates>'
 ].join('\n')
 
-export function foregroundCandidatePrompt(chat) {
+const COMPACT_FOREGROUND_CANDIDATES_PROMPT = [
+  '<foreground_story_candidates>',
+  'After finishing the story prose, append exactly four distinct, story-advancing actions and one substantive scene transition for the next turn, in the story\'s language. Use this flat JSON block at the end of the prose (inside submit_story content when using tool submission):',
+  '<story_choices>',
+  '{"actions":["...","...","...","..."],"scene":"..."}',
+  '</story_choices>',
+  FOREGROUND_CANDIDATE_GUIDE,
+  'Stay strictly faithful to the story\'s genre and tone without forcing artificial conflict. Give each choice a clear step forward (decision, progress, fresh angle, new element, or another character\'s initiative) instead of circling with micro-reactions or repeated banter; make `scene` jump past a spent moment to a new time, place, or situation. Keep each choice short and concrete (~40 characters). End the reply at the closing tag.',
+  '</foreground_story_candidates>'
+].join('\n')
+
+export function foregroundCandidatePrompt(chat, expanded = false) {
   if ((chat?.mode || 'story') !== 'story' || chat?.backgroundTasks?.foregroundCandidates !== true) return ''
-  return FOREGROUND_CANDIDATES_PROMPT
+  return expanded ? FOREGROUND_CANDIDATES_PROMPT : COMPACT_FOREGROUND_CANDIDATES_PROMPT
 }
 
 // What may follow the real choices block: whitespace, comments, and the card
@@ -350,7 +441,7 @@ const CHOICES_TAIL_RE = /^(?:\s*(?:<!--[\s\S]*?-->|<\/?[a-zA-Z][\w:.-]*(?:\s[^>]
  * first-match search cut the round at that quote: the save then kept only the planning
  * text before it as the body, and the round showed an empty story.
  */
-export function extractForegroundStoryChoices(rawText, { card, chat, logger } = {}) {
+export function extractForegroundStoryChoices(rawText, { card, chat, expanded, logger } = {}) {
   const source = str(rawText)
   const lower = source.toLowerCase()
   const open = lower.lastIndexOf(FOREGROUND_CHOICES_OPEN_TAG)
@@ -365,7 +456,7 @@ export function extractForegroundStoryChoices(rawText, { card, chat, logger } = 
   if (payload === '') return { proseText, choices: null, hadTag: true }
   try {
     const parsed = parseJsonLenient(payload)
-    const choices = parseSubmittedChoices(parsed, { card, chat, scriptMode: false, lenientGlobal: true, logger })
+    const choices = parseSubmittedChoices(parsed, { card, chat, expanded, lenientGlobal: true, logger })
     return { proseText, choices, hadTag: true }
   } catch (_error) {
     return { proseText, choices: null, hadTag: true }
@@ -374,8 +465,13 @@ export function extractForegroundStoryChoices(rawText, { card, chat, logger } = 
 
 export const CANDIDATE_SUBMIT_TOOL_NAME = 'candidate_submit_choices'
 
+// The submission keeps its own attempts outside the round's lookup budget: reading the script never locks out the call
+// that saves the choices.
+const CANDIDATE_SUBMIT_ATTEMPTS = 5
+
 export const CANDIDATE_SUBMIT_TOOL = Object.freeze({
   name: CANDIDATE_SUBMIT_TOOL_NAME,
+  countsTowardLimit: false,
   description: '提交本轮候选项。自由故事提交 actors（按焦点对手戏角色优先排列的在场角色行动分组，含第一人称「我」或第三人称角色名）、event（1 条当前场景突发互动/事件）、scene（1 条场景切换），以及 featured（2–4 条由不同角色及可选事件/场景融合顺写而成的精简连贯精选调度）；剧本模式只提交 1 项变化，填入 actions 或 scene，另一项留空。',
   parameters: Object.freeze({
     type: 'object',
@@ -421,14 +517,29 @@ export const CANDIDATE_SUBMIT_TOOL = Object.freeze({
   })
 })
 
-export const SCRIPT_READ_TOOL = Object.freeze({
-  name: 'tavern_read_script',
-  description: '只读剧本：用 position 读取任意剧本块，或用 query 检索整本剧本，两者都不移动游标。position 和 query 二选一，只填一个。最多查询 6 次，用完后根据已有材料提交最终候选。',
+const COMPACT_CANDIDATE_SUBMIT_TOOL = Object.freeze({
+  name: CANDIDATE_SUBMIT_TOOL_NAME,
+  countsTowardLimit: false,
+  description: '提交本轮少量候选。actions 填 4 条行动，scene 填 1 条场景切换。',
   parameters: {
     type: 'object',
+    additionalProperties: false,
+    required: ['actions', 'scene'],
     properties: {
-      position: { type: 'integer', minimum: 1, description: '要读取的 1 起始剧本块号；总块数加 1 表示剧本结束。' },
-      query: { type: 'string', description: '要在整本剧本中检索的关键词。' }
+      actions: { ...CANDIDATE_SUBMIT_TOOL.parameters.properties.actions, minItems: 4 },
+      scene: { type: 'string', minLength: 1 }
+    }
+  }
+})
+
+export const SCRIPT_READ_TOOL = Object.freeze({
+  name: 'tavern_read_script',
+  description: '按段号读取剧本原文。查阅不改变剧本进度。',
+  parameters: {
+    type: 'object',
+    required: ['position'],
+    properties: {
+      position: { type: 'integer', minimum: 1, description: '要读的段号，从 1 编号。例如第 3 段填 3。' }
     },
     additionalProperties: false
   }
@@ -436,82 +547,30 @@ export const SCRIPT_READ_TOOL = Object.freeze({
 
 export const SCRIPT_POINT_TOOL = Object.freeze({
   name: 'tavern_point_script',
-  description: '请求把下一轮剧本游标定位到指定块。只能保持当前位置或向前跳，不能后退；总块数加 1 表示剧本结束。调用只暂存请求，候选成功后才会一起提交。',
-  countsTowardLimit: false,
+  description: '正文已经演到更后面的情节时，才指定下一轮从第几段接着写。候选提交成功后生效。',
   parameters: {
     type: 'object',
+    required: ['position'],
     properties: {
-      position: { type: 'integer', minimum: 1, description: '要定位的 1 起始剧本块号；只能保持或向前跳，总块数加 1 表示剧本结束。' }
+      position: { type: 'integer', minimum: 1, description: '下一轮续写的剧本段号' }
     },
     additionalProperties: false
   }
 })
 
-function scriptResearchAttempt(script, scriptWindow, card, chat) {
+function readCandidateScript(script, card, chat, call) {
   const total = script.chunks.length
-  const initial = Math.max(0, Math.min(total, Number(scriptWindow && scriptWindow.cursor) || 0))
-  let pointed = null
-
-  function positionResult(position, extra) {
-    if (position >= total) {
-      return Object.assign({
-        title: str(script.title), totalChunks: total, position: total + 1,
-        ended: true, message: '已经到达剧本结尾。', chunks: []
-      }, extra || {})
-    }
-    const chunk = script.chunks[position]
-    const projected = projectAgentContent(chunk.text, {
-      charName: str(card && card.name),
-      macroState: chat && chat.macroState
-    })
-    return Object.assign({
-      title: str(script.title), totalChunks: total, position: position + 1,
-      ended: false, chunks: [{ id: chunk.id, number: position + 1, text: projected.agentText }]
-    }, extra || {})
-  }
-
-  async function onToolCall(call) {
-    if (call === null || typeof call !== 'object') throw new Error('未知候选项研究工具')
-    const args = call.arguments !== null && typeof call.arguments === 'object'
-      ? call.arguments
-      : parseJsonLenient(call.arguments)
-    if (call.name === SCRIPT_POINT_TOOL.name) {
-      const requested = Number(args.position)
-      if (!Number.isInteger(requested) || requested < 1 || requested > total + 1) throw new Error('剧本定位的 position 必须是 1 到 ' + (total + 1) + ' 的整数')
-      const before = pointed === null ? initial : pointed
-      pointed = Math.max(before, requested - 1)
-      return JSON.stringify({
-        title: str(script.title), totalChunks: total,
-        requestedPosition: requested,
-        pointedAt: pointed >= total ? null : pointed + 1,
-        pointedToEnd: pointed >= total,
-        ignoredBackward: requested - 1 < before,
-        pending: true,
-        message: '定位请求已暂存；候选成功后才会提交。'
-      })
-    }
-    if (call.name !== SCRIPT_READ_TOOL.name) throw new Error('未知候选项研究工具')
-    const query = str(args.query).trim()
-    const hasQuery = query !== ''
-    const hasPosition = args.position !== undefined
-    if (Number(hasQuery) + Number(hasPosition) !== 1) throw new Error('读取剧本必须且只能提供 position 或 query')
-    if (hasQuery) {
-      const needle = query.toLocaleLowerCase()
-      const found = script.chunks.findIndex(function (chunk) { return str(chunk.text).toLocaleLowerCase().includes(needle) })
-      if (found < 0) {
-        return JSON.stringify({
-          title: str(script.title), totalChunks: total,
-          ended: false, notFound: true, message: '没有找到包含该关键词的剧本块。', chunks: []
-        })
-      }
-      return JSON.stringify(positionResult(found, { matchedQuery: query }))
-    }
-    const requested = Number(args.position)
-    if (!Number.isInteger(requested) || requested < 1 || requested > total + 1) throw new Error('读取剧本的 position 必须是 1 到 ' + (total + 1) + ' 的整数')
-    return JSON.stringify(positionResult(requested - 1))
-  }
-
-  return { onToolCall, pointedPosition: function () { return pointed } }
+  const args = call.arguments !== null && typeof call.arguments === 'object'
+    ? call.arguments
+    : parseJsonLenient(call.arguments)
+  const position = args?.position
+  if (!Number.isSafeInteger(position) || position < 1 || position > total + 1) throw new Error(`请用 position 指定第 1 至 ${total + 1} 段。`)
+  if (position > total) return '剧本到这里结束。'
+  const projected = projectAgentContent(script.chunks[position - 1].text, {
+    charName: str(card && card.name),
+    macroState: chat && chat.macroState
+  })
+  return scriptPassagesText([{ number: position, text: projected.agentText }])
 }
 
 export function createCandidateGenerator(options) {
@@ -524,7 +583,6 @@ export function createCandidateGenerator(options) {
   const scripts = options.scripts
   const timeline = options.timeline
   const tasks = options.tasks || createBackgroundTaskCoordinator({ store, timeline })
-  const characterDesign = options.characterDesign
   const waitUntilSettled = typeof options.waitUntilSettled === 'function' ? options.waitUntilSettled : async function () {}
   const now = typeof options.now === 'function' ? options.now : Date.now
   const logger = options.logger || console
@@ -540,12 +598,11 @@ export function createCandidateGenerator(options) {
     }
     let chat = await store.chatForSession(input.sessionId)
     if (chat === undefined || chat === null) throw new Error('当前会话没有绑定人物卡')
-    const mode = chat.mode || 'story'
-    if (mode === 'card') throw new Error('卡片模式不生成剧情候选项')
+    if (chat.mode === 'card') throw new Error('卡片模式不生成剧情候选项')
     const requestId = str(input.requestId).trim().slice(0, 160)
     let taskRun = null
     const activity = tasks.activity(chat)
-    if (activity.busy) {
+    if (activity.busy && activity.role === 'candidate') {
       try { taskRun = await tasks.begin(chat, 'candidate', { requestId, bindExistingSession: true, prepareCommit: input.prepareCommit }) }
       catch (_error) { throw new Error('后台 Agent 正在执行 ' + activity.role + '，请等待完成后再生成候选项') }
     }
@@ -565,7 +622,10 @@ export function createCandidateGenerator(options) {
     }
     await waitUntilSettled(chat)
     chat = await store.readChat(chat.id)
-    if (chat === undefined) throw new Error('聊天不存在')
+    if (chat && await options.followScriptBinding?.(chat)) chat = await store.readChat(chat.id)
+    if (!chat) throw new Error('聊天不存在')
+    const mode = chat.mode || 'story'
+    if (mode === 'card') throw new Error('卡片模式不生成剧情候选项')
     const expectedTimeline = { branchId: str(chat.timeline?.branchId), revision: Number(chat.timeline?.revision) || 0 }
     const cardPath = str(chat.cardPath || chat.cardId)
     const card = await store.readCard(cardPath, chat)
@@ -573,26 +633,33 @@ export function createCandidateGenerator(options) {
     const selection = model.selection(chat)
     if (selection === null || selection === undefined) throw new Error('没有可用的模型配置')
     const scriptMode = mode === 'script'
+    const expanded = !scriptMode && (await options.expandedCandidates?.(chat)) === true
+    const submitTool = scriptMode || expanded ? CANDIDATE_SUBMIT_TOOL : COMPACT_CANDIDATE_SUBMIT_TOOL
     let script = null
     let scriptWindow = null
     if (scriptMode) {
       script = scriptForState(await store.readScript(cardPath), chat.scriptState)
       if (script === undefined || !Array.isArray(script.chunks) || script.chunks.length === 0) throw new Error('剧本文件不存在，请重新为人物卡导入剧本')
-      scriptWindow = scripts.inspect({ script, state: chat.scriptState, request: { kind: 'choice' } })
+      scriptWindow = scripts.inspect({ script, state: chat.scriptState, request: { kind: 'choice', recommend: true } })
     }
-    const backgroundTasks = await options.backgroundTasks?.(chat)
-    const designEnabled = backgroundTasks?.characterDesign !== false
-    const task = prompt(scriptMode ? 'candidate-script' : 'candidate-story')
+    const task = prompt(scriptMode ? 'candidate-script' : expanded ? 'candidate-story' : 'candidate-story-compact')
     const preparedWorldbook = typeof options.worldBookContext === 'function' ? await options.worldBookContext(chat, card) : undefined
     const constantWorldBookContext = preparedWorldbook !== undefined ? preparedWorldbook.context : typeof options.stableWorldBookContext === 'function'
       ? await options.stableWorldBookContext(chat, card) : ''
-    const context = await planner.plan({ purpose: 'candidate', card, chat, task, scriptWindow, constantWorldBookContext })
-    taskRun = await tasks.begin(chat, 'candidate', { requestId, bindExistingSession: true, prepareCommit: input.prepareCommit, expectedTimeline })
+    const context = await planner.plan({
+      purpose: 'candidate', card, chat, task, scriptWindow, constantWorldBookContext,
+      guideRequest: buildGuideRequest({ stage: 'candidate', chat })
+    })
+    taskRun = await tasks.begin(chat, 'candidate', { requestId, bindExistingSession: true, prepareCommit: input.prepareCommit, expectedTimeline, queue: true })
     const duplicate = preparedValue()
     if (duplicate !== null) return duplicate
+    if ((taskRun.chat.mode || 'story') !== mode) {
+      const error = new Error('游玩模式已变化，请重新生成候选项')
+      await taskRun.fail(error)
+      throw error
+    }
     // expectedTimeline guards the prepared window; the task chat is metadata, not its body projection.
-    const currentScriptWindow = scriptMode ? scripts.inspect({ script, state: taskRun.chat.scriptState, request: { kind: 'choice' } }) : null
-    if (scriptMode && (currentScriptWindow.cursor !== scriptWindow.cursor || currentScriptWindow.sourceOffset !== scriptWindow.sourceOffset || currentScriptWindow.chunkSize !== scriptWindow.chunkSize)) {
+    if (scriptMode && !isDeepStrictEqual(taskRun.chat.scriptState, chat.scriptState)) {
       const error = new Error('剧本游标已变化，请重新生成候选项')
       await taskRun.fail(error)
       throw error
@@ -600,36 +667,28 @@ export function createCandidateGenerator(options) {
     const participantRequest = taskRun.participantRequest
     const persistentSessionId = str(participantRequest.sessionId)
     const guidance = str(input.guidance).trim().slice(0, 600)
-    let request = PROMPT_PROSE.p001
-    if (guidance !== '') request += TASK_PROMPT_PROSE.p001 + guidance + TASK_PROMPT_PROSE.p002 + (scriptMode ? TASK_PROMPT_PROSE.p003 : TASK_PROMPT_PROSE.p004)
-    // A synced participant revision records task commits, not delivery of story text.
-    // Always anchor choices in the current timeline, even in a persistent background session.
-    const recentMessages = buildMessages(chat, card, selection, now)
-    request += TASK_PROMPT_PROSE.p005 + taskRun.basedOn.revision +
-      TASK_PROMPT_PROSE.p006 + (chat.messages?.findLast(message => message.role === 'assistant')?.turn || 0) +
-      TASK_PROMPT_PROSE.p007
-    if (chat.macroState?.userName) request += TASK_PROMPT_PROSE.p008 + chat.macroState.userName + TASK_PROMPT_PROSE.p009
-    const messages = recentMessages.concat([{
-      id: 'choices-' + now().toString(36),
-      role: 'user',
-      content: [{ type: 'text', text: promptSection('candidate_request', request) }],
-      source: { kind: 'plugin:dsh-tavern' }
-    }])
-    const research = scriptMode ? scriptResearchAttempt(script, scriptWindow, card, chat) : null
+    const previousChoices = scriptMode ? [] : previousChoicesForSameReply(chat, input.messageId)
+    let request = '为眼下这一幕提交一个新选项。'
+    if (scriptMode) {
+      if (chat.macroState?.userName) request += `玩家是${chat.macroState.userName}，如有改名，以最新正文为准。`
+    } else {
+      request = PROMPT_PROSE.p001 + TASK_PROMPT_PROSE.p006 +
+        (chat.messages?.findLast(message => message.role === 'assistant')?.turn || 0) + TASK_PROMPT_PROSE.p007
+      if (chat.macroState?.userName) request += TASK_PROMPT_PROSE.p008 + chat.macroState.userName + TASK_PROMPT_PROSE.p009
+      if (previousChoices.length > 0) {
+        request += TASK_PROMPT_PROSE.p010 + previousChoices.map(item => '- ' + item).join('\n')
+      }
+    }
     let submittedChoices = null
     let submissionError = null
+    let submitAttempts = 0
+    let pointedPosition
     async function onToolCall(call) {
-      if (call && (call.name === CHARACTER_DESIGN_READ_TOOL.name || call.name === CHARACTER_DESIGN_SAVE_TOOL.name)) {
-        if (!designEnabled) return JSON.stringify({ ok: false, error: '人物设计已关闭' })
-        if (!characterDesign || typeof characterDesign.execute !== 'function') {
-          return JSON.stringify({ ok: false, retryable: false, error: '人物设计存储不可用，请继续完成候选生成' })
-        }
-        return await characterDesign.execute(chat.id, call)
-      }
       if (call && call.name === CANDIDATE_SUBMIT_TOOL_NAME) {
+        if (++submitAttempts > CANDIDATE_SUBMIT_ATTEMPTS) return JSON.stringify({ ok: false, retryable: false, error: '候选已提交 ' + CANDIDATE_SUBMIT_ATTEMPTS + ' 次仍未通过，本轮结束。' })
         try {
           const args = call.arguments !== null && typeof call.arguments === 'object' ? call.arguments : parseJsonLenient(call.arguments)
-          submittedChoices = parseSubmittedChoices(args, { card, chat, scriptMode, lenientGlobal: false, logger })
+          submittedChoices = parseSubmittedChoices(args, { card, chat, scriptMode, expanded, logger })
           submissionError = null
           return JSON.stringify({ ok: true, accepted: submittedChoices.length })
         } catch (error) {
@@ -638,7 +697,20 @@ export function createCandidateGenerator(options) {
           return JSON.stringify({ ok: false, retryable: true, error: str(error && error.message || error) })
         }
       }
-      if (research !== null) return research.onToolCall(call)
+      if (scriptMode && call?.name === SCRIPT_READ_TOOL.name) return readCandidateScript(script, card, chat, call)
+      if (scriptMode && call?.name === SCRIPT_POINT_TOOL.name) {
+        if (scriptWindow.ended) return '剧本已结束。'
+        const args = call.arguments !== null && typeof call.arguments === 'object'
+          ? call.arguments : parseJsonLenient(call.arguments)
+        const first = scriptWindow.cursor + 1
+        const position = args?.position
+        if (!Number.isSafeInteger(position) || position < first || position > scriptWindow.total) {
+          return `请选择第 ${first} 至 ${scriptWindow.total} 段。`
+        }
+        pointedPosition = position === first ? undefined : position
+        return `候选提交后从第 ${position} 段续写。`
+      }
+      if (scriptMode) return JSON.stringify({ ok: false, retryable: true, error: '当前剧本候选任务支持查阅、定位和提交候选。' })
       return JSON.stringify({ ok: false, retryable: true, error: '当前候选任务只允许调用 candidate_submit_choices' })
     }
     const callOptions = {
@@ -648,19 +720,16 @@ export function createCandidateGenerator(options) {
       sessionId: input.sessionId,
       task: 'candidate',
       turn: Number(chat.messages?.findLast(message => message.role === 'assistant')?.turn) || 0,
-      backgroundTasks,
       selection,
-      temperature: 0.8,
-      system: [
-        context.taskText,
-        ...(designEnabled ? ['若确实需要建立、补全或修订长期人物设计，在当前后台 Agent 内调用 skill 加载 character-design，并按 Skill 使用人物档案工具；在这个 Agent 里做就行，不另建 Agent。完成后继续提交候选项。'] : [])
-      ].join('\n\n'),
+      temperature: previousChoices.length > 0 ? 0.95 : 0.8,
+      system: context.taskText,
       backgroundContext: context.stableText,
       turnContext: context.dynamicText,
       candidateScriptWindow: context.candidateScriptWindow,
       systemPromptText: context.systemPromptText,
       postHistoryText: context.postHistoryText,
-      messages,
+      messages: buildMessages(chat, card, selection, now, 3, { includeUser: !scriptMode }),
+      candidateRequest: { text: request, guideText: context.guideText, guidance, scriptMode },
       persistent: true,
       persistentSessionId,
       rewindTo: participantRequest.rewindTo,
@@ -672,9 +741,9 @@ export function createCandidateGenerator(options) {
       try {
         await reportStage('generating')
         run = await model.runCandidate(Object.assign({}, callOptions, {
-          tools: [...(scriptMode ? [SCRIPT_READ_TOOL, SCRIPT_POINT_TOOL] : []), ...(designEnabled ? [CHARACTER_DESIGN_READ_TOOL, CHARACTER_DESIGN_SAVE_TOOL] : []), CANDIDATE_SUBMIT_TOOL],
+          tools: scriptMode ? [SCRIPT_READ_TOOL, SCRIPT_POINT_TOOL, submitTool] : [submitTool],
           onToolCall,
-          maxToolCalls: scriptMode ? 15 : 10,
+          ...(scriptMode ? { maxToolCalls: 15 } : {}),
           stopToolsWhen: function () { return submittedChoices !== null },
           acceptWithoutText: function () { return submittedChoices !== null }
         }))
@@ -698,7 +767,7 @@ export function createCandidateGenerator(options) {
           logger.error('dsh-tavern: 候选项输出无效:', str(error && error.message || error))
           logger.error('dsh-tavern: 候选项原始输出:', str(text).slice(0, 1200))
         }
-        await taskRun.fail(run).catch(function (persistError) {
+        await taskRun.commit({ stateChanged: false, participant }).catch(function (persistError) {
           if (logger && typeof logger.warn === 'function') logger.warn(`dsh-tavern: 候选输出无效后无法持久化终态：${str(persistError && persistError.message || persistError)}`)
         })
         throw candidateFailure('validating', '候选输出无效', error)
@@ -707,23 +776,21 @@ export function createCandidateGenerator(options) {
       let completed
       try {
         await reportStage('committing')
+        const scriptPosition = scriptMode && (pointedPosition !== undefined || scriptWindow.advances)
+          ? scripts.transition({ script, state: taskRun.chat.scriptState, event: { kind: 'candidate-position', cursor: pointedPosition } })
+          : null
         completed = await taskRun.commit({
-          // Choices change no story: only a script's cursor moves the story revision, which
-          // would otherwise void work fenced on it, like this turn's stage director.
-          stateChanged: scriptMode,
+          stateChanged: scriptPosition?.changed === true,
           headerOnly: true,
           participant,
           apply(draft) {
+            if ((draft.mode || 'story') !== mode) throw new Error('游玩模式已变化，请重新生成候选项')
             let scriptProjection
             if (scriptMode) {
-              const pointed = research.pointedPosition()
-              if (pointed === script.chunks.length) {
-                draft.scriptState = scripts.transition({ script, state: draft.scriptState, event: { kind: 'end' } }).state
-              } else if (Number.isInteger(pointed) && pointed >= 0) {
-                draft.scriptState = scripts.transition({ script, state: draft.scriptState, event: { kind: 'focus', cursor: pointed + 1 } }).state
-              }
-              const progress = scripts.inspect({ script, state: draft.scriptState, request: { kind: 'progress' } })
-              scriptProjection = { cursor: progress.cursor, ended: progress.cursor >= progress.totalChunks }
+              if (!isDeepStrictEqual(draft.scriptState, taskRun.chat.scriptState)) throw new Error('剧本游标已变化，请重新生成候选项')
+              if (scriptPosition) draft.scriptState = scriptPosition.state
+              const cursor = scriptPosition?.state.cursor ?? scriptWindow.cursor
+              scriptProjection = { cursor, ended: cursor >= scriptWindow.total }
             }
             draft.candidates = {
               messageId: str(input.messageId), choices, generatedAt: now(), script: scriptProjection,
@@ -735,13 +802,12 @@ export function createCandidateGenerator(options) {
           }
         })
       } catch (error) {
-        await taskRun.fail(run).catch(function (persistError) {
-          if (logger && typeof logger.warn === 'function') logger.warn(`dsh-tavern: 候选保存失败后无法持久化终态：${str(persistError && persistError.message || persistError)}`)
-        })
+        await taskRun.fail(run).catch(persistError => logger?.warn?.(`dsh-tavern: 候选保存失败后无法持久化终态：${str(persistError?.message || persistError)}`))
         throw candidateFailure('committing', '候选已经生成，但保存失败', error)
       }
       if (completed.status === 'missing') throw new Error('聊天不存在: ' + chat.id)
       if (completed.status !== 'committed') throw new Error('剧情状态已变化，本次候选项已作废，请重新生成')
+      if (!savedCandidates) throw new Error('游玩模式已变化，请重新生成候选项')
       await reportStage('publishing')
       return {
         messageId: savedCandidates.messageId,
@@ -763,14 +829,30 @@ export function createCandidateGenerator(options) {
     return await prepared.execute()
   }
 
+  function sameReply(chat, sessionId, askedId, savedId) {
+    const events = sessionEvents(options.sessionFor?.(sessionId))
+    const reply = id => events.findLast(event => event?.type === 'assistant/message' && event.data?.message?.id === id)
+    const asked = reply(askedId)
+    if (!asked) return false
+    const saved = reply(savedId)
+    // Foreground choices can be committed before the replacement reaches the host surface.
+    const operation = chat.timeline?.operations?.[chat.candidates.operationId]
+    const savedTurn = saved ? storyEventTurn(saved) : operation?.kind === 'body' ? Number(operation.turn) : 0
+    return savedTurn > 0 && storyEventTurn(asked) === savedTurn
+  }
+
   async function find(input) {
     const chat = await (store.stateForSession || store.chatForSession)(input.sessionId)
     if (chat === undefined || chat.candidates === null || typeof chat.candidates !== 'object') return null
-    // 前台候选项只留最近一轮（提交时无候选即清空）。页面手里的消息 id 可能是宿主
-    // 生成的另一套（工具回复、重新生成各有一个），所以页面按「最近一轮」读（latest），
-    // 其余调用方仍按消息 id 精确核对。
     const asked = str(input.messageId)
-    if (input.latest !== true && str(chat.candidates.messageId) !== asked) return null
+    const savedId = str(chat.candidates.messageId)
+    if (input.latest === true && chat.regenInProgress === true) return null
+    // A host may project a different message ID for the same reply. Only use the
+    // latest fallback for that reply (or when the host supplies no ID at all).
+    if (savedId !== asked) {
+      if (input.latest !== true) return null
+      if (asked !== '' && !sameReply(chat, input.sessionId, asked, savedId)) return null
+    }
     const isScript = (chat.mode || 'story') === 'script'
     const limit = isScript ? 1 : MAX_SAVED_STORY_CHOICES
     const choices = Array.isArray(chat.candidates.choices) ? chat.candidates.choices.map(function (item) {

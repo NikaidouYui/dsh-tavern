@@ -8,25 +8,62 @@
             if (saved?.saved === true) tavernStoryInputChanged(hostWindow, sessionId);
             return saved;
         }
+        const tavernPlayerInputAdmissions = (function () {
+            const counts = new Map(), listeners = new Set();
+            function publish() { listeners.forEach(listener => listener()); }
+            return {
+                subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+                pending(sessionId) { return counts.has(sessionId); },
+                begin(sessionId) {
+                    const count = (counts.get(sessionId) || 0) + 1;
+                    counts.set(sessionId, count);
+                    if (count === 1) publish();
+                    let finished = false;
+                    return function () {
+                        if (finished) return;
+                        finished = true;
+                        const remaining = counts.get(sessionId) - 1;
+                        if (remaining) counts.set(sessionId, remaining);
+                        else { counts.delete(sessionId); publish(); }
+                    };
+                }
+            };
+        })();
+        function useTavernPlayerInputSubmitting(props) {
+            const snapshot = () => tavernPlayerInputAdmissions.pending(props.sessionId);
+            const local = React.useSyncExternalStore(tavernPlayerInputAdmissions.subscribe, snapshot, snapshot);
+            const accepted = props.useSession(state => Boolean(state?.pendingSubmissions?.length));
+            return local || accepted;
+        }
         // The host's visible composer owns its own submit pipeline. Observe its
         // existing request id and persist that player row independently of prompt/LLM.
         function installTavernPlayerInputPersistence(ctx, hostWindow) {
             hostWindow = hostWindow || window;
             if (typeof ctx?.sessions?.binding !== "function" || typeof ctx?.sessions?.list?.subscribe !== "function") return function () {};
             const originals = new Map();
+            const pending = new Set();
             function install(sessionId) {
                 const session = ctx.sessions.binding(sessionId)?.session;
                 if (!session || originals.has(session) || typeof session.beginSubmission !== "function") return;
                 const begin = session.beginSubmission;
                 function wrapped(input) {
-                    const handle = begin.call(session, input);
                     const text = typeof input?.text === "string" ? input.text.trim() : "";
-                    if (handle?.requestId && text) Promise.resolve()
+                    if (!text) return begin.call(session, input);
+                    // The local send starts before the host acknowledges it or sets running.
+                    const release = tavernPlayerInputAdmissions.begin(sessionId);
+                    function retire() { pending.delete(retire); release(); }
+                    pending.add(retire);
+                    let handle;
+                    try {
+                        handle = begin.call(session, { ...input, onRetire(result) { retire(); input.onRetire?.call(this, result); } });
+                    } catch (error) { retire(); throw error; }
+                    if (handle?.requestId) Promise.resolve()
                         .then(function () { return persistTavernPlayerInput(hostWindow, sessionId, text, handle.requestId); })
                         .catch(function (error) {
-                            if (typeof tavernErrorHub !== "undefined") tavernErrorHub.report("保存玩家输入", error);
+                            if (typeof tavernErrorHub !== "undefined") tavernErrorHub.report((globalThis.__dshTavernT?.("assistantRenderer.5148ac9d") ?? "保存玩家输入"), error);
                             else console.warn("dsh-tavern: 保存玩家输入失败", error);
                         });
+                    else retire();
                     return handle;
                 }
                 originals.set(session, { begin: begin, wrapped: wrapped });
@@ -40,6 +77,7 @@
             sync();
             return function () {
                 stop();
+                pending.forEach(retire => retire());
                 for (const [session, record] of originals) if (session.beginSubmission === record.wrapped) session.beginSubmission = record.begin;
                 originals.clear();
             };
@@ -67,11 +105,11 @@
                     if ((ch === '"' || ch === "'") && (i === start || /[\s=]/.test(line[i - 1]))) { quote = ch; continue; }
                     if (ch === '|') { stages.push(line.slice(start, i).trim()); start = i + 1; }
                 }
-                if (quote) throw slashError('人物卡命令引号未闭合');
+                if (quote) throw slashError((globalThis.__dshTavernT?.("assistantRenderer.a33c5542") ?? "人物卡命令引号未闭合"));
                 stages.push(line.slice(start).trim());
                 return stages.map(function (stage) {
                     const match = /^\/(pass|return|findentry|findlore|findwi)(?:\s+([\s\S]*))?$/i.exec(stage);
-                    if (!match) throw slashError('暂不支持这条人物卡命令管道；/pass 和 /findentry 只能与只读命令组合，未发送消息');
+                    if (!match) throw slashError((globalThis.__dshTavernT?.("assistantRenderer.d1c60b33") ?? "暂不支持这条人物卡命令管道；/pass 和 /findentry 只能与只读命令组合，未发送消息"));
                     const command = match[1].toLowerCase();
                     let text = match[2] || '';
                     if (command === 'pass' || command === 'return') return { command: 'pass', text: decodeSlashText(text) };
@@ -80,7 +118,7 @@
                         const named = /^([a-zA-Z_]\w*)=/.exec(text);
                         if (!named) break;
                         const key = named[1];
-                        if (!['file', 'field'].includes(key) || Object.hasOwn(args, key)) throw slashError('不支持或重复的 /findentry 参数: ' + key);
+                        if (!['file', 'field'].includes(key) || Object.hasOwn(args, key)) throw slashError((globalThis.__dshTavernT ? globalThis.__dshTavernT("assistantRenderer.dec802ab", { p0: key }) : ('不支持或重复的 /findentry 参数: ' + key)));
                         text = text.slice(named[0].length);
                         let end = 0;
                         if (text[0] === '"' || text[0] === "'") {
@@ -89,7 +127,7 @@
                                 if (text[end] === '\\') { end++; continue; }
                                 if (text[end] === quote) { end++; break; }
                             }
-                            if (end < text.length && !/\s/.test(text[end])) throw slashError('/findentry 引号后需要空格');
+                            if (end < text.length && !/\s/.test(text[end])) throw slashError((globalThis.__dshTavernT?.("assistantRenderer.70ca8b69") ?? "/findentry 引号后需要空格"));
                         } else {
                             while (end < text.length && !/\s/.test(text[end])) end++;
                         }
@@ -97,8 +135,8 @@
                         text = text.slice(end).trimStart();
                     }
                     const field = args.field || 'key';
-                    if (!args.file) throw slashError('/findentry 需要 file=当前世界书名称（或 current）');
-                    if (!['key', 'keysecondary', 'comment', 'name', 'content', 'uid'].includes(field)) throw slashError('暂不支持 /findentry 字段: ' + field);
+                    if (!args.file) throw slashError((globalThis.__dshTavernT?.("assistantRenderer.7313df1b") ?? "/findentry 需要 file=当前世界书名称（或 current）"));
+                    if (!['key', 'keysecondary', 'comment', 'name', 'content', 'uid'].includes(field)) throw slashError((globalThis.__dshTavernT ? globalThis.__dshTavernT("assistantRenderer.828937c0", { p0: field }) : ('暂不支持 /findentry 字段: ' + field)));
                     return { command: 'findentry', file: args.file, field: field, text: decodeSlashText(text) };
                 });
             }
@@ -157,14 +195,15 @@
                 if (options && typeof options.inputText === "string") {
                     const text = options.inputText.trim();
                     const binding = ctx.sessions.binding(sessionId);
-                    if (!text || !binding) return Promise.reject(new Error("开局消息为空或原对话已关闭"));
+                    if (!text || !binding) return Promise.reject(new Error((globalThis.__dshTavernT?.("assistantRenderer.89ee2e73") ?? "开局消息为空或原对话已关闭")));
                     const requestId = createSubmissionRequestId();
+                    const release = tavernPlayerInputAdmissions.begin(sessionId);
                     return persistPlayerInput(sessionId, text, requestId)
                         .then(function () { return binding.session.prompt([{ type:"text", text:text }], "queue", undefined, requestId); })
                         .then(function (result) {
-                            if (!result?.ok) throw new Error(result?.error?.message || "消息发送失败");
+                            if (!result?.ok) throw new Error(result?.error?.message || (globalThis.__dshTavernT?.("assistantRenderer.f8b613c0") ?? "消息发送失败"));
                             return { submitted:true };
-                        });
+                        }).finally(release);
                 }
                 if (/^\s*\/(?:pass|return|findentry|findlore|findwi)(?:\s|$)/i.test(String(line))) return executeReadPipeline(String(line), sessionId);
                 if (/^\/ejs(?:-refresh)?(?:\s|$)/.test(String(line))) return rpc("executeFullTemplateCommand", {text:line}, sessionId).then(function(result){return result.pipe;});
@@ -175,7 +214,7 @@
                 const unsupported = pipes.find((part, index) => part[1] !== "/trigger" || index !== pipes.length - 1);
                 if (!draftMatch && (/^\/cut(?:\s|$)/.test(String(line)) || unsupported || (pipes.length && !/^\/send\s/.test(String(line))))) {
                     const command = unsupported ? unsupported[1] : /^\/cut(?:\s|$)/.test(String(line)) ? "/cut" : pipes[0][1];
-                    const error = new Error("暂不支持人物卡命令管道中的 " + command + "，未发送消息。当前支持 /send … | /trigger；/cut 删除楼层尚未实现。");
+                    const error = new Error((globalThis.__dshTavernT ? globalThis.__dshTavernT("assistantRenderer.7cc2f84c", { p0: command }) : ("暂不支持人物卡命令管道中的 " + command + "，未发送消息。当前支持 /send … | /trigger；/cut 删除楼层尚未实现。")));
                     error.code = "UNSUPPORTED_SLASH_PIPELINE";
                     return Promise.reject(error);
                 }
@@ -184,16 +223,17 @@
 				const triggerMatch = /^\/trigger(?:\s+await=(true|false))?\s*$/i.exec(String(line || ""));
 				const triggerOnly = Boolean(triggerMatch);
 				if (!draftMatch && !triggerOnly && (!sendOnly || !sendOnly[1].trim()) && (!match || !match[1].trim())) {
-                    if (!ctx.remote?.commands?.execute) return Promise.reject(new Error("当前酒馆没有注册这条命令"));
+                    if (!ctx.remote?.commands?.execute) return Promise.reject(new Error((globalThis.__dshTavernT?.("assistantRenderer.5cc4fd6d") ?? "当前酒馆没有注册这条命令")));
                     return ctx.remote.commands.execute(sessionId, String(line), []).then(function (execution) {
-                        if (!execution) throw new Error("当前酒馆没有注册这条命令");
-                        if (execution.result?.kind === "error") throw new Error(execution.result.text || "命令执行失败");
+                        if (!execution) throw new Error((globalThis.__dshTavernT?.("assistantRenderer.5cc4fd6d") ?? "当前酒馆没有注册这条命令"));
+                        if (execution.result?.kind === "error") throw new Error(execution.result.text || (globalThis.__dshTavernT?.("assistantRenderer.b852bcda") ?? "命令执行失败"));
+                        if (/^\s*\/(?:hide|unhide)(?:\s|$)/i.test(String(line))) storyChanged(sessionId);
                         return String(execution.result?.text || "");
                     });
                 }
 				const actx = ctx.sessions.scope(sessionId);
 				const conversation = ctx.get("conversation");
-				if (!actx || !conversation) return Promise.reject(new Error("当前对话输入框不可用"));
+				if (!actx || !conversation) return Promise.reject(new Error((globalThis.__dshTavernT?.("common.55a6bee6") ?? "当前对话输入框不可用")));
 				const input = conversation.input.for(actx);
 				if (draftMatch) { pendingSend.delete(sessionId); input.setDraft(draftMatch[1] || ""); return Promise.resolve({ drafted: true }); }
 				if (sendOnly) {
@@ -201,7 +241,7 @@
 					input.setDraft(sendOnly[1]);
 					return Promise.resolve({ drafted: true, deferred: true, pipe: "" });
 				}
-                if (submitting.has(sessionId)) return Promise.reject(new Error("本局正在提交生成，请等待当前操作完成"));
+                if (submitting.has(sessionId)) return Promise.reject(new Error((globalThis.__dshTavernT?.("assistantRenderer.3f436b56") ?? "本局正在提交生成，请等待当前操作完成")));
                 function actualDraft() {
                     const state = input.state && typeof input.state.getSnapshot === "function" ? input.state.getSnapshot() : null;
                     return state && typeof state.draft === "string" ? state.draft : undefined;
@@ -221,7 +261,7 @@
                 const submissionRequestId = submitDraftText === undefined ? null : pendingEntry ? pendingEntry.requestId : createSubmissionRequestId();
                 // DSH requires nonempty prompt content. Helper messages are already
                 // persisted; admit a continuation without resending them or touching the draft.
-                const triggerContent = [{ type: "text", text: "继续。" }];
+                const triggerContent = [{ type: "text", text: (globalThis.__dshTavernT?.("assistantRenderer.4607f301") ?? "继续。") }];
                 const waitForCompletion = options?.waitForCompletion !== false && String((match && match[2]) || (triggerMatch && triggerMatch[1]) || "").toLowerCase() !== "false";
                 function consumePending() {
                     if (pendingSend.get(sessionId) === pendingEntry) pendingSend.delete(sessionId);
@@ -230,15 +270,15 @@
                     if (stagedSend !== undefined) {
                         const currentDraft = actualDraft();
                         if (pendingSend.get(sessionId) !== pendingEntry || (currentDraft !== undefined && currentDraft !== stagedSend)) {
-                            throw new Error("输入草稿已变化，请重新发送");
+                            throw new Error((globalThis.__dshTavernT?.("assistantRenderer.a01d901b") ?? "输入草稿已变化，请重新发送"));
                         }
                     }
-                    if (!binding?.session) throw new Error("当前对话已关闭");
+                    if (!binding?.session) throw new Error((globalThis.__dshTavernT?.("assistantRenderer.6d693c29") ?? "当前对话已关闭"));
                     if (useNativeTrigger) return binding.session.prompt(triggerContent, "queue");
                     return binding.session.prompt([{ type: "text", text: submitDraftText }], "queue", undefined, submissionRequestId);
                 }
                 function accept(result) {
-                    if (!result?.ok) throw new Error(result?.error?.message || "生成提交失败");
+                    if (!result?.ok) throw new Error(result?.error?.message || (globalThis.__dshTavernT?.("assistantRenderer.5b0da540") ?? "生成提交失败"));
                     submissionAccepted = true;
                     if (submitDraftText !== undefined && actualDraft() === submitDraftText) input.setDraft("");
                     consumePending();
@@ -268,12 +308,12 @@
                         }
                         function inspect() {
                             const summary = sessions.getSnapshot().byId[sessionId];
-                            if (!summary) { finish(new Error("当前对话已关闭")); return; }
+                            if (!summary) { finish(new Error((globalThis.__dshTavernT?.("assistantRenderer.6d693c29") ?? "当前对话已关闭"))); return; }
                             if (summary.running === true) observedRun = true;
                             else if (observedRun) { runFinished = true; if (accepted) finish(); }
                         }
                         stop = sessions.subscribe(inspect);
-                        timer = hostWindow.setTimeout(function () { finish(new Error("等待开局生成完成超时")); }, 15 * 60 * 1000);
+                        timer = hostWindow.setTimeout(function () { finish(new Error((globalThis.__dshTavernT?.("assistantRenderer.4e6d2e3d") ?? "等待开局生成完成超时"))); }, 15 * 60 * 1000);
                         try {
                             Promise.resolve(submit()).then(function (result) {
                                 accept(result);
@@ -286,6 +326,7 @@
                 }
                 // Reserve synchronously so concurrent triggers cannot consume one staged send twice.
                 submitting.add(sessionId);
+                const release = submitDraftText === undefined ? null : tavernPlayerInputAdmissions.begin(sessionId);
                 return Promise.resolve().then(function () {
                     // Saving the player row is independent of Session/LLM acceptance.
                     if (submitDraftText !== undefined) return persistPlayerInput(sessionId, submitDraftText, submissionRequestId);
@@ -303,7 +344,7 @@
                         }
                     }
                     throw error;
-                }).finally(function () { submitting.delete(sessionId); });
+                }).finally(function () { submitting.delete(sessionId); release?.(); });
 			};
 			execute.readInput = readInputDraft;
 			return execute;
@@ -333,7 +374,7 @@
 					return function () { if (handler === next) handler = null; };
 				},
 				request: function (input) {
-					if (typeof handler !== "function") return Promise.reject(new Error("分叉功能尚未就绪，请刷新页面后重试"));
+					if (typeof handler !== "function") return Promise.reject(new Error((globalThis.__dshTavernT?.("assistantRenderer.27abaab8") ?? "分叉功能尚未就绪，请刷新页面后重试")));
 					return Promise.resolve(handler(input));
 				}
 			});
@@ -395,7 +436,7 @@
 					if (forking) return;
 					setForking(true);
 					try { await tavernConversationForkRequests.request({ sessionId: props.sessionId, turn: forkTurn }); }
-					catch (error) { tavernErrorHub.report("分叉对话", error); }
+					catch (error) { tavernErrorHub.report((globalThis.__dshTavernT?.("common.f8dd25ca") ?? "分叉对话"), error); }
 					finally { setForking(false); }
 				}
 				async function edit() {
@@ -405,21 +446,21 @@
 						const result = await rpc("getBodyEdit", { role: "user", turn, seq: data.seq }, props.sessionId);
 						window.dispatchEvent(new CustomEvent("dsh-tavern-open-body-edit", { detail: { sessionId: props.sessionId, edit: result.edit,
 							texts: result.edit.parts.filter(function (part) { return part.kind === "text"; }).map(function (part) { return part.text; }) } }));
-					} catch (error) { tavernErrorHub.report("编辑输入", error); }
+					} catch (error) { tavernErrorHub.report((globalThis.__dshTavernT?.("common.98e056db") ?? "编辑输入"), error); }
 					finally { setEditBusy(false); }
 				}
 				const renderedImages = renderTavernMessageImages(props, parts.images, "end");
 				const extras = parts.rest.map(function (block, index) {
-					return React.createElement("div", { key: index, className: "dsh-tavern-user-extra" }, React.createElement(DshUi.JsonBlock, { label: typeof props.t === "function" ? props.t("message.extraBlock") : "附加内容", payload: block, truncatedLabel: function (total) { return "内容过长（共 " + String(total) + " 项）"; } }));
+					return React.createElement("div", { key: index, className: "dsh-tavern-user-extra" }, React.createElement(DshUi.JsonBlock, { label: typeof props.t === "function" ? props.t("message.extraBlock") : (globalThis.__dshTavernT?.("assistantRenderer.c38f0432") ?? "附加内容"), payload: block, truncatedLabel: function (total) { return (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.b82aeb4e", { p0: String(total) }) : ("内容过长（共 " + String(total) + " 项）")); } }));
 				});
 				const time = Number.isFinite(Number(data.time)) ? new Date(Number(data.time)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
 				const templateDisplay = typeof editedText === "string" ? null : liveState.view?.inputTemplateDisplays?.[turn];
 				return React.createElement("div", { className: "dsh-tavern-user-row" },
 					React.createElement("div", { className: "dsh-tavern-user-stack" }, renderedImages, (text !== "" || extras.length > 0) ? React.createElement("div", { className: "dsh-tavern-user-bubble" }, templateDisplay ? React.createElement(TavernMessageFrame, {content:templateDisplay,sessionId:props.sessionId,turn:turn,partIndex:"user-template",frameOwner:props.frameOwner,eager:true}) : React.createElement("div", { style: { whiteSpace: "pre-wrap" } }, text), extras) : null),
 					React.createElement("div", { className: "dsh-tavern-user-actions" }, time ? React.createElement("span", null, time) : null,
-						canEdit ? React.createElement(DshUi.Tooltip, { label: "编辑这条输入", side: "bottom" }, React.createElement("button", { type: "button", className: "dsh-tavern-user-edit", "aria-label": "编辑这条输入", disabled: editBusy, onClick: edit }, React.createElement(DshUi.IconEditOutlineRegular, null))) : null,
-						canFork ? React.createElement(DshUi.Tooltip, { label: forking ? "正在分叉…" : "从这一轮分叉", side: "bottom" }, React.createElement("button", { type: "button", className: "dsh-tavern-user-fork", "aria-label": "从这一轮分叉", disabled: forking, onClick: fork }, React.createElement(DshUi.IconBranchOutlineRegular, null))) : null,
-						React.createElement(DshUi.Tooltip, { label: copied ? "已复制" : "复制", side: "bottom" }, React.createElement("button", { type: "button", className: "dsh-tavern-user-copy", "aria-label": copied ? "已复制" : "复制", onClick: copy }, React.createElement(copied ? DshUi.IconCheckOutlineRegular : DshUi.IconCopyOutlineRegular, null))),
+						canEdit ? React.createElement(DshUi.Tooltip, { label: (globalThis.__dshTavernT?.("common.295f07f9") ?? "编辑这条输入"), side: "bottom" }, React.createElement("button", { type: "button", className: "dsh-tavern-user-edit", "aria-label": (globalThis.__dshTavernT?.("common.295f07f9") ?? "编辑这条输入"), disabled: editBusy, onClick: edit }, React.createElement(DshUi.IconEditOutlineRegular, null))) : null,
+						canFork ? React.createElement(DshUi.Tooltip, { label: forking ? (globalThis.__dshTavernT?.("common.a45a4265") ?? "正在分叉…") : (globalThis.__dshTavernT?.("common.8bda78f5") ?? "从这一轮分叉"), side: "bottom" }, React.createElement("button", { type: "button", className: "dsh-tavern-user-fork", "aria-label": (globalThis.__dshTavernT?.("common.8bda78f5") ?? "从这一轮分叉"), disabled: forking, onClick: fork }, React.createElement(DshUi.IconBranchOutlineRegular, null))) : null,
+						React.createElement(DshUi.Tooltip, { label: copied ? (globalThis.__dshTavernT?.("common.e381a576") ?? "已复制") : (globalThis.__dshTavernT?.("common.4edd1d00") ?? "复制"), side: "bottom" }, React.createElement("button", { type: "button", className: "dsh-tavern-user-copy", "aria-label": copied ? (globalThis.__dshTavernT?.("common.e381a576") ?? "已复制") : (globalThis.__dshTavernT?.("common.4edd1d00") ?? "复制"), onClick: copy }, React.createElement(copied ? DshUi.IconCheckOutlineRegular : DshUi.IconCopyOutlineRegular, null))),
 						React.createElement(messageDeletionFeature.Checkbox, { sessionId: props.sessionId, selector: messageDeletionFeature.userSelector(turn, data) }))
 				);
 			}
@@ -441,7 +482,7 @@
 				const view = state.view || current;
 				const auto = (view?.autoPolishedTurns || []).includes(Number(props.turn));
 				const polished = auto || (view?.polishedTurns || []).includes(Number(props.turn))
-					? React.createElement("div", { className: "dsh-tavern-auto-polished", title: (auto ? "正文写完后已按精修原则自动润色" : "这轮正文已精修") + "，「精修」页可对比和撤销" }, "已精修") : null;
+					? React.createElement("div", { className: "dsh-tavern-auto-polished", title: (auto ? (globalThis.__dshTavernT?.("assistantRenderer.1ceed80d") ?? "正文写完后已按精修原则自动润色") : (globalThis.__dshTavernT?.("assistantRenderer.a09addc0") ?? "这轮正文已精修")) + (globalThis.__dshTavernT?.("assistantRenderer.a81116b6") ?? "，「精修」页可对比和撤销") }, (globalThis.__dshTavernT?.("assistantRenderer.4d2a8eb5") ?? "已精修")) : null;
 				return receipt ? React.createElement(React.Fragment, null, React.createElement(TavernMvuReceipt, { ...props, receipt,
 					latest: props.turn === state.view?.settlementTurn, busy: Boolean(state.view?.activity?.busy) }), polished) : polished;
 			}
@@ -456,7 +497,7 @@
                 const sending = React.useRef(false);
                 const [error, setError] = React.useState("");
                 return React.createElement("div", {className:"dsh-tavern-hint", "data-dsh-script-message":true},
-                    React.createElement("p", null, status === "sent" ? "卡片消息已提交。" : "有一条卡片准备的消息尚未发送。"),
+                    React.createElement("p", null, status === "sent" ? (globalThis.__dshTavernT?.("assistantRenderer.42dd285d") ?? "卡片消息已提交。") : (globalThis.__dshTavernT?.("assistantRenderer.d4d764c7") ?? "有一条卡片准备的消息尚未发送。")),
                     React.createElement("button", {type:"button", className:"dsh-tavern-btn", disabled:status !== "idle", onClick:async function () {
                         if (sending.current) return;
                         sending.current = true; setStatus("sending"); setError("");
@@ -464,7 +505,7 @@
                             await props.executeSlash("", props.sessionId, {inputText:props.preparedText});
                             setStatus("sent");
                         } catch (err) { sending.current = false; setStatus("idle"); setError(String(err && err.message || err)); }
-                    }}, status === "sent" ? "已提交" : status === "sending" ? "正在提交…" : "发送卡片消息"),
+                    }}, status === "sent" ? (globalThis.__dshTavernT?.("assistantRenderer.61215789") ?? "已提交") : status === "sending" ? (globalThis.__dshTavernT?.("common.10b2dbd5") ?? "正在提交…") : (globalThis.__dshTavernT?.("assistantRenderer.c9784dc9") ?? "发送卡片消息")),
                     error ? React.createElement("p", {role:"alert"}, error) : null);
             }
 
@@ -734,7 +775,8 @@
 					pinned: true,
 					prevActive: Boolean(active),
 					lastTop: 0,
-					programmaticTop: null
+					programmaticTop: null,
+					rafId: 0
 				});
 				const useEffectHook = typeof React.useLayoutEffect === "function" ? React.useLayoutEffect : React.useEffect;
 				const syncToBottom = React.useCallback(function () {
@@ -758,8 +800,25 @@
 					if (active && !state.prevActive) state.pinned = true;
 					state.prevActive = Boolean(active);
 					if (!text) return;
-					syncToBottom();
+					if (typeof requestAnimationFrame !== "function") {
+						syncToBottom();
+						return;
+					}
+					if (state.rafId) return;
+					state.rafId = requestAnimationFrame(function () {
+						state.rafId = 0;
+						syncToBottom();
+					});
 				}, [active, text, syncToBottom]);
+				React.useEffect(function () {
+					return function () {
+						const state = stateRef.current;
+						if (state.rafId && typeof cancelAnimationFrame === "function") {
+							cancelAnimationFrame(state.rafId);
+							state.rafId = 0;
+						}
+					};
+				}, []);
 				const onScroll = React.useCallback(function (event) {
 					const el = event && event.currentTarget;
 					if (!el) return;
@@ -801,7 +860,7 @@
 					open: live,
 					onToggle: scroll ? scroll.onToggle : undefined
 				},
-					React.createElement("summary", null, live ? "思考中…" : "思考过程"),
+					React.createElement("summary", null, live ? (globalThis.__dshTavernT?.("common.29653ff3") ?? "思考中…") : (globalThis.__dshTavernT?.("common.bcc347f5") ?? "思考过程")),
 					React.createElement("pre", {
 						ref: scroll ? scroll.preRef : undefined,
 						onScroll: scroll ? scroll.onScroll : undefined
@@ -860,7 +919,7 @@
 					open: live,
 					onToggle: scroll ? scroll.onToggle : undefined
 				},
-					React.createElement("summary", null, live ? "思考中…" : "思考过程"),
+					React.createElement("summary", null, live ? (globalThis.__dshTavernT?.("common.29653ff3") ?? "思考中…") : (globalThis.__dshTavernT?.("common.bcc347f5") ?? "思考过程")),
 					React.createElement("pre", {
 						ref: scroll ? scroll.preRef : undefined,
 						onScroll: scroll ? scroll.onScroll : undefined
@@ -942,7 +1001,7 @@
                             cancelWait = null;
                             if (!inView()) return;
                             observer.disconnect();
-                            void requestOlderHistory(props.sessionId,currentView.historyWindow.from).catch(error=>tavernErrorHub.report("读取历史",error));
+                            void requestOlderHistory(props.sessionId,currentView.historyWindow.from).catch(error=>tavernErrorHub.report((globalThis.__dshTavernT?.("assistantRenderer.f6ddf1f0") ?? "读取历史"),error));
                         });
                     });
                     observer.observe(node);
@@ -957,14 +1016,12 @@
 				// slot abdicate to the native renderer and show the card's raw tags.
 				const fileMentions = typeof props.fileMentions === "function" ? props.fileMentions : props.tavernFileMentions;
 				const mentions = React.useMemo(function () { return owner === undefined || typeof fileMentions !== "function" ? undefined : fileMentions(owner); }, [owner, fileMentions]);
-				const copyLabel = props.t ? props.t("copy") : "复制", copiedLabel = props.t ? props.t("copied") : "已复制";
+				const copyLabel = props.t ? props.t("copy") : (globalThis.__dshTavernT?.("common.4edd1d00") ?? "复制"), copiedLabel = props.t ? props.t("copied") : (globalThis.__dshTavernT?.("common.e381a576") ?? "已复制");
 				const codeLabels = React.useMemo(() => ({ copyLabel, copiedLabel }), [copyLabel, copiedLabel]);
 				const superseded = galIsSuperseded(liveState.view, turn, storyTurn);
 				const forkStageSource = React.useMemo(() => ({ nativeTurn: turn, nodeId: props.node.id, order: props.node.anchorSeq, superseded }), [turn, props.node.id, props.node.anchorSeq, superseded]);
 				const waitingForHistory = Boolean(currentView?.historyWindow && ownsTurn && !projection && settled && storyTurn>0 && storyTurn<latestProjectionTurn);
 				const playView = isPlayMode(liveState.view && liveState.view.mode) && storyTurn > 0 && !sessionTransitioning && ownsTurn;
-				useTavernUiExtensions();
-				useTavernProseLayoutRevision();
 				const turnView = useTavernTurnView(props.sessionId);
 				const pluginMedia = useTavernPluginMedia(props.sessionId, storyTurn, playView && settled);
 				const pluginText = playView ? createTavernPluginTextContext({ items: pluginMedia.items, extras: [], sessionId: props.sessionId, turn: storyTurn, streaming: data.status === "running" }) : null;
@@ -1011,7 +1068,7 @@
                     return function () { item.removeAttribute(attribute); };
                 }, [recentFloor, eagerFloor, floorShown]);
                 const rendered = sessionTransitioning ? [React.createElement("div", { key: "switching", className: "dsh-tavern-session-switching", role: "status" },
-                    React.createElement("span", { className: "dsh-tavern-loading-line" }, React.createElement(Spinner, {}), React.createElement("span", null, "正在完成游戏初始化…")))] : waitingForHistory ? [React.createElement("div", {key:"history",role:"status"}, "正在读取历史内容…")] : deferredFloor ? [] : renderTavernAssistantBlocks({
+                    React.createElement("span", { className: "dsh-tavern-loading-line" }, React.createElement(Spinner, {}), React.createElement("span", null, (globalThis.__dshTavernT?.("common.ce4806da") ?? "正在完成游戏初始化…"))))] : waitingForHistory ? [React.createElement("div", {key:"history",role:"status"}, (globalThis.__dshTavernT?.("assistantRenderer.233d1e46") ?? "正在读取历史内容…"))] : deferredFloor ? [] : renderTavernAssistantBlocks({
 					// Publish native identity and this node's regeneration decision, not the whole view.
 					forkStageSource,
 					codeLabels,
@@ -1067,17 +1124,17 @@
 					selector: messageDeletionFeature.assistantSelector(turn, storyTurn, data) }) : null;
 				if (fold !== null && !foldOpen) {
 					return React.createElement("div", { ref: historyNode, className: "dsh-tavern-assistant" }, deletionNode, React.createElement("button", {
-						type: "button", className: "dsh-tavern-assistant-fold", "aria-expanded": false, title: "展开这一轮的原文",
+						type: "button", className: "dsh-tavern-assistant-fold", "aria-expanded": false, title: (globalThis.__dshTavernT?.("assistantRenderer.6ac65578") ?? "展开这一轮的原文"),
 						onClick: function () { tavernReplyFoldOpen.add(foldKey); setFoldRevision(function (value) { return value + 1; }); }
 					},
 						React.createElement("span", { className: "dsh-tavern-assistant-fold-paw", "aria-hidden": true }, "🐾"),
 						React.createElement("b", null, fold.summary),
-						React.createElement("span", { className: "dsh-tavern-assistant-fold-hint" }, "· 展开")));
+						React.createElement("span", { className: "dsh-tavern-assistant-fold-hint" }, (globalThis.__dshTavernT?.("assistantRenderer.a5880ed1") ?? "· 展开"))));
 				}
 				const foldBack = foldOpen ? React.createElement("button", {
-					type: "button", className: "dsh-tavern-assistant-fold-back", "aria-expanded": true, title: "收起到一行",
+					type: "button", className: "dsh-tavern-assistant-fold-back", "aria-expanded": true, title: (globalThis.__dshTavernT?.("assistantRenderer.7456bb1e") ?? "收起到一行"),
 					onClick: function () { tavernReplyFoldOpen.delete(foldKey); setFoldRevision(function (value) { return value + 1; }); }
-				}, "🐾 收起") : null;
+				}, (globalThis.__dshTavernT?.("assistantRenderer.23a728e5") ?? "🐾 收起")) : null;
 				const mvuReceiptNode = settled && ownsTurn ? React.createElement(TavernTurnMvuReceipt, { sessionId: props.sessionId, turn: storyTurn }) : null;
                 const inlineStatus = liveState.view?.statusBarPlacement === "body" && !sessionTransitioning && storyTurn > 0 && storyTurn === latestProjectionTurn && data.finalNode && tail?.closing?.finalNode?.seq === data.finalNode.seq
                     ? React.createElement(TavernInlineStatusRuntime, { sessionId: props.sessionId, executeSlash: props.executeSlash }) : null;
@@ -1085,7 +1142,7 @@
                 const greetingId = helper?.turnMessageIds?.[String(storyTurn)];
                 const openingNav = playView && settled && greetingId === 0 && helper?.openingHost
                     ? React.createElement(TavernOpeningNav, { sessionId: props.sessionId, opening: helper.openingHost, lifecycleRevision: Number(helper.lifecycleRevision) || 0 }) : null;
-                const stageEntry = playView && settled && greetingId === 0 ? tavernStageBoundary("舞台入口", React.createElement(GalStageOpeningEntry, { sessionId: props.sessionId })) : null;
+                const stageEntry = playView && settled && greetingId === 0 ? tavernStageBoundary((globalThis.__dshTavernT?.("common.0725417d") ?? "舞台入口"), React.createElement(GalStageOpeningEntry, { sessionId: props.sessionId })) : null;
                 const legacyGreeting = settled && !sessionTransitioning && greetingId === 0 && liveState.view?.tavernRuntimePolicy?.trustedCardMode;
                 const greetingSource = helper?.messages?.[0]?.message || "";
                 // Recover messages staged by earlier system versions, independent
@@ -1097,7 +1154,7 @@
                     ? React.createElement(TavernPreparedScriptMessage, {key:props.sessionId+":"+prepared.lifecycleRevision, sessionId:props.sessionId, preparedText:prepared.text, executeSlash:props.executeSlash}) : null;
                 const tavernBody = legacyGreeting ? React.createElement(TavernLegacyGreeting, {key:props.sessionId+":greeting", source:greetingSource, sessionId:props.sessionId, executeSlash:props.executeSlash}, rendered) : rendered;
                 // A plugin's look for the whole turn (registerTurnView) wraps Tavern's own rendering.
-                const body = playView && !waitingForHistory ? tavernTurnViewElement(turnView.view, { gameId: props.sessionId, turn: storyTurn, settled: settled, streaming: data.status === "running",
+                const body = playView && !waitingForHistory ? tavernTurnViewElement(turnView, { gameId: props.sessionId, turn: storyTurn, settled: settled, streaming: data.status === "running",
                     greeting: greetingId === 0, text: (data.blocks || []).filter(block => block && block.kind === "text").map(block => String(block.text || "")).join("\n"),
                     lines: bubbleCastLines(projection && projection.body) }, tavernBody) : tavernBody;
                 const refusalNotice = settled && !sessionTransitioning ? tavernModelRefusalNotice((data.blocks || []).filter(block => block && block.kind === "text").map(block => String(block.text || "")).join("\n")) : "";
@@ -1129,11 +1186,11 @@
 					if (forking) return;
 					setForking(true);
 					try { await tavernConversationForkRequests.request({ sessionId: props.sessionId, turn: forkTurn }); }
-					catch (error) { tavernErrorHub.report("分叉对话", error); }
+					catch (error) { tavernErrorHub.report((globalThis.__dshTavernT?.("common.f8dd25ca") ?? "分叉对话"), error); }
 					finally { setForking(false); }
 				}
-				return React.createElement(DshUi.Tooltip, { label: forking ? "正在分叉…" : "从这一轮分叉", side: "bottom" },
-					React.createElement("button", { type: "button", className: "dsh-tavern-message-fork", "aria-label": "从这一轮分叉", disabled: forking, onClick: fork },
+				return React.createElement(DshUi.Tooltip, { label: forking ? (globalThis.__dshTavernT?.("common.a45a4265") ?? "正在分叉…") : (globalThis.__dshTavernT?.("common.8bda78f5") ?? "从这一轮分叉"), side: "bottom" },
+					React.createElement("button", { type: "button", className: "dsh-tavern-message-fork", "aria-label": (globalThis.__dshTavernT?.("common.8bda78f5") ?? "从这一轮分叉"), disabled: forking, onClick: fork },
 						React.createElement(DshUi.IconBranchOutlineRegular, null)));
 			}
 			function TavernIllustrateAssistantAction(props) {
@@ -1195,7 +1252,7 @@
 				async function submitManual(event) {
 					event.preventDefault();
 					if (submitLockRef.current || manualBusy) return;
-					if (instruction.length > 2000) { setManualError("配图要求不能超过 2000 字"); return; }
+					if (instruction.length > 2000) { setManualError((globalThis.__dshTavernT?.("common.591e0d8c") ?? "配图要求不能超过 2000 字")); return; }
 					submitLockRef.current = true;
 					setManualBusy(true);
 					setManualError("");
@@ -1231,22 +1288,22 @@
 					});
 					return function () { cancelAnimationFrame(frame); };
 				}, [manualOpen]);
-				const label = busy ? "正在整理画面…" : "为这一轮配图";
+				const label = busy ? (globalThis.__dshTavernT?.("common.3ba01997") ?? "正在整理画面…") : (globalThis.__dshTavernT?.("assistantRenderer.368a9729") ?? "为这一轮配图");
 				return React.createElement(React.Fragment, null,
 					React.createElement(DshUi.Tooltip, { label: label, side: "bottom" },
 						React.createElement("button", Object.assign({ ref: buttonRef, type: "button", className: "dsh-tavern-message-fork dsh-tavern-message-illustrate", "aria-label": label, title: TAVERN_ILLUSTRATE_TITLE, disabled: busy }, press.handlers),
 							React.createElement(TavernIllustrateIcon, null))),
 					manualOpen ? React.createElement("section", { className: "dsh-tavern-illustration-instructions", "aria-labelledby": instructionTitleId },
 						React.createElement("form", { onSubmit: submitManual, onKeyDown: function (event) { if (event.key === "Escape" && !manualBusy) { event.preventDefault(); closeManual(); } } },
-							React.createElement("h2", { id: instructionTitleId, style: { margin: "0 0 6px", fontSize: "var(--fork-fs-heading)" } }, "本次配图要求"),
-							React.createElement("p", { style: { margin: "0 0 12px", color: "var(--dsw-alias-label-secondary, GrayText)", fontSize: "var(--fork-fs-meta)", lineHeight: 1.5 } }, "仅本次生图使用，不会保存到设置。可写视角、镜头、动作或想画的内容。"),
-							React.createElement(TextArea, { inputRef: instructionRef, rows: 4, maxLength: 2000, value: instruction, disabled: manualBusy, "aria-label": "本次配图要求（最多 2000 字）", placeholder: "例如：从门外侧拍摄，镜头略低；角色正在推开窗户。", onChange: function (text) { setInstruction(text); },
+							React.createElement("h2", { id: instructionTitleId, style: { margin: "0 0 6px", fontSize: "var(--fork-fs-heading)" } }, (globalThis.__dshTavernT?.("assistantRenderer.89ae9cfd") ?? "本次配图要求")),
+							React.createElement("p", { style: { margin: "0 0 12px", color: "var(--dsw-alias-label-secondary, GrayText)", fontSize: "var(--fork-fs-meta)", lineHeight: 1.5 } }, (globalThis.__dshTavernT?.("assistantRenderer.6f9e3d12") ?? "仅本次生图使用，不会保存到设置。可写视角、镜头、动作或想画的内容。")),
+							React.createElement(TextArea, { inputRef: instructionRef, rows: 4, maxLength: 2000, value: instruction, disabled: manualBusy, "aria-label": (globalThis.__dshTavernT?.("assistantRenderer.37bd1b80") ?? "本次配图要求（最多 2000 字）"), placeholder: (globalThis.__dshTavernT?.("common.afe7afdd") ?? "例如：从门外侧拍摄，镜头略低；角色正在推开窗户。"), onChange: function (text) { setInstruction(text); },
 								style: { boxSizing: "border-box", width: "100%", resize: "vertical", padding: "9px", borderRadius: "8px", border: "1px solid var(--dsw-alias-border-l2, currentColor)", background: "var(--dsw-specific-input-major, Canvas)", color: "var(--dsw-alias-label-primary, CanvasText)", font: "inherit" } }),
 							React.createElement("div", { style: { marginTop: "5px", textAlign: "right", color: "var(--dsw-alias-label-secondary, GrayText)", fontSize: "var(--fork-fs-meta)" } }, instruction.length + " / 2000"),
 							manualError ? React.createElement("div", { role: "alert", style: { marginTop: "8px", color: "var(--fork-danger)", fontSize: "var(--fork-fs-meta)" } }, manualError) : null,
 							React.createElement("div", { style: { display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "14px" } },
-								React.createElement("button", { type: "button", className: "dsh-tavern-btn", disabled: manualBusy, onClick: closeManual }, "取消"),
-								React.createElement("button", { type: "submit", className: "dsh-tavern-btn", disabled: manualBusy }, manualBusy ? "正在提交…" : "按要求配图")))) : null)
+								React.createElement("button", { type: "button", className: "dsh-tavern-btn", disabled: manualBusy, onClick: closeManual }, (globalThis.__dshTavernT?.("common.4d0b4688") ?? "取消")),
+								React.createElement("button", { type: "submit", className: "dsh-tavern-btn", disabled: manualBusy }, manualBusy ? (globalThis.__dshTavernT?.("common.10b2dbd5") ?? "正在提交…") : (globalThis.__dshTavernT?.("common.9eb42e1d") ?? "按要求配图"))))) : null)
 			}
 			function register(input) {
 				// uiWorkspace 由 dsh-client-ui-workspace 提供；缺失时（老宿主/未加载）退化为 sessions.retain。
@@ -1265,9 +1322,14 @@
 				}, "dsh-tavern: game script owner");
 				input.ctx.effect(function () {
 					return input.slots.inject("conversation.session.header.actions", function () { return input.slots.register({
-						name: "conversation.session.header.actions", id: "dsh-tavern-script-runtime", order: -140, label: "人物卡脚本运行时"
+						name: "conversation.session.header.actions", id: "dsh-tavern-script-runtime", order: -140, label: (globalThis.__dshTavernT?.("assistantRenderer.c4606174") ?? "人物卡脚本运行时")
 					}, function () { return React.createElement(TavernScriptRuntime, { owner: scriptOwner }); }); });
 				}, "dsh-tavern: conversation script lifecycle");
+				input.ctx.effect(function () {
+					return input.slots.inject("conversation.input.dock", function () { return input.slots.register({
+						name: "conversation.input.dock", id: "dsh-tavern-script-buttons", order: -105, label: (globalThis.__dshTavernT?.("common.7ff7a3c9") ?? "脚本按钮")
+					}, function (props) { return React.createElement(TavernScriptButtonMenu, { key: props.sessionId, owner: scriptOwner, sessionId: props.sessionId }); }); });
+				}, "dsh-tavern: card script buttons");
 				input.ctx.effect(function () {
 					return input.slots.inject("conversation.chat.node", function () { return input.slots.register({
 						name: "conversation.chat.node",
@@ -1286,7 +1348,7 @@
 						// 「流式显示思维链」开启时，已有正文后交给回复座位统一渲染；尚未出现正文前借宿步骤区先流式展示，不重不漏。
 						if (props.groupPart === "reasoning") return React.createElement(TavernAssistantReasoningSlot, { node: props.node });
 						if (String(props.node.data.finalNode?.messageId || '').startsWith('tavern-game-mode:')) {
-							return React.createElement('section', { className: 'dsh-tavern-game-foreground', 'aria-label': 'DM 前台记录' },
+							return React.createElement('section', { className: 'dsh-tavern-game-foreground', 'aria-label': (globalThis.__dshTavernT?.("assistantRenderer.07bb069c") ?? "DM 前台记录") },
 								React.createElement('div', { style: { whiteSpace: 'pre-wrap', lineHeight: 1.8 } }, (props.node.data.blocks || []).filter(block => block.kind === 'text').map(block => block.text).join('\n')),
 								React.createElement(tavernReplyObserverFeature.GameModeSurface, { sessionId: props.sessionId, foreground: true, messageId: props.node.data.finalNode.messageId }));
 						}

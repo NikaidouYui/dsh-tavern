@@ -61,7 +61,9 @@ test('page presentation owns one controller, hides inline views and can return a
       const useTavernUiExtensions=()=>0, tavernSessionSignals={subscribe:()=>()=>{}};
       const tavernPluginBoundary=()=>p=>p.children, randomId=()=>crypto.randomUUID();
       const tavernUiExtensions={gameModeView:()=>({owner:'test',page:true,render:p=>{
-        React.useEffect(()=>{p.advance(null)},[]); return React.createElement('span',null,'active game');
+        React.useEffect(()=>{p.advance(null)},[]);
+        return React.createElement(React.Fragment,null,React.createElement('span',null,'active game'),
+          React.createElement('button',{type:'button',onKeyDown:e=>{if(e.key==='Escape')e.preventDefault();}},'inner sheet'));
       }})};
       window.calls=0; window.views=0;
       const rpc=async (_,args)=>{
@@ -81,6 +83,167 @@ test('page presentation owns one controller, hides inline views and can return a
     await page.getByRole('dialog', { name: '专属游玩页面' }).waitFor()
     assert.equal(await page.getByText('active game', { exact: true }).count(), 1)
     assert.equal(await page.evaluate(() => window.calls), 1)
+    const dialog = page.getByRole('dialog', { name: '专属游玩页面' })
+    assert.equal(await dialog.evaluate(node => node.contains(document.activeElement)), true, 'focus moves into the page when it opens')
+    await page.getByRole('button', { name: 'inner sheet' }).focus()
+    await page.keyboard.press('Escape')
+    assert.equal(await dialog.count(), 1, 'an Esc the game handled itself does not close the page')
+    // A popup stack installed on document only after the page opened (its first menu) still closes its menu first.
+    await page.evaluate(() => { window.menuOpen = true; document.addEventListener('keydown', e => { if (e.key === 'Escape' && window.menuOpen) { window.menuOpen = false; e.preventDefault(); } }); })
+    await page.getByText('active game', { exact: true }).click()
+    await page.keyboard.press('Escape')
+    assert.equal(await dialog.count(), 1, 'Esc closes an open menu in the page before the page')
+    assert.equal(await page.evaluate(() => window.menuOpen), false)
+    await page.keyboard.press('Escape')
+    assert.equal(await dialog.count(), 0, 'Esc returns to the tavern')
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), '返回游戏页面', 'focus goes back to the way into the page')
+    assert.deepEqual(errors, [])
+  } finally { await browser.close() }
+})
+
+// A card declares that its new game starts its game mode at once (card dsh_tavern.gameMode, the list's `start`): the page
+// host creates the game with the lobby's own request and shows no lobby, on the stage (as its lease) or on the page.
+// Without the declaration the lobby opens the game as before; a failed start shows the lobby with the error.
+async function mountGameCard({ start, attached, failCreate = false }) {
+  const source = await readFile(new URL('../tavern-plugin/src/client/features/reply-observer.js', import.meta.url), 'utf8')
+  const surface = source.slice(source.indexOf('function TavernGameModeSurface('), source.indexOf('function TavernComposerSlot('))
+  const require = createRequire(import.meta.url)
+  let bundle = 'const modules = {};'
+  for (const [name, file] of [['react','react.production.js'],['scheduler','scheduler.production.js'],['react-dom','react-dom.production.js'],['react-dom/client','react-dom-client.production.js']]) {
+    bundle += `modules[${JSON.stringify(name)}]=(()=>{const module={exports:{}};const exports=module.exports;const require=n=>modules[n];${await readFile(join(dirname(require.resolve(name)), 'cjs', file), 'utf8')};return module.exports;})();`
+  }
+  const browser = await chromium.launch({ channel: process.env.TAVERN_BROWSER_CHANNEL, headless: true })
+  const page = await browser.newPage()
+  const errors = []; page.on('pageerror', e => errors.push(e.message))
+  await page.route('http://127.0.0.1/game-test', route => route.fulfill({ contentType: 'text/html', body: '<div id="app"></div>' }))
+  await page.goto('http://127.0.0.1/game-test')
+  await page.addScriptTag({ content: bundle + `
+    const React=modules.react, ReactDOM=modules['react-dom'];
+    const useTavernUiExtensions=()=>0, tavernSessionSignals={subscribe:()=>()=>{}};
+    const tavernPluginBoundary=()=>p=>p.children, randomId=()=>crypto.randomUUID();
+    const view={owner:'test',page:true,lobby:p=>React.createElement('button',{onClick:p.start},'lobby'),render:()=>React.createElement('span',null,'page game'),stage:{scene:p=>({seats:p.data.seats})}};
+    const tavernUiExtensions={gameModeView:()=>view};
+    window.creates=0; window.leases=[];
+    const tavernStageLeases={subscribe:()=>()=>{},attached:()=>${attached},publish:(id,lease)=>window.leases.push(lease.scene),release(){}};
+    let game=null;
+    const rpc=async (_,args)=>{
+      if(args.op==='view')return {mode:game};
+      if(args.op==='list')return {modes:[{key:'test:mode',title:'测试玩法',version:1}],start:${JSON.stringify(start)}};
+      if(args.op==='create'){window.creates++;if(${failCreate})throw new Error('玩法插件未加载，请恢复原插件');game={key:args.key,revision:1,cursor:0,length:1,foreground:false,data:{seats:12}};return {mode:game};}
+    };
+    ${surface}
+    modules['react-dom/client'].createRoot(document.getElementById('app')).render(React.createElement(TavernGameModeSurface,{sessionId:'game',pageHost:true}));
+  ` })
+  return { page, errors, close: () => browser.close() }
+}
+
+test('a card that declares its game mode opens its new game on the stage without a lobby', { skip: !process.env.TAVERN_BROWSER_CHANNEL }, async () => {
+  const { page, errors, close } = await mountGameCard({ start: 'test:mode', attached: true })
+  try {
+    await page.waitForFunction(() => window.leases.length > 0)
+    assert.equal(await page.evaluate(() => window.creates), 1, 'the game is created once')
+    assert.deepEqual(await page.evaluate(() => window.leases[0]), { seats: 12 }, 'the game takes the stage as its lease')
+    assert.equal(await page.getByRole('dialog', { name: '专属游玩页面' }).count(), 0, 'no game page over the stage')
+    assert.equal(await page.getByText('lobby').count(), 0)
+    assert.deepEqual(errors, [])
+  } finally { await close() }
+})
+
+test('with the stage off the declared game opens on its page, already started', { skip: !process.env.TAVERN_BROWSER_CHANNEL }, async () => {
+  const { page, errors, close } = await mountGameCard({ start: 'test:mode', attached: false })
+  try {
+    await page.getByText('page game').waitFor()
+    assert.equal(await page.evaluate(() => window.creates), 1)
+    assert.equal(await page.getByRole('dialog', { name: '专属游玩页面' }).count(), 1)
+    assert.equal(await page.getByText('lobby').count(), 0, 'no lobby before the game')
+    assert.deepEqual(errors, [])
+  } finally { await close() }
+})
+
+test('a card without the declaration opens its new game at the lobby, stage or not', { skip: !process.env.TAVERN_BROWSER_CHANNEL }, async () => {
+  for (const attached of [true, false]) {
+    const { page, errors, close } = await mountGameCard({ start: '', attached })
+    try {
+      await page.getByRole('button', { name: 'lobby' }).waitFor()
+      assert.equal(await page.evaluate(() => window.creates), 0, 'nothing starts before the player does')
+      await page.getByRole('button', { name: 'lobby' }).click()
+      await page.waitForFunction(() => window.creates === 1)
+      assert.deepEqual(errors, [])
+    } finally { await close() }
+  }
+})
+
+test('a declared start that fails shows the lobby with the error, to try again', { skip: !process.env.TAVERN_BROWSER_CHANNEL }, async () => {
+  const { page, errors, close } = await mountGameCard({ start: 'test:mode', attached: true, failCreate: true })
+  try {
+    await page.getByRole('alert').filter({ hasText: '玩法插件未加载' }).waitFor()
+    assert.equal(await page.getByRole('button', { name: 'lobby' }).count(), 1)
+    assert.equal(await page.evaluate(() => window.creates), 1, 'the start is not retried by itself')
+    assert.deepEqual(errors, [])
+  } finally { await close() }
+})
+
+test('dedicated game page holds Windows Desktop fullscreen while open and releases it on return', { skip: !process.env.TAVERN_BROWSER_CHANNEL }, async () => {
+  const source = await readFile(new URL('../tavern-plugin/src/client/features/reply-observer.js', import.meta.url), 'utf8')
+  const surface = source.slice(source.indexOf('function TavernGameModeSurface('), source.indexOf('function TavernComposerSlot('))
+  const inlineField = await readFile(new URL('../tavern-plugin/src/client/inline-field.js', import.meta.url), 'utf8')
+  const fullscreenHelper = inlineField.slice(inlineField.indexOf('function holdWindowFullscreen('), inlineField.indexOf('function useInlinePopup('))
+  const tavernCss = await readFile(new URL('../tavern-plugin/lib/client-assets/tavern.css', import.meta.url), 'utf8')
+  const require = createRequire(import.meta.url)
+  let bundle = 'const modules = {};'
+  for (const [name, file] of [['react','react.production.js'],['scheduler','scheduler.production.js'],['react-dom','react-dom.production.js'],['react-dom/client','react-dom-client.production.js']]) {
+    bundle += `modules[${JSON.stringify(name)}]=(()=>{const module={exports:{}};const exports=module.exports;const require=n=>modules[n];${await readFile(join(dirname(require.resolve(name)), 'cjs', file), 'utf8')};return module.exports;})();`
+  }
+  const browser = await chromium.launch({ channel: process.env.TAVERN_BROWSER_CHANNEL, headless: true })
+  try {
+    const page = await browser.newPage()
+    const errors = []; page.on('pageerror', e => errors.push(e.message))
+    await page.route('http://127.0.0.1/game-test', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><html data-windows-titlebar><body><div id="app"></div></body></html>' }))
+    await page.goto('http://127.0.0.1/game-test')
+    await page.addStyleTag({ content: tavernCss })
+    await page.addScriptTag({ content: bundle + `
+      const React=modules.react, ReactDOM=modules['react-dom'];
+      let fsEl = null;
+      window.fsLog = [];
+      Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => fsEl });
+      document.documentElement.requestFullscreen = async () => {
+        fsEl = document.documentElement;
+        window.fsLog.push('enter');
+        document.dispatchEvent(new Event('fullscreenchange'));
+      };
+      document.exitFullscreen = async () => {
+        fsEl = null;
+        window.fsLog.push('exit');
+        document.dispatchEvent(new Event('fullscreenchange'));
+      };
+      ${fullscreenHelper}
+      const useTavernUiExtensions=()=>0, tavernSessionSignals={subscribe:()=>()=>{}};
+      const tavernPluginBoundary=()=>p=>p.children, randomId=()=>crypto.randomUUID();
+      const tavernUiExtensions={gameModeView:()=>({owner:'test',page:true,render:()=>React.createElement('span',null,'active game')})};
+      const rpc=async (_,args)=>{
+        if(args.op==='view')return {mode:{key:'test',revision:1,cursor:0,length:1,foreground:false,data:{}}};
+        return {modes:[],start:''};
+      };
+      ${surface}
+      modules['react-dom/client'].createRoot(document.getElementById('app')).render(
+        React.createElement(TavernGameModeSurface,{sessionId:'game',pageHost:true})
+      );
+    ` })
+    await page.getByRole('dialog', { name: '专属游玩页面' }).waitFor()
+    await page.waitForFunction(() => window.fsLog.length === 1)
+    assert.deepEqual(await page.evaluate(() => window.fsLog), ['enter'])
+    // Fallback offset when not in fullscreen: below the 40px Windows titlebar overlay.
+    const topOutsideFullscreen = await page.evaluate(() => {
+      const dialog = document.querySelector('.dsh-tavern-game-page')
+      return getComputedStyle(dialog).top
+    })
+    assert.equal(topOutsideFullscreen, '40px')
+    await page.getByRole('button', { name: '返回酒馆', exact: true }).click()
+    await page.waitForFunction(() => window.fsLog.length === 2)
+    assert.deepEqual(await page.evaluate(() => window.fsLog), ['enter', 'exit'])
+    await page.getByRole('button', { name: '返回游戏页面', exact: true }).click()
+    await page.waitForFunction(() => window.fsLog.length === 3)
+    assert.deepEqual(await page.evaluate(() => window.fsLog), ['enter', 'exit', 'enter'])
     assert.deepEqual(errors, [])
   } finally { await browser.close() }
 })

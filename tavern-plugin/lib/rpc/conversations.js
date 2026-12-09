@@ -1,9 +1,9 @@
 // Save list, rename, delete, fork, import and export requests.
 // `deps` carries the services ../index.js builds; dispatchMethod routes by method name.
 export function createConversationHandlers(deps) {
-  const { appendStoryRounds, chatForSession, chatHistoryImporter, deleteChat, deleteChats,
-    exportConversation, exportGameSave, forkChat, importChatHistoryText, importGameSave, listTavernSessions,
-    prepareConversationFork, readTavernSettings, sessionInventory, str, updateChat } = deps
+  const { appendStoryRounds, chatForSession, chatHistoryImporter, conversationForks, deleteChat, deleteChats,
+    exportConversation, exportGameSave, importChatHistoryText, importGameSave, listTavernSessions,
+    readTavernSettings, sessionInventory, str, updateChat } = deps
   return {
     async listSessions(args) {
       const settings = await readTavernSettings()
@@ -32,7 +32,7 @@ export function createConversationHandlers(deps) {
       const games = {}
       for (const id of ids) {
         const chat = await chatForSession(id).catch(() => undefined)
-        if (chat) games[id] = { title: str(chat.title), cardName: str(chat.cardName) }
+        if (chat) games[id] = { title: str(chat.title), cardName: str(chat.cardName), cardPath: str(chat.cardPath) }
       }
       return { games }
     },
@@ -46,27 +46,13 @@ export function createConversationHandlers(deps) {
       return await deleteChat(args && args.chatId)
     },
     async prepareConversationFork(args) {
-      const plan = await prepareConversationFork(
-        args?.chatId, args?.sessionId, args?.turn, args?.messageIndex, args?.revision, args?.messageUid,
-        { duplicate: args?.duplicate === true }
-      )
-      return {
-        turn: plan.turn,
-        atSeq: plan.atSeq,
-        sourceRevision: plan.source._storageRevision,
-        messageIndex: plan.messageIndex,
-        messageUid: plan.messageUid,
-        storyDirect: plan.storyDirect === true,
-        duplicate: plan.duplicate === true
-      }
+      return await conversationForks.prepare(args ?? {})
     },
     async forkChat(args) {
-      return {
-        fork: await forkChat(
-          args?.chatId, args?.sessionId, args?.targetSessionId, args?.turn, args?.sourceRevision, args?.atSeq, args?.messageIndex, args?.messageUid,
-          { duplicate: args?.duplicate === true }
-        )
-      }
+      return { fork: await conversationForks.forkChat(args ?? {}) }
+    },
+    async forkCardWorkbench(args) {
+      return { fork: await conversationForks.forkWorkbench(args ?? {}) }
     },
     async getSessionInventory(args) {
       return await sessionInventory.read()
@@ -75,9 +61,24 @@ export function createConversationHandlers(deps) {
       return await exportConversation(args && args.chatId, args && args.sessionId, args && args.title)
     },
     async importGameSave(args) {
-      return await importGameSave(args)
+      if (!args?.uploadId) return await importGameSave(args)
+      const upload = await deps.uploads.take(args.uploadId)
+      try { return await importGameSave(args, { file: upload.file }) }
+      finally { await upload.remove() }
     },
     async exportGameSave(args) {
+      if (args?.delivery === 'url' && deps.transferExports) {
+        const exported = await exportGameSave(args && args.sessionId, { images: args && args.images !== false, format: 'buffer' })
+        const buffer = Buffer.isBuffer(exported?.buffer) ? exported.buffer : Buffer.from(str(exported?.base64), 'base64')
+        const stored = await deps.transferExports.put(buffer, exported.filename)
+        return {
+          filename: exported.filename,
+          downloadUrl: '/api/dsh-tavern/transfer-export/' + encodeURIComponent(exported.filename) + '?token=' + stored.token,
+          bytes: stored.bytes,
+          revisions: exported.revisions,
+          images: exported.images
+        }
+      }
       return await exportGameSave(args && args.sessionId, { images: args && args.images !== false })
     },
     async previewChatImport(args) {

@@ -18,25 +18,26 @@
 - 揭示记录在宿主侧：`profile-data/tavern/data/redaction/<session id>.json`，`{version:1, turns:{<原生轮次>:{source, marks:{"<段>:<第几处>": 点击次数}}}}`。`source` 是那一轮导演记录的 sourceKey，重新生成后不同，那一轮的点击作废、重新盖上。每次点击都记下（最多 3），黑条的擦痕按点击次数和种子重画。删除聊天时这个小文件不删（几百字节）。
 - RPC：`getStageRedactions {sessionId}`、`tapStageRedaction {sessionId, turn, source, para, index}`。
 
-## 提示词与工具 schema 字节（UTF-8 实测，2026-11-12）
+## 提示词与工具 schema 字节（UTF-8 实测，2026-11-12；规则 2026-11-23 改写后重测）
 
 | 分节 | 字节 |
 | --- | --- |
-| `redact-rule`（`prompts/redaction.txt`） | 579 |
+| `redact-rule`（`prompts/redaction.txt`） | 1151 |
 | `redact-guidance` 通用一句（`prompts/guidance.txt`） | 86 |
 | `redact-guidance` 一条 40 字左右的卡片遮挡指引 | 约 117 |
 | 指令语法行（`director.commands.presentation`） | 62 |
 | `stage_update` 工具 schema 里这条指令 | 286 |
 
-本卡开着本模组时，导演提示词多约 760 字节；工具 schema 按已安装模组冻结，安装后每张卡的导演工具都多 286 字节，开关不改 schema。正文模型的提示词和工具不变。
+卡声明了本模组时，导演提示词多约 1335 字节；工具 schema 按已安装模组冻结，安装后每张卡的导演工具都多 286 字节，开关不改 schema。正文模型的提示词和工具不变。
 
 ## 配音与没做的
 
 - **聊天楼层**照常显示原文。要盖住得改本体的 `src/client/ui/message-frame.js`（正文交给 Markdown 之前过一次文字标记），以后另提。
-- **配音**：整句照常合成，播到还盖着的词时人声压到约 5%，同时放 `client/noise.cjs` 现场生成的杂音（每次播放换种子，没有素材文件）；揭开以后重播念原文。浏览器朗读改念去掉被盖词的文字。舞台那边的接口：功能字段 `textMark` 的 `open(place, index)` 和 `noise(sampleRate, seed)`。
+- **配音**：整句照常合成（配音原文是译文、里面找不到被盖的原话时，按被盖的字在显示文字里的占比估计位置），翻到这一页时舞台自动播放的就是这一页带遮挡的配音，自动播放等它放完再翻页；播到还盖着的词时人声压到约 5%，同时放 `client/noise.cjs` 现场生成的杂音（每次播放换种子，没有素材文件）；揭开以后重播念原文。浏览器朗读改念去掉被盖词的文字。舞台那边的接口：功能字段 `textMark` 的 `open(place, index)` 和 `noise(sampleRate, seed)`。
 - 手机里显示的消息、逐字幕卡以外的视图（片段导出）不盖。
 
 ## 测试
 
 - `tests/redaction-marks.test.mjs`：标记查找与切分、清单声明、默认样式与遮挡指引、导演提交工具的逐字核对（离线导演夹具）、揭示记录、打字机里的遮挡、乱码与橡皮擦。
 - `tests/redaction-voice.test.mjs`：遮挡在句中的时间、混音器在遮挡时段压低人声并放杂音（暂停、结束、首字遮挡）、杂音按种子生成。
+- `tests/redaction-auto-voice-browser.test.mjs`：真实舞台上自动播放读到带遮挡的句子（中文配音和日语译文配音各一遍），等配音放完才翻页，播的那条配音带着遮挡。

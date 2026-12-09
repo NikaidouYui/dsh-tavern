@@ -4,11 +4,16 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import os from 'node:os'
+import fsPromises from 'node:fs/promises'
+import { Readable } from 'node:stream'
 import { mkdtemp, rm, readFile, writeFile, readdir, mkdir, lstat, utimes } from 'node:fs/promises'
 import { createAssetPackService } from '../src/pack-v2/service.js'
 import { createAssetPackService as createBuiltAssetPackService } from '../lib/pack-v2/service.js'
 import { checkedPath } from '../src/pack-v2/storage.js'
+import { castingVoiceKey } from '../src/pack-v2/library-search.js'
 import { sealPack, jsonBytes } from '../src/pack-v2/validation.js'
+import { upgradePackImages, upgradeFigureImages } from '../src/pack-v2/image-schema-upgrade.js'
+import skinContract from '../src/shared/stage-skin.cjs'
 import { writeZip } from '../src/zip.js'
 import { syntheticPack, png, digest, PACK_ID, FIGURE_ID, OTHER_PACK_ID } from '../../../../tests/fixtures/asset-packs/pack.mjs'
 
@@ -31,6 +36,53 @@ async function install(service, root, pack) {
 const rejected = code => error => { assert.equal(error.code,code); return true }
 const snap = result => result.snapshot
 
+test('a skin performance page round-trips as revision-bound HTML bytes', async t => {
+  const {service,root} = await fixture(t, {}, createBuiltAssetPackService)
+  const original = await syntheticPack(), pack = {manifest:structuredClone(original.manifest),files:new Map(original.files)}
+  const bundleKey = 'report-skin', assetKey = 'report'
+  const skin = {...structuredClone(skinContract.BUILTIN_STAGE_SKINS.classic), id:bundleKey, label:'Report', assets:{[assetKey]:'pages/report.html'}}
+  const document = Buffer.from('<!doctype html><p>Scene report</p>')
+  pack.manifest.assets.push({kind:'skins',id:bundleKey,name:'Report',recall:{mode:'constant',keywords:['report']},directorNote:'',bundleKey,entry:'skin.json'})
+  pack.manifest.bundles[bundleKey]={kind:'skin',entry:'skin.json',contentHash:'0'.repeat(64)}
+  pack.files.set(`bundles/${bundleKey}/skin.json`,jsonBytes(skin))
+  const file = `bundles/${bundleKey}/pages/report.html`
+  pack.files.set(file,document)
+  await sealPack(pack.manifest,pack.files,original)
+  const current = snap(await install(service,root,pack))
+  const ref = {packId:PACK_ID,kind:'skins',assetId:bundleKey}
+  const loaded = await service.readSkinAsset({ref,assetKey,expectedRevision:current.revision})
+  assert.equal(loaded.mime,'text/html')
+  assert.deepEqual(Buffer.from(loaded.bytes),document)
+  await assert.rejects(service.readSkinAsset({ref,assetKey:'unlisted',expectedRevision:current.revision}), rejected('ASSET_UNAVAILABLE'))
+  await assert.rejects(service.readSkinAsset({ref,assetKey,expectedRevision:current.revision + '-stale'}), rejected('ASSET_UNAVAILABLE'))
+
+  pack.files.set(file,Uint8Array.of(0x3c,0xff,0x3e))
+  await sealPack(pack.manifest,pack.files,original)
+  const bytes = await zip(root,pack)
+  await assert.rejects(service.inspectImport({bytes}), /not UTF-8 HTML/)
+})
+
+test('a carried pack skips an incompatible skin, not its other assets or integrity checks', async t => {
+  const {service} = await fixture(t, {}, createBuiltAssetPackService)
+  const pack = await syntheticPack()
+  const id = 'new-skin', entry = 'bundles/' + id + '/skin.json'
+  pack.manifest.assets.push({kind:'skins',id,name:'New skin',recall:{mode:'constant',keywords:[]},directorNote:'',bundleKey:id,entry:'skin.json'})
+  pack.manifest.bundles[id] = {kind:'skin',entry:'skin.json'}
+  pack.files.set(entry,jsonBytes({...skinContract.BUILTIN_STAGE_SKINS.classic,id,newOptionalField:true}))
+  await sealPack(pack.manifest,pack.files)
+  const inspect = (strictSkins, tamper) => service.inspectImportEntries({uploadHash:'a'.repeat(64),strictSkins,
+    entries:[['manifest.json',jsonBytes(pack.manifest)],...pack.files].map(([path,data]) => ({path,size:data.length,
+      stream:() => Readable.from([tamper && path === entry ? Buffer.alloc(data.length) : data])}))})
+  await assert.rejects(inspect(true), rejected('INVALID_SKIN'))
+  await assert.rejects(inspect(false, true), rejected('CONTENT_HASH_MISMATCH'))
+  const preview = await inspect(false)
+  assert.deepEqual(preview.skippedSkins,[{id,name:'New skin'}])
+  const installed = snap(await service.applyImport({inspectionId:preview.inspectionId,expectedRevision:preview.expectedRevision,decision:'install'}))
+  assert.deepEqual(installed.figures,upgradePackImages(pack).figures)
+  assert.deepEqual(installed.manifest.assets,pack.manifest.assets.filter(asset => asset.kind !== 'skins'))
+  assert.ok(installed.manifest.files.every(file => !file.path.startsWith('bundles/' + id + '/')))
+})
+
 test('v2 is path-free, exports a complete byte-verified pack and preserves sprite state trees', async t => {
   const {service,root} = await fixture(t), pack = await syntheticPack()
   const result = await install(service,root,pack), current = snap(result)
@@ -38,8 +90,9 @@ test('v2 is path-free, exports a complete byte-verified pack and preserves sprit
   // inert HTML has no import script risk; persistent widget grants were retired.
   assert.equal('widgetRisks' in result,false)
   assert.equal('inspectWidgetPermissions' in service,false)
-  assert.deepEqual(current.figures,pack.figures)
-  assert.deepEqual(current.sprites,pack.sprites)
+  const stored = upgradePackImages(pack)
+  assert.deepEqual(current.figures,stored.figures)
+  assert.deepEqual(current.sprites,stored.sprites)
   assert.equal(JSON.stringify(current).includes(root),false)
   const exported = await service.exportPack({packId:PACK_ID,expectedRevision:current.revision})
   const preview = await service.inspectImport({bytes:(await readSmallArchive(exported))})
@@ -87,6 +140,7 @@ test('voice catalogue reads figures but never the sprite documents of a pack', a
   const row = result.voices.find(v => v.ref.packId === PACK_ID && v.ref.voiceId === voiceId)
   assert.equal(row.revision,initial.revision); assert.equal(row.packName,initial.manifest.name)
   assert.deepEqual(row.users.map(u => u.id),[FIGURE_ID]); assert.equal(row.previewFigureId,FIGURE_ID)
+  assert.equal(row.sound,castingVoiceKey(initial.manifest.voiceLibrary.voices[voiceId]),'the audible voice, the same for its copies in other packs')
   assert.ok(Object.keys(initial.manifest.sprites).length)
   await assert.rejects(fresh.getPackSnapshot({packId:PACK_ID}))
 })
@@ -435,8 +489,13 @@ test('resolution keeps full refs, missing/disabled diagnostics and change events
   assert.deepEqual(resolved[2].diagnostics,['asset-missing'])
   const figures = await service.resolveFigures({refs:[{packId:PACK_ID,figureId:FIGURE_ID},{packId:OTHER_PACK_ID,figureId:FIGURE_ID}]})
   assert.ok(figures[0].value); assert.deepEqual(figures[1].diagnostics,['figure-missing'])
+  const figureRefs = figures.map(row => row.ref)
+  assert.deepEqual(await service.figureProfiles({refs:figureRefs}), [{name:figures[0].value.name, work:initial.manifest.name,
+    description:figures[0].value.description, guidance:figures[0].value.guidance}, null])
   await service.patchFigure({packId:PACK_ID,figureId:FIGURE_ID,expectedRevision:initial.revision,patch:{enabled:false}})
-  assert.deepEqual((await service.resolveFigures({refs:[{packId:PACK_ID,figureId:FIGURE_ID}]}))[0].diagnostics,['figure-disabled'])
+  assert.deepEqual((await service.resolveFigures({refs:[figureRefs[0]]}))[0].diagnostics,['figure-disabled'])
+  assert.deepEqual(await service.figureProfiles({refs:figureRefs}), [null,null])
+  assert.throws(() => service.figureProfiles({refs:[{...figureRefs[0], path:'../manifest.json'}]}))
   assert.equal(events.length,2); assert.ok(events[1].figures.includes(FIGURE_ID)); assert.ok(events[1].revision)
   off()
 })
@@ -564,7 +623,7 @@ test('removeFigure atomically retires owned sprites and models, preserving share
   assert.deepEqual(next.manifest.figures,[otherId])
   assert.deepEqual(Object.keys(next.sprites),['casual'])
   assert.ok(next.manifest.bundles.casual)
-  assert.deepEqual(next.figures[otherId],other)
+  assert.deepEqual(next.figures[otherId],upgradeFigureImages(other,key => pack.sprites[key]).figure)
   await assert.rejects(service.removeFigure({packId:PACK_ID,figureId:otherId,expectedRevision:current.revision}),rejected('REVISION_CONFLICT'))
   const readLease = () => service.respondLease({ticket:lease.ticket,resource:'model.model3.json',request:new Request('http://localhost'+lease.url)})
   assert.equal((await readLease()).status,200,'the remaining figure still owns the same bundle')
@@ -614,4 +673,37 @@ test('all native entry kinds accept optional free-text remarks, never variant co
     const variant={kind,id:identity.id,name:identity.name,...(kind==='skins'?{}:{enabled}),recall:identity.recall,directorNote:'',variants:{default:'main',entries:[{id:'main',name:'Main',content:{...variantContent,remark:'not content'}}]}}
     assert.throws(()=>validateAsset(variant))
   }
+})
+
+// Windows refuses a rename over a file another process holds open (EPERM). The block clears after a while.
+const isLiveManifest = file => path.basename(file) === 'manifest.json' && path.basename(path.dirname(path.dirname(file))) === 'packs'
+function blockedRename(blocked) {
+  const {rename} = fsPromises
+  const state = {calls:0, failures:0}
+  state.rename = async (from, to) => {
+    if (blocked(to, state)) { state.failures++; throw Object.assign(new Error('EPERM: operation not permitted, rename'), {code:'EPERM'}) }
+    state.calls++
+    return rename(from, to)
+  }
+  return state
+}
+test('a manifest held open by another process only delays the save', async t => {
+  const block = blockedRename((to, s) => isLiveManifest(to) && s.failures < 3)
+  const {service,root} = await fixture(t,{renameFile:block.rename,retrySleep:async () => {}})
+  const initial = snap(await install(service,root))
+  const saved = await service.patchPack({packId:PACK_ID,expectedRevision:initial.revision,patch:{name:'Renamed'}})
+  assert.equal(block.failures,3)
+  assert.equal((await service.getPackSnapshot({packId:PACK_ID})).manifest.name,'Renamed')
+  assert.ok(saved)
+})
+test('a rollback blocked by the same open file waits too and never needs recovery', async t => {
+  // 8 attempts per replace: the save gives up on the manifest, then the rollback is blocked twice more before it clears.
+  const block = blockedRename((to, s) => isLiveManifest(to) && s.failures < 10)
+  const {service,root,assetRoot} = await fixture(t,{renameFile:block.rename,retrySleep:async () => {}})
+  const initial = snap(await install(service,root))
+  const failure = await service.patchPack({packId:PACK_ID,expectedRevision:initial.revision,patch:{name:'Blocked'}}).then(() => null, error => error)
+  assert.equal(failure?.code,'EPERM')
+  assert.equal(block.failures,10)
+  assert.deepEqual(await service.getPackSnapshot({packId:PACK_ID}),initial)
+  assert.deepEqual(await readdir(path.join(assetRoot,'staging')),[])
 })

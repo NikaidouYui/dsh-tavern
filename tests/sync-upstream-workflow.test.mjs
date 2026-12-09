@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { DEFAULT_UPSTREAM_REPO, restoreUpstreamContent, rewriteContent, rewriteRepository, TARGET_FILES } from '../.github/scripts/rewrite-fork-repository.mjs'
-import { syncUpstream } from '../.github/scripts/sync-upstream.mjs'
+import { isWorkflowPermissionRejection, syncUpstream } from '../.github/scripts/sync-upstream.mjs'
 
 const REPO_ROOT = path.resolve(new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
 const TEST_FORK_REPO = 'NikaidouYui/dsh-tavern'
@@ -68,7 +68,7 @@ test('rewriteRepository 精确替换仓库引用并保留 Wiki/官网/APK/stable
   assert.ok(readme.includes(`https://cdn.jsdelivr.net/gh/${TEST_FORK_REPO}@runtime-archive-main/install.ps1`))
   assert.ok(readme.includes('https://github.com/flizzywine/dsh-tavern/wiki/'))
   assert.ok(readme.includes('https://flizzywine.github.io/dsh-tavern/'))
-  assert.ok(readme.includes('https://github.com/flizzywine/dsh-tavern/releases/download/v3.2/dsh-tavern-android-release.apk'))
+  assert.match(readme, /https:\/\/github\.com\/flizzywine\/dsh-tavern\/releases\/download\/[^\s)]+\.apk/)
 })
 
 test('Fork 与上游工作流配置隔离、引用脚本存在且职责边界清晰', async () => {
@@ -285,4 +285,109 @@ test('syncUpstream 端到端：跳过纯 manifest 提交、在 sync 分支自动
   assert.equal(conflict.status, 'conflict')
   assert.deepEqual(conflict.conflictFiles, ['core.js'])
   assert.equal(git(repoDir, 'status', '--porcelain'), '', '冲突中止后工作区必须保持干净')
+})
+
+test('syncUpstream 端到端：上游删除仅改写过仓库引用的文件（modify/delete）自动跟随删除，且无 workflows 权限时自动暂缓工作流变更', async t => {
+  const work = await mkdtemp(path.join(os.tmpdir(), 'dsh-tavern-e2e-sync-edge-'))
+  t.after(() => rm(work, { recursive: true, force: true }))
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+
+  const repoDir = path.join(work, 'repo')
+  await mkdir(repoDir)
+  git(repoDir, 'init', '--initial-branch=upstream')
+  git(repoDir, 'config', 'user.name', 'Test')
+  git(repoDir, 'config', 'user.email', 'test@example.com')
+
+  const targetFile = 'android/setup.sh'
+  const existingWf = '.github/workflows/ci.yml'
+  const addedWf = '.github/workflows/new-check.yml'
+  await mkdir(path.dirname(path.join(repoDir, targetFile)), { recursive: true })
+  await mkdir(path.dirname(path.join(repoDir, existingWf)), { recursive: true })
+  await writeFile(path.join(repoDir, targetFile), "REPO='flizzywine/dsh-tavern'\n", 'utf8')
+  await writeFile(path.join(repoDir, existingWf), 'name: CI v1\n', 'utf8')
+  await writeFile(path.join(repoDir, 'app.js'), 'export const V = 1\n', 'utf8')
+  git(repoDir, 'add', '.')
+  git(repoDir, 'commit', '-m', 'init upstream')
+
+  // Fork 仅改写了 targetFile 中的仓库引用
+  git(repoDir, 'checkout', '-b', 'main')
+  await rewriteRepository({ root: repoDir, targetRepo: TEST_FORK_REPO, upstreamRepo: DEFAULT_UPSTREAM_REPO })
+  git(repoDir, 'add', '.')
+  git(repoDir, 'commit', '-m', 'chore: fork rewrite')
+
+  // 上游删除 targetFile，同时修改已有 workflow、新增 workflow 并更新 app.js
+  git(repoDir, 'checkout', 'upstream')
+  await rm(path.join(repoDir, targetFile))
+  await writeFile(path.join(repoDir, existingWf), 'name: CI v2\n', 'utf8')
+  await writeFile(path.join(repoDir, addedWf), 'name: New Check\n', 'utf8')
+  await writeFile(path.join(repoDir, 'app.js'), 'export const V = 2\n', 'utf8')
+  git(repoDir, 'add', '-A')
+  git(repoDir, 'commit', '-m', 'feat: remove old script & update workflows')
+
+  // 1) 模拟推送首次因 workflows 权限被拒，验证自动回退工作流文件并重试成功
+  const remoteRefs = new Map()
+  let pushAttempts = 0
+  const permissionTransport = {
+    fetchUpstream: () => git(repoDir, 'rev-parse', 'upstream'),
+    pushMirror: () => ({ status: 0 }),
+    pushSyncBranch: ({ syncBranch, headSha }) => {
+      pushAttempts += 1
+      const wfDiff = git(repoDir, 'diff', '--name-only', `main..${headSha}`, '--', '.github/workflows')
+      if (wfDiff) {
+        throw new Error('git push 失败（退出码 1）：! [remote rejected] (refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission)')
+      }
+      remoteRefs.set(syncBranch, headSha)
+      return true
+    },
+  }
+
+  assert.equal(isWorkflowPermissionRejection('refusing to allow a GitHub App to create or update workflow `.github/workflows/x.yml` without `workflows` permission'), true)
+  assert.equal(isWorkflowPermissionRejection('ordinary network error'), false)
+
+  git(repoDir, 'checkout', 'main')
+  const synced = await syncUpstream({
+    cwd: repoDir,
+    targetRepo: TEST_FORK_REPO,
+    targetBranch: 'main',
+    syncBranch: 'sync/upstream-main',
+    mirrorBranch: '',
+    allowWorkflowChanges: true,
+    transport: permissionTransport,
+  })
+  assert.equal(synced.status, 'ready')
+  assert.equal(synced.pushed, true)
+  assert.equal(pushAttempts, 2, '首次遇 workflows 权限拒绝后应自动回退工作流文件并重试推送')
+  assert.ok(synced.autoResolvedFiles.includes(targetFile), 'modify/delete 引用文件应自动跟随上游删除')
+  assert.deepEqual(synced.deferredWorkflowFiles.sort(), [existingWf, addedWf].sort())
+  assert.equal(await readFile(path.join(repoDir, 'app.js'), 'utf8'), 'export const V = 2\n')
+  assert.equal(await readFile(path.join(repoDir, existingWf), 'utf8'), 'name: CI v1\n', '既有工作流应保持 Fork 原状')
+  await assert.rejects(() => readFile(path.join(repoDir, targetFile), 'utf8'), { code: 'ENOENT' })
+  await assert.rejects(() => readFile(path.join(repoDir, addedWf), 'utf8'), { code: 'ENOENT' })
+
+  // 2) 显式 allowWorkflowChanges=false 时应直接跳过首次失败推送，一次推送成功
+  let directAttempts = 0
+  const directTransport = {
+    fetchUpstream: () => git(repoDir, 'rev-parse', 'upstream'),
+    pushMirror: () => ({ status: 0 }),
+    pushSyncBranch: ({ syncBranch, headSha }) => {
+      directAttempts += 1
+      assert.equal(git(repoDir, 'diff', '--name-only', `main..${headSha}`, '--', '.github/workflows'), '')
+      remoteRefs.set(syncBranch, headSha)
+      return true
+    },
+  }
+
+  git(repoDir, 'checkout', 'main')
+  const directSynced = await syncUpstream({
+    cwd: repoDir,
+    targetRepo: TEST_FORK_REPO,
+    targetBranch: 'main',
+    syncBranch: 'sync/upstream-main',
+    mirrorBranch: '',
+    allowWorkflowChanges: false,
+    transport: directTransport,
+  })
+  assert.equal(directSynced.status, 'ready')
+  assert.equal(directAttempts, 1, 'allowWorkflowChanges=false 时应提前暂缓工作流变更，一次推送即成功')
+  assert.deepEqual(directSynced.deferredWorkflowFiles.sort(), [existingWf, addedWf].sort())
 })

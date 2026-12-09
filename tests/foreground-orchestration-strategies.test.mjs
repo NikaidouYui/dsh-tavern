@@ -3,10 +3,13 @@ import test from 'node:test'
 
 import { Session } from './fixtures/dsh-session-host.mjs'
 import { sessionEvents } from '../tavern-plugin/lib/domain/session-events.js'
-import { dshFileToolNames } from '../tavern-plugin/lib/domain/turn-orchestration.js'
+import { createTurnOrchestrator, dshFileToolNames } from '../tavern-plugin/lib/domain/turn-orchestration.js'
+import { WORKBENCH_RUNTIME_TOOLS } from '../tavern-plugin/lib/domain/foreground-tools.js'
 import { createForegroundOrchestrationStrategies, createNativePlayOrchestrationStrategy } from "../tavern-plugin/lib/domain/foreground-orchestration-strategies.js"
 import { ensureSessionStablePrefix, sessionStablePrefixSections } from '../tavern-plugin/lib/domain/session-stable-prefix.js'
-import { ensureSessionSeedTrajectory } from '../tavern-plugin/lib/domain/session-seed-trajectory.js'
+import { pureWritingSystem } from '../tavern-plugin/lib/domain/pure-writing-request.js'
+import { createSkillGatedTools } from '../tavern-plugin/lib/domain/skill-gated-tools.js'
+import { STYLE_REFERENCE_TOOL_NAME } from '../tavern-plugin/lib/domain/style-reference-protocol.cjs'
 
 function userMessage(text) {
   return { role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } }
@@ -42,13 +45,97 @@ function strategies(overrides = {}) {
   return { value: createForegroundOrchestrationStrategies(options), calls, chats }
 }
 
+test('文风插件接手前台工具后，保留本轮调用并清理旧提示和旧调用', async () => {
+  const style = { name: STYLE_REFERENCE_TOOL_NAME }
+  const other = { name: 'tavern_read_variables' }
+  const chat = { mode: 'story', backgroundTasks: { styleReference: true } }
+  const strategy = createNativePlayOrchestrationStrategy({
+    modeFor: async () => 'story', filterMessages: messages => messages, resolvePreset: async () => null,
+    visibleTools: async () => [other.name],
+    controlledToolNames: new Set([other.name]),
+    playPluginToolNames: async () => new Set([style.name]),
+    pluginToolInstructions: (_gameId, names) => names.includes(style.name) ? [{ name: 'tavern-plugin:style:instruction', text: '插件范文说明' }] : [],
+    prepareTurn: async ({ userText }) => ({ frame: { userInput: { projectedText: userText } } }),
+    appendFrame: ({ messages }) => ({ messages, receipt: {} }), recordFrame() {}
+  })
+  const reminder = '<style_reference_reminder>旧功能要求</style_reference_reminder>'
+  const call = (id, name) => ({ type: 'tool-call', id, name, arguments: '{}' })
+  const result = (toolCallId, text) => ({ role: 'tool', toolCallId, content: [{ type: 'text', text }] })
+  const priorInput = userMessage('上一轮玩家输入')
+  const history = [
+    priorInput,
+    { ...pluginMessage('user', '保留设定\n\n' + reminder, 'dsh-tavern', 'foreground-frame'), id: 'frame',
+      source: { kind: 'plugin:dsh-tavern', form: 'foreground-frame', sections: [
+        { text: '保留设定', source: { stage: 'context-plan', sectionKind: 'card' } },
+        { text: reminder, source: { stage: 'plugin', plugin: 'dsh-tavern', name: 'style-reference' } }
+      ] } },
+    { role: 'assistant', id: 'mixed', content: [
+      { type: 'reasoning', text: '先用文风工具找范文' },
+      call('style', style.name), call('other', other.name)
+    ], source: { kind: 'model', replayState: { blocks: [{ type: 'reasoning' }, { type: 'tool-call' }, { type: 'tool-call' }] } } },
+    result('style', '旧范文正文'), result('other', '变量结果'),
+    { role: 'assistant', content: [
+      { type: 'reasoning', text: '读过 <foreground_style_reference> 的要求' },
+      { type: 'text', text: '<style_reference_submit">门开了。' }
+    ] }
+  ]
+  const saved = structuredClone(history)
+  const current = userMessage('继续')
+  const oldSystem = '<foreground_style_reference>旧功能要求</foreground_style_reference>'
+  const assembly = () => strategy.assembleSystemPrompt({ tools: [style, other] }, { chat, sessionId: 'game' })
+  async function prepare(turn, incoming) {
+    const assembled = await assembly()
+    const step = await strategy.prepareStep({ sessionId: 'game', chat, payload: { turn, step: 1, messages: [incoming] }, decision: { messages: [incoming] } })
+    return { assembled, step }
+  }
+  const { assembled, step } = await prepare(2, current)
+  assert.deepEqual(assembled.tools, [style, other])
+  assert.ok(assembled.sections.some(section => section.text === '插件范文说明'))
+  assert.equal(step.startsRequestSeries, true)
+
+  const oldRequest = {
+    sessionId: 'game', messages: history, system: oldSystem + '\n\n人物卡',
+    tools: [style, other], toolHistory: { tools: [style, other], updates: [] }
+  }
+  const currentCall = { role: 'assistant', content: [call('current', style.name)] }
+  const currentResult = result('current', '本轮范文')
+  const activeProjection = strategy.projectRequest({ ...oldRequest, messages: [...history, current, currentCall, currentResult] })
+  assert.doesNotMatch(JSON.stringify(activeProjection.messages), /旧范文|旧功能要求/)
+  assert.deepEqual(activeProjection.messages.slice(-2), [currentCall, currentResult])
+  assert.ok(activeProjection.tools.includes(style))
+  for (const turn of [3, 4, 5, 6]) {
+    chat.disabledForegroundTools = [style.name]
+    const reroll = turn > 3
+    const incoming = reroll ? pluginMessage('user', '改写这一轮', 'dsh-tavern-regen') : current
+    const off = await prepare(turn, incoming)
+    assert.deepEqual(off.assembled.tools, [other])
+    assert.equal(off.assembled.sections.some(section => section.text === '插件范文说明'), false)
+    assert.equal(off.step.startsRequestSeries, turn === 3 ? true : undefined)
+    const messages = [...history, current]
+    if (reroll) {
+      messages.push({ role: 'assistant', content: [{ type: 'text', text: '上一次尝试' }] }, ...off.step.messages,
+        { ...pluginMessage('user', reminder, 'dsh-tavern', 'foreground-frame'), id: 'cached-frame' })
+    }
+    const projected = strategy.projectRequest({ ...oldRequest, tools: off.assembled.tools, messages })
+    const wire = JSON.stringify(projected)
+    assert.doesNotMatch(wire, /style_reference|旧范文|先用文风工具|上一次尝试/)
+    assert.match(wire, /保留设定/)
+    assert.match(wire, /门开了/)
+    assert.ok(projected.messages.includes(history[4]), '同一批工具调用的其他结果原样保留')
+    assert.deepEqual(projected.messages.find(message => message.id === 'mixed').content, [call('other', other.name)])
+    assert.ok(!projected.messages.some(message => message.id === 'cached-frame'))
+    assert.deepEqual(projected.tools, [other])
+    assert.ok(!projected.toolHistory)
+  }
+  assert.deepEqual(history, saved)
+})
+
 test('游玩固定背景来自原生系统装配，预设前后段保持顺序，快照不重复发送', async () => {
   const session = Session.create('native')
   const savedPrefixes = new Map()
   const storage = { async read(id) { return savedPrefixes.get(id) }, async write(id, value) { savedPrefixes.set(id, value) } }
   let cardText = '人物卡固定基本信息\n常驻世界书'
   await ensureSessionStablePrefix(session, cardText, storage)
-  await ensureSessionSeedTrajectory(session)
   const run = strategies({ nativePlay: {
     async modeFor() { return 'story' },
     filterMessages(messages) { return messages },
@@ -81,7 +168,7 @@ test('游玩固定背景来自原生系统装配，预设前后段保持顺序�
     assert.match(system, /^预设前置指令\n人物卡固定基本信息/)
     assert.equal(prepared.startsRequestSeries, turn === 2 ? true : undefined, '首次或预设前段变化时才开始新请求序列')
     const request = run.value.projectRequest({ sessionId: 'native', system, messages: modelMessages })
-    assert.deepEqual(request.messages.map(message => message.role), ['user', 'assistant', 'user'])
+    assert.deepEqual(request.messages.map(message => message.role), ['user'])
     assert.equal(request.system, system, '系统提示原样保留，不再在请求边界拆分')
     assert.equal(request.messages.at(-1).role, 'user', '本轮指令和预设后段保持 user 语义')
     assert.match(request.messages.at(-1).content[0].text, /本轮动态指令\n\n预设后置指令$/)
@@ -151,6 +238,30 @@ test('新版 DSH 文件工具只向卡片 Agent 开放，不泄漏给正文 Agen
 
   assert.deepEqual(await assembledToolNames('card'), ['read', 'write', 'edit', 'read_image', 'apply_patch'])
   assert.deepEqual(await assembledToolNames('story'), ['tavern_recall_history'])
+})
+
+test('工作台诊断工具在无 Skill 记录时可用，关联游玩记录后提示先读概览', async () => {
+  const names = ['tavern_read_play_chat', 'tavern_read_runtime_health', 'working_directory', 'tavern_save_skill']
+  const visible = createSkillGatedTools()
+  let mode = 'card'
+  const turns = createTurnOrchestrator({ store: { chatForSession: async () => ({ mode }) }, frameBuilder: { build() {} } })
+  const run = createNativePlayOrchestrationStrategy({
+    modeFor: turns.modeFor,
+    resolvePreset: async () => null,
+    workspaceContext: () => '',
+    controlledToolNames: new Set(['tavern_read_play_chat', ...WORKBENCH_RUNTIME_TOOLS, 'tavern_save_skill']),
+    visibleTools: async sessionId => visible(await turns.visibleTools(sessionId), { id: 'new-session', events: [] })
+  })
+  const assemble = mountedResources => run.assembleSystemPrompt(
+    { sections: [], tools: names.map(name => ({ name })) },
+    { sessionId: 'new-session', chat: { mode, workspace: { mountedResources } } }
+  )
+  const empty = await assemble([])
+  assert.deepEqual(empty.tools.map(tool => tool.name), names.slice(0, 3))
+  assert.ok(!empty.sections.some(section => section.name === 'tavern:play-chat-diagnostics'))
+  const linked = await assemble([{ kind: 'play-chat' }])
+  assert.match(linked.sections.find(section => section.name === 'tavern:play-chat-diagnostics').text, /tavern_read_play_chat.*overview/)
+  for (mode of ['story', 'script']) assert.deepEqual((await assemble([{ kind: 'play-chat' }])).tools, [])
 })
 
 for (const sessionId of ['native']) test('regeneration gates ordinary and stale inputs before preparation: '+sessionId,async()=>{
@@ -253,30 +364,6 @@ test('工具提交正文时，相邻轮次只在上一轮请求末尾追加新�
   assert.deepEqual(next.messages.slice(0, first.messages.length), first.messages)
 })
 
-test('Anthropic：去掉本轮输入之前各轮回复的签名思考块，本轮工具循环里的保留', async () => {
-  const { projectAnthropicPriorThinking } = await import('../tavern-plugin/lib/domain/foreground-orchestration-strategies.js')
-  const replay = blocks => ({ response: { kind: 'pi-ai', version: 2, api: 'anthropic-messages', provider: 'opencode', model: 'claude-opus-5-5' }, blocks })
-  const model = blocks => ({ kind: 'model', provider: 'opencode', model: 'claude-opus-5-5', replayState: replay(blocks) })
-  const messages = [
-    { role: 'user', content: [{ type: 'text', text: '第一轮' }], source: { kind: 'user' } },
-    { role: 'assistant', content: [{ type: 'reasoning', text: '' }, { type: 'text', text: '第一轮正文' }],
-      source: model([{ type: 'reasoning', thinkingSignature: 'sig-1' }, { type: 'text' }]) },
-    { role: 'assistant', content: [{ type: 'reasoning', text: '只有思考' }], source: model([{ type: 'reasoning', thinkingSignature: 'sig-2' }]) },
-    { role: 'user', content: [{ type: 'text', text: '第二轮' }], source: { kind: 'user' } },
-    { role: 'assistant', content: [{ type: 'reasoning', text: '' }, { type: 'tool-call', id: 't1', name: 'x', arguments: '{}' }],
-      source: model([{ type: 'reasoning', thinkingSignature: 'sig-3' }, { type: 'tool-call' }]) }
-  ]
-  const projected = projectAnthropicPriorThinking(messages)
-  assert.equal(projected.length, 4, '只有思考的旧回复整条去掉')
-  assert.deepEqual(projected[1].content, [{ type: 'text', text: '第一轮正文' }])
-  assert.deepEqual(projected[1].source.replayState.blocks, [{ type: 'text' }], '回传记录与内容保持对齐')
-  assert.equal(projected[3], messages[4], '本轮工具循环里的思考原样保留')
-  // 其他协议不动。
-  const deepseek = messages.map(message => message.role === 'assistant'
-    ? { ...message, source: { ...message.source, replayState: { ...message.source.replayState, response: { ...message.source.replayState.response, api: 'openai-completions' } } } } : message)
-  assert.equal(projectAnthropicPriorThinking(deepseek), deepseek)
-})
-
 test('提交提示词按最终工具列表选择，插件工具关闭后仍留在目录里', async () => {
   let visibleNames = ['submit_story']
   let recorded = null
@@ -289,6 +376,7 @@ test('提交提示词按最终工具列表选择，插件工具关闭后仍留�
     appendFrame(input) { return { messages: input.messages, receipt: {} } },
     recordFrame() {},
     async visibleTools() { return visibleNames },
+    async playPluginToolNames() { return new Set(['plugin_tool']) },
     recordTools(_sessionId, tools) { recorded = tools },
     async storyOutputToolCall() { return outputToolCall },
     modePrompt() { return 'story' },
@@ -305,7 +393,7 @@ test('提交提示词按最终工具列表选择，插件工具关闭后仍留�
   assert.match(strict.sections.find(section => section.name === 'tavern:story-tool-submission').text, /写给玩家的全部内容/)
   assert.match(strict.sections.find(section => section.name === 'tavern:story-tool-submission').text, /content 之外的文字会被丢弃/)
 
-  const normal = await assemble([{ name: 'submit_story' }, { name: 'plugin_tool' }])
+  const normal = await assemble([{ name: 'submit_story' }, { name: 'plugin_tool' }, { name: 'future_dsh_tool' }])
   assert.deepEqual(normal.tools.map(tool => tool.name), ['submit_story', 'plugin_tool'])
   assert.deepEqual(recorded.map(tool => tool.name), ['plugin_tool'])
   assert.match(normal.sections.find(section => section.name === 'tavern:story-tool-submission').text, /可以先调用已开放的其他工具/)
@@ -331,6 +419,20 @@ test('提交提示词按最终工具列表选择，插件工具关闭后仍留�
   const none = await assemble([])
   assert.deepEqual(none.tools, [])
   assert.ok(none.sections.some(section => section.name === 'tavern:no-foreground-tools'))
+})
+
+test('插件正文生成提示要求按需补齐本轮世界书原文再交接', async () => {
+  const names = ['query_lorebook', 'tavern_generate_body']
+  const strategy = createNativePlayOrchestrationStrategy({
+    modeFor: async () => 'story', resolvePreset: async () => null,
+    visibleTools: async () => names, controlledToolNames: new Set(names)
+  })
+  const assembly = await strategy.assembleSystemPrompt({ tools: names.map(name => ({ name })) },
+    { chat: { mode: 'story' }, sessionId: 'native' })
+  const prompt = assembly.sections.find(section => section.name === 'tavern:plugin-body-generation').text
+  assert.match(prompt, /只找到标题或候选时，继续读取原文。等查询结果返回后，再调用生成工具/)
+  assert.match(prompt, /前几轮的查询结果只供前台定位。.*本轮要重新查阅/)
+  assert.match(prompt, /已有资料足够或本轮无关时，可以直接生成/)
 })
 
 test('后台请求投影保留前段与后段预设，不因前台优化而丢弃 front', async () => {
@@ -374,3 +476,100 @@ test('后台请求投影保留前段与后段预设，不因前台优化而丢�
   assert.match(projected.messages.at(-1).content[0].text, /后台任务正文[\s\S]*预设后段内容/)
 })
 
+test('ensureSessionStablePrefix：revision 递增但前缀正文未变化时不追加重复消息，避免破坏 Prompt Cache', async () => {
+  const session = Session.create('stable-prefix-dedup')
+  const first = await ensureSessionStablePrefix(session, '固定世界观背景', null, 0)
+  const countAfterFirst = sessionEvents(session).filter(e => e.type === 'user/message' && String(e.data?.id || '').startsWith('tavern-session-prefix:')).length
+  assert.equal(countAfterFirst, 1)
+
+  // revision 递增但文本完全一致：应直接复用已有记录，不往轨迹追加新事件
+  const same = await ensureSessionStablePrefix(session, '  固定世界观背景  ', null, 1)
+  assert.equal(same.event, first.event)
+  const countAfterSame = sessionEvents(session).filter(e => e.type === 'user/message' && String(e.data?.id || '').startsWith('tavern-session-prefix:')).length
+  assert.equal(countAfterSame, 1)
+
+  // 文本确实变化时才追加新 revision
+  const updated = await ensureSessionStablePrefix(session, '固定世界观背景（新增设定）', null, 2)
+  assert.notEqual(updated.event, first.event)
+  assert.equal(updated.revision, 2)
+  const countAfterUpdate = sessionEvents(session).filter(e => e.type === 'user/message' && String(e.data?.id || '').startsWith('tavern-session-prefix:')).length
+  assert.equal(countAfterUpdate, 2)
+})
+
+
+
+
+test('pure writing protects saved worldbook macros from host interpolation and includes the resolved constants', async () => {
+  const strategy = createNativePlayOrchestrationStrategy({})
+  const macro = '当前状态：{{get_message_variable::stat_data.game._context}}'
+  const assembly = await strategy.assembleSystemPrompt({ sections: [] }, { pureWriter: true,
+    fixedSystemSections: [{ name: 'tavern:constant-worldbook', text: macro }] })
+  assert.deepEqual(assembly.sections, [{ name: 'tavern:constant-worldbook', text: macro, order: 0, interpolate: false }])
+
+  const frame = { contributions: [], source: {
+    worldBook: { messageVariableConstantRefs: ['current-state'] },
+    regenerationMaterials: { worldbookEntries: [
+      { ref: 'current-state', text: '当前状态：港口已开放' }, { ref: 'optional', text: '支线资料' }
+    ] }
+  } }
+  assert.equal(pureWritingSystem([], frame), '<lorebook_constant>\n当前状态：港口已开放\n</lorebook_constant>')
+})
+
+test('预设后段使用 {{lastUserMessage}} 且输入被 promptOnly 正则清空时：正确替换本轮输入且不注入状态占位文本 (#1801)', async () => {
+  const preset = {
+    front: { entries: [{ id: 'f1', role: 'system', content: '预设前段' }], text: '预设前段' },
+    middle: { entries: [{ id: 'm1', role: 'system', content: '中段复述：{{lastUserMessage}}' }], text: '中段复述：{{lastUserMessage}}' },
+    back: { entries: [{ id: 'b1', role: 'user', content: '<post_history>\n{{lastUserMessage}}\n</user last input>' }], text: '<post_history>\n{{lastUserMessage}}\n</user last input>' }
+  }
+  let receivedMiddle = ''
+  const strategy = createNativePlayOrchestrationStrategy({
+    modeFor: async () => 'story',
+    filterMessages: value => value,
+    resolvePreset: async () => preset,
+    prepareTurn: async ({ runtimePresetSnapshot }) => {
+      receivedMiddle = runtimePresetSnapshot?.middle?.text || ''
+      return { frame: { userInput: { sourceText: '去看看窗外的雨', projectedText: '' } } }
+    },
+    appendFrame: ({ messages }) => ({ messages, receipt: {} }),
+    recordFrame() {}
+  })
+  const messages = [userMessage('去看看窗外的雨')]
+  const entered = await strategy.prepareStep({
+    sessionId: 'native-last-user-msg',
+    chat: { cardName: '角色', macroState: { userName: '玩家' } },
+    payload: { turn: 10, step: 1, messages },
+    decision: { kind: 'enter', messages }
+  })
+  assert.equal(receivedMiddle, '中段复述：去看看窗外的雨')
+  const projected = strategy.projectRequest({
+    sessionId: 'native-last-user-msg',
+    system: '系统提示',
+    messages: entered.messages
+  })
+  assert.ok(projected)
+  const lastUser = projected.messages.findLast(m => m.role === 'user')
+  assert.ok(lastUser)
+  const text = lastUser.content.map(b => b.text).join('')
+  assert.equal(text, '<post_history>\n去看看窗外的雨\n</user last input>')
+  assert.equal(text.includes('{{lastUserMessage}}'), false)
+  assert.equal(text.includes('（玩家已更新酒馆运行状态）'), false)
+})
+
+test('无预设后段且输入投影为空时仍保留状态更新占位文本', async () => {
+  const strategy = createNativePlayOrchestrationStrategy({
+    modeFor: async () => 'story',
+    filterMessages: value => value,
+    resolvePreset: async () => null,
+    prepareTurn: async () => ({ frame: { userInput: { sourceText: '{{setvar::mood::calm}}', projectedText: '' } } }),
+    appendFrame: ({ messages }) => ({ messages, receipt: {} }),
+    recordFrame() {}
+  })
+  const messages = [userMessage('{{setvar::mood::calm}}')]
+  const entered = await strategy.prepareStep({
+    sessionId: 'native-empty-no-back',
+    chat: { cardName: '角色' },
+    payload: { turn: 1, step: 1, messages },
+    decision: { kind: 'enter', messages }
+  })
+  assert.equal(entered.messages[0].content[0].text, '（玩家已更新酒馆运行状态）')
+})

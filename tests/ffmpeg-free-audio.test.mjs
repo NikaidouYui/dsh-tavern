@@ -9,6 +9,10 @@ import meter from '../tavern-plugin/shared/pcm-loudness.cjs'
 import {measureVoiceLoudness} from '../tavern-plugin/packages/dsh-tavern-tts/src/loudness.js'
 import {createAssetPackService} from '../tavern-plugin/packages/dsh-asset-library/src/pack-v2/service.js'
 import {authorAudioLoudness} from '../tavern-plugin/packages/dsh-asset-library/src/pack-v2/audio-loudness.js'
+import {sealNativePack,writeNativePack} from '../tavern-plugin/packages/dsh-asset-library/src/pack-v2/pack-source.js'
+import {sealPack} from '../tavern-plugin/packages/dsh-asset-library/src/pack-v2/validation.js'
+import {decodeMedia} from '../tavern-plugin/packages/dsh-asset-library/src/pack-v2/media.js'
+import {syntheticPack} from './fixtures/asset-packs/pack.mjs'
 import {speechAudioToWav} from '../tavern-plugin/lib/speech-wav.js'
 import {clipRun} from '../tavern-plugin/packages/dsh-tavern-stage/lib/clip/clip-export-process.js'
 
@@ -35,10 +39,11 @@ test('browser upload preparation, worker, replace metadata and server publicatio
   const page=await browser.newPage()
   await page.setContent('<main></main>')
   const core=await readFile(new URL('../tavern-plugin/shared/pcm-loudness.cjs',import.meta.url),'utf8')
+  const brightness=await readFile(new URL('../tavern-plugin/shared/ambience-brightness.cjs',import.meta.url),'utf8')
   const adapter=await readFile(new URL('../tavern-plugin/src/client/audio-loudness.js',import.meta.url),'utf8')
   const ui=await readFile(new URL('../tavern-plugin/src/client/asset-pack-ui.js',import.meta.url),'utf8')
   const preparation=ui.slice(ui.indexOf('  const AUDIO_MIME='),ui.indexOf('  const fileStem='))
-  await page.addScriptTag({content:core+'\n'+adapter+'\n'+preparation+'\nwindow.prepareAudio=prepareAudio;window.measureAudioBufferLoudness=measureAudioBufferLoudness;'})
+  await page.addScriptTag({content:core+'\n'+brightness+'\n'+adapter+'\n'+preparation+'\nwindow.prepareAudio=prepareAudio;window.measureAudioBufferLoudness=measureAudioBufferLoudness;'})
   const root=await mkdtemp(join(tmpdir(),'ffmpeg-free-assets-'))
   const service=createAssetPackService({assetRoot:join(root,'assets'),authorizeLease:async()=>true})
   t.after(async()=>{await service.dispose();await rm(root,{recursive:true,force:true})})
@@ -49,15 +54,17 @@ test('browser upload preparation, worker, replace metadata and server publicatio
   const packId=snapshot.manifest.id
   for(const [index,bytes] of voices.entries()) {
     const prepared=await page.evaluate(async bytes=>{
-      const result=await prepareAudio(new File([new Uint8Array(bytes)],'voice.wav'))
+      const result=await prepareAudio(new File([new Uint8Array(bytes)],'voice.wav'),'ambience')
       return {descriptor:result.descriptor,loudness:result.loudness}
     },Array.from(bytes))
     assert.ok(Number.isFinite(prepared.loudness.lufs))
     assert.ok(Math.abs(prepared.loudness.lufs-measureVoiceLoudness(bytes).lufs)<0.5)
     const staged=await service.putBlob({packId,expectedRevision:snapshot.revision,bytes,descriptor:prepared.descriptor})
     snapshot=staged.snapshot
-    const assets=['music','sfx','ambience'].map(kind=>({kind,id:kind,name:'测试声音',enabled:true,recall:{mode:'keyword',keywords:['离别','毕业','远行']},directorNote:'',media:staged.hash,loudness:prepared.loudness}))
-    snapshot=(await service.patchPack({packId,expectedRevision:snapshot.revision,patch:{assets}})).snapshot
+    const assets=['music','sfx','ambience'].map(kind=>({kind,id:kind,name:'测试声音',enabled:true,recall:{mode:'keyword',keywords:['离别','毕业','远行']},directorNote:'',media:staged.hash,loudness:prepared.loudness,...(kind==='ambience'?{loop:false}:{})}))
+    const looping = assets.map(asset => asset.kind === 'ambience' ? {...asset,loop:true} : asset)
+    snapshot=(await service.patchPack({packId,expectedRevision:snapshot.revision,patch:{assets:looping}})).snapshot
+    assert.equal(snapshot.manifest.assets.find(a=>a.kind==='ambience').loop,true)
     for(const asset of snapshot.manifest.assets)assert.deepEqual(asset.loudness,prepared.loudness)
     // Both upload and replacement use the same prepareAudio value; no old-media measurement survives.
     assert.match(ui,/next\.loudness=media\.loudness/)
@@ -82,21 +89,53 @@ test('browser upload preparation, worker, replace metadata and server publicatio
   }
 })
 
+test('a sealed pack carries its loudness and an import only reads it, with or without one', async t => {
+  const root=await mkdtemp(join(tmpdir(),'pack-loudness-'))
+  t.after(()=>rm(root,{recursive:true,force:true}))
+  const fixture=await syntheticPack(), audio=pack => pack.manifest.assets.filter(asset => ['music','sfx','ambience'].includes(asset.kind))
+  assert.ok(audio(fixture).length && audio(fixture).every(asset => !asset.loudness))
+  const sealed=await sealNativePack(fixture.manifest,fixture.files)
+  for (const asset of audio(sealed)) assert.equal(asset.loudness?.v,1,asset.kind)
+  // the same pack as an older producer wrote it: sealed without measuring
+  const bare={manifest:structuredClone(fixture.manifest),files:new Map(fixture.files)}
+  await sealPack(bare.manifest,bare.files)
+  const oldPath=process.env.PATH,oldFfmpeg=process.env.FFMPEG_PATH
+  process.env.PATH='';delete process.env.FFMPEG_PATH
+  t.after(()=>{process.env.PATH=oldPath;if(oldFfmpeg!==undefined)process.env.FFMPEG_PATH=oldFfmpeg})
+  for (const [name,pack] of [['sealed',sealed],['bare',bare]]) {
+    const archive=join(root,name+'.zip')
+    await writeNativePack(pack,archive)
+    const service=createAssetPackService({assetRoot:join(root,name),decodeMedia,measureAudio:async () => { throw new Error('an import must not measure') }})
+    try {
+      const inspected=await service.inspectImport({bytes:await readFile(archive)})
+      const installed=(await service.applyImport({inspectionId:inspected.inspectionId,expectedRevision:inspected.expectedRevision,decision:'install',acceptScriptRisk:true})).snapshot
+      assert.deepEqual(audio(installed).map(asset => asset.loudness),audio(pack).map(asset => asset.loudness),name)
+    } finally { await service.dispose() }
+  }
+})
+
 test('PCM16 speech passes through and remaining ffmpeg boundaries explain the remedy', async t => {
   const oldPath=process.env.PATH,oldFfmpeg=process.env.FFMPEG_PATH
   process.env.PATH='';delete process.env.FFMPEG_PATH
   t.after(()=>{process.env.PATH=oldPath;if(oldFfmpeg!==undefined)process.env.FFMPEG_PATH=oldFfmpeg})
   for(const bytes of voices) assert.deepEqual(await speechAudioToWav(bytes,'audio/wav'),bytes)
-  for(const mediaType of ['audio/mpeg','audio/ogg'])await assert.rejects(speechAudioToWav(Buffer.alloc(16),mediaType),/安装 ffmpeg.*WAV/)
+  // The host keeps the ffmpeg it found for the whole process, so a missing ffmpeg is a fresh process without one on PATH.
+  const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^(path|ffmpeg_path)$/i.test(key)))
+  const missing=spawnSync(process.execPath,['--input-type=module','-e',`import {speechAudioToWav} from ${JSON.stringify(new URL('../tavern-plugin/lib/speech-wav.js',import.meta.url).href)}
+for(const type of ['audio/mpeg','audio/ogg'])console.log(await speechAudioToWav(Buffer.alloc(16),type).then(()=>'converted',error=>error.message))`],{env:{...env,PATH:''},encoding:'utf8'})
+  assert.equal(missing.status,0,missing.stderr)
+  const messages=missing.stdout.trim().split('\n')
+  assert.equal(messages.length,2);for(const message of messages)assert.match(message,/安装 ffmpeg.*WAV/)
   for(const kind of ['music','ambience']) {
     const manifest={assets:[{kind,id:kind,name:'测试',media:'audio'}],blobs:{audio:{ext:'wav'}}}
-    await assert.rejects(authorAudioLoudness(manifest,new Map([['media/audio.wav',voices[0]]]),{measure:async()=>null}),/缺少响度.*安装 ffmpeg.*作者/)
+    await assert.rejects(authorAudioLoudness(manifest,new Map([['media/audio.wav',voices[0]]]),{measure:async()=>null}),/缺少响度.*安装 ffmpeg/)
   }
   for(const command of ['missing-ffmpeg-test','missing-ffprobe-test'])await assert.rejects(clipRun(command,[]),error=>{
     assert.match(error.clipUserMessage,/片段导出需要 ffmpeg 和 ffprobe/);return true
   })
   const ui=await readFile(new URL('../tavern-plugin/src/client/asset-pack-ui.js',import.meta.url),'utf8')
-  const terms=ui.slice(ui.indexOf('const PLAYER_TERMS='),ui.indexOf('\nfunction playerError',ui.indexOf('const PLAYER_TERMS=')))
-  const playerPlain=new Function(terms+';return playerPlain')()
+  const start=ui.indexOf('function playerPlain(')
+  const plainSrc=ui.slice(start,ui.indexOf('\nfunction playerErrorStatus(',start))
+  const playerPlain=new Function(plainSrc+';return playerPlain')()
   for(const message of ['请安装 ffmpeg 后重新导入素材包','插件配音需要 ffmpeg，请安装后重试'])assert.equal(playerPlain(message),message)
 })

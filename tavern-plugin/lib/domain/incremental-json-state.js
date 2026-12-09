@@ -1,6 +1,5 @@
 import {copyJsonTree} from './copy-json-tree.js'
 import {createHash} from 'node:crypto'
-import {isDeepStrictEqual} from 'node:util'
 import {conversationReadLane,createConversationReadContext} from './conversation-read-lanes.js'
 
 const fail=message=>Object.assign(new Error(message),{code:'STATE_DELTA_INVALID'})
@@ -9,15 +8,79 @@ const fail=message=>Object.assign(new Error(message),{code:'STATE_DELTA_INVALID'
 // 内联之后块数掉到 1/7，代价是改到内联区域时重写那一小块（≤ INLINE_BYTES）。
 // 4 KB 是实测拐点：2 KB→4 KB 还降 17%，4 KB→8 KB 只降 5%，但每轮改写的放大反而更贵。
 const INLINE_BYTES=4096
-const fits=(value)=>{try{return JSON.stringify(value).length<=INLINE_BYTES}catch{return false}}
+function remainingBudget(value,budget){
+ if(budget<0)return budget
+ if(value===null)return budget-4
+ switch(typeof value){
+  case 'string':return budget-(value.length+2)
+  case 'boolean':return budget-(value?4:5)
+  case 'number':return budget-1
+ }
+ if(Array.isArray(value)){
+  budget-=2+(value.length>1?value.length-1:0)
+  for(let i=0;i<value.length&&budget>=0;i++)budget=remainingBudget(value[i],budget)
+  return budget
+ }
+ budget-=2
+ let first=true
+ for(const key in value){
+  if(!Object.hasOwn(value,key))continue
+  budget-=(first?0:1)+key.length+3
+  first=false
+  if(budget<0)return budget
+  budget=remainingBudget(value[key],budget)
+  if(budget<0)return budget
+ }
+ return budget
+}
+const fits=(value)=>{
+ if(remainingBudget(value,INLINE_BYTES)<0)return false
+ try{return JSON.stringify(value).length<=INLINE_BYTES}catch{return false}
+}
 const digest=key=>createHash('sha256').update(key).digest('hex')
 const own=(value,key)=>Object.hasOwn(value,key)
-export function captureJson(value){
- let copy
- try{copy=JSON.parse(JSON.stringify(value))}catch{throw fail('Expected lossless JSON')}
- if(!isDeepStrictEqual(value,copy))throw fail('Expected lossless JSON')
- return copy
+function captureLossless(value,stack){
+ if(value===null)return null
+ switch(typeof value){
+  case 'string':case 'boolean':return value
+  case 'number':
+   if(!Number.isFinite(value)||Object.is(value,-0))throw fail('Expected lossless JSON')
+   return value
+  default:
+   if(typeof value!=='object')throw fail('Expected lossless JSON')
+ }
+ if(stack.has(value))throw fail('Expected lossless JSON')
+ if(Object.getOwnPropertySymbols(value).length>0)throw fail('Expected lossless JSON')
+ if(typeof value.toJSON==='function')throw fail('Expected lossless JSON')
+ stack.add(value)
+ try{
+  if(Array.isArray(value)){
+   if(Object.getPrototypeOf(value)!==Array.prototype)throw fail('Expected lossless JSON')
+   const length=value.length,result=new Array(length)
+   let ownCount=0
+   for(const key in value){
+    if(!own(value,key))continue
+    ownCount++
+   }
+   if(ownCount!==length)throw fail('Expected lossless JSON')
+   for(let index=0;index<length;index++){
+    if(!own(value,index))throw fail('Expected lossless JSON')
+    result[index]=captureLossless(value[index],stack)
+   }
+   return result
+  }
+  if(Object.getPrototypeOf(value)!==Object.prototype)throw fail('Expected lossless JSON')
+  const result={}
+  for(const key in value){
+   if(!own(value,key))continue
+   const child=captureLossless(value[key],stack)
+   if(key==='__proto__')Object.defineProperty(result,key,{value:child,enumerable:true,writable:true,configurable:true})
+   else result[key]=child
+  }
+  return result
+ }finally{stack.delete(value)}
 }
+export function captureJson(value){return captureLossless(value,new Set())}
 function pathParts(path){
  if(typeof path!=='string'||(path!==''&&!path.startsWith('/'))||/~(?:[^01]|$)/.test(path))throw fail('Invalid JSON pointer')
  return path===''?[]:path.slice(1).split('/').map(key=>key.replace(/~1/g,'/').replace(/~0/g,'~'))
@@ -34,16 +97,17 @@ function indexOf(key,length,append=false){
 export function createDecodedJsonCache(maxBytes = 0) {
  const entries = new Map(), pending = new Map(); let bytes = 0
  return {
-  // Independent readers of one immutable reference share its in-flight decode; each gets its own copy.
+  // Independent readers of one immutable reference share its in-flight decode; each gets its own copy
+  // unless the caller opted into a store-owned private view (`detach: false`).
   // A foreground reader joining a background decode promotes that decode's remaining reads.
-  async load(ref, operation) {
+  async load(ref, operation, detach = true) {
    let work = pending.get(ref)
    if (!work) {
     const context=createConversationReadContext()
     work = {context,promise:context.run(()=>Promise.resolve().then(operation))}
     pending.set(ref, work)
    }else if(conversationReadLane()==='foreground')work.context.promote()
-   try { return copyJsonTree(await work.promise) }
+   try { const value = await work.promise; return detach ? copyJsonTree(value) : value }
    finally { if (pending.get(ref) === work) pending.delete(ref) }
   },
   get(ref) {
@@ -55,7 +119,11 @@ export function createDecodedJsonCache(maxBytes = 0) {
   // copies), so it is kept as is and may share subtrees with other entries.
   remember(ref, value, owned = false) {
    if (!(maxBytes > 0)) return
-   const size = JSON.stringify(value).length * 4 + 256
+   // UTF-16 bytes of the JSON text. The decoded tree is usually smaller still
+   // (V8 one-byte strings, subtrees shared between floors): a 50 MB JSON chat
+   // measured 38 MB retained. The former 4x estimate counted that chat as
+   // 200 MB, so it never fit and every read decoded it again from storage.
+   const size = JSON.stringify(value).length * 2 + 256
    if (size > maxBytes) return
    if (entries.has(ref)) { bytes -= entries.get(ref).size; entries.delete(ref) }
    while (entries.size && bytes + size > maxBytes) {
@@ -149,7 +217,7 @@ export function createIncrementalJsonState({read,write,decodedCacheBytes=0,decod
    const value=await build(s,link)
    rememberDecoded(link.ref,value,true)
    return value
-  })
+  },detach)
  }
  async function build(s,link){
   const node=await s.get(link.ref)
@@ -255,8 +323,24 @@ export function createIncrementalJsonState({read,write,decodedCacheBytes=0,decod
   const root=captureJson(value),encoded=await encode(session(),root,{split:true})
   return encoded.ref??write({type:'scalar',value:root})
  }
+ // A record already decoded in the shared cache answers pointer and field reads
+ // from memory, the same JSON the stored index would lead to, without walking it.
+ function held(root){return typeof root==='string'?decodedCache.get(root)?.value:undefined}
+ function out(value){return detach&&value!==null&&typeof value==='object'?copyJsonTree(value):value}
+ // locate() over a decoded value: a missing member is undefined, an invalid array index throws.
+ function at(value,parts){
+  for(const key of parts){
+   if(value===null||typeof value!=='object')return undefined
+   if(Array.isArray(value))indexOf(key,value.length)
+   if(!own(value,key))return undefined
+   value=value[key]
+  }
+  return value
+ }
  async function get(root,path=''){
-  const s=session(),link=await locate(s,{ref:root},pathParts(path))
+  const parts=pathParts(path),record=held(root)
+  if(record!==undefined)return out(at(record,parts))
+  const s=session(),link=await locate(s,{ref:root},parts)
   return link?decode(s,link):undefined
  }
  // A container behind a link: its stored node, or an inline value read as one.
@@ -273,6 +357,28 @@ export function createIncrementalJsonState({read,write,decodedCacheBytes=0,decod
  // Selected members only (each path a pointer; `*` selects every member of a container), decoded
  // without the rest of their record. `omitted`: pointers left out of the selected subtrees, never read.
  async function getFields(root,paths,omitted=[]){
+  const record=held(root)
+  if(record!==undefined){
+   // project() below over a decoded value; selected members stay shared until out() copies the result.
+   const pick=(value,paths,omit)=>{
+    const whole=paths.some(parts=>!parts.length)
+    if(whole&&!omit.length)return value
+    if(value===null||typeof value!=='object')return whole?value:undefined
+    const selected=new Map(),result=Array.isArray(value)?[]:{}
+    for(const [key,...rest] of paths){if(!selected.has(key))selected.set(key,[]);selected.get(key).push(rest)}
+    const every=selected.get('*')
+    for(const key of Object.keys(value)){
+     const below=whole?[[]]:every?[...every,...(selected.get(key)||[])]:selected.get(key)
+     if(!below)continue
+     const skip=omit.filter(([first])=>first===key).map(([,...rest])=>rest)
+     if(skip.some(rest=>!rest.length))continue
+     const item=pick(value[key],below,skip)
+     if(item!==undefined)Object.defineProperty(result,key,{value:item,enumerable:true,writable:true,configurable:true})
+    }
+    return whole||every||Object.keys(result).length?result:undefined
+   }
+   return out(pick(record,paths.map(pathParts),omitted.map(pathParts))??{})
+  }
   const s=session()
   async function project(link,paths,omit){
    const whole=paths.some(parts=>!parts.length)
@@ -336,6 +442,12 @@ export function createIncrementalJsonState({read,write,decodedCacheBytes=0,decod
   return (await entries(s,node.entries)).slice().sort((a,b)=>a[2]-b[2]).map(([key])=>key)
  }
  async function size(root,path=''){
+  const record=held(root)
+  if(record!==undefined){
+   const value=at(record,pathParts(path))
+   if(value===null||typeof value!=='object')throw fail('Expected container')
+   return Array.isArray(value)?value.length:Object.keys(value).length
+  }
   const s=session(),link=await locate(s,{ref:root},pathParts(path))
   if(link&&own(link,'inline')&&link.inline!==null&&typeof link.inline==='object')return Array.isArray(link.inline)?link.inline.length:Object.keys(link.inline).length
   if(!link?.ref)throw fail('Expected container')
@@ -344,6 +456,11 @@ export function createIncrementalJsonState({read,write,decodedCacheBytes=0,decod
   return node.size
  }
  async function type(root,path=''){
+  const record=held(root)
+  if(record!==undefined){
+   const value=at(record,pathParts(path))
+   return value===undefined?undefined:value===null?'null':Array.isArray(value)?'array':typeof value
+  }
   const s=session(),link=await locate(s,{ref:root},pathParts(path))
   if(!link)return undefined
   if(own(link,'value'))return link.value===null?'null':typeof link.value

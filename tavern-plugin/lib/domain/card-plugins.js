@@ -1,4 +1,4 @@
-import { readEnabledBindings, bindingVerdict, runningUserPlugins } from './user-plugins.js'
+import { readEnabledBindings, bindingVerdict, runningUserPlugins, DISABLED_FILE } from './user-plugins.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
@@ -9,7 +9,8 @@ import { createCardPluginManagedOwner } from './card-plugin-managed.js'
 import { pluginManifestProblem } from './plugin-manifest.js'
 import { readCardArchive } from './card-archive.js'
 import { openZipFile } from './zip-file.js'
-import { readPluginFiles } from './user-plugin-install.js'
+import { readPluginFiles, SOURCE_FILE } from './user-plugin-install.js'
+import { bundledPluginRelease } from './bundled-plugin-release.js'
 
 // Plugins a DSH card carries (Wiki「设计：dsh-card-format」). Import keeps their files aside,
 // unused; the player turning them on copies them into <data>/plugins/, where the user-plugin
@@ -85,25 +86,32 @@ export function createCardPlugins({ dataRoot, pluginsDir, keyOf = null, cardPath
   async function installed(bindings = null) {
     const map = new Map()
     bindings ??= await readEnabledBindings({ dataRoot, cardPaths })
-    for (const folder of await readdir(pluginsDir).catch(() => [])) {
-      if (folder.startsWith('.')) continue
+    const folders = (await readdir(pluginsDir).catch(() => [])).filter(folder => !folder.startsWith('.'))
+    const rows = await Promise.all(folders.map(async folder => {
+      const directory = path.join(pluginsDir, folder)
       let name = ''
-      try { name = String(JSON.parse(await readFile(path.join(pluginsDir, folder, 'package.json'), 'utf8')).name || '') } catch { continue }
-      if (!name) continue
+      try { name = String(JSON.parse(await readFile(path.join(directory, 'package.json'), 'utf8')).name || '') } catch { return null }
+      if (!name) return null
       let marker = null
-      try { marker = JSON.parse(await readFile(path.join(pluginsDir, folder, MARKER), 'utf8')) } catch {}
+      try { marker = JSON.parse(await readFile(path.join(directory, MARKER), 'utf8')) } catch {}
+      if (!marker && bundledPluginRelease(folder, name)?.defaultDisabled && await exists(path.join(directory, DISABLED_FILE))) {
+        let source
+        try { source = JSON.parse(await readFile(path.join(directory, SOURCE_FILE), 'utf8')) } catch {}
+        if (source?.kind === 'builtin') return null
+      }
       // Older installs named one card (`cardPath`); now a list.
       const sha256 = String(marker?.sha256 || '')
       const verdict = bindingVerdict({ name, sha256 }, bindings)
-      if (verdict?.reason) continue
+      if (verdict?.reason) return null
       const cards = verdict?.cards ?? (marker ? [...new Set((Array.isArray(marker.cards) ? marker.cards : [marker.cardPath]).filter(Boolean).map(String))] : null)
-      map.set(name, { folder, cards, sha256, managed: marker?.managed === true })
-    }
+      return [name, { folder, cards, sha256, managed: marker?.managed === true }]
+    }))
+    for (const row of rows) if (row) map.set(row[0], row[1])
     return map
   }
 
   /** Card plugins in use: plugin name → { cards, folder }. */
-  async function scope() {
+  async function computeScope() {
     const bindings = await readEnabledBindings({ dataRoot, cardPaths })
     const holders = await installed(bindings)
     const result = new Map([...holders].filter(([, item]) => !item.managed && item.cards?.length).map(([name, item]) => [name, { cards: item.cards, folder: item.folder }]))
@@ -113,11 +121,18 @@ export function createCardPlugins({ dataRoot, pluginsDir, keyOf = null, cardPath
       const holder = holders.get(name), running = runningUserPlugins.get(name)
       const verdict = bindingVerdict({ name, sha256: running?.sha256 }, bindings)
       const available = holder && running?.origin === 'card' && holder.folder === running.folder && verdict && !verdict.reason
-      const scope = { cards: available ? verdict.cards.filter(card => running.cardIds.includes(card)) : [], folder: holder?.folder ?? null }
-      result.set(name, scope)
-      if (running?.runtimeName && running.runtimeName !== name) result.set(running.runtimeName, scope)
+      const entry = { cards: available ? verdict.cards.filter(card => running.cardIds.includes(card)) : [], folder: holder?.folder ?? null }
+      result.set(name, entry)
+      if (running?.runtimeName && running.runtimeName !== name) result.set(running.runtimeName, entry)
     }
     return result
+  }
+
+  async function scope() {
+    if (scopes) return scopes
+    const pending = computeScope().finally(() => { if (scopes === pending) scopes = null })
+    scopes = pending
+    return pending
   }
 
   const writeMarker = (folder, cards, sha256) => writeFile(path.join(pluginsDir, folder, MARKER), JSON.stringify({ cards, sha256 }, null, 2))
@@ -361,6 +376,10 @@ export function createCardPlugins({ dataRoot, pluginsDir, keyOf = null, cardPath
         const [next] = await stageNow(selected, {cardKey, plugins:[{...descriptor, path:targetPrefix}], targetDirectory:swaps[0].temporary})
         if (next.name !== expected.name) throw invalid('Source plugin name does not match binding')
         if (swaps.length === 2) {
+          // A different path is required for Node to import the new entry and its relative dependencies.
+          const installed = path.join(pluginsDir, installedFolder(next))
+          if (installed !== swaps[0].old && await exists(installed)) throw invalid('更新目标的插件目录已存在')
+          swaps[0].target = installed
           await cp(swaps[0].temporary, stageSwap.temporary, {recursive:true})
           const marker = JSON.stringify({cards:[cardPath], sha256:next.sha256}, null, 2)
           await writeFile(path.join(swaps[0].temporary, MARKER), marker)
@@ -382,7 +401,8 @@ export function createCardPlugins({ dataRoot, pluginsDir, keyOf = null, cardPath
         throw pluginUpdateRolledBack(rolled)
       } finally { scopes = null }
       if (outcome.action === 'rolled-back') throw pluginUpdateRolledBack(outcome)
-      return {plugin:{...expected, ...journal.next, enabled:expected.enabled}, backupPath, restartRequired:expected.enabled === true}
+      return {plugin:{...expected, ...journal.next, enabled:expected.enabled}, backupPath,
+        restartRequired:expected.enabled === true && expected.sha256 !== journal.next.sha256}
     })
   }
   return Object.freeze({ stage, enable, disable, remove, movePath, scope, managed, exportEntries, updateBoundPlugin, recoverBoundPlugin })
@@ -476,7 +496,8 @@ export function createCardPluginUpdates({ cardPlugins, castAssets, backup, now =
       },
       backup:() => backup(cardPath)})
     return {path:cardPath, pluginName:expected.name, enabled:expected.enabled, beforeVersion:result.before.version,
-      afterVersion:result.after.version, backupPath:updated.backupPath, restartRequired:updated.restartRequired}
+      afterVersion:result.after.version, backupPath:updated.backupPath, restartRequired:updated.restartRequired,
+      ...(updated.reloaded ? {reloaded:true} : {})}
   }
   return Object.freeze({preview, confirm, recover})
 }

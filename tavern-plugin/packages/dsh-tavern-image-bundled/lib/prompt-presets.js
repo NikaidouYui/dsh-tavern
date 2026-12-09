@@ -58,6 +58,16 @@ export const DEFAULT_MODULAR_TEMPLATE = {
   ] },
 }
 
+export const STORY_AGENT_PROMPT_PRESET = {
+  id: 'story-agent-default', name: 'Agent 剧情插画', enabled: true,
+  structure: { format: 'auto', purpose: 'generate', targets: [], blocks: [
+    { kind: 'output', title: '选景与分镜', format: 'auto', text: '优先画用户指定的情节；否则选最能交代本段叙事变化的可见瞬间。每张只画一个时点，用合适景别呈现主体、关系和动作。多张时选择不同叙事瞬间。' },
+    { kind: 'scene', title: '画面描述', text: '' },
+    { kind: 'library', title: '人物与服装', text: '以画面锚点的穿着、道具和在场人物为准。同名、生疏别名、当段穿着或指定画风不确定时，Agent 按需查询素材。已确认资料直接使用。' },
+    { kind: 'rule', title: '画面一致性', text: '多人场面写清谁对谁做什么、每人站位、视线与道具归属。服装、天气、时段和光线遵循正文，省略无依据的细节。画风沿用本次选项或当前配置。台词只转化为可见表情和动作。' },
+  ] },
+}
+
 // Galgame styles describe only how to paint; the request names the subject. Style text without a usage applies to every
 // request, a block with a usage adds what only that use needs: an empty background, a character on a transparent
 // background (sprites, avatars) or a character sheet.
@@ -73,19 +83,20 @@ function galgameStyle(id, name, look, background) {
   ] } }
 }
 export const GALGAME_STYLE_PRESETS = [
-  galgameStyle('galgame-clean', 'Galgame · 干净低细节',
+  galgameStyle('galgame-clean', '干净低细节',
     'Clean cel-shaded anime rendering with large simple colour masses, low visual frequency, restrained edge density, clear edge hierarchy, minimal internal contour lines, broad shadow shapes, suppressed micro-texture and micro-contrast, and no unnecessary specular highlights. This finish only reduces noise and texture and never redesigns anything',
     'Keep the composition and colour very clean'),
-  galgameStyle('galgame-anime', 'Galgame · 动画截图',
+  galgameStyle('galgame-anime', '动画截图',
     'Looks like a frame of the original TV anime: reproduce the series\' own drawing style faithfully, including its simplifications, with broadcast line weight, flat cel shading in one or two shadow tones, the show\'s own palette and the plain look of an actual episode screenshot, and no extra rendering, painterly texture, gradients, glow or detail the series itself does not draw. This finish only matches the broadcast look and never redesigns the characters',
     'An empty background plate from an episode, painted in the series\' own background art style'),
-  galgameStyle('galgame-polished', 'Galgame · 精美插画',
+  galgameStyle('galgame-polished', '精美插画',
     'Polished, high-quality commercial anime illustration at key-visual or gacha-card quality: refined lighting with soft rim light and controlled highlights, rich but disciplined colour, crisp clean line art, carefully rendered eyes, hair, fabric folds and materials, and clear form and depth. This finish only raises the rendering quality; designs, proportions and palette stay exactly as designed',
     'Carefully rendered materials and atmospheric depth, lit by the light sources in the scene'),
 ]
 
 export const BUILTIN_PROMPT_PRESETS = [
   STRUCTURED_PROMPT_TEMPLATE,
+  STORY_AGENT_PROMPT_PRESET,
   EXAMPLE_PROMPT_PRESET,
   // Adds nothing: callers that write the whole prompt name it to send the prompt as written.
   { id: 'no-style', name: '不加画风', independent: true },
@@ -182,8 +193,29 @@ export function withPromptPreset(config, presetId) {
   return selected
 }
 
+/**
+ * A card's own 画风 for its pictures (Tavern's getCardContext imageStyle): the template the settings select keeps its
+ * structure, scenes and library; only its style blocks become the named preset's (a preset without blocks gives its text as
+ * one style block). Without a structured template the named preset is used as a whole.
+ */
+export function withCardStyle(config, presetId, { workflow = null, channel = null } = {}) {
+  const style = effectivePromptPreset({ ...config, activePromptPreset: String(presetId), resolvedPromptTemplate: undefined })
+  if (!style) throw new Error('本卡的画风「' + presetId + '」在配图插件里找不到；请在人物卡详情里另选一个画风')
+  const target = promptConfigForTarget(config, workflow, channel), base = effectivePromptPreset(target)
+  if (!base?.structure) return withPromptPreset(config, presetId)
+  const text = style.naturalPositive || style.positive || style.structuredPositive
+  const styleBlocks = style.structure ? style.structure.blocks.filter(block => block.kind === 'style')
+    : text ? [{ kind: 'style', title: '画风', text }] : []
+  const at = base.structure.blocks.findIndex(block => block.kind === 'style')
+  const kept = base.structure.blocks.filter(block => block.kind !== 'style')
+  const position = at < 0 ? kept.length : base.structure.blocks.slice(0, at).filter(block => block.kind !== 'style').length
+  const blocks = [...kept.slice(0, position), ...styleBlocks, ...kept.slice(position)]
+  return { ...target, promptSelectionResolved: true, activePromptPreset: base.id === 'fallback' ? '' : base.id,
+    resolvedPromptTemplate: { ...base, structure: { ...base.structure, blocks } }, cardStyle: { id: style.id, name: style.name } }
+}
+
 const TAG_BACKENDS = new Set(['comfyui', 'novelai', 'stable-diffusion', 'sd', 'sdwebui', 'forge', 'automatic1111'])
-const NATURAL_BACKENDS = new Set(['openai', 'gemini', 'gemini-chat', 'grok', 'seedream', 'qwen', 'atlascloud'])
+const NATURAL_BACKENDS = new Set(['openai', 'gemini', 'gemini-chat', 'grok', 'seedream', 'qwen', 'zhipu', 'atlascloud'])
 
 function clean(value, max = MAX_TEXT) { return String(value ?? '').trim().slice(0, max) }
 function id(value) { return clean(value, 80).replace(/[^a-zA-Z0-9_-]/g, '-') }
@@ -284,11 +316,19 @@ export function validPromptPresetId(config = {}, value = config.activePromptPres
  * Every preset a request can name with `promptPreset`, read-only. `usages` lists the usages that have their own style
  * text (style, positive or negative blocks with a `usage`); text without a usage applies to every request.
  */
+// A preset adds a painting style when it carries style words and is not a structured scene template (those organise a
+// whole scene description; their style block is only an example). 'no-style' and the empty templates add none.
+const STYLE_TEXT_FIELDS = ['positive', 'structuredPositive', 'tagPositive', 'naturalPositive', 'mixedPositive']
+function presetAddsStyle(preset) {
+  if (preset.structure?.format === 'structured') return false
+  return STYLE_TEXT_FIELDS.some(key => String(preset[key] || '').trim()) ||
+    (preset.structure?.blocks || []).some(block => block.kind === 'style' && block.enabled !== false && String(block.text || '').trim())
+}
 export function listPromptPresets(config = {}) {
   const saved = normalizePromptPresets(config.promptPresets).filter(preset => preset.enabled !== false)
   return [...BUILTIN_PROMPT_PRESETS.map(preset => [preset, 'builtin']), ...[...registeredPresets.values()].map(preset => [preset, 'registered']), ...saved.map(preset => [preset, 'saved'])]
     .map(([preset, origin]) => ({ id: preset.id, name: preset.name, origin, ...(origin === 'registered' ? { source: preset.source } : {}),
-      status: preset.status === 'experimental' ? 'experimental' : 'stable',
+      status: preset.status === 'experimental' ? 'experimental' : 'stable', addsStyle: presetAddsStyle(preset),
       usages: [...new Set((preset.structure?.blocks || []).filter(block => block.enabled !== false && ['style', 'positive', 'negative'].includes(block.kind))
         .map(block => block.usage).filter(Boolean))] }))
 }
@@ -323,11 +363,11 @@ export function resolvePromptMode(config = {}, backend = '') {
 }
 
 /**
- * 文本编码器读得懂中文的本地模型（目前是 MOSS-Image，编码器是 Qwen3.5）：中文画面描述原样保留，
- * 相当于对这类工作流自动打开 allowChinesePrompt。其他 ComfyUI 模型照旧清理中文。
+ * 可直接阅读中文画面描述的模型。ComfyUI 仍按工作流模型识别。
  */
 export function acceptsChinese(backend = '') {
-  return /moss/.test(String(backend ?? '').toLowerCase())
+  const name = String(backend ?? '').toLowerCase()
+  return name === 'zhipu' || /moss/.test(name)
 }
 
 export function formatPromptForBackend(text, backend = '', mode = 'tags') {
@@ -414,13 +454,14 @@ function structureWithStyles(structure, config, usage, mode) {
 }
 
 /** Deterministically adds active profile guidance to a finished prompt for both direct and planned jobs. */
-export function composePresetText(text, config = {}, backend = '', { maxLength = 12000, usage } = {}) {
+export function composePresetText(text, config = {}, backend = '', { maxLength = 12000, usage, extendSubject } = {}) {
   const preset = effectivePromptPreset(config)
   const mode = resolvePromptMode(config, backend)
   const structure = structureWithStyles(preset?.structure, config, usage, mode)
   const addition = textForMode(preset, mode)
   if (mode === 'structured') return appendStructuredSection(applyStructurePositive(String(text ?? '').trim(), structure, mode, usage), '风格补充', addition)
-  const base = applyStructurePositive(clean(text, maxLength), structure, mode, usage)
+  const bounded = clean(text, maxLength)
+  const base = applyStructurePositive(extendSubject ? extendSubject(bounded) : bounded, structure, mode, usage)
   if (!addition || base.toLowerCase().includes(addition.toLowerCase())) return base
   return [base, addition].filter(Boolean).join(mode === 'tags' ? ', ' : '. ')
 }

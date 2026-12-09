@@ -44,6 +44,30 @@ function isMergeInProgress(cwd) {
   return existsSync(path.join(cwd, '.git/MERGE_HEAD'))
 }
 
+// 识别 GitHub 默认 GITHUB_TOKEN 因缺少 workflows 权限而被拒绝推送的错误
+export function isWorkflowPermissionRejection(detail) {
+  return /refusing to allow a GitHub App to create or update workflow|without [`'"]?workflows[`'"]? permission/i.test(String(detail || ''))
+}
+
+function listChangedWorkflowFiles(baseSha, gitOpts) {
+  const output = gitText(['diff', '--name-only', `${baseSha}..HEAD`, '--', '.github/workflows'], gitOpts)
+  return output ? output.split(/\r?\n/).filter(Boolean) : []
+}
+
+function revertWorkflowChangesToBase({ baseSha, workflowFiles, gitOpts }) {
+  for (const file of workflowFiles) {
+    const existsInBase = git(['cat-file', '-e', `${baseSha}:${file}`], { ...gitOpts, allowFailure: true }).status === 0
+    if (existsInBase) {
+      git(['checkout', baseSha, '--', file], gitOpts)
+      git(['add', '--', file], gitOpts)
+    } else {
+      git(['rm', '-f', '--ignore-unmatch', '--', file], gitOpts)
+    }
+  }
+  // 保留双亲 merge commit 结构（即使还原后树内容与 baseSha 一致），确保 merge-base 正常推进
+  git(['commit', '--amend', '--no-edit', '--allow-empty'], gitOpts)
+}
+
 function setOutput(name, value) {
   const file = process.env.GITHUB_OUTPUT
   if (!file) return
@@ -85,6 +109,7 @@ function emitOutputs(payload) {
   setOutput('upstream_commits', payload.upstreamCommits)
   setOutput('conflict_files', payload.conflictFiles.join('\n'))
   setOutput('auto_resolved_files', payload.autoResolvedFiles.join('\n'))
+  setOutput('deferred_workflow_files', (payload.deferredWorkflowFiles || []).join('\n'))
 }
 
 function createGitTransport(gitOpts) {
@@ -133,6 +158,7 @@ export async function syncUpstream({
   mirrorBranch = process.env.UPSTREAM_MIRROR_BRANCH ?? 'upstream-main',
   forceSync = process.env.FORCE_SYNC === 'true',
   push = process.env.SKIP_PUSH !== 'true',
+  allowWorkflowChanges = process.env.ALLOW_WORKFLOW_CHANGES !== 'false',
   allowConflictReturn = process.argv.includes('--report-conflict'),
   syncDerived = defaultSyncDerived,
   transport = null,
@@ -176,6 +202,7 @@ export async function syncUpstream({
       upstreamCommits: '',
       conflictFiles: [],
       autoResolvedFiles: [],
+      deferredWorkflowFiles: [],
     }
     emitOutputs(payload)
     return payload
@@ -201,6 +228,7 @@ export async function syncUpstream({
       upstreamCommits: '',
       conflictFiles: [],
       autoResolvedFiles: [],
+      deferredWorkflowFiles: [],
     }
     emitOutputs(payload)
     return payload
@@ -220,26 +248,41 @@ export async function syncUpstream({
 
     for (const file of conflicts) {
       if (GENERATED_KEEP_OURS.has(file)) {
-        git(['checkout', '--ours', '--', file], gitOpts)
-        git(['add', '--', file], gitOpts)
+        if (gitStageBlob(2, file, gitOpts) === null) {
+          git(['rm', '-f', '--ignore-unmatch', '--', file], gitOpts)
+        } else {
+          git(['checkout', '--ours', '--', file], gitOpts)
+          git(['add', '--', file], gitOpts)
+        }
         autoResolvedFiles.push(file)
         continue
       }
       if (GENERATED_TAKE_THEIRS.has(file)) {
-        git(['checkout', '--theirs', '--', file], gitOpts)
-        git(['add', '--', file], gitOpts)
+        if (gitStageBlob(3, file, gitOpts) === null) {
+          git(['rm', '-f', '--ignore-unmatch', '--', file], gitOpts)
+        } else {
+          git(['checkout', '--theirs', '--', file], gitOpts)
+          git(['add', '--', file], gitOpts)
+        }
         autoResolvedFiles.push(file)
         continue
       }
       if (targetSet.has(file)) {
         const base = gitStageBlob(1, file, gitOpts)
         const ours = gitStageBlob(2, file, gitOpts)
+        const theirs = gitStageBlob(3, file, gitOpts)
         if (base !== null && ours !== null) {
           const restored = restoreUpstreamContent(file, ours, targetRepo, upstreamRepo)
           if (restored.replaceAll('\r\n', '\n') === base.replaceAll('\r\n', '\n')) {
-            console.log(`自动解决仓库引用替换导致的冲突：${file}`)
-            git(['checkout', '--theirs', '--', file], gitOpts)
-            git(['add', '--', file], gitOpts)
+            if (theirs === null) {
+              // 上游已删除该文件，Fork 侧仅改写过仓库引用，直接跟随上游删除
+              console.log(`自动解决仓库引用替换导致的删除冲突（跟随上游删除）：${file}`)
+              git(['rm', '-f', '--ignore-unmatch', '--', file], gitOpts)
+            } else {
+              console.log(`自动解决仓库引用替换导致的冲突：${file}`)
+              git(['checkout', '--theirs', '--', file], gitOpts)
+              git(['add', '--', file], gitOpts)
+            }
             autoResolvedFiles.push(file)
             continue
           }
@@ -268,6 +311,7 @@ export async function syncUpstream({
         upstreamCommits,
         conflictFiles: manualConflicts,
         autoResolvedFiles,
+        deferredWorkflowFiles: [],
       }
       emitOutputs(payload)
       if (allowConflictReturn) {
@@ -288,14 +332,43 @@ export async function syncUpstream({
     committed = true
   }
 
-  const headSha = gitText(['rev-parse', 'HEAD'], gitOpts)
+  let headSha = gitText(['rev-parse', 'HEAD'], gitOpts)
   let pushed = false
+  let deferredWorkflowFiles = []
+
+  // 若当前令牌不具备 workflows 写权限，提前暂缓 .github/workflows/* 变更，避免整次业务同步被推送拦截
+  if (committed && !allowWorkflowChanges) {
+    const workflowFiles = listChangedWorkflowFiles(baseSha, gitOpts)
+    if (workflowFiles.length > 0) {
+      console.warn(`::warning::未配置具备 workflows 权限的 SYNC_TOKEN，本次暂缓同步以下上游工作流文件：${workflowFiles.join(', ')}`)
+      revertWorkflowChangesToBase({ baseSha, workflowFiles, gitOpts })
+      headSha = gitText(['rev-parse', 'HEAD'], gitOpts)
+      deferredWorkflowFiles = workflowFiles
+    }
+  }
 
   if (push && committed) {
-    pushed = activeTransport.pushSyncBranch({ syncBranch, headSha, upstreamSha })
+    try {
+      pushed = activeTransport.pushSyncBranch({ syncBranch, headSha, upstreamSha })
+    } catch (error) {
+      const workflowFiles = listChangedWorkflowFiles(baseSha, gitOpts)
+      if (workflowFiles.length > 0 && isWorkflowPermissionRejection(error?.message || error)) {
+        console.warn(`::warning::推送同步分支因缺少 workflows 权限被拒，已自动暂缓同步以下工作流文件并重试：${workflowFiles.join(', ')}`)
+        revertWorkflowChangesToBase({ baseSha, workflowFiles, gitOpts })
+        headSha = gitText(['rev-parse', 'HEAD'], gitOpts)
+        deferredWorkflowFiles = workflowFiles
+        pushed = activeTransport.pushSyncBranch({ syncBranch, headSha, upstreamSha })
+      } else {
+        throw error
+      }
+    }
     if (!pushed) {
       console.log(`远端同步分支 ${syncBranch} 已包含 ${shortUpstreamSha} 且内容树完全一致，跳过重复推送。`)
     }
+  }
+
+  if (deferredWorkflowFiles.length > 0) {
+    appendSummary(`### 暂缓同步的上游工作流文件\n\n以下文件因当前令牌缺少 \`workflows\` 权限已保留 Fork 原状（业务代码已正常同步）：\n${deferredWorkflowFiles.map(f => `- \`${f}\``).join('\n')}\n\n如需自动同步上游工作流文件，请在仓库 Secrets 中添加具备 \`repo\` + \`workflow\` 权限的 \`SYNC_TOKEN\`。`)
   }
 
   const payload = {
@@ -310,6 +383,7 @@ export async function syncUpstream({
     upstreamCommits,
     conflictFiles: [],
     autoResolvedFiles,
+    deferredWorkflowFiles,
   }
   emitOutputs(payload)
   console.log(JSON.stringify(payload, null, 2))

@@ -1,11 +1,13 @@
 import { isScopedMessages } from './scoped-messages.js'
 import { worldBookChannel } from './worldbook-channel.js'
-import { worldbookPlacement } from './worldbook-placement.js'
-import { entryRandom, renderWorldbookRandom } from './worldbook-random.js'
+import { hasWorldbookStateReads, worldbookPlacement } from './worldbook-placement.js'
+import { entryRandom, hasWorldbookRandom, renderWorldbookRandom } from './worldbook-random.js'
 import { projectAgentContent } from './runtime-content-projection.js'
-import { lastTavernHelperVariables } from './tavern-helper-context.js'
+import { hasTavernHelperVariableMacro, renderTavernHelperVariableMacros } from './tavern-helper-variable-macros.js'
+import { tavernPromptMessageVariables } from './tavern-helper-context.js'
 import { activateWorldBook, promptOrder, worldBookSettings } from './worldbook-activation.js'
 import { isMvuUpdateEntry } from './worldbook-mvu-entry.js'
+import { applyTemplateStateChanges } from './template-state-patch.js'
 
 const READ_COOLDOWN_TURNS = 10
 
@@ -64,8 +66,12 @@ function allEntries(worldBook) {
   return view !== null && typeof view === 'object' && Array.isArray(view.entries) ? view.entries.filter(Boolean) : []
 }
 
+export function hasEjsTemplateSyntax(value) {
+  return /<%[\s\S]*?%>/.test(str(value))
+}
+
 export function isWorldBookTemplateEntry(entry) {
-  return entry?.foregroundCapability !== true && /<%[=_-]?[\s\S]*?%>/i.test(str(entry && entry.content))
+  return entry?.foregroundCapability !== true && hasEjsTemplateSyntax(entry?.content)
 }
 
 function templateBody(value) {
@@ -93,12 +99,14 @@ function templateResource(entry, book) {
 function transcriptOf(chat) {
   // Only a runtime that reads its own session history accepts a partial Chat.
   if (isScopedMessages(chat?.messages)) throw new Error('世界书模板需要完整历史，但只读取了最近楼层')
-  return (Array.isArray(chat && chat.messages) ? chat.messages : []).filter(Boolean).map(function (message) {
-    return {
-      role: message.role === 'user' ? 'user' : 'assistant',
-      content: str(message.sourceText || message.text)
-    }
-  })
+  return (Array.isArray(chat && chat.messages) ? chat.messages : [])
+    .filter(message => message && message.tavernHidden !== true && message.is_hidden !== true && message.hidden !== true)
+    .map(function (message) {
+      return {
+        role: message.role === 'user' ? 'user' : 'assistant',
+        content: str(message.sourceText || message.text)
+      }
+    })
 }
 
 export { isMvuUpdateEntry }
@@ -139,15 +147,10 @@ function readRecorder(entries, turn) {
   }
 }
 
-/**
- * Snapshot the bodies that belong in the stable prefix; request projection
- * partitions mixed positions separately. 'tail' entries never reach it (they
- * are re-injected每轮), and 'prefix' entries join it even when they are not
- * flagged 常驻. Executable bodies stay out: they re-render every round.
- */
+/** 截取应进入稳定前缀的静态条目正文；含模板、宏或标为 tail 的条目不进稳定前缀。 */
 export function constantWorldBookContext(input = {}) {
   const entries = promptOrder(enabledEntries(input.worldBook).filter(function (entry) {
-    if (isMvuUpdateEntry(entry) || isWorldBookTemplateEntry(entry)) return false
+    if (isMvuUpdateEntry(entry) || isWorldBookTemplateEntry(entry) || hasTavernHelperVariableMacro(entry.content) || hasWorldbookRandom(entry.content) || hasWorldbookStateReads(entry.content)) return false
     const channel = worldBookChannel(entry)
     if (channel === 'tail') return false
     return channel === 'prefix' || entry.constant === true
@@ -160,22 +163,54 @@ export function constantWorldBookContext(input = {}) {
   }
 }
 
+export function worldbookTemplatesEnabled(settings) {
+  return settings?.enabled !== false && settings?.generate_enabled !== false
+}
+
 /** Let the upstream plugin preprocess/filter its decorators before native keyword selection. */
-export async function prepareTemplateWorldbook(worldBook, runtime, chat, globals = {}) {
-  if (!worldBook?.view || worldBook.templatePrepared || !runtime.prepareWorldbook) return worldBook
+export async function prepareTemplateWorldbook(worldBook, runtime, chat, globals = {}, settings) {
+  if (!worldbookTemplatesEnabled(settings) || !worldBook?.view || worldBook.templatePrepared || !runtime.prepareWorldbook) return worldBook
   const entries = allEntries(worldBook).filter(entry => entry.foregroundCapability !== true)
   // The engine reads decorators only from leading @@ lines, so `lora@@@2@@@` in prose is plain text.
   // Disabled entries still count: [GENERATE:] controllers are usually disabled in the source book.
   if (!entries.some(entry => /^@@/.test(str(entry.content)) || /\[(?:GENERATE:|RENDER:|InitialVariables|Preprocessing)|@INJECT/.test(entry.content + '\n' + (entry.comment || entry.title)))) return worldBook
   const result = await (runtime.prepareWorldbookProjection || runtime.prepareWorldbook)(entries.map(entry => templateResource(entry, worldBook.view.displayName)), {
     worldBookEntries: entries.map(entry => ({uid:entry.sourceUid ?? entry.ref,ref:entry.ref,world:worldBook.view.displayName})),
-    scopes: {global: globals, local: chat.variables || {}, initial: chat.promptTemplateInitialVariables || {}, message: lastTavernHelperVariables(chat.promptTemplateInput?.message ? [chat.promptTemplateInput.message] : chat.messages) || {}}
+    scopes: {global: globals, local: chat.variables || {}, initial: chat.promptTemplateInitialVariables || {}, message: tavernPromptMessageVariables(chat) || {}}
   })
   const transformed = result.entries.flatMap(entry => {
     const original = entries.find(item => String(item.sourceUid ?? item.ref) === String(entry.uid))
     return original ? [{ ...original, ...entry, ref: original.ref, content: entry.content, enabled: !entry.disable, primaryKeys: entry.key || [], secondaryKeys: entry.keysecondary || [], constant: original.constant }] : []
   })
   return { ...worldBook, templatePrepared: true, templateScopes: result.scopes, templateActivationRequests: (result.activationRequests || []).map(request => ({...request, sourceRef:"[GENERATE:BEFORE]"})), view: { ...worldBook.view, entries: [...transformed,...allEntries(worldBook).filter(entry=>entry.foregroundCapability === true)] } }
+}
+
+/** Resolve one request's activation passes with stable randomness and one cache
+ * for controller outputs. Callers choose which recalled entries need rendering. */
+export async function projectWorldBookRequest({ worldBook, recall, chat = recall.chat, runtime, globalVariables, randomSeed, signal,
+  preparedActivations = worldBook?.templateActivationRequests || [],
+  select = entries => ({ selectedEntries: entries, toRender: entries.filter(isWorldBookTemplateEntry) }),
+  includeConstants, renderCache = new Map(), cacheReaders }) {
+  const activationKey = requests => {
+    const keys = requests.map(({ sourceRef, ref, force }) => JSON.stringify([sourceRef, ref, Boolean(force)]))
+    return [...new Set(keys)].sort().join('\n')
+  }
+  const randomValues = []
+  const nextRandom = entryRandom(randomSeed, 'activation')
+  let activationRequests = preparedActivations
+  for (let pass = 0; pass < 16; pass++) {
+    signal?.throwIfAborted()
+    let draw = 0
+    const random = () => { const index = draw++; return randomValues[index] ?? (randomValues[index] = nextRandom()) }
+    const { entries = [] } = prepareWorldBookRecall({ ...recall, activationRequests, random })
+    const { selectedEntries, toRender } = select(entries)
+    const projection = await projectWorldBookTemplates({ worldBook, selectedEntries: toRender, runtime, chat, card: recall.card,
+      globalVariables, activationRequests, randomSeed, includeConstants, renderCache, cacheReaders })
+    const next = [...preparedActivations, ...projection.activationRequests]
+    if (activationKey(next) === activationKey(activationRequests)) return { selectedEntries, toRender, projection, activationRequests }
+    activationRequests = next
+  }
+  throw new Error('世界书脚本激活未在 16 次投影内收敛')
 }
 
 /** Resolve enabled constant EJS controllers for one request.
@@ -189,16 +224,26 @@ export async function projectWorldBookTemplates(input = {}) {
   if (!runtime || typeof runtime.render !== 'function') throw new Error('缺少世界书模板运行时')
   const resources = allEntries(input.worldBook)
   const controllers = promptOrder((input.selectedEntries || resources).filter(function (entry) {
-    return (entry.enabled !== false || (input.activationRequests || []).some(request => request.ref === entry.ref && request.force)) && (input.selectedEntries || entry.constant === true) && (input.mvuUpdateOnly === true ? isMvuUpdateEntry(entry) : !isMvuUpdateEntry(entry)) && (input.includeConstants === true || isWorldBookTemplateEntry(entry))
+    return (entry.enabled !== false || (input.activationRequests || []).some(request => request.ref === entry.ref && request.force)) && (input.selectedEntries || entry.constant === true) && (input.mvuUpdateOnly === true ? isMvuUpdateEntry(entry) : !isMvuUpdateEntry(entry)) && (input.includeConstants === true || isWorldBookTemplateEntry(entry) || hasTavernHelperVariableMacro(entry.content))
   }))
   const projectedEntries = []
+  const messageVariables = input.messageVariables ?? tavernPromptMessageVariables(input.chat) ?? {}
   let scopes = input.worldBook?.templateScopes || {
     global: clone(input.globalVariables || {}),
     initial: clone(input.chat && input.chat.promptTemplateInitialVariables || {}),
     local: clone(input.chat && input.chat.variables || {}),
-    message: input.messageVariables ?? lastTavernHelperVariables(input.chat?.promptTemplateInput?.message ? [input.chat.promptTemplateInput.message] : input.chat && input.chat.messages) ?? {}
+    message: messageVariables
   }
   let macroState = clone(input.chat?.macroState || {})
+  function renderHelperMacros(text) {
+    return renderTavernHelperVariableMacros(text, {
+      message: scopes?.message ?? messageVariables,
+      chat: scopes?.local ?? input.chat?.variables,
+      character: input.card?.extensions?.tavern_helper?.variables,
+      preset: input.chat?.runtimePresetSnapshot?.variables,
+      global: input.chat?.macroState?.global
+    }).text.trim()
+  }
   const context = []
   const refs = []
   const diagnostics = []
@@ -221,11 +266,12 @@ export async function projectWorldBookTemplates(input = {}) {
   const templates = controllers.filter(entry => isWorldBookTemplateEntry(entry) && !input.renderCache?.has(entry.ref))
   // Plain entries only affect the host macro state below, not template scopes.
   // Keep their output interleaved in the original order after the batch returns.
-  const useBatch = templates.length > 0 && typeof runtime.renderProjections === 'function' && !input.renderCache?.size
+  const useBatch = templates.length > 0 && runtime.projectionScopeChanges === true && typeof runtime.renderProjections === 'function' && !input.renderCache?.size
   const batch = useBatch
     ? await runtime.renderProjections(templates.map(entry => ({ template: templateBody(entry.content), randomRef: entry.ref })),
-      { ...templateContext, scopes, randomSeed: input.randomSeed }) : null
-  if (useBatch && (!Array.isArray(batch) || batch.length !== templates.length || batch.some(result => typeof result?.ok !== 'boolean'))) {
+      { ...templateContext, scopes, randomSeed: input.randomSeed, captureScopeChanges: true }) : null
+  if (useBatch && (!Array.isArray(batch) || batch.length !== templates.length || batch.some(result =>
+    typeof result?.ok !== 'boolean' || (result.ok && !Array.isArray(result.scopeChanges))))) {
     const error = new Error('世界书模板批量结果不完整，请刷新酒馆页面后重试')
     error.code = 'FULL_TEMPLATE_UNAVAILABLE'
     throw error
@@ -239,35 +285,51 @@ export async function projectWorldBookTemplates(input = {}) {
       input.renderCache.delete(entry.ref); cached = null
     }
     if (cached) {
-      scopes = replayProjectionDelta(scopes, cached.beforeScopes, cached.scopes)
+      // Older batched receipts lack scopes. Keep the current values and avoid
+      // rerunning an effectful controller whose output was already recorded.
+      if (cached.scopes !== undefined) scopes = replayProjectionDelta(scopes, cached.beforeScopes, cached.scopes)
       macroState = replayProjectionDelta(macroState, cached.beforeMacroState, cached.macroState)
       activationRequests.push(...cached.activationRequests)
       if (cached.diagnostic) diagnostics.push(cached.diagnostic)
-      if (cached.text) { context.push(cached.text); projectedEntries.push({ ...entry, content: cached.text }); refs.push(str(entry.ref)) }
+      // Older receipts can carry an unexpanded Helper macro. Repair their text
+      // using the same scopes, without running the worldbook template again.
+      const containsHelperVariables = cached.helperVariableMacros !== true && hasTavernHelperVariableMacro(cached.text)
+      const text = containsHelperVariables ? renderHelperMacros(cached.text) : cached.text
+      if (containsHelperVariables) input.renderCache.set(entry.ref, { ...cached, text, helperVariableMacros: true })
+      if (text) { context.push(text); projectedEntries.push({ ...entry, content: text }); refs.push(str(entry.ref)) }
       continue
     }
-    const beforeScopes = input.renderCache ? clone(scopes) : undefined
+    const template = isWorldBookTemplateEntry(entry)
+    const batched = Boolean(batch) && template
+    // Non-batched template runtimes may mutate the passed scopes object in place,
+    // so capture beforeScopes before awaiting render(); plain and batched entries
+    // do not mutate scopes in place and can skip cloning when scopes are unchanged.
+    const beforeScopes = input.renderCache && template && !batched ? clone(scopes) : undefined
     const beforeMacroState = input.renderCache ? clone(macroState) : undefined
     const random = input.randomSeed ? entryRandom(input.randomSeed, entry.ref) : (input.random || Math.random)
-    const result = isWorldBookTemplateEntry(entry)
-      ? batch ? batch[templateIndex++] : await (runtime.renderProjection || runtime.render).call(runtime, templateBody(entry.content), Object.assign({}, templateContext, { scopes, randomSeed: input.randomSeed, randomRef: entry.ref }))
+    const result = template
+      ? batched ? batch[templateIndex++] : await (runtime.renderProjection || runtime.render).call(runtime, templateBody(entry.content), Object.assign({}, templateContext, { scopes, randomSeed: input.randomSeed, randomRef: entry.ref }))
       : { ok: true, text: entry.content, scopes }
     if (!result.ok) {
       const diagnostic = { kind: 'worldbook-template', code: result.kind, ref: str(entry.ref) }
       diagnostics.push(diagnostic)
-      input.renderCache?.set(entry.ref, { diagnostic, beforeScopes, beforeMacroState, scopes: clone(scopes), macroState: clone(macroState), activationRequests: [] })
+      input.renderCache?.set(entry.ref, { diagnostic, beforeMacroState, macroState: clone(macroState), activationRequests: [] })
       continue
     }
+    const scopesUnchanged = !template || (batched && Array.isArray(result.scopeChanges) && result.scopeChanges.length === 0)
+    const cachedBeforeScopes = !input.renderCache || scopesUnchanged ? undefined : (batched ? clone(scopes) : beforeScopes)
     for (let count = 0; count < (result.randomCalls || 0); count++) random()
     const entryActivations = (result.activationRequests || []).map(request => ({ ...request, sourceRef: entry.ref }))
     activationRequests.push(...entryActivations)
-    if (!useBatch || input.renderCache) scopes = clone(result.scopes)
+    if (!scopesUnchanged) scopes = batched ? applyTemplateStateChanges(scopes, result.scopeChanges) : clone(result.scopes)
     // Foreground capability entries (foreground-capabilities.js) are already final text: never projected or cached.
     const projected = input.includeConstants === true && entry.foregroundCapability !== true
       ? projectAgentContent(renderWorldbookRandom(result.text, random), { charName: str(input.card?.name), macroState }) : null
     if (projected) macroState = projected.macroState
-    const text = str(entry.foregroundCapability === true ? entry.content : input.randomOutputs?.[entry.ref] ?? (projected ? projected.agentText : result.text)).trim()
-    if (entry.foregroundCapability !== true) input.renderCache?.set(entry.ref, { text, beforeScopes, beforeMacroState, scopes: clone(result.scopes || scopes), macroState: clone(macroState), activationRequests: entryActivations, readerState, effectful: !dependencies || /\{\{|<%/.test(JSON.stringify(readerState)) })
+    const body = str(entry.foregroundCapability === true ? entry.content : input.randomOutputs?.[entry.ref] ?? (projected ? projected.agentText : result.text))
+    const helperVariableMacros = entry.foregroundCapability !== true && hasTavernHelperVariableMacro(body)
+    const text = (helperVariableMacros ? renderHelperMacros(body) : body).trim()
+    if (entry.foregroundCapability !== true) input.renderCache?.set(entry.ref, { text, ...(helperVariableMacros ? { helperVariableMacros } : {}), ...(scopesUnchanged ? {} : { beforeScopes: cachedBeforeScopes, scopes: clone(scopes) }), beforeMacroState, macroState: clone(macroState), activationRequests: entryActivations, readerState, effectful: !dependencies || /\{\{|<%/.test(JSON.stringify(readerState)) })
     if (text === '') continue
     context.push(text)
     projectedEntries.push({ ...entry, content: text })
@@ -301,7 +363,7 @@ export function prepareWorldBookRecall(input = {}) {
   }
   const totalChars = all.reduce(function (total, entry) { return total + charCount(entry.content) }, 0)
   const activation = activateWorldBook({ ...input, entries: all, isCoolingDown: entry => isCoolingDown(input.chat, entry, input.turn) })
-  const selected = promptOrder(activation.entries.filter(entry => entry.constant !== true))
+  const selected = promptOrder(activation.entries.filter(entry => worldBookChannel(entry) === 'tail' || (entry.constant !== true && worldBookChannel(entry) !== 'prefix')))
   return {
     kind: 'keywords',
     entries: activation.entries,

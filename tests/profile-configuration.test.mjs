@@ -1,12 +1,47 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { parseDocument } from 'yaml'
 
-import { mergeProfileManifest, migrateLegacyProfilePatch } from '../bin/profile-configuration.mjs'
+import { mergeProfileManifest, migrateLegacyProfilePatch, prepareProfileWorkspace } from '../bin/profile-configuration.mjs'
+import { prepareProfileConfiguration } from '../bin/profile-installation.mjs'
 
 const legacyPatch = await readFile(new URL('../config/legacy-profile-patch-v0.6.yml', import.meta.url), 'utf8')
+
+test('CLI 升级加入同一个酒馆启动器，重复安装不产生重复项', async t => {
+  const dshHome = await mkdtemp(path.join(tmpdir(), 'tavern-cli-profile-'))
+  t.after(() => rm(dshHome, { recursive: true, force: true }))
+  const sourceRoot = fileURLToPath(new URL('../', import.meta.url))
+  const profileDir = path.join(dshHome, 'profiles', 'tavern')
+  const profileManifest = path.join(profileDir, 'package.json')
+  const options = { sourceRoot, profileDir, dshHome }
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(profileManifest, JSON.stringify({
+    name: 'dsh-profile-tavern',
+    dsh: { profile: { bundles: ['user-plugin'] } },
+    dependencies: { 'user-plugin': '1.0.0' },
+  }))
+  const previousMobileLayout = process.env.DSH_TAVERN_MOBILE_LAYOUT
+  t.after(() => {
+    if (previousMobileLayout === undefined) delete process.env.DSH_TAVERN_MOBILE_LAYOUT
+    else process.env.DSH_TAVERN_MOBILE_LAYOUT = previousMobileLayout
+  })
+  process.env.DSH_TAVERN_MOBILE_LAYOUT = '0'
+  const { manifest } = prepareProfileConfiguration('cli', undefined, options)
+  assert.equal(manifest.dependencies['dsh-tavern'], 'link:' + path.join(sourceRoot, 'tavern-plugin', 'packages', 'dsh-tavern').replaceAll(path.sep, '/'))
+  assert.ok(manifest.dsh.profile.bundles.includes('dsh-tavern'))
+  assert.ok(manifest.dshTavern.managedDependencies.includes('dsh-tavern'))
+  assert.equal(manifest.dependencies['user-plugin'], '1.0.0')
+  await writeFile(profileManifest, JSON.stringify(manifest))
+  assert.deepEqual(prepareProfileConfiguration('cli', undefined, options).manifest, manifest)
+  process.env.DSH_TAVERN_MOBILE_LAYOUT = '1'
+  const mobile = prepareProfileConfiguration('cli', undefined, options).manifest
+  assert.ok(!mobile.dsh.profile.bundles.includes('dsh-tavern'))
+  assert.equal(mobile.dependencies['dsh-tavern'], undefined)
+})
 
 function sourceManifest() {
   return {
@@ -95,6 +130,27 @@ for (const host of ['desktop', 'next', 'android', 'cli']) {
     })
   }
 }
+
+test('侧栏版本和补丁跟随宿主，较早的 0.2.2 预发布版沿用旧版', async () => {
+  const source = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const workspace = await readFile(new URL('../pnpm-workspace.yaml', import.meta.url), 'utf8')
+  const options = { source, pluginPath: '/app/tavern-plugin', dataRoot: '/data', host: 'desktop' }
+  for (const [dshVersion, sidebar] of [
+    ['0.2.0-rc.2', '0.26.0'],
+    ['0.2.1-rc.2', '0.28.0'],
+    ['0.2.2-rc.1', '0.28.0'],
+    ['0.2.2-rc.2', '0.33.0'],
+    ['0.2.2-rc.5', '0.33.0'],
+    ['0.2.2', '0.33.0'],
+  ]) {
+    const manifest = mergeProfileManifest({ ...options, dshVersion })
+    assert.equal(manifest.dependencies['dsh-better-sidebar'], sidebar, dshVersion)
+    const { patchedDependencies } = parseDocument(prepareProfileWorkspace(workspace, manifest)).toJS()
+    const key = 'dsh-better-sidebar@' + sidebar
+    assert.deepEqual(Object.keys(patchedDependencies).filter(name => name.startsWith('dsh-better-sidebar@')), [key])
+    assert.equal(patchedDependencies[key], 'patches/' + key + '.patch')
+  }
+})
 
 test('首次迁移按 YAML 结构移除旧项目配置并保留用户覆盖', () => {
   const current = `# 用户排版可以不同

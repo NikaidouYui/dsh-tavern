@@ -1,23 +1,42 @@
 import path from 'node:path'
+import { open } from 'node:fs/promises'
 import {openZipFile} from './zip-file.js'
 import {inspectManagedArchive} from './dsh-card-managed-import.js'
 import { validPackId } from './asset-packs.js'
 import { pluginManifestProblem } from './plugin-manifest.js'
+import { cardCoverAsset, MAX_CARD_ASSET_BYTES, MAX_CARD_ASSETS_BYTES, MAX_CARD_ASSETS, MAX_CARD_JSON_BYTES } from './card-assets.js'
+import { MAX_SHARED_PRESET_BYTES } from './preset-reading.js'
+import { readCardTextAssets } from './card-text-assets.js'
+import { readCardStoryGraphFromArchive } from './card-story-graph.js'
 
 // Card archives read from disk (zip-file.js): a DSH card (.dshcard, Wiki「设计：dsh-card-format」),
 // the Galgame fork's card bundle (dsh-tavern-card-bundle.json), or a plain CHARX.
 
 const RESERVED = new Set(['icon', 'emotion', 'background', 'user_icon', 'other'])
-const MAX_REFERENCED_BYTES = 20 * 1024 * 1024
-const MAX_REFERENCED = 300
-export const DSH_CARD_FORMAT_VERSION = 1
+// 2: an update package (dsh.json `base`), whose packs may leave out files the importer already has (card-files.js).
+export const DSH_CARD_FORMAT_VERSION = 2
 
 function invalid(message) { return Object.assign(new Error(message), { code: 'TAVERN_CARD_ARCHIVE_INVALID' }) }
 
-async function readJson(zip, entryPath, label) {
+// The upload endpoint also accepts a native card ZIP with a generic filename.
+export async function cardArchiveExtension(file) {
+  const handle = await open(file, 'r')
+  const signature = Buffer.alloc(4)
+  try { await handle.read(signature, 0, signature.length, 0) }
+  finally { await handle.close() }
+  if (signature.readUInt32LE() !== 0x04034b50) return ''
+  const zip = await openZipFile(file, { label: '人物卡 ZIP', allowEncrypted: true })
+  try {
+    if (!zip.entries.has('card.json')) return ''
+    return zip.entries.has('dsh.json') ? '.dshcard' : '.charx'
+  } finally { await zip.close() }
+}
+
+async function readJson(zip, entryPath, label, limit = 8 * 1024 * 1024) {
   const entry = zip.entries.get(entryPath)
   if (!entry) throw invalid(label + '缺少 ' + entryPath)
-  try { return JSON.parse((await zip.readBuffer(entry, 8 * 1024 * 1024)).toString('utf8')) }
+  if (entry.size > limit) throw invalid(entryPath + ' 超过 ' + limit / 1024 ** 2 + ' MiB')
+  try { return JSON.parse((await zip.readBuffer(entry, limit)).toString('utf8')) }
   catch (error) { throw error?.code === 'TAVERN_ZIP_INVALID' ? error : invalid(entryPath + ' 不是有效的 JSON') }
 }
 
@@ -40,22 +59,29 @@ function referencedPaths(card) {
     uris.push(character && character.avatar, ...Object.values(character && character.sprites || {}),
       ...(Array.isArray(character?.voiceReferences) ? character.voiceReferences.map(clip => clip && clip.audio) : []))
   }
-  return [...new Set(uris.filter(uri => typeof uri === 'string' && uri.startsWith('embeded://')).map(uri => uri.slice('embeded://'.length)))].slice(0, MAX_REFERENCED)
+  return [...new Set(uris.filter(uri => typeof uri === 'string' && uri.startsWith('embeded://')).map(uri => uri.slice('embeded://'.length)))]
 }
 
 /**
  * What an archive holds: { kind, card, packs: [{ prefix, id, contentHash, format, title, credits }],
- * dependencies: [{ id, title }] (bound packs the archive does not carry), plugins, info, resolve(uri) }. Pack files are not read here; only the card's own asset files are.
+ * dependencies: [{ id, title, contentHash }] (bound packs the archive does not carry), plugins, info, resolve(uri),
+ * base: { version } for an update package (its packs may leave out files the importer already has) }.
+ * Previews only need the cover. Callers validating metadata can skip the card's assets entirely.
  */
-export async function readCardArchive(zip) {
-  let kind, card, packs = [], dependencies = [], plugins = [], info = null, defaults = null, managed = null
+export async function readCardArchive(zip, { assets = 'all' } = {}) {
+  let kind, card, packs = [], dependencies = [], plugins = [], info = null, defaults = null, managed = null, base = null
+  let textAssets, storyGraph
   if (zip.entries.has('dsh.json')) {
     kind = 'dshcard'
     const manifest = await readJson(zip, 'dsh.json', 'DSH 人物卡')
     if (manifest.format !== 'dshcard') throw invalid('dsh.json 的 format 不是 dshcard')
     if (!Number.isInteger(manifest.formatVersion) || manifest.formatVersion > DSH_CARD_FORMAT_VERSION) throw invalid('这张 DSH 人物卡的格式版本较新（' + manifest.formatVersion + '），请先更新 Tavern')
+    if (manifest.formatVersion >= 2) {
+      if (!manifest.base || typeof manifest.base !== 'object') throw invalid('dsh.json 缺少更新包的 base')
+      base = { version: String(manifest.base.version || '').slice(0, 40) }
+    }
     if (manifest.lock) managed = await inspectManagedArchive(zip.file)
-    card = await readJson(zip, 'card.json', 'DSH 人物卡')
+    card = await readJson(zip, 'card.json', 'DSH 人物卡', MAX_CARD_JSON_BYTES)
     info = { version: String(manifest.card?.version || '').slice(0, 40), title: String(manifest.card?.title || '').slice(0, 120), author: String(manifest.card?.author || '').slice(0, 120),
       tavernApi: Number(manifest.requires?.tavernApi) || null }
     for (const pack of Array.isArray(manifest.packs) ? manifest.packs : []) {
@@ -66,7 +92,7 @@ export async function readCardArchive(zip) {
     }
     for (const dependency of Array.isArray(manifest.dependencies) ? manifest.dependencies : []) {
       if (!validPackId(dependency?.id)) throw invalid('依赖的素材包 id 无效：' + dependency?.id)
-      dependencies.push({ id: dependency.id, title: String(dependency.title || '').slice(0, 120) })
+      dependencies.push({ id: dependency.id, title: String(dependency.title || '').slice(0, 120), contentHash: /^[0-9a-f]{64}$/.test(dependency.contentHash) ? dependency.contentHash : null })
     }
     plugins = (Array.isArray(manifest.plugins) ? manifest.plugins : []).map(plugin => ({ name: String(plugin?.name || ''), path: String(plugin?.path || ''), purpose: String(plugin?.purpose || '') }))
     // Preflight before the caller persists cards, packs, or import fingerprints.
@@ -80,13 +106,15 @@ export async function readCardArchive(zip) {
       if (problem) throw invalid('插件 ' + folder + ' 的 ' + problem)
     }
     defaults = await startDefaults(zip, manifest.defaults)
+    textAssets = await readCardTextAssets(zip, manifest.textAssets, { readText: assets === 'all' })
+    storyGraph = await readCardStoryGraphFromArchive(zip, manifest.storyGraph, { readFiles: assets === 'all' })
     if (manifest.defaults?.stage === true) card = declareStage(card, packs.map(pack => pack.id))
   } else if (zip.entries.has('dsh-tavern-card-bundle.json')) {
     // The Galgame fork's bundle: card/card.json, packs/<id>/, a cover beside the card.
     kind = 'bundle'
     const bundle = await readJson(zip, 'dsh-tavern-card-bundle.json', '卡包')
     if (bundle.format !== 'dsh-tavern-card-bundle') throw invalid('不认识的卡包格式：' + bundle.format)
-    card = await readJson(zip, 'card/card.json', '卡包')
+    card = await readJson(zip, 'card/card.json', '卡包', MAX_CARD_JSON_BYTES)
     for (const dependency of Array.isArray(bundle.dependencies) ? bundle.dependencies : []) {
       if (!validPackId(dependency.packId)) throw invalid('素材包 id 无效：' + dependency.packId)
       const prefix = 'packs/' + dependency.packId + '/'
@@ -102,13 +130,21 @@ export async function readCardArchive(zip) {
     }
   } else {
     kind = 'charx'
-    card = await readJson(zip, 'card.json', 'CHARX')
+    card = await readJson(zip, 'card.json', 'CHARX', MAX_CARD_JSON_BYTES)
   }
   if (!card || typeof card !== 'object') throw invalid('人物卡数据不是 JSON 对象')
   const files = new Map()
-  for (const file of referencedPaths(card)) {
+  const data = card.data || card
+  const cover = cardCoverAsset(data.assets)?.uri
+  const paths = assets === 'all' ? referencedPaths(card) : assets === 'cover' && typeof cover === 'string' && cover.startsWith('embeded://') ? [cover.slice('embeded://'.length)] : []
+  if (paths.length > MAX_CARD_ASSETS) throw invalid('人物卡素材超过 ' + MAX_CARD_ASSETS + ' 个')
+  let totalBytes = 0
+  for (const file of paths) {
     const entry = zip.entries.get(file)
-    if (entry && entry.size <= MAX_REFERENCED_BYTES) files.set(file, await zip.readBuffer(entry, MAX_REFERENCED_BYTES))
+    if (!entry || entry.size > MAX_CARD_ASSET_BYTES) continue
+    totalBytes += entry.size
+    if (totalBytes > MAX_CARD_ASSETS_BYTES) throw invalid('人物卡内嵌素材超过 512 MiB')
+    files.set(file, await zip.readBuffer(entry, MAX_CARD_ASSET_BYTES))
   }
   const resolve = uri => {
     if (typeof uri !== 'string') return undefined
@@ -116,7 +152,7 @@ export async function readCardArchive(zip) {
     const match = /^data:[^,]*;base64,(.*)$/s.exec(uri)
     return match ? Buffer.from(match[1], 'base64') : undefined
   }
-  return { kind, card, packs, dependencies, plugins, info, defaults, resolve, ...(managed ? {managed} : {}) }
+  return { kind, card, packs, dependencies, plugins, info, defaults, resolve, ...(textAssets ? {textAssets} : {}), ...(storyGraph !== undefined ? {storyGraph} : {}), ...(managed ? {managed} : {}), ...(base ? {base} : {}) }
 }
 
 /**
@@ -149,7 +185,7 @@ async function startDefaults(zip, value) {
     const file = path.posix.normalize(preset.path)
     if (!/^presets\/[^/]+\.json$/i.test(file) || !zip.entries.has(file)) throw invalid('dsh.json 的 defaults.preset 应指向包内 presets/ 下的 JSON 预设：' + preset.path)
     const title = typeof preset.title === 'string' ? preset.title.replace(/[\\/:*?"<>|\r\n]/g, ' ').trim().slice(0, 80) : ''
-    result.preset = { name: (title || file.slice('presets/'.length).replace(/\.json$/i, '')) + '.json', text: (await zip.readBuffer(zip.entries.get(file), 4 * 1024 * 1024)).toString('utf8') }
+    result.preset = { name: (title || file.slice('presets/'.length).replace(/\.json$/i, '')) + '.json', text: (await zip.readBuffer(zip.entries.get(file), MAX_SHARED_PRESET_BYTES)).toString('utf8') }
   }
   const settings = startSettings(value.settings)
   if (settings) result.settings = settings
@@ -166,7 +202,7 @@ export function startSettings(value) {
   const tasks = value.backgroundTasks && typeof value.backgroundTasks === 'object' ? value.backgroundTasks : null
   if (tasks) {
     const picked = {}
-    for (const key of ['posture', 'variables']) if (typeof tasks[key] === 'boolean') picked[key] = tasks[key]
+    if (typeof tasks.variables === 'boolean') picked.variables = tasks.variables
     if (Object.keys(picked).length) result.backgroundTasks = picked
   }
   if (typeof value.webSearch === 'boolean') result.webSearchEnabled = value.webSearch

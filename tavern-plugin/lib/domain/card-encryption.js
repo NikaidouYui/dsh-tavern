@@ -1,6 +1,8 @@
-import { open, readFile, rm } from 'node:fs/promises'
-import { PassThrough, Readable, Writable } from 'node:stream'
-import { openZipFile, zipEntryPath } from './zip-file.js'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { open, readFile } from 'node:fs/promises'
+import { PassThrough, Readable, Transform, Writable } from 'node:stream'
+import { finished } from 'node:stream/promises'
+import { openZipFile, publishCardZip, zipEntryPath } from './zip-file.js'
 import { cardAssetSource, isPng, pngWithTextChunks } from './card-assets.js'
 import { readCardArchive } from './card-archive.js'
 import { Reader, ZipReader, ZipWriter, ERR_INVALID_PASSWORD, ERR_INVALID_AUTHENTICATION_CODE } from '../vendor/zipjs/zip-native.js'
@@ -23,8 +25,16 @@ class FileReader extends Reader {
   }
 }
 
+const authenticatedArchives = new WeakMap()
+const authenticationKey = randomBytes(32)
+const passwordTag = password => createHmac('sha256', authenticationKey).update(password, 'utf16le').digest()
+async function archiveStamp(handle) {
+  const { dev, ino, size, mtimeNs, ctimeNs } = await handle.stat({ bigint: true })
+  return [dev, ino, size, mtimeNs, ctimeNs].join(':')
+}
+
 /** Plain archives keep the existing streamed ZIP reader. Encrypted entries authenticate before any import writes. */
-export async function openCardZip(file, { label = 'DSH 人物卡', password } = {}) {
+export async function openCardZip(file, { label = 'DSH 人物卡', password, authentication } = {}) {
   const metadata = await openZipFile(file, { label, allowEncrypted: true })
   if (![...metadata.entries.values()].some(entry => entry.encrypted)) return metadata
   const size = metadata.size
@@ -34,6 +44,11 @@ export async function openCardZip(file, { label = 'DSH 人物卡', password } = 
   const handle = await open(file, 'r')
   const reader = new ZipReader(new FileReader(handle, size, prefix), { useWebWorkers: false })
   try {
+    const stamp = await archiveStamp(handle)
+    const tag = passwordTag(password)
+    const previous = authenticatedArchives.get(authentication)
+    // The card importer also compares the archive's SHA-256 before passing this receipt from its preview.
+    const alreadyAuthenticated = previous?.file === file && previous.stamp === stamp && timingSafeEqual(previous.tag, tag)
     const items = await reader.getEntries()
     if (items.length > 50000) throw new Error('人物卡压缩包文件数量过多')
     const entries = new Map()
@@ -41,21 +56,28 @@ export async function openCardZip(file, { label = 'DSH 人物卡', password } = 
       const entryPath = zipEntryPath(item.filename)
       if (!entryPath || item.directory) continue
       if (!Number.isSafeInteger(item.uncompressedSize) || item.uncompressedSize < 0) throw new Error('人物卡文件长度无效')
-      // Check the complete archive, not just card.json: a later asset may have a different password or damaged authentication.
-      let seen = 0
-      await item.getData(new WritableStream({ write(chunk) {
-        seen += chunk.length
-        if (seen > item.uncompressedSize) throw new Error('人物卡解压长度超出声明值')
-      } }), { password, checkSignature: true, useWebWorkers: false })
-      if (seen !== item.uncompressedSize) throw new Error('人物卡解压长度不一致')
+      // Check the complete archive on its first open. A later asset can carry a different password or a damaged tag.
+      if (!alreadyAuthenticated) {
+        let seen = 0
+        await item.getData(new WritableStream({ write(chunk) {
+          seen += chunk.length
+          if (seen > item.uncompressedSize) throw new Error('人物卡解压长度超出声明值')
+        } }), { password, checkSignature: true, useWebWorkers: false })
+        if (seen !== item.uncompressedSize) throw new Error('人物卡解压长度不一致')
+      }
       entries.set(entryPath, { path: entryPath, size: item.uncompressedSize, compressedSize: item.compressedSize, item })
     }
+    if (await archiveStamp(handle) !== stamp) {
+      throw Object.assign(new Error('校验期间卡包已变更，请重新选择文件'), { code: 'TAVERN_ZIP_INVALID' })
+    }
+    const receipt = {}
+    authenticatedArchives.set(receipt, { file, stamp, tag })
     async function stream(entry) {
       const output = new PassThrough()
       void entry.item.getData(Writable.toWeb(output), { password, checkSignature: true, useWebWorkers: false }).catch(error => output.destroy(passwordError(error)))
       return output
     }
-    return { entries, size, prefix, stream, async readBuffer(entry, limit = 32 * 1024 * 1024) {
+    return { entries, size, prefix, stream, authentication: receipt, async readBuffer(entry, limit = 32 * 1024 * 1024) {
       if (entry.size > limit) throw new Error(label + '：' + entry.path + ' 超过读取上限')
       const chunks = []
       for await (const chunk of await stream(entry)) chunks.push(chunk)
@@ -73,7 +95,7 @@ async function sourceCard(input, { name = '', password } = {}) {
   const ordinary = /\.(json|png)$/i.test(name)
   if (ordinary) {
     const bytes = await readFile(input), png = isPng(bytes)
-    const source = cardAssetSource(png ? { kind: 'png', fileB64: bytes.toString('base64') } : { kind: 'text', text: bytes.toString('utf8').replace(/^\uFEFF/, '') })
+    const source = cardAssetSource(png ? { kind: 'png', fileBytes: bytes } : { kind: 'text', text: bytes.toString('utf8').replace(/^\uFEFF/, '') })
     if (!source.card || typeof source.card !== 'object' || Array.isArray(source.card)) throw new Error('文件中没有人物卡数据')
     // Keep the original ST schema and every extension, including Risu PNG asset references.
     const replace = value => {
@@ -100,29 +122,46 @@ async function sourceCard(input, { name = '', password } = {}) {
   }
   const zip = await openCardZip(input, { password })
   try {
-    await readCardArchive(zip)
+    await readCardArchive(zip, { assets: 'none' })
     return zip
   } catch (error) { await zip.close(); throw error }
 }
+
+// Media is already compressed: deflating it again only costs time (the AES itself runs at about 50 MB/s).
+export const STORED_MEDIA = /\.(png|webp|jpe?g|gif|webm|mp4|m4a|ogg|oga|opus|mp3|aac|flac|woff2?)$/i
 
 /** A standard ZIP container: the card, cover, plugins and assets all stay inside it. */
 export async function encryptCardArchiveFile(input, output, password, options = {}) {
   if (!options.decrypt && (typeof password !== 'string' || !password.length)) throw new Error('请设置人物卡密码')
   if (input === output) throw new Error('加密输出不能覆盖输入文件')
   const zip = await sourceCard(input, { name: options.name, password: options.decrypt ? password : options.sourcePassword })
-  let writer, destination, outputHandle
   try {
-    outputHandle = await open(output, 'wx', 0o600)
-    destination = outputHandle.createWriteStream()
-    writer = new ZipWriter(Writable.toWeb(destination), { ...(options.decrypt ? {} : { password, encryptionStrength: 3 }), useWebWorkers: false })
-    for (const entry of zip.entries.values()) {
-      await writer.add(entry.path, Readable.toWeb(await zip.stream(entry)))
-    }
-    await writer.close()
-    return { entries: zip.entries.size }
-  } catch (error) {
-    destination?.destroy()
-    if (outputHandle) { await outputHandle.close().catch(() => {}); await rm(output, { force: true }).catch(() => {}) }
-    throw error
+    const entries = new Map([...zip.entries].map(([name, entry]) => [name, entry.size ?? entry.bytes.length]))
+    const total = [...entries.values()].reduce((sum, size) => sum + size, 0)
+    return await publishCardZip(output, async temporary => {
+      const handle = await open(temporary, 'wx', 0o600), destination = handle.createWriteStream()
+      try {
+        const writer = new ZipWriter(Writable.toWeb(destination), { ...(options.decrypt ? {} : { password, encryptionStrength: 3 }), useWebWorkers: false })
+        let done = 0
+        options.onProgress?.({ done, total })
+        for (const entry of zip.entries.values()) {
+          let source = await zip.stream(entry)
+          if (options.onProgress) {
+            const meter = new Transform({ transform(chunk, _encoding, callback) {
+              done += chunk.length
+              try { options.onProgress({ done, total }); callback(null, chunk) } catch (error) { callback(error) }
+            } })
+            const sourceInput = source
+            sourceInput.once('error', error => meter.destroy(error))
+            meter.once('close', () => sourceInput.destroy())
+            source = source.pipe(meter)
+          }
+          await writer.add(entry.path, Readable.toWeb(source), { level: STORED_MEDIA.test(entry.path) ? 0 : 5 })
+        }
+        await writer.close()
+        await finished(destination)
+        return { entries: zip.entries.size }
+      } finally { destination.destroy(); await handle.close() }
+    }, { entries, encrypted: !options.decrypt })
   } finally { await zip.close() }
 }

@@ -54,8 +54,8 @@ export const PROMPT_PROSE = Object.freeze({
   p027: "The player is {{user}}; the player's own lines use the name {{user}}, never another roster entry.\n",
   p024: "Variants: ",
   p025: "none",
-  p026: "These speakers joined after the speaker roster above was written; treat them as roster entries.\n",
-  p023: "- Fields: handle identifies the speaker; name is their displayed name; variant selects the expression, mood or pose shown on stage; text is their words.",
+  p026: "These speaker entries were added or changed after the speaker roster above was written; treat them as roster entries, each replacing any earlier entry for the same speaker.\n",
+  p023: "- Fields: handle identifies the speaker; name is their displayed name; variant selects the expression, mood or pose shown on stage; text is their words. Every line carries all four fields in this order, each separated by `|`; a speaker with no variant options keeps the variant field empty, as in `@bubble:niangao|年糕||[喵～]`.",
 })
 
 export const BUBBLE_MOOD_GROUPS = moods
@@ -119,6 +119,39 @@ const ASSET_IMAGE = /^(?:avatars\/[A-Za-z0-9_@.-]+\.(?:webp|png|jpeg)|\/api\/dsh
 function image(value) { return typeof value === 'string' && ((value.length <= MAX_IMAGE_CHARS && IMAGE.test(value)) || ASSET_IMAGE.test(value)) ? value : '' }
 function fullUrl(value) { return typeof value === 'string' && (FULL_URL.test(value) || ASSET_IMAGE.test(value)) ? value : '' }
 function cardKey(cardPath) { return createHash('sha256').update(String(cardPath || '')).digest('hex').slice(0, 24) }
+
+/** The 对话气泡 entries of a game's worldbook that the game delivers as worldbook text. `bubbles` is this card's
+ * 对话气泡: 'on' in effect, 'off' switched off on the card, null neither. This card's own entry only mirrors its
+ * settings (the foreground capabilities generate the format and roster from them), so it is never delivered. A format
+ * another card left in a bound book (a worldbook imported on its own) speaks for bubbles like a card that turns them
+ * on: it is an ordinary constant while this card neither has its own format nor switched bubbles off. */
+export function deliveredBubbleEntries(entries, cardPath, bubbles, inCardBook = () => false) {
+  return entries.filter(entry => {
+    if (isCardBubbleEntry(entry, cardPath, inCardBook(entry))) return false
+    const owner = entry.rawEntry?.extensions?.dsh_tavern_helper_extra?.forkDialogueBubbles
+    return !owner || (bubbles === null && owner.version === 1 && !!owner.cardKey && !owner.figure)
+  })
+}
+
+/** Whether a worldbook entry is this card's 对话气泡 entry: marked with this card's key, or a legacy one (a title the
+ * setting once wrote, its owner mark lost, e.g. a worldbook exported and imported again) in a book the setting writes
+ * to: the card's own book or its 主书 (inCardBook, cardWritesTo). One in a supplementary book may be another card's.
+ * The sync claims and rewrites these; a game never delivers them as text. */
+export function isCardBubbleEntry(entry, cardPath, inCardBook) {
+  const owner = entry.rawEntry?.extensions?.dsh_tavern_helper_extra?.forkDialogueBubbles
+  if (owner) return owner.version === 1 && owner.cardKey === cardKey(cardPath)
+  return inCardBook && legacyBubbleTitle(entry)
+}
+const legacyBubbleTitle = entry => entry.comment === BUBBLE_WORLDBOOK_COMMENT || LEGACY_BUBBLE_WORLDBOOK_COMMENTS.includes(entry.comment)
+/** An unmarked entry titled as the setting once wrote it: only these need to know their book (isCardBubbleEntry). */
+export const unmarkedBubbleTitle = entry => !entry.rawEntry?.extensions?.dsh_tavern_helper_extra?.forkDialogueBubbles && legacyBubbleTitle(entry)
+
+/** Whether a bound book is one the 对话气泡 setting writes to: the card's own book, or its 主书 (the binding's source:
+ * the first bound book, or the card's own book when none is bound). */
+export function cardWritesTo(source, binding, cardPath) {
+  const key = bubbleBookKey(source, cardPath)
+  return key === 'card' || key === bubbleBookKey(binding?.source || { kind: 'card', cardPath }, cardPath)
+}
 
 export function normalizeBubbleConfig(value) {
   const input = value && typeof value === 'object' ? value : {}
@@ -228,21 +261,24 @@ function figureEmotionEntries(current, speakerRows = current.characters, charact
   return [{figure:'common-roster', packIds:roster.packIds, name:'说话人名单', comment:'说话人名单',
     content:promptSection('speaker_roster', PROMPT_PROSE.p001 + PROMPT_PROSE.p027.replaceAll('{{user}}', () => userName) + (roster.hasTranslation ? PROMPT_PROSE.p019 : '') + roster.lines.join('\n')), constant:true, primaryKeys:[]}]
 }
-// a figure recalled after the roster froze reaches the per-turn tail in the
-// roster's own line format; voice rules come along only when the frozen prefix carries none.
+// One roster entry per speaker, in the roster's own line format (its `Variants:` line, then the speaker line):
+// what a speaker means to the prompt, so an edit to it is a change of this text.
+export function bubbleRosterLines(config, {speakerRows} = {}) {
+  const current = normalizeBubbleConfig(config)
+  return current.characters.map(character => ({alias:character.alias, name:character.name || character.alias,
+    text:rosterGroups(current, speakerRows || current.characters, [character]).lines[0]}))
+}
+// speakers added or changed after the roster froze reach the turn tail in the roster's own line format;
+// explanations the frozen roster already carries are not repeated. Voice rules are a dialogue-format part of their own.
 export function bubbleRosterAddendum(config, {speakerRows, aliases, frozenAliases}) {
   const current = normalizeBubbleConfig(config)
   const characters = current.characters.filter(row => aliases.has(row.alias))
   const frozenCharacters = current.characters.filter(row => frozenAliases.has(row.alias))
   const roster = rosterGroups(current, speakerRows, characters)
   if (!current.enabled || !roster.lines.length) return ''
-  // Explanations the frozen roster already carries are not repeated.
   const frozen = rosterGroups(current, speakerRows, frozenCharacters)
-  const voiced = frozenCharacters.some(character => Object.values(bubbleVoiceSwitches(current, character)).some(Boolean))
-  return promptSection('speaker_roster_addendum', [
-    PROMPT_PROSE.p026 + (frozen.lines.length ? '' : PROMPT_PROSE.p001) + (roster.hasTranslation && !frozen.hasTranslation ? PROMPT_PROSE.p019 : '') + roster.lines.join('\n'),
-    voiced ? '' : voicedBubblesSection(current, characters)
-  ].filter(Boolean).join('\n'))
+  return promptSection('speaker_roster_addendum',
+    PROMPT_PROSE.p026 + (frozen.lines.length ? '' : PROMPT_PROSE.p001) + (roster.hasTranslation && !frozen.hasTranslation ? PROMPT_PROSE.p019 : '') + roster.lines.join('\n'))
 }
 function voicedBubblesSection(current, characters) {
   const translated = characters.some(character => bubbleVoiceSwitches(current, character).voiceTranslates)
@@ -299,7 +335,12 @@ function rosterGroups(current, speakerRows, characters) {
 // order (dialogue format followed by its roster in one entry), with the director's local token estimate so both
 // stages compare. `{{user}}` is shown as this chat's player name; nothing when bubbles are off.
 export function bubbleInjection(config, options = {}) {
-  if (!normalizeBubbleConfig(config).enabled) return []
+  const current = normalizeBubbleConfig(config)
+  if (!current.enabled) return []
+  if (options.constantOnly) {
+    options = {...options, speakerRows:current.characters}
+    config = {...current, characters:current.characters.filter(row => !row.recall || row.recall.mode === 'constant')}
+  }
   const preview = bubbleInstructionPreview(config, {...options, table:false}), text = preview.instruction
   const voice = preview.sections.find(section => section.key === 'voice')?.text || ''
   const roster = bubbleFigureEntries(config, options)[0]
@@ -320,7 +361,7 @@ export function bubbleInstructionPreview(config, options = {}) {
   const translated = current.characters.filter(character => bubbleVoiceSwitches(current, character).voiceTranslates)
   const roster = options.table === false ? '' : figureEmotionEntries(current, options.speakerRows, undefined, str(options.userName, 80) || '你')[0]?.content || ''
   // forms, then field meanings, then rules; multi-line examples close the base format in <examples>.
-  const format = [
+  const defaultFormat = [
     PROMPT_PROSE.p008,
     PROMPT_PROSE.p002,
     PROMPT_PROSE.p004,
@@ -332,6 +373,7 @@ export function bubbleInstructionPreview(config, options = {}) {
     ...(translated.length ? [] : [PROMPT_PROSE.p009]),
     promptSection('examples', PROMPT_PROSE.p022)
   ].join('\n')
+  const format = current.injection.format || defaultFormat
   // Voice languages belong to the shared roster, including separately injected figures.
   const voice = voicedBubblesSection(current, current.characters)
   const userName = str(options.userName, 80) || '你'
@@ -344,7 +386,7 @@ export function bubbleInstructionPreview(config, options = {}) {
     bubble_characters: roster
   }
   const sections = [
-    { key: 'format', title: '格式规则', text: PROMPT_PROSE.p017 + format },
+    { key: 'format', title: '格式规则', text: PROMPT_PROSE.p017 + format + (!current.characters.length ? '\n' + PROMPT_PROSE.p027.replaceAll('{{user}}', () => userName).trimEnd() : '') },
     { key: 'voice', title: '配音规则', text: voice },
     { key: 'emotions', title: '差分', text: replacements.bubble_emotions },
     { key: 'characters', title: '角色表', text: replacements.bubble_characters },
@@ -355,7 +397,7 @@ export function bubbleInstructionPreview(config, options = {}) {
     { key: 'custom', title: '自定义模板', text: custom.replace(/^[\t ]*\{\{bubble_emotions\}\}[\t ]*\r?\n/gm, '').replace(/\{\{(bubble_format|bubble_emotions|bubble_characters|bubble_player|user)\}\}/g, (_, key) => replacements[key]).replace(/(?:\r?\n[\t ]*)+$/, '') },
     sections.at(-1)
   ].filter(section => section.text) : sections.filter(section => section.text)
-  return { instruction: current.enabled ? promptSection('dialogue_format', segments.map(section => section.text).join('\n')) : '', sections, segments: current.enabled ? segments : [] }
+  return { instruction: current.enabled ? promptSection('dialogue_format', segments.map(section => section.text).join('\n')) : '', sections, defaultFormat, segments: current.enabled ? segments : [] }
 
 }
 
@@ -369,12 +411,14 @@ function bubbleBookKey(source, cardPath) {
 function entryPlacement(entry) {
   return { position: entry.position === 'before_char' ? 0 : entry.position === 'after_char' ? 1 : Number(entry.position), depth: entry.depth ?? 4, role: entry.role ?? 0, order: entry.order ?? 100 }
 }
+// The card's bound books; written: the setting writes to it (cardWritesTo).
 async function bubbleBooks(worldBooks, cardPath) {
   const binding = await worldBooks.binding(cardPath)
   const books = binding.kind === 'multiple' ? (binding.books || []) : binding.source ? [binding] : []
   if (books.some(book => book.available === false)) throw new Error('绑定的世界书不可用，未保存设置；请恢复绑定后重试')
   const sources = books.length ? books.map(book => book.source) : [{ kind: 'card', cardPath }]
-  return Promise.all([...new Map(sources.map(source => [bubbleBookKey(source, cardPath), source])).values()].map(async source => ({ source, record: await worldBooks.get(source) })))
+  return Promise.all([...new Map(sources.map(source => [bubbleBookKey(source, cardPath), source])).values()].map(async source =>
+    ({ source, written: cardWritesTo(source, binding, cardPath), record: await worldBooks.get(source) })))
 }
 export async function readDialogueBubblePlacement(worldBooks, cardPath, applied = {}) {
   const records = await bubbleBooks(worldBooks, cardPath)
@@ -398,7 +442,7 @@ export async function readDialogueBubblePlacement(worldBooks, cardPath, applied 
   return { books, current: null, manual: false, entries }
 }
 
-// Only inspect currently bound books. Exact legacy entries in shared books are
+// Only inspect currently bound books. Exact legacy entries in a supplementary book are
 // ambiguous: without ownership metadata we must not claim another card's rule.
 export async function syncDialogueBubbleWorldbook(worldBooks, cardPath, config) {
   const current = normalizeBubbleConfig(config)
@@ -414,10 +458,12 @@ export async function syncDialogueBubbleWorldbook(worldBooks, cardPath, config) 
       const extra = entry.rawEntry?.extensions?.dsh_tavern_helper_extra || {}
       const owner = extra.forkDialogueBubbles
       if (owner) { if (owner.version === 1 && owner.cardKey === key) (owner.figure ? figureEntries : owned).push({ ...book, entry, extra }); continue }
-      if (entry.comment === BUBBLE_WORLDBOOK_COMMENT || LEGACY_BUBBLE_WORLDBOOK_COMMENTS.includes(entry.comment)) legacy.push({ ...book, entry, extra })
+      if (unmarkedBubbleTitle(entry)) legacy.push({ ...book, entry, extra })
     }
   }
-  if (legacy.some(item => item.source.kind !== 'card' || item.source.cardPath !== cardPath)) {
+  // A legacy entry that is this card's (isCardBubbleEntry) is claimed: the update below marks it and gives it the current
+  // title and format. One in a supplementary book may be another card's.
+  if (legacy.some(item => !isCardBubbleEntry(item.entry, cardPath, item.written))) {
     throw new Error('旧版气泡格式条目归属不明确，请在世界书库确认归属后重试；未修改条目')
   }
   const matches = [...owned, ...legacy]
@@ -431,8 +477,7 @@ export async function syncDialogueBubbleWorldbook(worldBooks, cardPath, config) 
   }
   if (current.enabled) {
     // Worldbooks are shared across chats; the runtime projection resolves this macro per chat.
-    // The same entry feeds both stored worldbooks and foreground capability snapshots.
-    const content = bubbleInjection(config, { userName: '{{user}}' })[0].text
+    const content = bubbleInjection(config, { userName: '{{user}}', constantOnly:true })[0].text
     const helperExtra = { ...(keeper?.extra || {}), forkDialogueBubbles: { version: 1, cardKey: key } }
     if (keeper && !moving) {
       if (keeper.entry.content !== content || keeper.entry.comment !== BUBBLE_WORLDBOOK_COMMENT || !keeper.entry.enabled || !keeper.entry.constant || !keeper.extra.forkDialogueBubbles || Object.entries(patch).some(([key, value]) => entryPlacement(keeper.entry)[key] !== value)) {

@@ -1,17 +1,18 @@
 import { randomUUID, createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { computeSceneTarget } from './scene-illustration.js'
-import { sessionEvents } from './session-events.js'
+import { createDetachedSessionPreview, sessionEvents, sessionScanState } from './session-events.js'
 import { isNewPlayerInput } from './session-turn-input.js'
 import { regenerationProjection, applyRegenerationProjection, failedTurnReplayAvailability, surfaceTurnOfSeq } from './rollback-surface.js'
-import { replaceLastRound } from './last-round-replacement.js'
+import { assertPluginRegenerationTarget } from './last-round-replacement.js'
 import { plainReplyProse, replyProse } from './reply-prose.js'
 import { lastTavernHelperVariables } from './tavern-helper-context.js'
 import { consumeScriptPrompts } from './tavern-script-prompts.js'
 import { findBodyRegenerationFrame } from './body-regeneration-materials.js'
 import { untilAborted } from './plugin-callback.js'
 import { projectPlayerContent } from './player-input-content.js'
-import { createRegenerationDiscard, regenerationAttemptMessages, restoreDiscardedRegeneration, installRegenerationDiscard, clearRegenerationFailure, retainRegenerationFailure } from './regeneration-discard.js'
+import { restoreDiscardedRegeneration } from './regeneration-discard.js'
+import { commitRegeneratedRound } from './regenerated-round.js'
 import { frameUserInput } from './agent-input-frame.js'
 
 const text = value => typeof value === 'string' ? value : ''
@@ -40,11 +41,11 @@ const BACKGROUND_WRITE_KEYS = ['macroState', 'variables', 'posture', 'scriptStat
  * checkpoint rollback, replacement and new body checkpoint commit after validation.
  */
 export function createPluginBodyRegeneration(deps) {
-  const { chats, sessions, timeline, queueSettlement, replyCommitted, cancelSettlement,
+  const { chats, sessions, timeline, queueSettlement, finishRegeneratedRound, cancelSettlement,
     sessionPatch, readRegenerationMaterials, prepareRegenerationReply, notifyRegeneration,
     recovery, acquireAgent, pendingRegenerations, pendingRollbacks, selectTarget } = deps
 
-  return async function regenerateWithProvider({ gameId, sessionId = gameId, turn, textVersion, generate, prepare, providerId, hostRegex = false, validateProvider, guidance = '', signal, onPhase } = {}) {
+  return async function regenerateWithProvider({ gameId, sessionId = gameId, turn, textVersion, expectedReply, generate, prepare, providerId, hostRegex = false, validateProvider, guidance = '', signal, onPhase } = {}) {
     if (typeof generate !== 'function') throw new TypeError('generate 必须是函数')
     if (typeof readRegenerationMaterials !== 'function') throw new Error('当前宿主未提供正文重生成材料接口')
     if (sessionPatch && !sessionPatch.replacementAllowed()) throw new Error(sessionPatch.blockReason())
@@ -66,6 +67,7 @@ export function createPluginBodyRegeneration(deps) {
       if (agent.phase?.kind === 'running') throw error('TAVERN_PLUGIN_BUSY', '前台正在生成，请先停止')
       original = await chats.read(chatId)
       if (!original || original.regenInProgress) throw error('TAVERN_PLUGIN_BUSY', '当前对话正忙')
+      assertPluginRegenerationTarget(original, expectedReply)
       const shouldResumeSettlement = typeof cancelSettlement === 'function' && pendingSettlement(original)
       if (typeof cancelSettlement === 'function') await cancelSettlement(chatId)
       original = restoreDiscardedRegeneration(await chats.read(chatId))
@@ -74,12 +76,16 @@ export function createPluginBodyRegeneration(deps) {
       }
       signal?.throwIfAborted()
       if (!original || original.regenInProgress || agent.phase?.kind === 'running') throw error('TAVERN_PLUGIN_BUSY', '当前对话正忙')
+      assertPluginRegenerationTarget(original, expectedReply)
       const session = agent.session
       const failed = failedTurnReplayAvailability({ events: sessionEvents(session), nodes: session.surface?.nodes || [], cleared: original.suppressedDshTurns || [] }).target
       const failedMode = Boolean(failed && !original.messages?.some(row => row?.role === 'assistant' && Number(row.turn) === failed.turn))
       const target = failedMode ? { oldAssistantIndex: null, oldTurn: failed.turn,
         oldSource: { kind: 'model', provider: 'dsh-tavern', model: 'plugin-regeneration' } } : await selectTarget(original, session)
       const { oldAssistantIndex: index, oldTurn, oldSeq, oldSource, saveOnly = false } = target
+      if (expectedReply && (failedMode || Number(oldTurn) !== expectedReply.turn)) {
+        throw error('TAVERN_PLUGIN_TURN_UNAVAILABLE', '当前没有可重新生成的最新正文')
+      }
       const inputIndex = failedMode ? -1 : Number.isSafeInteger(target.inputIndex) ? target.inputIndex : index - 1
       const inputRow = !failedMode && inputIndex >= 0 ? original.messages[inputIndex] : null
       const targetRow = index === null ? null : original.messages[index]
@@ -100,7 +106,12 @@ export function createPluginBodyRegeneration(deps) {
         : timeline.inspect({ chat: original }).checkpointCount ? original.timeline?.checkpoints?.at(-1) : null
       if (!checkpoint || Number(checkpoint.turn) !== Number(oldTurn)) throw error('TAVERN_PLUGIN_MATERIALS_UNAVAILABLE', '找不到本轮开始前的可靠状态快照')
       const beforeChat = checkpoint.before !== undefined ? { ...clone(original), ...clone(checkpoint.before) }
-        : await chats.readRevision(chatId, checkpoint.beforeRevision)
+        : checkpoint.beforeRevision > 0
+          ? await chats.readRevision(chatId, checkpoint.beforeRevision).catch(cause => {
+              if (cause?.code === 'DSH_TAVERN_REVISION_NOT_FOUND') return undefined
+              throw cause
+            })
+          : undefined
       if (!beforeChat || beforeChat.id !== chatId) throw error('TAVERN_PLUGIN_MATERIALS_UNAVAILABLE', '本轮起点快照已不可读取')
       const card = await chats.readCard(original)
       if (!card) throw new Error('人物卡不可读取')
@@ -118,7 +129,7 @@ export function createPluginBodyRegeneration(deps) {
       delete materials.digest
       materials.digest = createHash('sha256').update(JSON.stringify(materials)).digest('hex')
       if (failedMode && textVersion !== undefined && textVersion !== materials.target?.textVersion) throw error('TAVERN_PLUGIN_STALE_VERSION', '失败输入版本已经变化')
-      const bodyTurn = failedMode ? sessionEvents(session).reduce((highest, event) => event.type === 'turn/start' ? Math.max(highest, Number(event.data?.turn) || 0) : highest, 0) + 1 : oldTurn
+      const bodyTurn = failedMode ? sessionScanState(session).lastTurn + 1 : oldTurn
       signal?.throwIfAborted()
       // Validate native replacement support before a paid request, on an isolated session.
       const projectionData = { turn: bodyTurn, step: 1, message: { id: 'tavern-plugin-regen:' + operationId, role: 'assistant',
@@ -128,10 +139,8 @@ export function createPluginBodyRegeneration(deps) {
         input: { id: 'tavern-plugin-regen-input:' + operationId, role: 'user', content: projectPlayerContent(failed.inputAttachments, failedInput), source: { kind: 'user' } } }
         : saveOnly ? { kind: 'append-round', storyTurn: bodyTurn, data: projectionData, ...(inputSeq !== undefined ? { inputSeq } : {}) }
         : regenerationProjection({ start: oldSeq, end: oldSeq, shadowedSeqs: [oldSeq] }, projectionData, operationId)
-      if (session.constructor?.fromRestore) {
-        const preview = session.constructor.fromRestore(session.id, clone(sessionEvents(session)), clone(session.header), session.inheritedEventCount, 'detached')
-        applyRegenerationProjection(preview, projection)
-      }
+      const preview = createDetachedSessionPreview(session)
+      if (preview) applyRegenerationProjection(preview, projection)
       const eventStart = sessionEvents(session).length
       // The old prose is removed with the busy marker. Only an empty streaming
       // placeholder remains until the validated replacement commits.
@@ -142,6 +151,7 @@ export function createPluginBodyRegeneration(deps) {
       })
       const { targetMessageUid: replacedUid } = attempt
       await attempt.begin(current => {
+        assertPluginRegenerationTarget(current, expectedReply)
         if (agent.phase?.kind === 'running' || current.regenInProgress) throw error('TAVERN_PLUGIN_BUSY', '当前对话正忙')
       })
       startedAttempt = attempt
@@ -190,7 +200,10 @@ export function createPluginBodyRegeneration(deps) {
       const originalUser = failedMode ? { role: 'user', text: failedInput, native: true,
         ...(failed.inputAttachments?.length ? { inputAttachments: clone(failed.inputAttachments) } : {}) }
         : inputRow ? clone(inputRow) : null
-      const previousVariables = lastTavernHelperVariables(originalUser ? [originalUser] : []) ?? lastTavernHelperVariables(beforeChat.messages)
+      const priorOriginalMessages = !failedMode && index >= 0 ? original.messages.slice(0, index) : []
+      const hasPriorStub = priorOriginalMessages.some(row => !row || row.stub === true)
+      const beforeMessages = !hasPriorStub && priorOriginalMessages.length > 0 ? priorOriginalMessages : beforeChat.messages
+      const previousVariables = lastTavernHelperVariables(originalUser ? [originalUser] : []) ?? lastTavernHelperVariables(beforeMessages)
       const oldRow = failedMode ? {} : original.messages[index]
       const row = { role: 'assistant', ...prose, native: true, turn: bodyTurn, ts: Date.now(), swipeId: 0, bodyRegenerationProcessed: true,
         ...(hostRegex ? { bodyHostRegexApplied: true } : {}),
@@ -210,55 +223,31 @@ export function createPluginBodyRegeneration(deps) {
           event: { kind: 'commit', userText: text(originalUser?.text), nativeTurn: failedMode ? oldTurn : bodyTurn } })
         draft.scriptState = progressed.state
       }
-      const begun = timeline.apply({ chat: draft, detach: false, intent: { kind: 'body.begin', turn: bodyTurn, userText: text(originalUser?.text) } })
-      draft = begun.chat
-      const bodyOperation = draft.timeline.operations[begun.value.operationId]
-      // The new checkpoint must still return to the ORIGINAL pre-turn revision,
-      // never the old completed body that remained visible during generation.
-      bodyOperation.beforeRevision = checkpoint.beforeRevision || 0
-      bodyOperation.beforeParticipants = clone(checkpoint.participants || beforeChat.timeline?.participants || {})
-      if (frame) {
-        draft.foregroundFrames = { ...draft.foregroundFrames, [bodyOperation.id]: { ...clone(frame),
-          frameId: 'foreground:' + chatId + ':' + draft.timeline.branchId + ':' + bodyOperation.id,
-          operationId: bodyOperation.id, branchId: draft.timeline.branchId, basedOnRevision: bodyOperation.basedOn.revision,
-          ...(failedMode ? { turn: bodyTurn } : {}) } }
+      const baseline = {
+        revision: checkpoint.beforeRevision || 0,
+        participants: checkpoint.participants || beforeChat.timeline?.participants || {},
+        checkpointBefore: checkpoint.before
       }
-      const completed = timeline.complete({ chat: draft, detach: false, operationId: bodyOperation.id, basedOn: bodyOperation.basedOn,
-        outcome: { status: 'success' }, apply(current) {
-          if (failedMode) {
-            // A discarded attempt keeps the failed round's玩家输入 in the save; the
-            // tail row is then already that input.补写 only owes the body, otherwise
-            // the story shows the same input twice.
-            const tail = Array.isArray(original.messages) ? original.messages.at(-1) : null
-            const tailIsInput = tail?.role === 'user' && text(tail.text) === text(failedInput)
-            current.messages = clone(original.messages).concat(tailIsInput ? [row] : [originalUser, row])
-          }
-          else {
-            const replaced = replaceLastRound({ originalChat: original, regeneratedChat: current, replacement: row, assistantIndex: index, inputIndex })
-            if (replacedUid) replaced.chat.messages[index].messageUid = replacedUid
-            // A save-only row receives its new full or reply-only anchor during
-            // recovery; the stale anchor of the missing body must not survive.
-            if (saveOnly) delete replaced.chat.messages[index].nativeAnchor
-            current.messages = replaced.chat.messages
-          }
-          delete current.promptTemplateInput
-          current.settleStatus = 'pending'
-          current.settleError = null
-          current.lastSettle = null
-          current.foregroundError = null
-          current.presentationWarnings = clone(prose.projectionWarnings || [])
-        } })
-      if (completed.value.status !== 'committed') throw error('TAVERN_PLUGIN_STALE_VERSION', '正文提交条件已失效')
-      draft = completed.chat
+      // A failed attempt can leave its input as the last row. Only append that input if it is missing.
+      const tail = Array.isArray(original.messages) ? original.messages.at(-1) : null
+      const tailIsInput = tail?.role === 'user' && text(tail.text) === text(failedInput)
+      const replacement = failedMode
+        ? { appendMessages: clone(original.messages).concat(tailIsInput ? [row] : [originalUser, row]) }
+        : { originalChat: original, row, assistantIndex: index, inputIndex, messageUid: replacedUid, dropNativeAnchor: saveOnly }
+      draft = commitRegeneratedRound({
+        timeline, chat: draft, turn: bodyTurn, userText: text(originalUser?.text), baseline,
+        frame: frame ? clone(frame) : null, frameTurn: failedMode ? bodyTurn : undefined, replacement,
+        projectionWarnings: prose.projectionWarnings,
+        conflict: () => error('TAVERN_PLUGIN_STALE_VERSION', '正文提交条件已失效')
+      }).chat
       if (failedMode) {
         draft.suppressedDshTurns = [...new Set([...(original.suppressedDshTurns || []), oldTurn])].sort((a, b) => a - b)
         draft.nativeCommits = { ...draft.nativeCommits, [String(bodyTurn)]: { turn: bodyTurn, userText: failedInput, committedAt: Date.now() } }
         if (draft.userInputEdits?.[String(oldTurn)]) { draft.userInputEdits = { ...draft.userInputEdits }; delete draft.userInputEdits[String(oldTurn)] }
       }
-      if (checkpoint.before !== undefined) draft.timeline.checkpoints.at(-1).before = clone(checkpoint.before)
       projection.data.message.content = [{ type: 'text', text: prose.text }]
       signal?.throwIfAborted()
-      let saved = await attempt.commit({
+      const saved = await attempt.commit({
         projection,
         validate: validateProvider,
         apply(current) {
@@ -278,23 +267,14 @@ export function createPluginBodyRegeneration(deps) {
         }
       })
       committed = true
+      const committedVersion = computeSceneTarget(saved, bodyTurn).key
       await phase('committed')
-      saved = await attempt.project() || saved
-      try { await notifyRegeneration?.(sessionId, { turn: bodyTurn }) } catch { /* The committed story must still reach settlement. */ }
-      try { await replyCommitted?.(sessionId, saved._storageRevision) } catch { /* Listeners do not own the story commit. */ }
-      await phase('settling')
-      try { await queueSettlement(chatId) }
-      catch (cause) {
-        await chats.update(chatId, current => {
-          // A later branch must not inherit this operation's settlement failure.
-          if (current.timeline?.branchId !== saved.timeline?.branchId || current.timeline?.revision !== saved.timeline?.revision) return current
-          current.settleStatus = 'failed'
-          current.settleError = String(cause?.message || cause)
-          return current
-        }, { source: 'settlement.plugin-regen-failed' })
-      }
-      const latest = await chats.read(chatId) || saved
-      return { gameId: sessionId, turn: bodyTurn, textVersion: computeSceneTarget(latest, bodyTurn).key,
+      const latest = await finishRegeneratedRound({
+        attempt, committed: saved, notify: () => notifyRegeneration?.(sessionId, { turn: bodyTurn }),
+        beforeSettlement: () => phase('settling'),
+        failureSource: 'settlement.plugin-regen-failed', failureMessage: cause => String(cause?.message || cause)
+      })
+      return { gameId: sessionId, turn: bodyTurn, textVersion: committedVersion,
         text: prose.text, settlement: latest.settleStatus, ...(latest.settleError ? { settlementError: latest.settleError } : {}) }
     } catch (cause) {
       if (!committed) await startedAttempt?.abandon()

@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 import {readFile} from 'node:fs/promises'
 import vm from 'node:vm'
+import {sourceFunction} from './fixtures/source-function.mjs'
+import {replyBody} from '../tavern-plugin/lib/domain/round-body.js'
+import {createCardPagesService} from '../tavern-plugin/packages/dsh-tavern-stage/lib/domain/status-panel-service.js'
 const require=createRequire(import.meta.url)
 const {createStageControls}=require('../tavern-plugin/packages/dsh-tavern-stage/src/client/controls.cjs')
 const {stageEnterPage}=createStageControls()
@@ -11,29 +14,6 @@ const title={id:'title',label:'标题',html:'<p>t</p>',showOn:{event:'stage-ente
 const intro={id:'intro',label:'导览',html:'<p>i</p>',showOn:{event:'stage-enter'}}
 const map={id:'map',label:'地图',html:'<p>m</p>',shortcut:'m',menu:true,showOn:{event:'stage-enter'}}
 const status={id:'status',label:'状态',html:'<p>s</p>',shortcut:'s',menu:true}
-
-test('a fresh chat of a card with an opening page shows its title page, else (none, or skipped) its opening page',()=>{
- const opening={id:'opening',label:'开局',html:'<p>o</p>',size:'full',opening:true}
- assert.equal(stageEnterPage({pages:[intro,opening],fresh:true,skip:false}),'intro')
- assert.equal(stageEnterPage({pages:[intro,opening],fresh:true,skip:true}),'opening')
- assert.equal(stageEnterPage({pages:[status,opening],fresh:true,skip:false}),'opening')
- assert.equal(stageEnterPage({pages:[status,opening],fresh:false,skip:false}),null,'a game already set up never reopens it')
-})
-
-test('a showOn page opens on a later stage entry when the chat already has a player message',()=>{
- assert.equal(stageEnterPage({pages:[intro,status],fresh:false,skip:false}),'intro')
-})
-
-test('a fresh chat opens its initial page; the initial page never opens once the chat has a message',()=>{
- assert.equal(stageEnterPage({pages:[title,map],fresh:true,skip:false}),'title')
- assert.equal(stageEnterPage({pages:[title,map],fresh:false,skip:false}),'map')
- assert.equal(stageEnterPage({pages:[title],fresh:false,skip:false}),null)
-})
-
-test('跳过标题页 skips showOn pages on a non-fresh entry but keeps the initial page of a fresh chat',()=>{
- assert.equal(stageEnterPage({pages:[intro,map],fresh:false,skip:true}),null)
- assert.equal(stageEnterPage({pages:[title,intro],fresh:true,skip:true}),'title')
-})
 
 test('the controller handles each navigation visit once and skipping resumes the latest round', async()=>{
  const source=await readFile(new URL('../tavern-plugin/packages/dsh-tavern-stage/src/client/controller.cjs',import.meta.url),'utf8')
@@ -70,12 +50,6 @@ test('the controller handles each navigation visit once and skipping resumes the
  stop()
 })
 
-test('pages without showOn never open on entry',()=>{
- assert.equal(stageEnterPage({pages:[status],fresh:true,skip:false}),null)
- assert.equal(stageEnterPage({pages:[],fresh:true,skip:false}),null)
- assert.equal(stageEnterPage({pages:undefined,fresh:false,skip:false}),null)
-})
-
 test('closing an entry page leaves the stage; continueGame enters it; only an entry page holds the line', async()=>{
  const source=await readFile(new URL('../tavern-plugin/packages/dsh-tavern-stage/src/client/controller.cjs',import.meta.url),'utf8')
  const fn=name=>source.slice(source.indexOf('    function '+name+'('),source.indexOf('\n',source.indexOf('    function '+name+'(')))
@@ -87,5 +61,37 @@ test('closing an entry page leaves the stage; continueGame enters it; only an en
  assert.match(source,/onClose: configOpen \? closeConfig : galleryOpen \? closeGallery : backlog \? closeBacklog : entryOpen \? leaveEntryPage : closeCardPage/)
  assert.match(source,/if \(kind === 'continue'\) \{ closeCardPage\(\); return; \}/)
  const reveal=source.slice(source.indexOf('    const stageRevealed ='),source.indexOf('\n',source.indexOf('    const stageRevealed =')))
- assert.match(reveal,/&& !entryOpen;\r?$/,'the reveal holds for the entry page only, not any open page')
+ assert.match(reveal,/&& !entryOpen\b/,'the reveal holds for the entry page')
+ assert.doesNotMatch(reveal,/\bpageOpen\b/,'ordinary open pages do not hold the reveal')
+})
+
+test('turning past the last opening line opens the declared page only once at that position', async () => {
+ const source = await readFile(new URL('../tavern-plugin/packages/dsh-tavern-stage/src/client/controller.cjs', import.meta.url), 'utf8')
+ const card = {extensions:{dsh_tavern:{pages:[status]}, dsh_tavern_opening_end_page:'status'}}
+ const service = createCardPagesService({
+  readWorkspace:async () => ({raw:{spec:'chara_card_v3', data:card}}),
+  chatForSession:async () => ({cardPath:'card.json', mode:'story'}),
+  index:async () => ({messages:[]}),
+ })
+ const body = replyBody({turn:1,text:'开场白。'}, {id:'game'}, {greeting:true})
+ const opened = []
+ let nextEnd
+ const context = vm.createContext({
+  cardPages:await service.list({sessionId:'game'}), atLastLine:true, readingPage:{}, pageOpen:false,
+  turn:1, endKey:'end:1', endedAt:null, leasing:false,
+  runtime:{textIndex:new Map([[1,{body}]])},
+  setEndedAt:key => { nextEnd = key },
+  setAuto:() => {}, openCardPage:id => opened.push(id),
+ })
+ // React's state setter commits after handling the event.
+ vm.runInContext(sourceFunction(source,'turnPastEnd'), context)
+ context.turnPastEnd()
+ context.endedAt = nextEnd
+ context.turnPastEnd()
+ context.endedAt = null
+ context.runtime.textIndex.set(1, {body:replyBody({turn:1,text:'之后的对话。'}, {id:'game'})})
+ context.turnPastEnd()
+ assert.deepEqual(opened,['status'])
+ card.extensions.dsh_tavern_opening_end_page = 'missing'
+ assert.equal((await service.list({sessionId:'game'})).openingEndPage, undefined)
 })

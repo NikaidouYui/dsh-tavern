@@ -3,6 +3,7 @@ import { projectStoryTranscript, storyReplyNativeTurns } from './story-transcrip
 import { storyToolCalls } from './story-tool-calls.js'
 import { sessionViewMessageFields } from './session-view-projection.js'
 import { projectDisplayParts } from './display-source.js'
+import { stripStyleReferenceMarkup } from './style-reference-protocol.cjs'
 
 const summaryOf = message => ({
   role: message?.role,
@@ -25,6 +26,9 @@ function transportMessage(message, includeDisplayParts) {
   for (const field of transportFields) {
     if (Object.hasOwn(message, field)) result[field] = message[field]
   }
+  if (result.tavernHidden !== true && (message.is_hidden === true || message.hidden === true)) {
+    result.tavernHidden = true
+  }
   // 视图的玩家行靠请求号认领宿主的提交回声：落盘行带上它，回声才能原位让位。
   // 少了它，同一条输入在回声退休前会被画成两个气泡。只带请求号，不搬整段 source。
   const rpcId = message.source && typeof message.source.rpcId === 'string' ? message.source.rpcId : ''
@@ -37,14 +41,14 @@ function transportMessage(message, includeDisplayParts) {
   }
   if (includeDisplayParts && result.role === 'assistant' && result.placeholder !== true
     && (result.displayMode === 'html' || result.displayMode === 'rich') && typeof result.displayText === 'string') {
-    result.displayParts = projectDisplayParts(result.displayText).parts
+    result.displayParts = projectDisplayParts(stripStyleReferenceMarkup(result.displayText)).parts
   }
   return result
 }
-async function projectWindow(window, summaries, readToolEvents) {
+async function projectWindow(window, summaries, readToolEvents, readVariableVisibility) {
   const transcript = projectStoryTranscript(window, summaries)
   const nativeTurns = storyReplyNativeTurns(window, summaries)
-  const calls = readToolEvents ? await storyToolCalls(window.chat.sessionId, nativeTurns, readToolEvents) : []
+  const calls = readToolEvents ? await storyToolCalls(window.chat.sessionId, nativeTurns, readToolEvents, () => readVariableVisibility?.(window.chat)) : []
   return {
     ...transcript,
     messages: transcript.messages.map((entry, index) => ({ ...entry, message: transportMessage(entry.message, entry.key.startsWith('index:')),
@@ -59,7 +63,7 @@ async function projectWindow(window, summaries, readToolEvents) {
  */
 export function createStoryTranscriptReader({
   readSessionMap, readWindow, readRecentSummaries, readChat,
-  readToolEvents, messageFields, limit = 120, cacheSize = 12
+  readToolEvents, readVariableVisibility, messageFields, limit = 120, cacheSize = 12
 }) {
   const transcriptCache = new Map()
   function readCachedTranscript(key) {
@@ -96,7 +100,7 @@ export function createStoryTranscriptReader({
       : null
     const cached = key ? readCachedTranscript(key) : null
     if (cached) return { ...window, storyTranscript: cached }
-    const projected = await projectWindow(window, chat.messages.map(summaryOf), tools)
+    const projected = await projectWindow(window, chat.messages.map(summaryOf), tools, readVariableVisibility)
     return {
       ...window,
       storyTranscript: key ? rememberTranscript(key, projected) : projected
@@ -126,7 +130,7 @@ export function createStoryTranscriptReader({
       if (summaryPage?.revision === window.revision && summaryPage.stamp === window.stamp && summaryPage.from === 0
         && summaryPage.messageCount === window.messageCount
         && Array.isArray(summaryPage.messages)) {
-        const projected = await projectWindow(window, summaryPage.messages, tools)
+        const projected = await projectWindow(window, summaryPage.messages, tools, readVariableVisibility)
         return {
           ...window,
           storyTranscript: key ? rememberTranscript(key, projected) : projected

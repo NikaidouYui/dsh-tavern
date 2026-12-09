@@ -5,12 +5,14 @@ import { editableReplyParts, projectProcessedReply } from './reply-presentation.
 import { replyProse } from './reply-prose.js'
 import { sceneSourceDigest } from './scene-illustration.js'
 import { locateRegenerationSurface } from './rollback-surface.js'
-import { sessionEvents } from './session-events.js'
-import { isScopedMessages } from './scoped-messages.js'
+import { createDetachedSessionPreview, sessionEvents, sessionScanState } from './session-events.js'
+import { isScopedMessages, presentMessages } from './scoped-messages.js'
 import { diffJson } from './json-mutation.js'
 import { locateUserEditFloor, locateUserInputFloor, userInputText } from './input-floor.js'
 import { inputEventForTurn, inputKind, isFailedTurnEnd } from './session-turn-input.js'
 import { legacyMessageUid, validMessageUid } from './message-uid.js'
+import { resolveSessionRoundAnchor, validAnchor } from './round-anchor.js'
+import { nativeOpeningMessageId } from './native-opening.js'
 
 function latest(chat) {
   const message = chat.messages?.at(-1)
@@ -18,6 +20,9 @@ function latest(chat) {
   return message
 }
 function source(message) { return message.projectionText ?? message.sourceText ?? message.text ?? '' }
+function nativeReplyText(event) {
+  return (event?.data?.message?.content || []).filter(part => part?.type === 'text').map(part => part.text).join('')
+}
 // Player rows render message.text. Legacy/native imports may also carry an
 // assistant-style sourceText; that field must not resurrect the pre-edit input.
 function storyUserText(message) { return typeof message?.text === 'string' ? message.text : source(message) }
@@ -64,16 +69,14 @@ function storyToken(chat, message, index, role, messageUid = null) {
 
 /** Reconcile a durable Chat edit to native Surface; retries never duplicate history. */
 export async function synchronizeBodyEdits(session, chat, flush, persistChat) {
-  const references = upgradeReferences(sessionEvents(session))
-  const recorded = new Set()
-  for (const event of sessionEvents(session)) {
-    if (event.type === 'assistant/message' && event.data?.message?.id) recorded.add(event.data.message.id)
-    else if (event.type === 'user/message' && event.data?.id) recorded.add(event.data.id)
-  }
+  const edited = presentMessages(chat.messages).filter(message => message?.bodyEdit)
+  if (edited.length === 0) return []
+  const events = sessionEvents(session)
+  const references = upgradeReferences(events)
+  const recorded = new Set(sessionScanState(session, events).messageIds)
   const cleared = []
   let sessionDirty = false
-  for (const message of chat.messages || []) {
-    if (!message?.bodyEdit) continue
+  for (const message of edited) {
     const { id, turn } = message.bodyEdit
     const seq = references.sequence(message.bodyEdit.seq, message.bodyEdit.formatVersion)
     if (recorded.has(id)) continue
@@ -115,19 +118,21 @@ export async function synchronizeBodyEdits(session, chat, flush, persistChat) {
   if (cleared.length && typeof persistChat === 'function') {
     await persistChat(chat, cleared)
   }
-  if (sessionDirty || (chat.messages || []).some(message => message.bodyEdit)) await flush(session)
+  if (sessionDirty || edited.some(message => message.bodyEdit)) await flush(session)
   return cleared
 }
 
 /** Edit prose only; do not replay macros, scripts or settlement. */
-export function createBodyEditor({ chats, sessions, timeline, activity, project, present, sessionPatch, beforeReplyEdit, queuedEditApplied }) {
+export function createBodyEditor({ chats, sessions, timeline, activity, project, present, sessionPatch, beforeReplyEdit, queuedEditApplied, chatBackedPlay = false }) {
   const pending = new Set()
+  const isChatBackedPlay = chat => Boolean(chatBackedPlay && ['story', 'script'].includes(chat?.mode || 'story'))
   // An edit submitted while a turn is running is not refused: it waits here and
   // applies once that turn ends. Only the write waits — reading the row it points
   // at is side-effect free, so the editor opens during generation too.
   const waiting = new Map()
   const WAITING_LIMIT = 8
-  function refuseClosedPatch() {
+  function refuseClosedPatch(chat = null) {
+    if (chat && isChatBackedPlay(chat)) return
     if (sessionPatch && !sessionPatch.replacementAllowed()) throw new Error(sessionPatch.blockReason())
   }
   function generating(chat, agent) {
@@ -213,6 +218,7 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
   // Mirror the model context onto the save first: pending body-edit anchors are
   // replayed, and markers that no longer match any session event are dropped.
   async function syncChatMarkers(agent, chat) {
+    if (isChatBackedPlay(chat)) return
     await synchronizeBodyEdits(agent.session, chat, sessions.flush, async (dirty, cleared) => {
       const drop = new Set(cleared)
       await chats.update(dirty.id, current => {
@@ -228,11 +234,11 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
     })
   }
   async function openChat(sessionId, options) {
-    refuseClosedPatch()
     const chat = await chats.forSession(sessionId)
     if (!chat) throw new Error('会话不存在')
+    refuseClosedPatch(chat)
     const agent = sessions.get(sessionId)
-    if (!agent?.session) throw new Error('无法访问原生会话')
+    if (!isChatBackedPlay(chat) && !agent?.session) throw new Error('无法访问原生会话')
     idle(chat, agent, options)
     return { chat, agent, busy: generating(chat, agent) }
   }
@@ -270,16 +276,16 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
     return { chat, index: requestedIndex, message, revision: storageRevision(chat), messageUid: null }
   }
   async function storyContext(sessionId, input, role, options) {
-    refuseClosedPatch()
     const chat = await chats.forSession(sessionId)
     if (!chat) throw new Error('会话不存在')
+    refuseClosedPatch(chat)
     const agent = sessions.get(sessionId)
     const busy = generating(chat, agent)
     idle(chat, agent, options)
     // Chat rows remain editable when an old save has no live native Session.
     // Marker replay and Surface repair are downstream conveniences, not addressing:
     // a running turn owns the Session's write path, so the read stays Chat-only.
-    if (agent?.session && !busy) await syncChatMarkers(agent, chat)
+    if (agent?.session && !busy && !isChatBackedPlay(chat)) await syncChatMarkers(agent, chat)
     return { agent, ...storyRow(chat, input, role) }
   }
   // Valid prose edits only: same text parts, no new HTML, no empty reply.
@@ -314,19 +320,20 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
   // Rewrite a native row only when its anchor/turn still locates this exact text.
   // Earlier floors must be updated too: the next request reads this surface, not
   // the Chat's edited copy. Ambiguous repeated or missing rows stay Chat-only.
-  function storyNativeTarget(chat, index, agent, message) {
-    if (!agent?.session || chat.messages[index]?.greeting === true) return null
+  function storyNativeTarget(agent, message) {
+    if (!agent?.session || message.greeting === true) return null
     const turn = Number(message && message.turn)
     if (!Number.isSafeInteger(turn) || turn < 1) return null
     const events = sessionEvents(agent.session)
-    const storedSeq = Number(message?.nativeAnchor?.reply)
+    const anchor = message.nativeAnchor
+    const anchored = validAnchor(anchor)
+    const storedSeq = anchored ? resolveSessionRoundAnchor(agent.session, anchor)?.reply : anchor?.reply
+    if (anchored && storedSeq == null) return null
     const located = locateRegenerationSurface({ events, nodes: agent.session.surface?.nodes,
       seq: Number.isSafeInteger(storedSeq) && storedSeq >= 0 ? storedSeq : undefined, turn })
     if (!located) return null
     const event = events.find(entry => Number(entry.seq) === Number(located.assistantSeq))
-    const content = event && event.data && event.data.message ? event.data.message.content : null
-    const text = Array.isArray(content) ? content.map(block => block && block.type === 'text' ? block.text : '').join('') : ''
-    return text === String(source(message)) ? located : null
+    return nativeReplyText(event) === String(message.text ?? source(message)) ? located : null
   }
   // The last assistant row keeps the timeline's settlement semantics; a history row
   // only changes its own prose (its settlement already happened and is not redone).
@@ -348,13 +355,16 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
     let chat = opened
     // The last reply's row is a Chat read: while a turn runs the Session write
     // path belongs to that turn, so marker replay waits for the save.
-    if (!busy) await syncChatMarkers(agent, chat)
+    if (!busy && !isChatBackedPlay(chat)) await syncChatMarkers(agent, chat)
     let message = latest(chat)
-    const locate = () => locateRegenerationSurface({ events: sessionEvents(agent.session), nodes: agent.session.surface?.nodes, turn: message.turn })
-    let target = locate()
-    // Editing needs the round to still be in the model context. A missing round is
-    // refused here; nothing rewrites the native tail behind the player's back.
-    if (!target) throw new Error('最后一轮正文已不在当前上下文中，无法编辑')
+    let target = null
+    if (!isChatBackedPlay(chat)) {
+      const locate = () => locateRegenerationSurface({ events: sessionEvents(agent.session), nodes: agent.session.surface?.nodes, turn: message.turn })
+      target = locate()
+      // Editing needs the round to still be in the model context. A missing round is
+      // refused here; nothing rewrites the native tail behind the player's back.
+      if (!target) throw new Error('最后一轮正文已不在当前上下文中，无法编辑')
+    }
     const parts = editableReplyParts(source(message))
     if (!parts.some(part => part.kind === 'text' && part.text.trim())) throw new Error('这轮只有 HTML，没有可编辑文本')
     return { chat, agent, busy, message, target, parts }
@@ -374,17 +384,43 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
       if (target && !agent.session.surface?.nodes.includes(target.assistantSeq)) throw new Error('模型上下文已变化，请重新打开编辑')
     } })
     if (!saved) return undefined
-    await synchronizeBodyEdits(agent.session, { messages: [row] }, sessions.flush)
+    if (target) await synchronizeBodyEdits(agent.session, { messages: [row] }, sessions.flush)
     return present(saved)
   }
   async function read(sessionId, input) {
     if (hasStoryMessageIndex(input)) return readStoryMessage(sessionId, input)
+    if (typeof input?.replyMessageId === 'string' && input.replyMessageId) return readNativeStoryMessage(sessionId, input.replyMessageId)
     const { chat, message, parts } = await context(sessionId, { whileBusy: true })
     return { token: token(chat, message), turn: message.turn, parts: parts.map(part => part.kind === 'text' ? part : { kind: part.kind }) }
   }
   // Story view: read the row the list points at (no turn, no native floor needed).
   async function readStoryMessage(sessionId, input) {
-    const { chat, message, index, revision, messageUid } = await storyContext(sessionId, input, 'assistant', { whileBusy: true })
+    return describeStoryEdit(await storyContext(sessionId, input, 'assistant', { whileBusy: true }))
+  }
+  // The native view opens by host message id, then uses the same row/token save
+  // as the story list. Never guess a different row when the id has moved.
+  async function readNativeStoryMessage(sessionId, messageId) {
+    const { chat, agent } = await openChat(sessionId, { whileBusy: true })
+    if (!['story', 'script'].includes(chat.mode || 'story')) throw new Error('这轮正文无法编辑')
+    const events = sessionEvents(agent.session)
+    const target = locateRegenerationSurface({ events, nodes: agent.session.surface?.nodes, messageId })
+    const changed = () => new Error('这轮正文已不在当前列表中，请刷新后重新打开编辑')
+    if (!target) throw changed()
+    const event = events.find(item => item.seq === target.assistantSeq)
+    const text = nativeReplyText(event)
+    const opening = messageId === nativeOpeningMessageId(chat.id)
+    const matches = []
+    for (let index = 0; index < chat.messages.length; index++) {
+      const message = chat.messages[index]
+      if (message?.role !== 'assistant' || message.placeholder || String(message.text ?? source(message)) !== text) continue
+      if (opening ? message.greeting !== true : storyNativeTarget(agent, message)?.assistantSeq !== target.assistantSeq) continue
+      matches.push({ message, index })
+    }
+    if (matches.length !== 1) throw changed()
+    const [row] = matches
+    return describeStoryEdit({ chat, ...row, revision: storageRevision(chat), messageUid: legacyMessageUid(row.message, row.index) })
+  }
+  function describeStoryEdit({ chat, message, index, revision, messageUid }) {
     const parts = editableReplyParts(source(message))
     if (!parts.some(part => part.kind === 'text' && part.text.trim())) throw new Error('这轮只有 HTML，没有可编辑文本')
     return {
@@ -423,8 +459,8 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
       // will keep trying (and failing) to synchronize. Accepted writes retain
       // the existing journal-first recovery path for disk/flush failures.
       if (target) {
-        const preview = agent.session.constructor.fromRestore(agent.session.id, structuredClone(sessionEvents(agent.session)), structuredClone(agent.session.header), agent.session.inheritedEventCount, 'detached')
-        await synchronizeBodyEdits(preview, { messages: [{ ...message, ...patch }] }, async () => {})
+        const preview = createDetachedSessionPreview(agent.session)
+        if (preview) await synchronizeBodyEdits(preview, { messages: [{ ...message, ...patch }] }, async () => {})
       }
       const patched = await saveLatestFloor(sessionId, chat, message, patch, target, agent, kind)
       if (patched) return patched
@@ -451,18 +487,19 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
       checkedTexts(parts, input.texts)
       const text = joinedText(parts, input.texts)
       if (text === source(message)) return present(chat)
-      const target = storyNativeTarget(chat, index, agent, message)
+      const target = isChatBackedPlay(chat) ? null : storyNativeTarget(agent, message)
       const patch = await editPatch(chat, message, text, kind, polished, target)
       // Validate on an isolated native Session before the durable Chat write, exactly
       // like the last-reply path: a rejected host event must not publish the edit.
       if (target) {
-        const preview = agent.session.constructor.fromRestore(agent.session.id, structuredClone(sessionEvents(agent.session)), structuredClone(agent.session.header), agent.session.inheritedEventCount, 'detached')
-        await synchronizeBodyEdits(preview, { messages: [{ ...message, ...patch }] }, async () => {})
+        const preview = createDetachedSessionPreview(agent.session)
+        if (preview) await synchronizeBodyEdits(preview, { messages: [{ ...message, ...patch }] }, async () => {})
       }
       const saved = await chats.update(chat.id, current => {
         idle(current, agent)
         const row = storyRow(current, { messageIndex: index, revision, messageUid }, 'assistant')
         if (storyToken(current, row.message, row.index, 'assistant', messageUid) !== input.token) throw new Error('正文或会话已变化，请重新打开编辑')
+        if (target && !agent.session.surface?.nodes.includes(target.assistantSeq)) throw new Error('模型上下文已变化，请重新打开编辑')
         return applyStoryPatch(current, row.index, row.message, patch, kind)
       }, { source: kind === 'body.polish' ? 'foreground.body-polish' : 'foreground.body-edit' })
       if (target) await synchronizeBodyEdits(agent.session, saved, sessions.flush)
@@ -596,9 +633,8 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
       const before = storyUserText(message)
       if (text === before) return present(chat)
       const turn = userStoryTurn(chat, index, message)
-      // The native input floor is used only when it still holds this exact row's text;
-      // an ambiguous or missing round is repaired from the save instead.
-      const located = userStoryFloor(agent, turn, storyUserText(message))
+      // 游玩模式不再写回原生 session.surface，直接原子更新权威 Chat。
+      const located = isChatBackedPlay(chat) ? null : userStoryFloor(agent, turn, storyUserText(message))
       const editId = 'tavern-user-edit:' + randomUUID()
       const marker = located ? { id: editId, seq: Number(located.seq), turn, role: 'user' } : null
       const saved = await chats.update(chat.id, current => {
@@ -607,6 +643,7 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
         if (storyToken(current, row.message, row.index, 'user', messageUid) !== input.token) throw new Error('输入或会话已变化，请重新打开编辑')
         row.message.text = text
         if (marker) row.message.bodyEdit = marker
+        else delete row.message.bodyEdit
         return current
       }, { source: 'foreground.user-edit' })
       if (marker) await synchronizeBodyEdits(agent.session, saved, sessions.flush)
@@ -653,8 +690,8 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
       const data = { id: editId, role: 'user', content: [{ type: 'text', text }], source }
       // A rejected host event must not publish a Chat text that future requests
       // keep trying to synchronize. Validate on an isolated copy first.
-      const preview = agent.session.constructor.fromRestore(agent.session.id, structuredClone(sessionEvents(agent.session)), structuredClone(agent.session.header), agent.session.inheritedEventCount, 'detached')
-      replaceSessionSurface(preview, 'user/message', data, { start: located.seq, end: located.seq, sourceEventSeqs: [located.seq] })
+      const preview = createDetachedSessionPreview(agent.session)
+      if (preview) replaceSessionSurface(preview, 'user/message', data, { start: located.seq, end: located.seq, sourceEventSeqs: [located.seq] })
       const saved = await chats.update(chat.id, current => {
         idle(current, agent)
         const existing = userMessageForTurn(current, turn)

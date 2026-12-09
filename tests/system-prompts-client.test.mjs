@@ -34,6 +34,7 @@ for (const action of ['保存此项', '恢复默认']) test(action + '只清除�
   render()
   await effects[0]()
   await flush()
+  assert.deepEqual(textareas().map(node => node.props['aria-label']), ['A', 'B'])
   textareas()[0].props.onChange({ target: { value: 'NEW A' } })
   textareas()[1].props.onChange({ target: { value: 'NEW B' } })
   find(render(), node => node.type === 'button' && node.children[0] === action)[0].props.onClick()

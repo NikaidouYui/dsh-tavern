@@ -33,6 +33,70 @@ function storageFixture() {
   return { files, operations, adapters, advance: () => { stamp += 250 } }
 }
 
+test('请求记录和完成状态落盘后通知对应会话', async () => {
+  const fixture = storageFixture()
+  const changes = []
+  const log = createModelRequestLog({ ...fixture.adapters, onChange: (sessionId, version) => changes.push([sessionId, version]) })
+  const request = await log.record({ chat: { id: 'chat' }, options: { sessionId: 'session', provider: 'router', model: 'story', messages: [] } })
+  const [entry] = await log.list('chat')
+  assert.deepEqual([entry.provider, entry.model], ['router', 'story'])
+  assert.equal((await log.latestForSession('session')).status, 'running')
+  assert.deepEqual(changes, [['session', request.id + ':running']])
+  await log.complete({ chatId: 'chat', id: request.id, sessionId: 'session', text: '正文', finish: { kind: 'stop' } })
+  assert.equal((await log.latestForSession('session')).status, 'completed')
+  assert.deepEqual(changes, [['session', request.id + ':running'], ['session', request.id + ':completed']])
+})
+
+test('费用按本局各请求的模型和任务计价，缺价不算零，倒计时只取正文写入', async () => {
+  const fixture = storageFixture()
+  const log = createModelRequestLog(fixture.adapters)
+  async function add(task, model, usage) {
+    fixture.advance()
+    const foreground = task === 'reply'
+    const sessionId = foreground ? 'play' : 'worker'
+    const request = await log.record({ chat: { id: 'game' }, context: { scope: foreground ? 'foreground' : 'background', task }, options: { sessionId, provider: 'router', model } })
+    await log.complete({ chatId: 'game', id: request.id, sessionId, usage, finish: { kind: 'stop' } })
+    return request.createdAt
+  }
+  const startedAt = await add('reply', 'story', { cacheWriteTokens: 1000, cacheWrite1hTokens: 1000 })
+  await add('settlement', 'worker', { inputTokens: 200, cacheWriteTokens: 100, cacheWrite5mTokens: 100 })
+  await add('stage-director', 'unknown', { outputTokens: 10 })
+  const receipt = await log.sessionBilling('game', 'play', ({ model }) => model === 'unknown' ? {} : ({ rates: { input: model === 'story' ? 5 : 1, cacheWrite: 1.25, output: 5, cacheRead: 0.1 } }))
+  assert.deepEqual(receipt.tasks, { reply: 0.01, settlement: 0.000325 })
+  assert.equal(receipt.total, receipt.tasks.reply + receipt.tasks.settlement)
+  assert.equal(receipt.unpriced, 1)
+  assert.deepEqual(receipt.cache, { minutes: 60, startedAt })
+})
+
+test('本局工具按前后台和任务取最近请求，旧记录只读对应请求原文', async () => {
+  const fixture = storageFixture()
+  const log = createModelRequestLog(fixture.adapters)
+  const chat = { id: 'chat', sessionId: 'play' }
+  const record = async (context, names, sessionId = 'play') => {
+    fixture.advance()
+    return log.record({ chat, context, options: { sessionId, tools: names.map(name => ({ name })) } })
+  }
+  await record({}, ['old_reply'])
+  const candidate = { scope: 'background', task: 'candidate', turn: 2 }
+  await record(candidate, ['old_choice'], 'worker')
+  const latestCandidate = await record(candidate, ['candidate_submit_choices', 'query_lorebook', 'query_lorebook'], 'worker')
+  const reply = await record({}, ['submit_story'])
+  await record({}, ['another_foreground'], 'elsewhere')
+  const backgroundRecords = await log.list(chat.id)
+  const latestEntry = backgroundRecords.find(row => row.id === latestCandidate.id)
+  const legacy = fixture.files.get('model-requests/chat/index.json')
+  delete legacy.requests.find(row => row.id === reply.id).toolNames
+  const start = fixture.operations.length
+  assert.deepEqual((await log.latestToolsByTask(chat.id, chat.sessionId)).map(row => [row.scope, row.task, row.names]), [
+    ['foreground', 'reply', ['submit_story']],
+    ['background', 'candidate', ['candidate_submit_choices', 'query_lorebook']]
+  ])
+  assert.deepEqual(latestEntry.toolNames, ['candidate_submit_choices', 'query_lorebook'])
+  assert.deepEqual(fixture.operations.slice(start).map(([, path]) => path), [
+    'model-requests/chat/index.json', 'model-requests/chat/' + reply.id + '.json'
+  ])
+})
+
 test('并发请求的完成结果互不串写，缺少状态文件仍可查看正文', async () => {
   const fixture = storageFixture()
   let sequence = 0
@@ -113,4 +177,210 @@ test('同一轮的大量请求原文按每局大小上限清理，并可整理�
   const result = await log.prune('c')
   assert.equal(result.pruned, 6)
   assert.equal((await log.list('c')).filter(entry => entry.pruned).length, 6)
+})
+
+test('latestForSession 附带同会话上一条请求的 cacheDiff，并在状态从 running 变为 completed 时返回新结果', async () => {
+  const fixture = storageFixture()
+  let sequence = 0
+  const log = createModelRequestLog({ ...fixture.adapters, id: () => String(++sequence) })
+  const r1 = await log.record({
+    chat: { id: 'c1' },
+    coordinates: { turn: 1, step: 1 },
+    options: { sessionId: 's1', model: 'claude-sonnet', system: 'sys', messages: [{ role: 'user', content: 'u1' }] }
+  })
+  await log.complete({ chatId: 'c1', id: r1.id, text: 'a1', finish: { kind: 'stop' } })
+
+  const r2 = await log.record({
+    chat: { id: 'c1' },
+    coordinates: { turn: 2, step: 1 },
+    options: { sessionId: 's1', model: 'claude-sonnet', system: 'sys', messages: [{ role: 'user', content: 'u1' }, { role: 'user', content: 'u2' }] }
+  })
+  const runningView = await log.latestForSession('s1')
+  assert.equal(runningView.id, r2.id)
+  assert.equal(runningView.status, 'running')
+  assert.equal(runningView.cacheDiff.compareStatus, 'compared')
+  assert.equal(runningView.cacheDiff.baseline.id, r1.id)
+  assert.equal(runningView.cacheDiff.sectionStatus['field:system'], 'hit')
+  assert.equal(runningView.cacheDiff.sectionStatus['msg:0'], 'hit')
+  assert.equal(runningView.cacheDiff.sectionStatus['msg:1'], 'appended')
+
+  // 仍在 running 时传相同 id + status 返回 unchanged
+  assert.deepEqual(await log.latestForSession('s1', r2.id, undefined, { knownStatus: 'running' }), { unchanged: true, id: r2.id })
+
+  // 完成后传旧 status 会拿到带 usage 的最新记录
+  await log.complete({ chatId: 'c1', id: r2.id, text: 'a2', finish: { kind: 'stop' }, usage: { inputTokens: 20, cacheReadTokens: 80, cacheWriteTokens: 0, outputTokens: 10 } })
+  const completedView = await log.latestForSession('s1', r2.id, undefined, { knownStatus: 'running' })
+  assert.equal(completedView.status, 'completed')
+  assert.equal(completedView.cacheDiff.usage.hitRate, 0.8)
+})
+
+test('latestForSession 忽略压缩请求、后台 scope 与历史零轮次杂项请求，不误报前台模型切换', async () => {
+  const fixture = storageFixture()
+  let sequence = 0
+  const log = createModelRequestLog({ ...fixture.adapters, id: () => String(++sequence) })
+
+  const r1 = await log.record({
+    chat: { id: 'c1' },
+    coordinates: { turn: 1, step: 1 },
+    options: { sessionId: 's1', model: 'claude-sonnet', system: 'sys', messages: [{ role: 'user', content: 'u1' }] }
+  })
+  await log.complete({ chatId: 'c1', id: r1.id, text: 'a1', finish: { kind: 'stop' } })
+
+  // 压缩请求使用独立压缩模型，但复用前台 sessionId
+  const compact = await log.record({
+    chat: { id: 'c1' },
+    context: { task: 'compaction', turn: 1 },
+    coordinates: { turn: 1 },
+    options: { sessionId: 's1', model: 'bg-compact-model', system: 'compact', messages: [{ role: 'user', content: 'summarize' }] }
+  })
+  await log.complete({ chatId: 'c1', id: compact.id, text: 'summary', finish: { kind: 'stop' } })
+
+  // 后台 scope 或旧版生图规划误带前台 sessionId（turn=0, agentTurn=0）
+  const bgSameSession = await log.record({
+    chat: { id: 'c1' },
+    context: { scope: 'background', task: 'stage-director', turn: 1 },
+    options: { sessionId: 's1', model: 'bg-director-model', system: 'director', messages: [{ role: 'user', content: 'direct' }] }
+  })
+  await log.complete({ chatId: 'c1', id: bgSameSession.id, text: 'ok', finish: { kind: 'stop' } })
+
+  const legacyPlanner = await log.record({
+    chat: { id: 'c1' },
+    coordinates: {},
+    options: { sessionId: 's1', model: 'claude-sonnet', system: '图图', messages: [{ role: 'user', content: 'plan' }] }
+  })
+  await log.complete({ chatId: 'c1', id: legacyPlanner.id, text: '<image/>', finish: { kind: 'stop' }, usage: { inputTokens: 215, cacheReadTokens: 25344 } })
+
+  // 下一轮开始前查看前台完整上下文，应停留在 r1 而非压缩/后台/零轮次请求
+  const beforeTurn2 = await log.latestForSession('s1', '', undefined, { scope: 'foreground' })
+  assert.equal(beforeTurn2.id, r1.id)
+  assert.equal(beforeTurn2.cacheDiff.compareStatus, 'no-previous')
+
+  const r2 = await log.record({
+    chat: { id: 'c1' },
+    coordinates: { turn: 2, step: 1 },
+    options: { sessionId: 's1', model: 'claude-sonnet', system: 'sys', messages: [{ role: 'user', content: 'u1' }, { role: 'user', content: 'u2' }] }
+  })
+  const turn2View = await log.latestForSession('s1', '', undefined, { scope: 'foreground' })
+  assert.equal(turn2View.id, r2.id)
+  assert.equal(turn2View.cacheDiff.compareStatus, 'compared')
+  assert.equal(turn2View.cacheDiff.baseline.id, r1.id)
+  assert.equal(turn2View.cacheDiff.modelChanged, false)
+  assert.equal(turn2View.cacheDiff.breakPoint, null)
+  assert.equal(turn2View.cacheDiff.sectionStatus['field:system'], 'hit')
+  assert.equal(turn2View.cacheDiff.sectionStatus['msg:0'], 'hit')
+  assert.equal(turn2View.cacheDiff.sectionStatus['msg:1'], 'appended')
+})
+
+test('runPlanner 对游戏 sessionId 加命名空间，不与前台会话串用导致误记为前台请求', async () => {
+  const { runPlanner } = await import('../tavern-plugin/packages/dsh-tavern-image-bundled/lib/planner.js')
+  const seen = []
+  const fakeLlm = {
+    async * stream(req) {
+      seen.push(req.sessionId)
+      yield { type: 'text-delta', text: 'ok' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  await runPlanner(fakeLlm, { provider: 'p', model: 'bg-model', system: 's', text: 't', sessionId: 'game-session-1' })
+  await runPlanner(fakeLlm, { provider: 'p', model: 'bg-model', system: 's', text: 't', sessionId: 'dsh-image-workbench' })
+  assert.deepEqual(seen, ['dsh-image-planner:game-session-1', 'dsh-image-workbench'])
+})
+
+test('recentSeries 仅读 .result.json 统计近期轮次趋势，过滤 compaction 并支持后台 scope 跨子会话查询', async () => {
+  const fixture = storageFixture()
+  let sequence = 0
+  const log = createModelRequestLog({ ...fixture.adapters, id: () => String(++sequence) })
+
+  const r1 = await log.record({
+    chat: { id: 'chat-series' },
+    context: { scope: 'foreground', task: 'reply', turn: 1 },
+    coordinates: { turn: 1, step: 1 },
+    options: { sessionId: 'fg-1', model: 'claude-sonnet', system: 's', messages: [{ role: 'user', content: 'hi' }] }
+  })
+  await log.complete({
+    chatId: 'chat-series',
+    id: r1.id,
+    text: 'a1',
+    finish: { kind: 'stop' },
+    usage: { inputTokens: 120, cacheReadTokens: 800, cacheWriteTokens: 80, outputTokens: 20 }
+  })
+
+  const compact = await log.record({
+    chat: { id: 'chat-series' },
+    context: { scope: 'foreground', task: 'compaction', turn: 1 },
+    options: { sessionId: 'fg-1', model: 'claude-sonnet', messages: [{ role: 'user', content: 'compact' }] }
+  })
+  await log.complete({
+    chatId: 'chat-series',
+    id: compact.id,
+    text: 'sum',
+    finish: { kind: 'stop' },
+    usage: { inputTokens: 5000 }
+  })
+
+  const bg1 = await log.record({
+    chat: { id: 'chat-series' },
+    context: { scope: 'background', task: 'stage-director', turn: 1 },
+    coordinates: { turn: 1, step: 1 },
+    options: { sessionId: 'bg-worker-1', model: 'haiku', system: 'dir', messages: [{ role: 'user', content: 'plan' }] }
+  })
+  await log.complete({
+    chatId: 'chat-series',
+    id: bg1.id,
+    text: 'ok',
+    finish: { kind: 'stop' },
+    usage: { inputTokens: 300, cacheReadTokens: 200, cacheWriteTokens: 0 }
+  })
+
+  const r2 = await log.record({
+    chat: { id: 'chat-series' },
+    context: { scope: 'foreground', task: 'reply', turn: 2 },
+    coordinates: { turn: 2, step: 1 },
+    options: { sessionId: 'fg-1', model: 'claude-sonnet', system: 's', messages: [{ role: 'user', content: 'next' }] }
+  })
+  await log.complete({
+    chatId: 'chat-series',
+    id: r2.id,
+    text: 'a2',
+    finish: { kind: 'stop' },
+    usage: { inputTokens: 400, cacheReadTokens: 900, cacheWriteTokens: 100 }
+  })
+
+  // 验证只读取 .result.json，不读取 .json 正文大文件：手动清理正文文件仍可返回序列
+  fixture.files.delete('model-requests/chat-series/' + r1.id + '.json')
+  const fgSeries = await log.recentSeries('chat-series', { scope: 'foreground', sessionId: 'fg-1', limit: 10 })
+  assert.equal(fgSeries.length, 2)
+  assert.deepEqual(fgSeries.map(item => ({ id: item.id, turn: item.turn, tokens: item.tokens, cacheReadTokens: item.cacheReadTokens })), [
+    { id: r1.id, turn: 1, tokens: 1000, cacheReadTokens: 800 },
+    { id: r2.id, turn: 2, tokens: 1400, cacheReadTokens: 900 }
+  ])
+
+  const bgSeries = await log.recentSeries('chat-series', { scope: 'background', sessionId: 'fg-1', limit: 10 })
+  assert.equal(bgSeries.length, 1)
+  assert.equal(bgSeries[0].id, bg1.id)
+  assert.equal(bgSeries[0].tokens, 500)
+})
+
+test('record 轻量保存合法 systemSections 偏移，不改动 request 正文并随记录返回', async () => {
+  const fixture = storageFixture()
+  const log = createModelRequestLog({ ...fixture.adapters, id: () => 'sys-1' })
+  const system = '前段预设\n\n<lorebook_constant>\n常驻世界书\n</lorebook_constant>'
+  const systemSections = [
+    { name: 'tavern:runtime-preset-front', start: 0, end: 4 },
+    { name: 'tavern:constant-worldbook', start: 6, end: system.length },
+    { name: 'invalid', start: -1, end: 5 },
+    { name: 'empty', start: 5, end: 5 }
+  ]
+  const options = { sessionId: 's-sys', model: 'gemini-4-neon', system, messages: [{ role: 'user', content: 'hi' }] }
+  const created = await log.record({ chat: { id: 'chat-sys' }, coordinates: { turn: 1, step: 1 }, options, systemSections })
+  assert.equal(created.request.system, system)
+  assert.equal('systemSections' in created.request, false)
+  assert.deepEqual(created.systemSections, [
+    { name: 'tavern:runtime-preset-front', start: 0, end: 4 },
+    { name: 'tavern:constant-worldbook', start: 6, end: system.length }
+  ])
+  await log.list('chat-sys')
+  const latest = await log.latestForSession('s-sys')
+  assert.deepEqual(latest.systemSections, created.systemSections)
+  assert.equal(latest.request.system, system)
 })

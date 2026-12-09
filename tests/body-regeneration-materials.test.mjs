@@ -1,31 +1,30 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildBodyRegenerationMaterials, captureBodyRegenerationSource, visibleBodyRegenerationHistory } from '../tavern-plugin/lib/domain/body-regeneration-materials.js'
+import { publicBodyMaterials } from '../tavern-plugin/lib/domain/body-generation-materials.js'
+import { compilerMaterials } from '../tavern-plugin/packages/dsh-tavern-STcontext/lib/materials.mjs'
 
-function setup() {
-  const card = { name: '阿青', description: '原始人物设定', personality: '安静', extensions: { private: 'not-card-material' } }
-  const beforeChat = { id: 'game', sessionId: 'session', messages: [{ role: 'assistant', turn: 1, greeting: true,
-    text: '被提示词正则删掉', projectionText: '完整开场', variables: [{ stat_data: { money: 10 } }] }],
-    cardDefinitionSnapshot: card, cardContextSnapshot: '已展开的人物与常驻世界书', posture: '站在门外',
-    variables: { score: 1 }, macroState: { userName: '玩家' }, userProfileContextSnapshot: '玩家设定',
-    worldBookVirtualState: { visibility: { refs: ['unchanged', 'changed', 'withdrawn'] }, entries: {
-      unchanged: { text: '此前已经生效且未变化的设定' }, changed: { text: '此前的设定' }, withdrawn: { text: '此前已撤回', withdrawn: true }
-    } } }
-  const prepared = structuredClone(beforeChat)
-  prepared.worldBookVirtualState.entries.changed.text = '本轮更新的设定'
-  prepared.variables = { score: 2 }
-  const frame = { kind: 'foreground', turn: 2, chatId: 'game', branchId: 'branch', operationId: 'body-2',
-    userInput: { sourceText: '推开门', projectedText: '【玩家输入】推开门' },
-    contributions: [{ slot: 'activeWorldbook', text: '本轮更新的设定' }, { slot: 'writingRules', text: '保持连贯' },
-      { slot: 'guide', text: '写具体细节' }, { slot: 'currentStateProjection', text: '不能冒充起点的状态注入' }],
-    source: { worldBook: { refs: ['changed'], diagnostics: [{ text: 'private-diagnostic' }] }, ...captureBodyRegenerationSource({ chat: prepared, card }) } }
-  const chat = { ...structuredClone(prepared), timeline: { branchId: 'branch', revision: 2 },
-    messages: [...structuredClone(beforeChat.messages), { role: 'user', text: '推开门' },
-      { role: 'assistant', turn: 2, text: '旧正文', sourceText: '旧正文', variables: [{ stat_data: { money: 99 } }] }],
-    posture: '已经到屋内', variables: { score: 99 }, foregroundFrames: { 'body-2': frame },
-    regenRecovery: { before: { secret: 'private-recovery' } } }
-  return { chat, beforeChat, card, turn: 2, assistantIndex: 2, operationId: 'regen-1' }
-}
+test('正文生成与旧轮重生成材料只保留玩家称呼和人物卡上下文', () => {
+  const card = { name: '人物卡' }
+  const stable = '<character_card>\n人物设置\n</character_card>'
+  const cardContextSnapshot = '<user_preferences>\n旧偏好\n</user_preferences>\n\n' + stable
+  const beforeChat = { id: 'x', sessionId: 'game', messages: [], cardContextSnapshot, userProfileContextSnapshot: '旧偏好',
+    cardDefinitionSnapshot: card, macroState: { userName: '玩家' } }
+  const capture = captureBodyRegenerationSource({ chat: beforeChat, card }).regenerationMaterials
+  assert.equal(capture.cardContext, stable)
+  assert.deepEqual(capture.persona, { name: '玩家', description: '' })
+  const archived = { ...capture, cardContext: cardContextSnapshot, persona: { name: '玩家', description: '旧偏好' } }
+  const frame = { kind: 'foreground', turn: 2, userInput: { sourceText: '继续' }, contributions: [
+    { slot: 'currentStateProjection', text: '本轮范文', source: { writingReference: true } },
+    { slot: 'currentStateProjection', text: '其他插件状态' }
+  ], source: { regenerationMaterials: archived } }
+  const chat = { ...beforeChat, foregroundFrames: { frame } }
+  const dto = buildBodyRegenerationMaterials({ chat, beforeChat, turn: 2, kind: 'generate', targetInput: { raw: '继续' } })
+  assert.equal(dto.cardContext, stable)
+  assert.deepEqual(dto.persona, { name: '玩家', description: '' })
+  assert.deepEqual(publicBodyMaterials(dto).context.filter(section => section.kind === 'writing-rules').map(section => section.text), ['本轮范文'])
+  assert.equal(frame.source.regenerationMaterials.persona.description, '旧偏好')
+})
 
 test('canonical visible history excludes hidden work, discarded swipes and suppressed rounds without truncation', () => {
   const rows = [{ role: 'assistant', greeting: true, turn: 1, projectionText: '开场' },
@@ -45,29 +44,55 @@ test('canonical visible history excludes hidden work, discarded swipes and suppr
   assert.equal(result.at(-1).text, '完整正文129')
 })
 
-test('a failed input exports the entire visible prefix without inventing a current body', () => {
-  const input = setup()
-  input.chat.messages = structuredClone(input.beforeChat.messages)
-  const result = buildBodyRegenerationMaterials({ ...input, kind: 'failed', assistantIndex: undefined, targetInput: { raw: '推开门' } })
-  assert.equal(result.target.kind, 'failed')
-  assert.deepEqual(result.history.map(message => message.text), ['完整开场'])
-  assert.deepEqual(result.input, { raw: '推开门', projected: '【玩家输入】推开门' })
-  assert.throws(() => buildBodyRegenerationMaterials({ ...input, kind: 'failed', targetInput: { raw: '推开门', hidden: true } }), /可见的失败输入/)
-  assert.throws(() => buildBodyRegenerationMaterials({ ...input, kind: 'failed', targetInput: { raw: '改过的输入' } }), /原始输入快照/)
+test('重生成读取原轮留存的玩家设定描述', () => {
+  const card = { name: '守门人' }
+  const beforeChat = { id: 'x', sessionId: 'game', messages: [], cardDefinitionSnapshot: card,
+    macroState: { userName: '旅人' }, playerPersona: { id: 'traveler', name: '旅人', description: '{{user}} 认得 {{char}}。' } }
+  const source = captureBodyRegenerationSource({ chat: beforeChat, card })
+  const frame = { kind: 'foreground', turn: 2, userInput: { sourceText: '继续' }, contributions: [], source }
+  const chat = { ...beforeChat, foregroundFrames: { frame }, playerPersona: { id: 'new', name: '新人', description: '后来改选的设定' } }
+  const dto = buildBodyRegenerationMaterials({ chat, beforeChat, turn: 2, kind: 'generate', targetInput: { raw: '继续' } })
+  assert.deepEqual(dto.persona, { name: '旅人', description: '旅人 认得 守门人。' })
 })
 
-test('full worldbook includes unchanged effective entries instead of only the last request delta', () => {
-  const input = setup()
-  const result = buildBodyRegenerationMaterials(input)
-  assert.match(result.worldbook.context, /此前已经生效且未变化的设定/)
-  assert.match(result.worldbook.context, /本轮更新的设定/)
-  assert.doesNotMatch(result.worldbook.context, /此前已撤回|此前的设定/)
-  assert.equal(result.worldbook.context.split('本轮更新的设定').length, 2)
-  // Older frames reconstruct the same effective set from their checkpoint and changed entry snapshots.
-  const frame = input.chat.foregroundFrames['body-2']
-  delete frame.source.regenerationMaterials
-  frame.source.worldBook.virtualWorldbook = { texts: { changed: '本轮更新的设定' } }
-  const older = buildBodyRegenerationMaterials(input)
-  assert.equal(older.worldbook.context, result.worldbook.context)
-  assert.equal(older.completeness.materials, 'checkpoint')
+test('捕获 worldbookPrefix 后常驻世界书保留 tavern:constant-worldbook 分类且不混入本轮动态段', () => {
+  const card = { name: '角色' }
+  const cardContextSnapshot = '<character_card>\n人物设定\n</character_card>\n\n<lorebook_constant>\n旧常驻设定\n</lorebook_constant>'
+  const beforeChat = { id: 'x', sessionId: 'game', messages: [], cardContextSnapshot, cardDefinitionSnapshot: card, macroState: { userName: '玩家' } }
+
+  const source = captureBodyRegenerationSource({ chat: beforeChat, card, worldbookPrefix: '当前常驻设定' })
+  const frame = { kind: 'foreground', turn: 2, userInput: { sourceText: '继续', projectedText: '继续' },
+    contributions: [{ slot: 'activeWorldbook', text: '本轮激活条目' }],
+    source: { ...source, bodyGenerationToolResults: [{ tool: 'query_lorebook', text: '前台查到的条目' }] } }
+  const dto = buildBodyRegenerationMaterials({ chat: { ...beforeChat, foregroundFrames: { frame } }, beforeChat, turn: 2, kind: 'generate', targetInput: { raw: '继续' } })
+  assert.equal(dto.worldbook.constantContext, '<lorebook_constant>\n当前常驻设定\n</lorebook_constant>')
+  assert.ok(!dto.worldbook.context.includes('当前常驻设定'))
+  assert.ok(dto.worldbook.context.includes('本轮激活条目'))
+  assert.ok(dto.worldbook.context.includes('前台查到的条目'))
+
+  const pub = publicBodyMaterials(dto)
+  const worldbookSections = pub.context.filter(section => section.kind === 'worldbook')
+  assert.deepEqual(worldbookSections.map(section => section.id), ['tavern:constant-worldbook', 'worldbook'])
+  assert.equal(worldbookSections[0].text, '<lorebook_constant>\n当前常驻设定\n</lorebook_constant>')
+  assert.ok(!worldbookSections[1].text.includes('当前常驻设定'))
+
+  const st = compilerMaterials(pub)
+  assert.equal(st.worldbook.constantContext, '<lorebook_constant>\n当前常驻设定\n</lorebook_constant>')
+  assert.ok(!st.worldbook.context.includes('当前常驻设定'))
+  assert.ok(st.worldbook.context.includes('本轮激活条目'))
+  assert.ok(st.worldbook.context.includes('前台查到的条目'))
+
+  // 本轮清空常驻前缀时，不回退暴露开场快照里的旧常驻世界书。
+  const clearedSource = captureBodyRegenerationSource({ chat: beforeChat, card, worldbookPrefix: '' })
+  const clearedFrame = { kind: 'foreground', turn: 2, userInput: { sourceText: '继续', projectedText: '继续' }, contributions: [], source: clearedSource }
+  const clearedDto = buildBodyRegenerationMaterials({ chat: { ...beforeChat, foregroundFrames: { clearedFrame } }, beforeChat, turn: 2, kind: 'generate', targetInput: { raw: '继续' } })
+  assert.equal(clearedDto.worldbook.constantContext, '')
+  assert.deepEqual(publicBodyMaterials(clearedDto).context.filter(section => section.kind === 'worldbook'), [])
+
+  // 旧存档缺少 worldbookPrefix 捕获时，继续从 cardContextSnapshot 提取常驻世界书。
+  const legacyFrame = { kind: 'foreground', turn: 2, userInput: { sourceText: '继续', projectedText: '继续' }, contributions: [], source: {} }
+  const legacyDto = buildBodyRegenerationMaterials({ chat: { ...beforeChat, foregroundFrames: { legacyFrame } }, beforeChat, turn: 2, kind: 'generate', targetInput: { raw: '继续' } })
+  assert.deepEqual(publicBodyMaterials(legacyDto).context.filter(section => section.kind === 'worldbook'), [
+    { id: 'tavern:constant-worldbook', kind: 'worldbook', text: '<lorebook_constant>\n旧常驻设定\n</lorebook_constant>', source: 'tavern' }
+  ])
 })

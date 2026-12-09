@@ -1,11 +1,12 @@
 import { readTextPage } from './text-page.js'
 import {migrateFigureNameCopies} from '../../packages/dsh-asset-library/lib/asset-packs/figure-names.js'
 import { withTavernCredit } from './card-credit.js'
-import { cardOpeningSetup, inspectCardExtensions } from './card-extension-reading.js'
+import { cardGameMode, cardOpeningSetup, inspectCardExtensions, validateCardGameMode } from './card-extension-reading.js'
 import { validateCardAssetExtension } from './card-asset-bindings.js'
 import { validateModSystem } from './mod-system-contract.js'
 import { validateOpeningSetupSpec } from './opening-setup.js'
-import { cardOpeningPage, validateCardPages } from './card-status-panel.js'
+import { cardInitialPage, cardOpeningPage, validateCardPages } from './card-status-panel.js'
+import { cardOpeningChoices } from './card-openings.js'
 
 function validateOptInAssets(raw, previousRaw) {
   const extension = rawData(raw).extensions?.dsh_tavern
@@ -18,6 +19,7 @@ function validateOptInAssets(raw, previousRaw) {
   // checked only when this write changes it: an unchanged panel is never re-validated.
   const panel = extension?.pages
   if (panel !== undefined && JSON.stringify(panel) !== JSON.stringify(previous?.pages)) validateCardPages(panel)
+  if (extension?.gameMode !== undefined && extension.gameMode !== previous?.gameMode) validateCardGameMode(extension.gameMode)
   // an opening page completes the card's version 2 openingSetup (its fields and message): one without it could not start
   const changed = JSON.stringify([panel, setup]) !== JSON.stringify([previous?.pages, previous?.openingSetup])
   if (changed && cardOpeningPage(panel) && setup?.version !== 2) {
@@ -246,10 +248,18 @@ function isStandaloneWorldBook(raw) {
 
 export function projectCardSummary(value) {
   const data = rawData(rawOf(value))
+  const pages = data.extensions?.dsh_tavern?.pages
+  const hasOpeningForm = Boolean(cardOpeningSetup(data.extensions))
+  const openingPage = cardOpeningPage(pages)?.id || '', gameMode = cardGameMode(data.extensions)
   return { name: str(data.name).trim() || '未命名角色', importedAt: Number(value?.meta?.importedAt) || 0,
-    hasOpeningForm: Boolean(cardOpeningSetup(data.extensions)),
+    hasOpeningForm,
     // the card's own opening page on the stage (card page opening:true): with the stage on, its new game starts there
-    openingPage: cardOpeningPage(data.extensions?.dsh_tavern?.pages)?.id || '' }
+    openingPage,
+    // nothing for the 游戏准备 to ask: no opening setup or opening page, one greeting, and an initial entry page that opens
+    // each new game on the stage (page-contract「入口」). 开始游戏 starts the game at that greeting at once.
+    entryStart: !hasOpeningForm && !openingPage && cardOpeningChoices(data).length === 1 && cardInitialPage(pages) !== null,
+    // the game mode its new game starts at once (dsh_tavern.gameMode), on the stage when the card's stage is on
+    ...(gameMode ? { gameMode } : {}) }
 }
 
 function projectedCard(value) {
@@ -368,7 +378,7 @@ function applyRawOperations(raw, operations) {
     if (parts.length === 0) throw new Error('不能整体替换或删除人物卡 raw')
     const root = parts[0] === 'data' ? parts[1] : parts[0]
     if (root === 'character_book' || root === 'world_book') {
-      throw new Error('世界书只能通过 tavern_update_worldbook 修改: ' + pointer)
+      throw new Error('世界书只能通过 tavern_update_lorebook 修改: ' + pointer)
     }
     let parent = raw
     for (const part of parts.slice(0, -1)) {
@@ -429,7 +439,6 @@ export function createCardPreparation(options = {}) {
       if (str(draft.name).trim() === '') throw new Error('新人物卡还没有角色名，请先在对话中确认')
       const player = str(request.player).trim()
       if (player === '' && request.allowMissingPlayer !== true) throw new Error('玩家身份还没有确认，无法保存人物卡')
-      if (/^你是/.test(str(draft.system_prompt).trim())) throw new Error('人物卡使用第二人称描述角色，与玩家身份冲突')
       const data = {}
       for (const field of TEXT_FIELDS) data[field] = str(draft[field])
       data.name = str(draft.name).trim()
@@ -566,7 +575,14 @@ export function createCardPreparation(options = {}) {
     editable.alternate_greetings = clone(card.alternate_greetings || [])
     editable.character_book = clone(card.character_book || null)
     if (request.as === 'editable') return editable
-    if (request.as === 'view') return Object.assign({ id: card.id }, editable)
+    if (request.as === 'view') {
+      // Card scripts read their own version marks here (TavernHelper getCharacter). Regex and
+      // helper scripts are large and reach scripts through their own channels.
+      const data = rawData(rawOf(request.card))
+      const extensions = {}
+      for (const [key, value] of Object.entries(object(data.extensions) ? data.extensions : {})) if (!['regex_scripts', 'tavern_helper', 'tavernhelper_scripts'].includes(key.toLowerCase())) extensions[key] = clone(value)
+      return Object.assign({ id: card.id }, editable, { character_version: str(data.character_version), extensions })
+    }
     if (request.as === 'detail') {
       return Object.assign({ id: card.id }, editable, { character_version: str(rawData(rawOf(request.card)).character_version), extensions: inspectCardExtensions(request.card) })
     }

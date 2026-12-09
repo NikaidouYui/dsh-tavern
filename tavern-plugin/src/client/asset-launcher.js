@@ -14,7 +14,8 @@ function notifyPackChange(event) {
     // a pack's new revision changes who its names and aliases name: open chats' speakers re-resolve (bubbles.js watch).
     if (event?.packId && event.revision !== undefined) notifyTavernDataChanged(['asset-packs'], 'asset-library');
 }
-function usePackRevision(select) { return React.useSyncExternalStore(fn => { packListeners.add(fn); return () => packListeners.delete(fn); }, select || (() => packRevision)); }
+function subscribePackChanges(fn) { packListeners.add(fn); return () => packListeners.delete(fn); }
+function usePackRevision(select) { return React.useSyncExternalStore(subscribePackChanges, select || (() => packRevision)); }
 function packClient() { return packTransport?.available() ? packTransport.service : undefined; }
 // 舞台设置 ↔ 素材库 deep links. The target waits here until the library tab consumes it.
 let stageSidebar;
@@ -25,7 +26,7 @@ const packNav = (function () {
 })();
 function navFailed(label, error) { try { tavernErrorHub.report(label, error); } catch (_) { console.warn(label, error); } }
 function openSidebarTab(type, sessionId) {
-    if (!stageSidebar) return Promise.reject(new Error('当前页面无法切换侧栏标签'));
+    if (!stageSidebar) return Promise.reject(new Error((globalThis.__dshTavernT?.("assetLauncher.8408f9e8") ?? "当前页面无法切换侧栏标签")));
     return Promise.resolve().then(() => stageSidebar.openTab({ type }, sessionId ? { sessionId } : undefined));
 }
 // the first entry into 舞台模式 on a card that binds no
@@ -36,10 +37,34 @@ function stageSetupGate(sessionId, current = () => true) {
     return packUi.stageSetup.enter({ current, service: packClient(), path: data?.cardPath, stageOn: data?.config?.stage?.director === true,
         open: () => openSidebarTab('dsh-tavern:bubbles', sessionId) });
 }
+// a section of the app's 设置 window by its name in the window's list (「配图」): the host offers no link into the window,
+// so this opens it the way a player does (the sidebar's 设置 button › its 「设置」 item, then the section in the window's list),
+// like the theme menu's 「更多外观设置…」.
+let settingsWatch = null;
+function openSettingsSection(name) {
+    if (settingsWatch) settingsWatch();
+    const own = node => node.getAttribute('aria-label') || node.textContent.trim();
+    const pick = () => { const item = [...document.querySelectorAll('[data-shortcut-modal="settings"] nav button')].find(node => node.textContent.trim() === name); if (item) item.click(); return !!item; };
+    if (pick()) return;
+    const entry = [...document.querySelectorAll('button')].find(node => own(node) === '设置' && !node.closest('[role="dialog"], .ap-ui'));
+    if (!entry) { navFailed((globalThis.__dshTavernT?.("assetLauncher.857329ea") ?? "打开设置"), new Error((globalThis.__dshTavernT?.("assetLauncher.58daf6fb") ?? "找不到「设置」入口"))); return; }
+    let menu = false;
+    const step = () => {
+        if (pick()) { settingsWatch(); return; }
+        const item = !menu && [...document.querySelectorAll('[role="menuitem"]')].find(node => /^(Settings|设置)/.test(node.textContent.trim()));
+        if (item) { menu = true; item.click(); }
+    };
+    const observer = new MutationObserver(step), timer = setTimeout(() => settingsWatch(), 3000);
+    settingsWatch = () => { observer.disconnect(); clearTimeout(timer); settingsWatch = null; };
+    observer.observe(document.body, { subtree: true, childList: true });
+    entry.click();
+    step();
+}
 function stageNav(sessionId) {
-    return { openTab: type => openSidebarTab(type, sessionId).catch(error => navFailed('打开侧栏标签', error)),
+    return { openTab: type => openSidebarTab(type, sessionId).catch(error => navFailed((globalThis.__dshTavernT?.("assetLauncher.4eb281e0") ?? "打开侧栏标签"), error)),
+        openSettings: openSettingsSection,
         // a pack opened from 舞台设置 gets the sub-page ‹ back to it.
-        openLibrary: target => { packNav.go(target && target.packId ? { ...target, back: { label: '舞台设置', open: () => openSidebarTab('dsh-tavern:bubbles', sessionId).catch(error => navFailed('返回舞台设置', error)) } } : target); return openSidebarTab('dsh-asset-library:library', sessionId).catch(error => navFailed('打开舞台素材', error)); } };
+        openLibrary: target => { packNav.go(target && target.packId ? { ...target, back: { label: (globalThis.__dshTavernT?.("common.cdac55c5") ?? "舞台设置"), open: () => openSidebarTab('dsh-tavern:bubbles', sessionId).catch(error => navFailed((globalThis.__dshTavernT?.("assetLauncher.35f6100d") ?? "返回舞台设置"), error)) } } : target); return openSidebarTab('dsh-asset-library:library', sessionId).catch(error => navFailed((globalThis.__dshTavernT?.("common.284ef402") ?? "打开舞台素材"), error)); } };
 }
 // a card save from 舞台设置 / 素材库 shows at once, as 开启 BGM does: the card's dialogue
 // settings reload (the BGM player follows stage.music) and an open stage re-projects (BGM / 音效 / 环境音, default skin),
@@ -61,7 +86,7 @@ function engineRpc(method,args) { return rpc(method,args || {}); }
 function StagePackView({view,...props}) {
     React.useEffect(() => galStageHold(), []);
     const bound = packUi.stageScope.use(), View = bound ? view(packUi) : null;
-    return View ? React.createElement(View, props) : React.createElement(PanelLoading, {shape:'fields', count:3, label:'正在加载舞台…'});
+    return View ? React.createElement(View, props) : React.createElement(StageClientWait, {shape:'fields', count:3});
 }
 function PackWorkbench({sessionId,cardPath,cardName,cardStamp,loading,page = 'library',prompts}) {
     usePackRevision();
@@ -71,9 +96,9 @@ function PackWorkbench({sessionId,cardPath,cardName,cardStamp,loading,page = 'li
     const transport = packTransport, service = packClient(), tts=forkTtsScope?.get('ttsClient');
     const binding = React.useMemo(() => service ? createAssetPackBinding({service,tts,
         rpc:workbenchRpc(sessionId), engineRpc:engineRpc, settings:transport.settings,
-        download:result => transport.download(result), readExport:result => transport.bytes(result),
+        download:(result,options) => transport.download(result,options), pickSave:options => transport.pickSave(options), readExport:result => transport.bytes(result),
         onUnavailable:fn => transport.onUnavailable(fn)
-    }) : {rpc:workbenchRpc(sessionId),engineRpc:engineRpc,download:result=>transport.download(result),tts}, [transport,service,sessionId,tts]);
+    }) : {rpc:workbenchRpc(sessionId),engineRpc:engineRpc,download:(result,options)=>transport.download(result,options),pickSave:options=>transport.pickSave(options),tts}, [transport,service,sessionId,tts]);
     const nav = React.useMemo(() => stageNav(sessionId), [sessionId]);
     // the library's deep links (packNav) plus the sidebar tabs its pages open (the voice page's 「语音后端 ›」).
     const libraryNav = React.useMemo(() => ({ take: packNav.take, subscribe: packNav.subscribe, openTab: nav.openTab }), [nav]);
@@ -81,7 +106,7 @@ function PackWorkbench({sessionId,cardPath,cardName,cardStamp,loading,page = 'li
     // the Tavern 舞台 tab is one card-centric page.
     // the host's tab body is a fixed-height column that clips (overflow: hidden) and
     // scrolls nothing itself, so a page taller than the panel was cut off. The page scrolls in its own box (.fork-tab-scroll).
-    const page_=!stageBound?React.createElement('div',{className:'ap-ui'},React.createElement(PanelLoading,{shape:'rows',label:'正在加载舞台…'})):
+    const page_=!stageBound?React.createElement('div',{className:'ap-ui'},React.createElement(StageClientWait,{shape:'rows'})):
         page==='stage'?React.createElement(packUi.StagePanel,{binding,sessionId,cardPath,cardName,loading,nav,prompts}):
         React.createElement(packUi.App,{key:service ? 'available' : 'unavailable',enabled:true,binding,nav:libraryNav,sessionId,cardPath,cardStamp});
     return React.createElement('div',{className:'fork-tab-scroll'},page_);
@@ -110,9 +135,21 @@ function stagePrompts(sessionId) {
         resetDialogue: () => resetDialogueInjection(sessionId)
     };
 }
+// The game's card as its session view names it (view.card): the page needs only the path to start reading, so it never
+// waits for getDialogueBubbles (the chat, the bubble config and the foreground preview; the 提示词 section reads that
+// itself). null while the view is still on its way; '' for a session without a card.
+function useSessionCardField(sessionId, field) {
+    const subscribe = React.useCallback(notify => sessionId ? liveTavernView.subscribe(sessionId, notify, [['card']]) : () => {}, [sessionId]);
+    const read = React.useCallback(() => {
+        if (!sessionId) return '';
+        const state = liveTavernView.getSnapshot(sessionId);
+        return state?.view ? String(state.view.card?.[field] || '') : state?.phase === 'unavailable' ? '' : null;
+    }, [sessionId, field]);
+    return React.useSyncExternalStore(subscribe, read, read);
+}
 function TavernStageTab(props) {
-    const sessionId=props.scope?.sessionId || '',data=useBubbles(sessionId,true),prompts=React.useMemo(() => stagePrompts(sessionId),[sessionId]);
-    return React.createElement(PackWorkbench,{key:sessionId,sessionId,page:'stage',cardPath:data?.cardPath,cardName:data?.cardName,loading:!data,prompts});
+    const sessionId=props.scope?.sessionId || '',cardPath=useSessionCardField(sessionId,'path'),cardName=useSessionCardField(sessionId,'name'),prompts=React.useMemo(() => stagePrompts(sessionId),[sessionId]);
+    return React.createElement(PackWorkbench,{key:sessionId,sessionId,page:'stage',cardPath:cardPath||undefined,cardName:cardName||undefined,loading:cardPath===null,prompts});
 }
 // One provider for the library tab body: client apply offers it at startup (so `dsh-asset-library`
 // never waits for a play session), and the launcher below offers it again when the host starts there.
@@ -139,8 +176,7 @@ function installTavernAssetLaunchers(ctx, slots) {
             if (event?.type === 'readingsChanged') { voicePlayer.invalidate(); return; }
             notifyPackChange(event);
         });
-        const offRate=stageReading.subscribe(() => voicePlayer.setRate(stageReading.get().voiceRate));
-        child.effect(() => () => {off();offRate();if(forkTtsScope!==child)return;forkTtsScope=undefined;voicePlayer.setEnabled(false);voicePlayer.invalidate();notifyPackChange();});
+        child.effect(() => () => {off();if(forkTtsScope!==child)return;forkTtsScope=undefined;voicePlayer.setEnabled(false);voicePlayer.invalidate();notifyPackChange();});
     });
     ctx.effect(() => {
         const wsClient = typeof tavernWsRpc !== 'undefined' ? tavernWsRpc : null;

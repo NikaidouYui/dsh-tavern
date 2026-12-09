@@ -1,12 +1,12 @@
 import { appendSessionEvent, matchesEventType, sessionEvents } from './domain/session-events.js'
-import { STAGE_DIRECTOR_DESCRIPTOR, subagentDescriptor } from './domain/background-descriptors.js'
+import { extractBackgroundCarryover, seedRotatedBackgroundSession, shouldRotateBackgroundSession } from './domain/background-session-rotation.js'
+import { LEGACY_BACKGROUND_PROVIDER, STAGE_DIRECTOR_DESCRIPTOR, WRITING_PREPARATION_DESCRIPTOR, WRITING_PREPARATION_PROVIDER, subagentDescriptor } from './domain/background-descriptors.js'
 import { randomUUID } from 'node:crypto'
 import { maximumBackgroundTokens, traceError } from './background-agent-task.js'
 import { createBackgroundRunLedger } from './background-run-ledger.js'
 import { memberOf, pluginMember } from './domain/background-members.js'
 import { applyAgentModelSelection } from './domain/session-model-selection.js'
 
-const LEGACY_BACKGROUND_PROVIDER = 'dsh-tavern-background'
 const BACKGROUND_PROVIDER = 'dsh-tavern-background-tools-v4'
 const STALE_BACKGROUND_PROVIDERS = new Set([
   LEGACY_BACKGROUND_PROVIDER,
@@ -26,6 +26,17 @@ function missingSession(error) {
     if (code === 'ENOENT' || code === 'SESSION_NOT_FOUND') return true
     const message = str(current.message || current)
     if (/session\s+["'][^"']+["']\s+not found/i.test(message) || /会话[^\n]*不存在/.test(message)) return true
+    current = current.cause
+  }
+  return false
+}
+
+function corruptedStoredSession(error) {
+  let current = error
+  for (let depth = 0; current && depth < 5; depth++) {
+    const message = str(current.message || current)
+    if (/stored session\s+["'][^"']+["']\s+failed validation/i.test(message)) return true
+    if (/session event at seq\s+\d+/i.test(message)) return true
     current = current.cause
   }
   return false
@@ -97,6 +108,11 @@ export function createBackgroundAgentSessions(options, task) {
   const now = typeof options.now === 'function' ? options.now : Date.now
   const idleMs = Number.isSafeInteger(options.residentIdleMs) && options.residentIdleMs > 0 ? options.residentIdleMs : 5 * 60 * 1000
   const maxResidents = Number.isSafeInteger(options.maxResidentSessions) && options.maxResidentSessions > 0 ? options.maxResidentSessions : 8
+  const rotationOptions = {
+    ...(options.maxBackgroundSessionEvents !== undefined ? { maxEvents: options.maxBackgroundSessionEvents } : {}),
+    ...(options.compactBackgroundRotationEvents !== undefined ? { compactThreshold: options.compactBackgroundRotationEvents } : {}),
+    ...(options.rotationCarryoverMaxMessages !== undefined ? { maxMessages: options.rotationCarryoverMaxMessages } : {})
+  }
   const releasing = new Map()
   let reapTimer, reaping, stopped = false
 
@@ -158,6 +174,7 @@ export function createBackgroundAgentSessions(options, task) {
   // The resident member a persistent task runs on (background-members.js): the plugin member it
   // names, else its built-in one, else 书记.
   function memberFor(input) {
+    if (input.writingPreparation) return 'writing-preparation'
     return (pluginMember(input.member) && input.member) || memberOf(input.task) || 'background'
   }
 
@@ -179,11 +196,13 @@ export function createBackgroundAgentSessions(options, task) {
   }
 
   function descriptorFor(input, persistent) {
+    if (input.writingPreparation) return WRITING_PREPARATION_DESCRIPTOR
     const member = persistent ? pluginMember(input.member) : null
     if (member) return subagentDescriptor({ mode: 'continuable', provider: 'dsh-tavern-plugin-member-v1', label: '插件成员：' + member.name })
     if (input.task === 'polish') return subagentDescriptor({ mode: 'continuable', provider: 'dsh-tavern-polish', label: '正文精修', agentProvider: input.selection.provider, agentModel: input.selection.model, persona: '只审读正文，通过精修工具逐处提交修改。' })
     if (input.task === 'stage-director') return STAGE_DIRECTOR_DESCRIPTOR
-    if (input.task === 'plugin') return subagentDescriptor({ mode: 'one-shot', provider: LEGACY_BACKGROUND_PROVIDER, label: '插件任务' + (input.pluginName ? '：' + String(input.pluginName).slice(0, 60) : '') })
+    if (input.task === 'character-design') return subagentDescriptor({ mode: 'one-shot', provider: LEGACY_BACKGROUND_PROVIDER, label: '人物设计' })
+    if (input.task === 'plugin') return subagentDescriptor({ mode: 'one-shot', provider: LEGACY_BACKGROUND_PROVIDER, label: str(input.title).slice(0, 60) || ('插件任务' + (input.pluginName ? '：' + String(input.pluginName).slice(0, 60) : '')) })
     if (!persistent) return subagentDescriptor({ mode: 'one-shot', provider: LEGACY_BACKGROUND_PROVIDER, label: '候选研究' })
     return subagentDescriptor({
       mode: 'continuable',
@@ -191,7 +210,7 @@ export function createBackgroundAgentSessions(options, task) {
       label: '酒馆后台 Agent',
       agentProvider: input.selection.provider,
       agentModel: input.selection.model,
-      persona: '共享剧情背景，承担世界书召回、状态结算与候选生成，并在当前任务需要时加载人物设计 Skill。'
+      persona: '共享剧情背景，承担世界书召回、状态结算与候选生成。'
     })
   }
 
@@ -270,7 +289,13 @@ export function createBackgroundAgentSessions(options, task) {
               setup: task.setup(state, descriptor, false)
             })
           } catch (error) {
-            if (!missingSession(error)) throw error
+            const corrupted = corruptedStoredSession(error)
+            if (!missingSession(error) && !corrupted) throw error
+            if (corrupted) {
+              abandonedSessions.add(traceSessionId)
+              if (residentSessionByParent.get(key) === traceSessionId) residentSessionByParent.delete(key)
+              console.warn(`dsh-tavern: 持久后台会话 ${traceSessionId} 校验失败，已放弃并自动重建：${str(error.message || error)}`)
+            }
             handle = undefined
             traceSessionId = makeId()
           }
@@ -279,7 +304,9 @@ export function createBackgroundAgentSessions(options, task) {
             const savedDescriptor = sessionEvents(session).find(event => matchesEventType(event, 'subagent/descriptor'))?.data
             const savedParent = session.header?.parentSession
             if (savedParent && savedParent !== parent.id || savedDescriptor &&
-              (savedDescriptor.provider === 'dsh-tavern-image' || (savedDescriptor.provider === 'dsh-tavern-polish') !== (input.task === 'polish'))) {
+              (savedDescriptor.provider === 'dsh-tavern-image'
+                || (savedDescriptor.provider === 'dsh-tavern-polish') !== (input.task === 'polish')
+                || (savedDescriptor.provider === WRITING_PREPARATION_PROVIDER) !== Boolean(input.writingPreparation))) {
               await handle.dispose()
               throw new Error('持久后台 Agent 的父会话或任务类型不匹配，未创建替代会话')
             }
@@ -327,6 +354,67 @@ export function createBackgroundAgentSessions(options, task) {
         residentSessionByParent.set(key, traceSessionId)
       }
     }
+    let taskInput = input
+    // 常驻后台轨迹过长或已完成压缩且累积过多旧事件时，物理换轨到全新短 Session，
+    // 迁移当前模型可见的有效 Surface 并退休释放旧句柄，避免单条 JSONL 无限增长。
+    if (persistent && !startOver && !conversation && input.undoLastTask !== true
+      && handle?.agent?.session && shouldRotateBackgroundSession(handle.agent.session, rotationOptions)) {
+      const oldTraceSessionId = traceSessionId
+      const oldHandle = handle
+      const oldSession = oldHandle.agent.session
+      const nextTraceSessionId = makeId()
+      const nextState = { input: runtimeInput, ctx: null, readCapability }
+      let nextHandle
+      try {
+        const carryover = extractBackgroundCarryover(oldSession, {
+          boundary: input.rewindTo,
+          formatVersion: input.rewindFormatVersion || 4,
+          ...(rotationOptions.maxMessages !== undefined ? { maxMessages: rotationOptions.maxMessages } : {})
+        })
+        const meta = {
+          parentSession: parent.id,
+          origin: 'subagent',
+          delegationDepth: Number.isSafeInteger(parentDepth) && parentDepth >= 0 ? parentDepth + 1 : 1,
+          ...(agentPreset === '' ? {} : { agentPreset })
+        }
+        const cwd = str(parent.session.header && parent.session.header.cwd)
+        if (cwd !== '') meta.cwd = cwd
+        nextHandle = await agents.create({
+          sessionId: nextTraceSessionId,
+          meta,
+          agentOptions,
+          setup: task.setup(nextState, descriptor, false)
+        })
+        appendSessionEvent(nextHandle.agent.session, 'subagent/descriptor', descriptor)
+        seedRotatedBackgroundSession(nextHandle.agent.session, nextHandle.agent, carryover)
+        catalogChild(parent, nextHandle.agent.session, descriptor)
+        const nextResident = { handle: nextHandle, state: nextState, parentSessionId: str(input.sessionId), key, queueKey: queueKey(input), lastUsedAt: now() }
+        residentHandles.set(nextTraceSessionId, nextResident)
+        residentSessionByParent.set(key, nextTraceSessionId)
+        abandonedSessions.add(oldTraceSessionId)
+        residentHandles.delete(oldTraceSessionId)
+        requestContexts.delete(oldTraceSessionId)
+        requestSessions.delete(oldTraceSessionId)
+        try { await options.retirement?.retire(oldTraceSessionId, str(input.sessionId)) }
+        catch (retireError) { console.warn('dsh-tavern: 换轨退休旧后台会话状态保存失败', oldTraceSessionId, retireError) }
+        void Promise.resolve().then(async () => {
+          try { await options.flushSession?.(oldSession) }
+          finally { await oldHandle.dispose() }
+          options.onRetired?.(oldTraceSessionId, str(input.sessionId))
+          await options.retirement?.prune?.(str(input.sessionId))
+        }).catch(disposeError => console.warn('dsh-tavern: 换轨释放旧后台会话失败', oldTraceSessionId, disposeError))
+        handle = nextHandle
+        state = nextState
+        traceSessionId = nextTraceSessionId
+        resident = nextResident
+        if (input.rewindTo !== undefined) taskInput = { ...input, rewindTo: undefined }
+      } catch (rotationError) {
+        console.warn('dsh-tavern: 后台会话换轨失败，继续使用原会话', oldTraceSessionId, rotationError?.message || rotationError)
+        if (nextHandle) {
+          try { await nextHandle.dispose() } catch {}
+        }
+      }
+    }
     if ((state.readCapability?.key ?? null) !== (readCapability?.key ?? null)) {
       state.sharedRequest = null
       state.sharedAnchor = null
@@ -345,12 +433,14 @@ export function createBackgroundAgentSessions(options, task) {
     requestSessions.set(traceSessionId, handle.agent.session)
     requestContexts.set(traceSessionId, {
       scope: 'background',
+      worldbookSkillsEnabled: runtimeInput.worldbookSkillsEnabled,
       webSearchEnabled: !['stage-director', 'polish'].includes(input.task) && input.ownPrefix !== true && runtimeInput.webSearchEnabled === true,
       parentSessionId: str(input.sessionId),
       selection: { ...input.selection },
       maxTokens,
       operationId: str(input.operationId),
       ...(input.contextPolicy ? { contextPolicy: input.contextPolicy } : {}),
+      ...(input.writingPreparation ? { writingPreparation: input.writingPreparation } : {}),
       ...(input.frozenBackground ? { frozenBackground: { policy: input.frozenBackground.policy, historical: input.frozenBackground.historical, binding: input.frozenBackground.binding } } : {}),
       task: str(input.task) || 'background',
       // Dev diagnostics: the streaming director window this request stages (request log).
@@ -360,7 +450,7 @@ export function createBackgroundAgentSessions(options, task) {
     input.runRecord?.bind(traceSessionId)
     try {
       const result = await task.execute({ agent: handle.agent, state, traceSessionId, persistent }, {
-        ...input,
+        ...taskInput,
         async onSharedContextUnavailable() {
           // Anchor resolution can revoke an optional binding after setup froze its tools.
           state.sharedRequest = null
@@ -401,7 +491,10 @@ export function createBackgroundAgentSessions(options, task) {
           try { await options.flushSession?.(handle.agent.session) }
           finally { await handle.dispose() }
           // Released: listings now leave it out, so the page may reload its session list.
-          if (persistent) options.onRetired?.(traceSessionId, str(input.sessionId))
+          if (persistent) {
+            options.onRetired?.(traceSessionId, str(input.sessionId))
+            await options.retirement?.prune?.(str(input.sessionId))
+          }
         }).catch(error => console.warn('dsh-tavern: 退休后台会话释放失败', traceSessionId, error))
       } else if (conversation && !conversation.closed) {
         // The next run of this conversation continues the same native session.

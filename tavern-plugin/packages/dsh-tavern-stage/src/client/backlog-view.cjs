@@ -97,10 +97,11 @@ function GalBacklog(props) {
     // A row's words with its marks drawn; shown: the words as the row writes them (a quoted line), which contain the row's text.
     function markedText(index, text, shown = text) {
         const row = textMarkRows?.get(index), shift = row?.ranges.length ? shown.indexOf(text) : -1;
-        if (shift < 0) return shown;
-        const marks = row.ranges.map(range => ({start:range.start + shift, end:range.end + shift,
+        if (shift < 0 && !looks.highlight) return shown;
+        const own = shift < 0 ? [] : row.ranges.map(range => ({start:range.start + shift, end:range.end + shift,
             render:(words, key) => h(range.mark.kind.Mark, {key, mark:range.mark, text:words, place:row.place, still:false})}));
-        return stageTextMarks.textMarkNodes(shown, 0, shown.length, marks);
+        const marks = stageTextMarks.textMarksHighlighted(shown, looks.highlight, own, h);
+        return marks.length ? stageTextMarks.textMarkNodes(shown, 0, shown.length, marks) : shown;
     }
     // art.backlog.plates (C1): each entry's place among its role's entries, which picks its plate image and pose.
     const places = React.useMemo(() => {
@@ -136,7 +137,7 @@ function GalBacklog(props) {
             if (at >= 0) { glyphs[at] = { ...glyphs[at], tile: list.length }; list = [...list, accent]; }
         }
         return [h("bdi", { key: "t", className: "fork-gal-ransom-text" }, text),
-            h("bdi", { key: "r", className: "fork-gal-ransom", "aria-hidden": true, "data-shape": tiles.shape,
+            h("bdi", { key: "r", className: "fork-gal-ransom", "aria-hidden": true, "data-shape": tiles.shape, "data-fk-outline": "",
                 style: { "--gt-rot": (tiles.jitter?.rotate || 0) + "deg", "--gt-scale": tiles.jitter?.scale || 0 } }, ransom.ransomBlocks(h, glyphs, list))];
     }
     // art.backlog.avatar (C3): the face column of a spoken row (and of the player's with avatar.player) - the resolver's face
@@ -162,16 +163,29 @@ function GalBacklog(props) {
     const heights = React.useRef(new Map());
     const nodes = React.useRef(new Map());
     const pendingFocus = React.useRef(null);
-    const pendingScroll = React.useRef(null);
+    const pendingEnd = React.useRef(false);
     const anchorRow = React.useRef(null);
-    const [viewport, setViewport] = React.useState({ top: Infinity, height: 800 });
+    const drawn = React.useRef(null);
+    // Two numbers, not one {top, height} object: readViewport runs in every layout pass, and while a scroll or resize
+    // reading of a lower priority is still pending React rebases the state, so an object (even one the updater returns
+    // unchanged) comes back as a new one, the pass re-renders and reads again - a synchronous loop that ends the stage
+    // (React #185, 履历 open while its list resizes). Equal numbers compare equal and end the pass.
+    const [viewTop, setViewTop] = React.useState(Infinity);
+    const [viewHeight, setViewHeight] = React.useState(800);
+    const viewport = { top: viewTop, height: viewHeight };
     // 回到最新 at the sheet's bottom edge once the reader scrolls up (jump-latest.js).
     const [listBox, setListBox] = React.useState(null);
     const latest = useJumpLatest(listBox);
     const listRef = React.useCallback(node => { scroller.current = node; setListBox(node); }, []);
     const offsets = [0];
     entries.forEach(entry => offsets.push(offsets[offsets.length - 1] + (heights.current.get(entry.key) || (entry.type === "turn" ? 54 : 100))));
-    const range = stageViews.backlogRows.galBacklogWindow(offsets, viewport.top, viewport.height, 20);
+    // Rows inserted above the reader (earlier rounds paging in, a title row) move the row being read down the list: the window
+    // is drawn round where that row now is, so the row stays drawn and the browser's anchoring keeps it in place.
+    const moved = anchorRow.current && anchorRow.current.entries !== entries && viewport.top !== Infinity
+        ? entries.findIndex(entry => entry.key === anchorRow.current.key) : -1;
+    // The window drawn last over these rows stays while it holds what is read (galBacklogWindow kept).
+    const kept = moved < 0 && drawn.current?.entries === entries ? drawn.current : null;
+    const range = stageViews.backlogRows.galBacklogWindow(offsets, moved >= 0 ? viewport.top + offsets[moved] - anchorRow.current.offset : viewport.top, viewport.height, 20, kept);
     // names in an image colour too dark/light for this panel get the nearest readable lightness.
     useFigureTextContrast(React, scroller, true, range.start, range.end, entries.length, props.page);
     const visibleTurns=JSON.stringify([...new Set(entries.slice(range.start,range.end).map(row=>row.turn))].filter(turn=>turn!==props.turn));
@@ -205,33 +219,38 @@ function GalBacklog(props) {
         const bar = barRef.current, room = box.scrollHeight - height;
         if (bar) { bar.style.setProperty("--bl-thumb", String(Math.min(1, height / Math.max(1, box.scrollHeight)))); bar.style.setProperty("--bl-pos", String(room > 0 ? top / room : 1)); }
         // Layout corrections, scroll events and ResizeObserver can report the same viewport.
-        setViewport(previous => previous.top === top && previous.height === height ? previous : { top, height });
+        setViewTop(top); setViewHeight(height);
     }
-    // rows inserted above the first visible row (an earlier turn's text arriving) keep that row
-    // where the reader sees it, instead of pushing the page down (anchorRow).
+    // The list follows new rows only while the reader is at the end: where the last scroll left the list (the list opens
+    // there), not where content that grew since puts it.
+    const following = React.useRef(true);
+    function keepPlace(box) { following.current = box.scrollTop + box.clientHeight >= box.scrollHeight - 2; }
+    // Away from the end, the browser's scroll anchoring keeps what the reader sees in place when anything above it changes
+    // size: a row drawn over its estimate in the spacer, a row measured, an earlier turn's rows arriving, a late face or voice
+    // control. It moves the list by exactly how far the visible row moved and, unlike a script setting scrollTop, carries a
+    // wheel's or touchpad's glide on instead of stopping it, so nothing here writes scrollTop while the reader reads above.
+    //
+    // The row at the top of the view (anchorRow), for the drawn window when rows are inserted above it, is read after the
+    // browser has anchored, and the viewport with it, so the next drawing (a measuring pass, before any scroll event) keeps
+    // the window there. The browser does not anchor a list scrolled to its very top: there the list keeps the row itself.
     React.useLayoutEffect(function () {
         const box = scroller.current, previous = anchorRow.current;
         if (!box) return;
-        if (previous && previous.entries !== entries && viewport.top !== Infinity && pendingScroll.current == null) {
-            const index = entries.findIndex(entry => entry.key === previous.key);
-            const shift = index >= 0 ? offsets[index] - previous.offset : 0;
-            if (Math.abs(shift) > 0.5) { box.scrollTop += shift; readViewport(); }
+        if (previous?.top != null && previous.entries !== entries && box.scrollTop === 0 && !following.current) {
+            const node = nodes.current.get(entries.findIndex(entry => entry.key === previous.key));
+            if (node) box.scrollTop = node.offsetTop - previous.top;
         }
         const first = stageViews.backlogRows.galBacklogWindow(offsets, box.scrollTop, box.clientHeight, 0).start;
-        anchorRow.current = { entries, key: entries[first]?.key, offset: offsets[first] || 0 };
+        anchorRow.current = { entries, key: entries[first]?.key, offset: offsets[first] || 0, top: nodes.current.get(first)?.offsetTop };
+        drawn.current = { entries, start: range.start, end: range.end };
+        readViewport();
     });
     React.useLayoutEffect(function () {
         const box = scroller.current;
         if (!box) return;
-        if (pendingScroll.current != null) {
-            const target = pendingScroll.current;
-            pendingScroll.current = null;
-            box.scrollTop = target === Infinity ? box.scrollHeight : target;
-            readViewport();
-        }
-        const atEnd = viewport.top === Infinity || box.scrollTop + box.clientHeight >= box.scrollHeight - 2;
-        const anchor = stageViews.backlogRows.galBacklogWindow(offsets, viewport.top, viewport.height, 0).start;
-        let changed = false, shift = 0;
+        if (pendingEnd.current) { pendingEnd.current = false; box.scrollTop = box.scrollHeight; keepPlace(box); readViewport(); }
+        const atEnd = following.current;
+        let changed = false;
         for (let i = range.start; i < range.end; i++) {
             const node = nodes.current.get(i), next = nodes.current.get(i + 1);
             if (!node) continue;
@@ -240,17 +259,17 @@ function GalBacklog(props) {
             const last = next ? null : node.getBoundingClientRect(), k = last && last.width > 0 && Math.abs(last.width - node.offsetWidth) >= 1 ? node.offsetWidth / last.width : 1;
             const height = next ? next.offsetTop - node.offsetTop : last.height * k + parseFloat(style.marginBottom);
             const previous = heights.current.get(entries[i].key) || (entries[i].type === "turn" ? 54 : 100);
-            // offsetTop rounds each edge separately: a spacer shift can change their difference
-            // by one pixel without resizing the row. Do not feed that jitter back into anchoring.
-            if (height > 0 && Math.abs(height - previous) > 1) {
-                heights.current.set(entries[i].key, height); changed = true;
-                if (i < anchor) shift += height - previous;
-            }
+            // offsetTop rounds each edge separately: a spacer shift can change their difference by one pixel without resizing
+            // the row. Do not feed that jitter back into the window (it would redraw it back and forth).
+            if (height > 0 && Math.abs(height - previous) > 1) { heights.current.set(entries[i].key, height); changed = true; }
         }
         if (changed) {
-            // Apply the anchor correction after React replaces the two spacer heights.
-            pendingScroll.current = atEnd ? Infinity : box.scrollTop + shift;
+            // The spacers take the measured heights; at the end the list then lands on the end again.
+            if (atEnd) pendingEnd.current = true;
             redraw(n => n + 1);
+        } else if (atEnd && box.scrollTop + box.clientHeight < box.scrollHeight - 1) {
+            // a new row (or one grown) at the end, read where the reader follows it
+            box.scrollTop = box.scrollHeight; keepPlace(box); readViewport();
         } else if (pendingFocus.current != null) {
             const node = nodes.current.get(pendingFocus.current.index);
             if (node) {
@@ -285,7 +304,9 @@ function GalBacklog(props) {
             frame = requestAnimationFrame(function () {
                 if(!active||disposed)return;
                 if (width !== box.clientWidth) { width = box.clientWidth; heights.current.clear(); }
-                readViewport();
+                // a drawn row that changed size (a face or a late voice control) is measured again, so the rows above the
+                // reader keep their place and the end stays followed
+                readViewport(); redraw(n => n + 1);
             });
         });
         observer.observe(box);
@@ -312,6 +333,7 @@ function GalBacklog(props) {
         if (!box) return;
         // The current page is the last row; pin to the end (the measuring pass keeps the end pinned).
         box.scrollTop = box.scrollHeight;
+        keepPlace(box);
         box.focus({ preventScroll: true });
         readViewport();
     }, []);
@@ -355,17 +377,17 @@ function GalBacklog(props) {
     }
     function row(entry, index) {
         const ref = node => { if (node) nodes.current.set(index, node); else nodes.current.delete(index); };
-        if (entry.type === "turn") return h("div", { key: entry.key, ref, className: "fork-gal-backlog-turn" + (entry.current ? " is-current" : "") + bandClass(index), role: "separator", ...plated(entry, index, lookOf(entry), index === 0 ? { marginTop: 4 } : undefined) },
-            plateArt(entry, lookOf(entry)), h("span", null, lettered("第 " + entry.turn + " 轮" + (entry.current ? " · 本轮" : ""), looks.letter?.divider && looks.plates?.divider)));
+        if (entry.type === "turn") return h("div", { key: entry.key, ref, className: "fork-gal-backlog-turn" + (entry.current ? " is-current" : "") + bandClass(index), role: "separator", ...plated(entry, index, lookOf(entry)) },
+            plateArt(entry, lookOf(entry)), h("span", null, lettered((globalThis.__dshTavernT?.("common.f495347d") ?? "第 ") + entry.turn + (globalThis.__dshTavernT?.("imageMain.cdf19f6c") ?? " 轮") + (entry.current ? (globalThis.__dshTavernT?.("stageBacklogView.4ad71de1") ?? " · 本轮") : ""), looks.letter?.divider && looks.plates?.divider)));
         // The player's own words; as a bubble they stand on the player's side, the right (no figure layout places the player).
         if (entry.type === "input" && lookOf(entry) === "bubble") return h("div", { key: entry.key, ref, className: "fork-gal-backlog-input is-look-bubble" + bandClass(index), "data-bl-role": "player", "data-bl-side": "right" },
             h("div", { className: "fork-gal-backlog-bubble", style: bubbleStyle("player", "right", "") },
-                h("div", { className: "fork-gal-backlog-name" }, h("b", { "data-figure-ink": "4.5" }, "你")), h("p", { className: "fork-gal-backlog-text" }, entry.text)));
+                h("div", { className: "fork-gal-backlog-name" }, h("b", { "data-figure-ink": "4.5" }, (globalThis.__dshTavernT?.("common.5630b886") ?? "你"))), h("p", { className: "fork-gal-backlog-text" }, entry.text)));
         if (entry.type === "input") {
             // avatar.player: the player's face only when the resolver gives one for the row's name (「你」); no placeholder.
-            const playerFace = looks.avatar?.player ? props.avatarOf("你") || null : null;
+            const playerFace = looks.avatar?.player ? props.avatarOf((globalThis.__dshTavernT?.("common.5630b886") ?? "你")) || null : null;
             return h("div", { key: entry.key, ref, className: "fork-gal-backlog-input" + bandClass(index), "data-bl-role": "player", "data-bl-avatar": playerFace ? "" : undefined, ...plated(entry, index, "row") },
-                plateArt(entry, "row"), playerFace ? avatarColumn(playerFace, "你") : null, h("span", { className: "fork-gal-backlog-you" }, "你"), h("p", null, entry.text));
+                plateArt(entry, "row"), playerFace ? avatarColumn(playerFace, (globalThis.__dshTavernT?.("common.5630b886") ?? "你")) : null, h("span", { className: "fork-gal-backlog-you" }, (globalThis.__dshTavernT?.("common.5630b886") ?? "你")), h("p", null, entry.text));
         }
         // one muted line per performance at its place in the
         // round (文字演出 card, item, 报幕; a check 「魔力检定 · 20 · 成功」 ahead of the round's text). The 履历 is text only: it plays
@@ -415,14 +437,14 @@ function GalBacklog(props) {
         // The voice control follows the speaker's name in every look;
         // narration has no name: its narrator voice (旁白配音) stands alone in the name's place.
         const nameRow = !line ? (voice ? h("div", { className: "fork-gal-backlog-name is-narrator" }, h(VoiceButton, { voice, glyph: "speaker" })) : null) : h("div", { className: "fork-gal-backlog-name", style: { "--bl-name-em": nameEm(name) } }, looks.letter?.name ? h("b", { "data-text": name }, lettered(name, true)) : h("b", { "data-figure-ink": "4.5", "data-text": name },
-                    props.nameParts ? props.nameParts(name, entry).map((text, index) => text ? h("i", { key: index, "data-np": ["lead", "rest", "given-lead", "given-rest"][index] }, text) : null) : name), voice ? h(VoiceButton, { voice, glyph: "speaker" }) : null, entry.thought ? h("span", { className: "fork-gal-backlog-tag" }, "心声") : null, badgePlace === "name" ? badge : null);
+                    props.nameParts ? props.nameParts(name, entry).map((text, index) => text ? h("i", { key: index, "data-np": ["lead", "rest", "given-lead", "given-rest"][index] }, text) : null) : name), voice ? h(VoiceButton, { voice, glyph: "speaker" }) : null, entry.thought ? h("span", { className: "fork-gal-backlog-tag" }, (globalThis.__dshTavernT?.("stageBacklogView.a3a3bc0c") ?? "心声")) : null, props.lease && entry.tag ? h("span", { className: "fork-gal-backlog-tag" }, entry.tag) : null, badgePlace === "name" ? badge : null);
         const wrap = looks.roles[role]?.wrap;
-        const text = h("p", { className: "fork-gal-backlog-text" }, badgePlace === "text" ? badge : null, look === "band" && wrap ? [wrap[0], markedText(index, entry.text), wrap[1]] : props.quote && line && look === "row" ? markedText(index, entry.text, galQuoted(entry.text, entry.pending)) : markedText(index, entry.text), entry.pending ? h("span", { className: "fork-gal-typing", "aria-label": "正在生成" }, h("i"), h("i"), h("i")) : null);
+        const text = h("p", { className: "fork-gal-backlog-text" }, badgePlace === "text" ? badge : null, look === "band" && wrap ? [wrap[0], markedText(index, entry.text), wrap[1]] : props.quote && line && look === "row" ? markedText(index, entry.text, galQuoted(entry.text, entry.pending)) : markedText(index, entry.text), entry.pending ? h("span", { className: "fork-gal-typing", "aria-label": (globalThis.__dshTavernT?.("common.5f57664c") ?? "正在生成") }, h("i"), h("i"), h("i")) : null);
         const face = h("div", { className: "fork-gal-backlog-face" },
             line && avatar && look === "row" ? h(PackImage, { identity:avatar.identity, src: avatar.src, crop: avatar.crop, avatar:avatar.avatar, alt: "" }) : null);
         const column = line && look === "row" && looks.avatar ? avatarColumn(avatar, name) : null;
         return h("div", { key: entry.key, ref, className: classes, "data-bl-role": role, "data-bl-side": side, "data-bl-avatar": column ? "" : undefined, ...plated(entry, index, look, color ? { "--row-color": color } : undefined),
-            role: jump ? "button" : undefined, tabIndex: jump ? 0 : undefined, title: clip.on ? undefined : jump ? (entry.here ? "当前这一页（点击回到舞台）" : "回到这一页") : undefined,
+            role: jump ? "button" : undefined, tabIndex: jump ? 0 : undefined, title: clip.on ? undefined : jump ? (entry.here ? (globalThis.__dshTavernT?.("stageBacklogView.1ea25153") ?? "当前这一页（点击回到舞台）") : (globalThis.__dshTavernT?.("stageBacklogView.ff9ba54c") ?? "回到这一页")) : undefined,
             "aria-current": entry.here ? "true" : undefined, "aria-selected": clip.on ? Boolean(mark) : undefined, "data-fork-stage-turn": entry.turn, "data-fork-stage-para": entry.para, "data-clip-para": pos?.para, "data-line-kind": entry.lineKind?.kind,
             onClick: jump ? go : undefined,
             onPointerDown: event => pressDown(pos, event), onPointerMove: pressMove, onPointerUp: pressEnd, onPointerCancel: pressEnd,
@@ -437,40 +459,45 @@ function GalBacklog(props) {
             // art.nameplate.initials: the name in the box plate's parts (galNameParts via props.nameParts).
             : [column, h(React.Fragment, { key: "face" }, face), h("div", { key: "body", className: "fork-gal-backlog-body" }, nameRow, text)]);
     }
-    return h("div", { "data-leaving": props.leaving || undefined, inert: props.leaving || undefined, className: "fork-gal-backlog" + (props.quote ? " is-quoted" : "") + (clip.on ? " is-clipping" : "") + (clip.on || clip.job ? " has-clip-bar" : ""), role: "dialog", "aria-modal": "true", "aria-label": "履历",
+    return h("div", { "data-leaving": props.leaving || undefined, inert: props.leaving || undefined, className: "fork-gal-backlog" + (props.quote ? " is-quoted" : "") + (clip.on ? " is-clipping" : "") + (clip.on || clip.job ? " has-clip-bar" : ""), role: "dialog", "aria-modal": "true", "aria-label": (globalThis.__dshTavernT?.("common.9d53d63b") ?? "履历"),
         "data-bl-layout": looks.layout, "data-bl-anchor": looks.anchor || undefined, "data-bl-close": looks.close, "data-bl-metrics": looks.metrics || undefined, style: looks.style,
         onClick: event => event.stopPropagation(),
         // A touch long press is the export start, not a close; in export mode right click (and Esc, clip-export.js) leave the mode first.
         onContextMenu: event => { event.preventDefault(); event.stopPropagation(); if (press.current.type === "touch" || press.current.type === "pen") return; if (clip.on) clip.close(); else props.onClose(); },
         // In export mode the wheel only scrolls (a drag to the end must not close the sheet).
         onWheel: clip.on ? event => event.stopPropagation() : onWheel },
+        // art.backlog.decor: the skin's still or looping pictures over the sheet (theme.css 「art backlog decor」 draws them wide only).
+        looks.decor ? h("div", { className: "fork-gal-backlog-decor", "data-fk-layer": "", "aria-hidden": true }, looks.decor.map((motion, index) => h("i", { key: index, "data-motion": motion || undefined,
+            style: Object.fromEntries(["img", "x", "y", "w", "h", "period", "delay"].map(key => ["--bd-" + key, "var(--art-bl-decor-" + index + "-" + key + ")"])) }))) : null,
+        // art.backlog.turn: the current turn's number on the sheet (a folio); the digits' count sizes a long number down (theme.css 「art backlog turn」).
+        props.turn && !props.lease ? h("p", { className: "fork-gal-backlog-folio", style: { "--bl-turn-digits": String(props.turn).length } },
+            h("span", null, (globalThis.__dshTavernT?.("common.f495347d") ?? "第 ")), String(props.turn), h("span", null, (globalThis.__dshTavernT?.("imageMain.cdf19f6c") ?? " 轮"))) : null,
         // How to use it lives in a ? tip next to the title, not in a permanent hint line.
         h("div", { className: "fork-gal-backlog-head" },
             // The overlay layout has no title row: the name stays the dialog's label, the ? tip goes with the row.
-            looks.layout === "overlay" ? null : h("div", { className: "fork-gal-backlog-title" }, h("i", { className: "fork-gal-backlog-gem", "aria-hidden": true }), h("b", null, "履历"),
-                h(HelpTip, { label: "履历操作说明" }, h("span", null, "点击本轮的句子回到那一页"), h("span", null, "滚轮向下到底、右键或 Esc 关闭"))),
+            looks.layout === "overlay" ? null : h("div", { className: "fork-gal-backlog-title" }, h("i", { className: "fork-gal-backlog-gem", "aria-hidden": true }), h("b", null, (globalThis.__dshTavernT?.("common.9d53d63b") ?? "履历")),
+                h(HelpTip, { label: (globalThis.__dshTavernT?.("stageBacklogView.165dd0ec") ?? "履历操作说明") }, h("span", null, (globalThis.__dshTavernT?.("stageBacklogView.9a583be3") ?? "点击本轮的句子回到那一页")), h("span", null, (globalThis.__dshTavernT?.("stageBacklogView.5200b3f1") ?? "滚轮向下到底、右键或 Esc 关闭")))),
             // Close: part of the sheet's title row, at the column's right end in the title's ink — the only
             // visible close; Esc / right click / wheel past the end close too.
             // the export mode's entry, beside the close.
             // The overlay draws only the original's ×: there the export mode starts from a row (Shift-click,
             // long press), as in every layout.
-            clip.Bar && looks.layout !== "overlay" ? h("button", { type: "button", className: "fork-gal-backlog-clip" + (clip.on ? " is-on" : ""), title: "导出片段", "aria-label": "导出片段", "aria-pressed": clip.on,
+            clip.Bar && looks.layout !== "overlay" ? h("button", { type: "button", className: "fork-gal-backlog-clip" + (clip.on ? " is-on" : ""), title: (globalThis.__dshTavernT?.("common.009cb610") ?? "导出片段"), "aria-label": (globalThis.__dshTavernT?.("common.009cb610") ?? "导出片段"), "aria-pressed": clip.on,
                 onClick: () => clip.on ? clip.close() : clip.open(props.turn) }, h(Icon, { name: "clip", size: 18 })) : null,
-            h("button", { type: "button", className: "fork-gal-backlog-close", title: "关闭履历", "aria-label": "关闭履历", onClick: props.onClose },
+            h("button", { type: "button", className: "fork-gal-backlog-close", title: (globalThis.__dshTavernT?.("stageBacklogView.bd04e365") ?? "关闭履历"), "aria-label": (globalThis.__dshTavernT?.("stageBacklogView.bd04e365") ?? "关闭履历"), onClick: props.onClose },
                 h("svg", { viewBox: "0 0 24 24", width: 18, height: 18, fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", "aria-hidden": true, focusable: "false" }, h("path", { d: "M7 7l10 10M17 7L7 17" }))),
             // Paging state of the earlier turns, over the top edge of the list (it never shifts the rows).
-            older === "loading" ? h("div", { className: "fork-gal-backlog-older" }, h(Spinner, { label: "正在读取更早的轮次" })) : null,
+            older === "loading" ? h("div", { className: "fork-gal-backlog-older" }, h(Spinner, { label: (globalThis.__dshTavernT?.("stageBacklogView.e155955c") ?? "正在读取更早的轮次") })) : null,
             older === "failed" ? h("div", { className: "fork-gal-backlog-older" },
-                h("span", null, "⚠ 更早的轮次没有读取到"),
-                h("button", { type: "button", className: "fork-gal-backlog-older-retry", onClick: event => { event.stopPropagation(); loadOlder(); } }, "重试")) : null),
-        // The measuring pass owns anchoring; native anchoring can undo it as spacer margins change.
-        h("div", { className: "fork-gal-backlog-list", ref: listRef, style: { overflowAnchor: "none" }, tabIndex: 0, "aria-label": "已读内容",
-            onKeyDown: onListKey, onScroll: () => { movedAt.current = Date.now(); readViewport(); } },
+                h("span", null, (globalThis.__dshTavernT?.("stageBacklogView.22434c8a") ?? "⚠ 更早的轮次没有读取到")),
+                h("button", { type: "button", className: "fork-gal-backlog-older-retry", onClick: event => { event.stopPropagation(); loadOlder(); } }, (globalThis.__dshTavernT?.("common.e2d53a6d") ?? "重试"))) : null),
+        h("div", { className: "fork-gal-backlog-list", ref: listRef, tabIndex: 0, "aria-label": (globalThis.__dshTavernT?.("stageBacklogView.2c4fc178") ?? "已读内容"),
+            onKeyDown: onListKey, onScroll: () => { movedAt.current = Date.now(); keepPlace(scroller.current); readViewport(); } },
             h("div", { className: "fork-gal-backlog-col" },
                 h("div", { ref: bandRef, className: "fork-clip-band", "aria-hidden": true, hidden: true }),
-                h("div", { "aria-hidden": true, style: { height: offsets[range.start] } }),
-                entries.length ? entries.slice(range.start, range.end).map((entry, index) => row(entry, range.start + index)) : h("p", { className: "fork-gal-backlog-empty" }, "还没有可以回看的内容"),
-                h("div", { "aria-hidden": true, style: { height: offsets[entries.length] - offsets[range.end] } }))),
+                h("div", { className: "fork-gal-backlog-spacer", "aria-hidden": true, style: { height: offsets[range.start], overflowAnchor: "none" } }),
+                entries.length ? entries.slice(range.start, range.end).map((entry, index) => row(entry, range.start + index)) : h("p", { className: "fork-gal-backlog-empty" }, (globalThis.__dshTavernT?.("stageBacklogView.1bcaeca2") ?? "还没有可以回看的内容")),
+                h("div", { className: "fork-gal-backlog-spacer", "aria-hidden": true, style: { height: offsets[entries.length] - offsets[range.end], overflowAnchor: "none" } }))),
         h("i", { ref: barRef, className: "fork-gal-backlog-bar", "aria-hidden": true }, h("b")),
         h("div", { className: "fork-gal-backlog-latest" },
             h(JumpLatest, { skin: "stage", away: latest.away, onJump: latest.jump, focusAfter: () => scroller.current && scroller.current.focus({ preventScroll: true }) })),

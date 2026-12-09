@@ -1,5 +1,4 @@
-import { storyEventTurn } from './session-upgrade-references.js'
-import { sessionEvents } from './session-events.js'
+import { sessionEventAt, sessionScanState } from './session-events.js'
 import { assistantResultForTurn } from './session-turn-result.js'
 import { inputEventForTurn, isFailedTurnEnd } from './session-turn-input.js'
 import { roundAnchor } from './round-anchor.js'
@@ -19,32 +18,33 @@ export function uncommittedRounds(session, header = {}) {
   const committed = Object.keys(commits).map(Number).filter(Number.isSafeInteger)
   // Legacy saves without commit records cannot be judged: leave them alone.
   if (!committed.length) return []
-  const regenerated = header.regeneratedDshTurns && typeof header.regeneratedDshTurns === 'object' ? Object.values(header.regeneratedDshTurns).map(Number).filter(Number.isSafeInteger) : []
+  const regenerated = header.regeneratedDshTurns && typeof header.regeneratedDshTurns === 'object' ? Object.values(header.regeneratedDshTurns).map(Number) : []
   const skipped = new Set([...(Array.isArray(header.suppressedDshTurns) ? header.suppressedDshTurns : []), ...regenerated].map(Number))
-  // nativeCommits 的键与 regeneratedDshTurns 的值均是宿主原生轮号，与 turn/end、
-  // inputEventForTurn、assistantResultForTurn 和 roundAnchor 同属原生轮坐标系。
-  const latest = Math.max(...committed, ...regenerated)
+  // nativeCommits 的键是剧情轮号，regeneratedDshTurns 的值是宿主轮号：
+  // 上界按剧情轮号算，宿主轮号先经映射换回剧情轮号再比。
+  const latest = Math.max(...committed, ...Object.values(header.regeneratedDshTurns || {}).map(Number).filter(Number.isSafeInteger))
   const nodes = new Set((session.surface?.nodes || []).map(Number))
   const rounds = []
-  for (const event of sessionEvents(session)) {
-    if (event?.type !== 'turn/end') continue
-    const hostTurn = storyEventTurn(event)
-    if (!(hostTurn > latest) || skipped.has(hostTurn) || isFailedTurnEnd(event.data?.reason?.kind)) continue
-    const inputEvent = inputEventForTurn(session, hostTurn), input = inputEvent?.data
+  const inverse = new Map(Object.entries(header.regeneratedDshTurns || {}).map(([story, host]) => [Number(host), Number(story)]))
+  const turnEnds = sessionScanState(session).turnEndList
+  // turnEndList 按时间追加；尾部未提交轮次只在最后，倒序遍历遇到过低轮次时可尽早收束。
+  for (let i = turnEnds.length - 1; i >= 0; i--) {
+    const entry = turnEnds[i]
+    const hostTurn = entry.turn
+    const turn = inverse.get(hostTurn) ?? hostTurn
+    if (!(turn > latest)) {
+      if (hostTurn <= latest && !inverse.has(hostTurn)) break
+      continue
+    }
+    if (skipped.has(hostTurn) || isFailedTurnEnd(entry.reasonKind)) continue
+    const inputEvent = inputEventForTurn(session, turn), input = inputEvent?.data
     if (!input || input.source?.kind !== 'user') continue
-    const reply = assistantResultForTurn(session, hostTurn)
+    const reply = assistantResultForTurn(session, turn)
     // The reply must still be what the model sees: a rolled-back round is tombstoned.
     // 投影/修复写回会把正文换成新的 seq，位置变了但正文还在面上，就算仍然可见。
     if (!reply || reply.text === '') continue
-    // 投影/重生成写回的正文带有其它剧情轮的 tavernStoryTurn，不属于该原生编辑回合本身的新回答。
-    const projectedStoryTurn = Number(reply.event?.data?.message?.source?.tavernStoryTurn)
-    const isForeignProjection = Boolean(
-      reply.event?.surfaceOp && typeof reply.event.surfaceOp === 'object' && reply.event.surfaceOp.op === 'replace'
-      && Number.isSafeInteger(projectedStoryTurn) && projectedStoryTurn > 0 && projectedStoryTurn !== hostTurn
-    )
-    if (isForeignProjection) continue
     if (!nodes.has(Number(reply.event.seq)) && !surfaceShowsText(session, nodes, reply.text)) continue
-    rounds.push({ turn: hostTurn, requestId: String(input.source.rpcId ?? '').trim(), userText: contentText(input), userContent: input.content || [], assistantText: reply.text, nativeAnchor: roundAnchor(hostTurn, inputEvent, reply.event) })
+    rounds.push({ turn, requestId: String(input.source.rpcId ?? '').trim(), userText: contentText(input), userContent: input.content || [], assistantText: reply.text, nativeAnchor: roundAnchor(turn, inputEvent, reply.event) })
   }
   return rounds.sort((left, right) => left.turn - right.turn)
 }
@@ -54,9 +54,8 @@ function surfaceShowsText(session, nodes, wanted) {
   const compact = value => String(value ?? '').replace(/\s+/g, '')
   const target = compact(wanted)
   if (target === '') return false
-  const events = sessionEvents(session)
   for (const seq of nodes) {
-    const event = events.find(item => Number(item.seq) === Number(seq))
+    const event = sessionEventAt(session, seq)
     if (!event || event.type !== 'assistant/message') continue
     if (compact(contentText(event.data?.message)) === target) return true
   }

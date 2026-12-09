@@ -15,14 +15,25 @@
 
 `promptSection` 适合不常变的规则。每轮都会变的内容（当前状态、记忆摘要）请用下面的 `turnSection`，不会让提示词缓存失效。
 
-## `turnSection({ name, text, position? })`（第 2 版）
+## `turnSection({ name, text, position?, writingReference? })`（第 2 版）
 
 往**这一轮**的正文请求里加一段上下文，例如插件维护的【当前状态】或记忆摘要。`text` 可以是字符串，也可以是函数：每轮准备请求时调用一次，收到 `{ gameId, turn, input }`（`input` 是玩家这一轮的输入原文），返回空字符串就不加。
+
+- 回调可能收到 `signal`（前台请求的 `AbortSignal`）和 `storyTurn`（重新生成时被替换的存档轮号）。调用模型时可把 `signal` 转交给后台任务。
+- `writingReference: true` 表示这一段只在本轮供正文模型参考。原生与纯净写作模式均支持，后续正文请求会省去往轮的这类材料。可用 `capabilities.scriptLibrary === 1` 检测支持。
 
 - `position` 默认 `'after'`：段落放在 Tavern 自己的本轮上下文（世界书、现场状态、Guide 等）之后；`'before'` 放在它们之前；`'last'` 放在台账、预设中段规则与脚本提示之后（适合高优先级的单轮检定或剧情导演约束，仅早于宿主自身的尾段裁定）。更细的位置（比如某一段的前后）不提供，因为 Tavern 内部的段落顺序会调整。多个插件按插件名排序。单段最多 8000 字。
 - 每轮只算一次，结果随这一轮保存；同一轮重试时沿用，不会再次调用。
 - 只进入游玩时的正文请求；使用 SillyTavern 兼容请求模式时不生效。
 - 函数出错或 30 秒没有返回时，这一段被跳过，正文照常生成。
+
+## `guideSource({ name, text })`
+
+提供插件在本局生效的 Guide。检查 `ctx.tavern.capabilities.guideSource === 1` 后注册。
+
+- `name` 在插件内唯一。 `text` 可为文字或接收 `{ gameId }` 的函数。返回空字符串时本次省略。正文、候选、舞台导演和 Tavern 后台结算均可读取。
+- 每条最多 2000 字，使用纯文本。函数适合读取插件已保存的方向，模型规划放在独立任务中。插件卸载或停用后停止注入。
+- 来源内容随插件自己的数据保存。玩家手动添加的 Guide 仍可在「酒馆状态」中管理。
 
 ## `worldbookSource({ name, entries })`（第 2 版）
 
@@ -64,7 +75,7 @@ ctx.tavern.worldbookEntries({ name: 'session', entries: async ({ gameId, turn })
 
 往每轮的**后台结算**任务里加一段说明，例如「本轮结束时用 `anchor_submit` 记录叙事锚点」。`text` 是字符串或函数，函数收到 `{ gameId, turn, text, textVersion }`：`text` 是正在结算的这一轮正文（结算结束前 `getTurn` 还读不到它），按它决定这一轮要写什么。出错时跳过。
 
-## `settlementTool({ name, description, parameters, execute })`（第 2 版）
+## `settlementTool({ name, description, parameters, enabledFor?, execute })`（第 2 版）
 
 给后台结算的模型一个工具，和 Tavern 自己的结算工具同级。
 
@@ -81,11 +92,12 @@ ctx.tavern.settlementTool({
 ```
 
 - `name` 用小写字母、数字和下划线，以字母开头，3–48 个字符；不能和 Tavern 自己的工具或其他插件的工具重名。
+- 插件有自己的功能开关时，提供 `enabledFor({ gameId, turn })`。返回 `true` 才会向模型声明并开放执行。与对应的 `settlementSection` 共用开关判断。
 - `execute` 的返回值交给模型：字符串原样给，其他值转成 JSON。抛错或 30 秒没有返回时，模型收到一条失败说明，本轮结算照常进行。
 - 每轮结算里，所有插件工具合计最多调用 8 次；插件工具要在模型提交本轮结算之前调用，提交之后再调用会被拒绝。
 - 只在后台结算任务里可调用，候选、生图等其他后台任务里调用会被拒绝。
 - 插件工具跟着 Tavern 自己的结算一起运行：玩家关掉了所有后台结算项时，这一轮不会运行结算，插件工具也就不会被调用。需要每轮必定执行的逻辑，请放在 `onTurnSettled` 里。
-- 工具列表在后台会话建立时固定（它位于请求的缓存前缀里）。插件在启动时注册即可；运行中途才注册的工具，要等下一个后台会话才生效。
+- 启动时注册工具。现有后台会话会按当前开关刷新工具可用性，新注册的工具随下一次后台会话载入。
 - 插件不在这一局生效时（例如别的人物卡的卡内插件），它的工具仍在工具列表里（缓存前缀不变），但每轮结算任务会写明哪些插件工具本轮可用、哪些不可用，调用不可用的工具会被拒绝。
 
 ## `candidateSection({ name, text })`（第 2 版）
@@ -206,10 +218,16 @@ const { text } = await ctx.tavern.runTask({
 ```
 
 - 每次都是新的会话，用完即弃，不会进入 Tavern 结算、候选用的那个常驻后台会话，也不影响它们的上下文。
-- `tools` 最多 8 个，格式同 `settlementTool`（多一个 `execute`），工具名不能和 Tavern 自己的工具重名；一次任务最多调用 16 次。工具出错时把错误交给模型，同时记进 Tavern 日志。
+- `tools` 最多 32 个，格式同 `settlementTool`（多一个 `execute`），工具名不能和 Tavern 自己的工具重名；一次任务最多调用 16 次。工具出错时把错误交给模型，同时记进 Tavern 日志。
 - 请求会记进这局的请求记录，「完整上下文」里可以查看。用 `signal`（`AbortSignal`）可以中途停止；10 分钟没结束会自动停止并抛错。
 - 这局没有后台模型，或插件不在这一局生效时，直接抛错。花的是玩家后台模型的额度，请只在需要时调用。
 - 只需要一次普通的模型调用、不需要游戏背景时，直接用 DSH 的 `llm` 服务更省。
+
+具有独立系统提示词的任务可在 `capabilities.taskHistoryRecall === 1` 时传入 `historyRecall: { turn, textVersion }`。这两个值来自 `getTurnState({ gameId })`。宿主将原生只读工具 `tavern_recall_history` 加入该任务。`{ turn: 12, radius: 0 }` 只查第 12 轮，`{ query: '桥下的钥匙' }` 按关键词检索。工具读取任务开始时本局已完成的正文，正文版本变化后需要重新取锚点。重复召回只在本次任务内去重。
+
+同一任务可显式传入 `variableRead: true`，由宿主提供只读 `tavern_read_variables`。查询限定本局，结果带最近成功结算的变量轮次；未结算或失败的楼层不会成为变量来源。启用此工具必须同时传入 `historyRecall`，正文版本变化后旧任务的查询失效。
+
+具有独立系统提示词的插件成员可用 `history: 'conversation'` 持续使用自己的会话。`opening` 可以提供一个返回 `{ prefix, context? }` 的异步函数。宿主在这条会话首次运行时将 `prefix` 保存在固定前缀里，可选的 `context` 放入第一次任务。后续任务传自己的 `prompt`，宿主会恢复该成员已有的对话。
 
 ## `handle(name, handler)`（第 2 版）
 

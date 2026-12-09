@@ -24,7 +24,8 @@ function environment(options = {}) {
       const map = { card: state.cards, worldbook: state.worldbooks, preset: state.presets }
       return [...(map[kind] || new Map()).keys()]
     },
-    async readText(path) { return state.cards.get(path) ?? state.worldbooks.get(path) ?? state.presets.get(path) }
+    async readText(path) { return state.cards.get(path) ?? state.worldbooks.get(path) ?? state.presets.get(path) },
+    async readCardImage(path) { return options.covers && options.covers.get(path) }
   }
 
   const worldBooks = {
@@ -155,7 +156,7 @@ function bundleFrom(env, selection) {
   })
 }
 
-test('目录列出可导出板块与条目，未支持的板块也保留位置', async () => {
+test('目录列出可导出板块与条目，场景配图随对话与存档打包不单独占位', async () => {
   const { catalog } = environment()
   const { parts } = await catalog.listParts()
   const byKind = Object.fromEntries(parts.map(part => [part.kind, part]))
@@ -164,10 +165,10 @@ test('目录列出可导出板块与条目，未支持的板块也保留位置',
   assert.equal(byKind.presets.items[0].title, '默认')
   assert.equal(byKind.regex.items[0].title, '去掉思维链')
   assert.equal(byKind.chats.supported, true, '对话与存档已加入')
+  assert.match(byKind.chats.note, /场景配图/)
+  assert.match(byKind.chats.note, /含对话配图/)
   assert.equal(byKind.plugins.supported, true, '插件已加入')
-  assert.equal(byKind.scene.supported, false, '配图不单独成项')
-  assert.equal(byKind.scene.items.length, 0)
-  assert.match(byKind.scene.note, /含对话配图/)
+  assert.equal(byKind.scene, undefined, '不再保留未实现的场景配图占位项')
 })
 
 test('预览指出同名冲突，应用时全部新建、不覆盖，并在写设置前备份', async () => {
@@ -269,4 +270,37 @@ test('游玩记忆随同包的存档并进新局；包里没带存档时明确�
   assert.equal(row.failed.length, 1, '应用时也说明一遍，不静默丢掉')
   assert.match(row.failed[0].error, /无处可并/)
   assert.equal(merged.length, 1, '没有新局，不会再写记忆')
+})
+
+test('带封面的人物卡导出为 PNG 卡，导入另一台机器时按 PNG 卡导入，封面跟着走', async () => {
+  const { crc32, deflateSync } = await import('node:zlib')
+  const { pngCardPayload } = await import('../tavern-plugin/lib/domain/card-assets.js')
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data])
+    const out = Buffer.alloc(body.length + 8)
+    out.writeUInt32BE(data.length, 0); body.copy(out, 4); out.writeUInt32BE(crc32(body), body.length + 4)
+    return out
+  }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(1, 0); ihdr.writeUInt32BE(1, 4); ihdr[8] = 8; ihdr[9] = 2
+  const idat = chunk('IDAT', deflateSync(Buffer.from([0, 255, 0, 0])))
+  const cover = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), idat, chunk('IEND', Buffer.alloc(0))])
+
+  const from = environment({ covers: new Map([['cards/作家.json', cover]]) })
+  const bundle = await bundleFrom(from, { cards: ['cards/作家.json'] })
+  const item = bundle.manifest.parts.find(part => part.kind === 'cards').items[0]
+  assert.equal(item.entry, 'parts/cards/作家.png')
+  const packed = bundle.files.get(item.entry)
+  assert.ok(packed.includes(idat), '封面像素原样保留')
+  assert.equal(JSON.parse(Buffer.from(pngCardPayload(packed, '作家.png').b64, 'base64').toString('utf8')).name, '作家')
+
+  const to = environment({ cards: [] })
+  const result = await to.importer.apply({ manifest: bundle.manifest, files: bundle.files })
+  const rows = Object.fromEntries(result.results.map(row => [row.kind, row]))
+  assert.equal(rows.cards.added, 1)
+  assert.equal(rows.cards.failed.length, 0)
+  assert.deepEqual(to.state.imported.cards, ['作家.png'], '按 PNG 卡导入')
+
+  // 没有封面的卡照旧是 JSON
+  const plain = await bundleFrom(environment(), { cards: ['cards/作家.json'] })
+  assert.equal(plain.manifest.parts.find(part => part.kind === 'cards').items[0].entry, 'parts/cards/作家.json')
 })

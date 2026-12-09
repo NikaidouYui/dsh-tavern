@@ -2,6 +2,17 @@
 
 宿主侧 `ctx.tavern` 中挂图片等媒体、保存插件数据、声明本局配置项的接口。
 
+## 剧本库（`scriptLibrary: 1`、`scriptLibraryRead: 1`）
+
+全局插件可以用下面的只读接口选取剧本库中的原文。用 `ctx.tavern.capabilities.scriptLibrary === 1` 检查检索能力，用 `ctx.tavern.capabilities.scriptLibraryRead === 1` 检查顺序分页读取能力。
+
+- `listScriptSources()` 返回 `[{ path, title }]`，可用于构建剧本选择器。
+- `searchScriptSource({ path, query?, limit?, selection? })` 返回 `{ path, title, chunks: [{ id, text }] }`。`path` 取自列表，`query` 最长 2000 字，`limit` 为 1–12，默认 8。每段最多 1000 字，来源已移除时返回 `null`。
+  - `selection: 'candidates'` 是默认值，结合关键词匹配和全书抽样返回候选。
+  - `selection: 'best-match'` 只返回 BM25 分数最高的一段非空原文，并列时随机取一段。没有关键词命中时，所有非空片段同为零分。
+- `getScriptSourceInfo({ path })`（需 `scriptLibraryRead === 1`）返回 `{ path, title, sourceChars, chunkCount, chunkSize, contentHash }`，来源不存在时返回 `null`。
+- `readScriptRange({ path, start?, count? })`（需 `scriptLibraryRead === 1`）顺序分页读取剧本块。`start` 为起始块下标（默认 0，须为非负整数），`count` 为 1–20 的整数（默认 8）。返回 `{ path, title, sourceChars, totalChunks, start, nextStart, hasMore, chunks: [{ id, order, text }] }`（每段最多 1600 字），来源不存在时返回 `null`。
+
 ## 生图模型与人物、服装库（`imageModels: 1`、`imageLibrary: 1`）
 
 通过能力版本探测后调用；宿主 API 版本不因新增可选能力递增。资源由来源插件保存，Tavern 提供发现、筛选和隔离，插件之间不读取对方的 JSON 或内部路由。
@@ -183,7 +194,7 @@ ctx.tavernUi.watchState(gameId, 'stage', state => render(state))
 ```
 
 - 只保留每个 `name` 最新的一份（不是事件队列）；`data` 是 JSON 值，最多 256 KB，`null` 表示清空。`name` 规则同 `promptSection`。
-- 只有本插件自己的浏览器侧收得到。插件不在这一局生效时不能发布，浏览器侧读到 `null`。
+- 只有本插件自己的浏览器侧收得到。插件不在这一局生效时不能发布，浏览器侧读到 `null`。全局插件也可向工作台或顶层模式会话发布状态，卡内插件仅限所属人物卡的游玩对话。
 - 只存在内存里：DSH 重启或删局后没有了。要跟剧情走、要随存档保存的状态，存进 `saveTurnData`，这里只放给页面显示的那一份；建议带上 `textVersion`，浏览器侧据此判断是不是当前版本。
 
 ## 插件存档数据（第 2 版）
@@ -236,9 +247,10 @@ const settings = (await ctx.tavern.readPluginData()) || {}
 - 存在 Tavern 的数据目录里，不在插件文件夹里：用户更新插件不会丢；删除插件时随插件文件夹一起移进 `plugin-backups`。
 - 存在服务端：电脑、手机打开同一个酒馆，读到的是同一份。
 - 浏览器侧用 `tavernUi.readPluginData()`、`tavernUi.savePluginData(data)` 读写同一份，适合插件自己的设置页。
+- 宿主提供 `updatePluginData` 时，可用 `await ctx.tavern.updatePluginData(current => ({ ...current, value: nextValue }))` 原子读取并更新本插件的数据。宿主将它和其他写入顺序执行。回调返回要保存的文档或 `null`，回调内避免再次写入本插件的数据。
 - 密钥不要放这里，用 DSH 的 `credentials` 服务。
 
-### `gameSettings({ title?, fields })`、`getGameSettings({ gameId })`、`onGameSettingsChanged(handler)`（第 2 版）
+### `gameSettings({ title?, fields, present? })`、`getGameSettings({ gameId })`、`onGameSettingsChanged(handler)`（第 2 版）
 
 给每一局加插件自己的配置项。插件只声明有哪些项，Tavern 把它们画在本局设置里（和本局设置的其他项同样的样式），玩家的取值按局保存，分叉、导出存档时一起带走。
 
@@ -257,7 +269,9 @@ ctx.tavern.onGameSettingsChanged(({ gameId, values }) => { /* 玩家在本局设
 - `type`：`boolean` 开关；`select` 单选（`options` 1–20 项，写成字符串或 `{ value, label }`）；`number` 数字（可选 `min`、`max`、`step`）；`text` 一行文本（`maxLength` 最多 500，默认 200）。不写 `default` 时分别默认为关、第一个选项、`min` 或 0、空字符串。
 - `getGameSettings` 返回这一局实际生效的值：玩家改过的用玩家的，没改过或已不合法（例如插件更新后选项变了）的用默认值。
 - 卡内插件的配置项只在它那张卡的局里显示。
-- 浏览器侧用 `tavernUi.getGameSettings(gameId)` 读同样的值，`tavernUi.watchGameSettings(gameId, listener)` 在现在和每次改动后收到最新的值。
+- 浏览器侧用 `tavernUi.getGameSettings(gameId)` 读页面上可用的值，`tavernUi.watchGameSettings(gameId, listener)` 在订阅时和改动后收到最新的值。
+- 如果插件自己管理功能的开关，可以提供 `present({ gameId, values })`。`values` 是宿主保存的配置与声明的默认值。返回对象以指定本局设置显示的字段和值，返回 `null` 可隐藏整个区块。
+- 使用 `present` 时，`onGameSettingsChanged` 的 `values` 只包含这次编辑或恢复的可见字段。在插件自己的页面更新开关或配置后，调用 `await ctx.tavern.notifyGameSettings({ gameId })` 刷新已打开的本局设置。
 
 分叉、导出存档时，插件挂的媒体项也按同样规则带走，媒体用到的图片、音视频文件一并打进存档包。
 

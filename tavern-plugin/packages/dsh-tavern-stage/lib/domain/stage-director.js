@@ -19,8 +19,11 @@ import { stagePageIndex } from '../../../../src/client/stage-page-index.cjs'
 import { prepareStageItems, settledStatData, finalizeStageItems, coreItemIntents } from './stage-items.js'
 import { prepareAssetPackDirector, assetPackDirectorCatalogue, buildAssetPackRequest, nameModSections, nameModCommands, runAssetPackDirector, readAssetPackRecord, readAssetPackPreview, ASSET_PACK_RECORD_FIELD as RECORD, ASSET_PACK_DRAFT_FIELD as DRAFT } from './stage-asset-pack-director.js'
 import { createStreamingPackDirector } from './stage-streaming-pack.js'
+import { readPluginScene, pluginSceneRefs, pluginSceneCast, pluginSceneRecall, pluginSceneOps, applyPluginScene, rebindPluginScene } from './stage-plugin-scene.js'
+const sceneRefused = (message, code = 'STAGE_SCENE_INVALID') => Object.assign(new Error(message), {code})
 import { randomUUID } from 'node:crypto'
 import { cardGreetings, messageOpeningId, resolveOpeningScene } from './stage-opening-scene.js'
+import { musicFreshness, recentMusicStarts } from './auto-music.js'
 import { ASSET_PACK_FORMAT } from '../../../dsh-presentation-protocol/src/asset-packs.js'
 import {modCorrectionSourceMatches} from '../../../../lib/domain/mods/stage-corrections.js'
 import modProjection from '../../../../src/client/mod-projection.cjs'
@@ -94,6 +97,10 @@ export function createStageDirector(deps) {
   const jobs = new Map(), failures = new Map(), tasks = new Set(), versions = new Map(), listeners = new Set(), openingAssets = new Map()
   const streams = new Map(), streamStarts = new Map(), judgeResults = new Map(), retryPreparations = new Map(), openingCommits = new Map()
   const historyCache = createStageHistoryCache({readChanges:deps.readChanges,readRecords:deps.readRecords})
+  // A sealed round's read-only observation by the frozen chat view it was read from (stage-chat-cache shares one view per
+  // revision): one page's requests (presentation, phone, timer, their authority checks) read the round once. The key holds
+  // what else the observation reads: the turn, the asset revision and the card's 物品 switch.
+  const sealedReads = new WeakMap()
   let revision = Date.now()
   let disposed = false
   const key = (chat, turn) => JSON.stringify([chat.id, turn])
@@ -288,8 +295,12 @@ export function createStageDirector(deps) {
   async function directorSelection(choice, chat) {
     return deps.selection ? deps.selection(chat) : choice && typeof choice === 'object' ? choice : await deps.foreground(chat)
   }
+  // 借用形象 (stage-stand-in.js) of the chat's card: {standInLooks: by name, standInPacks: the lent figures' pack snapshots};
+  // none without 自动素材.
+  const standInLooks = async chat => await deps.standInLooks?.(chat) || {}
   // snapshot: the assets a streaming director started with, so its final window directs from the same ones.
-  async function prepare(chat, turn, {signal, preview = true, authorityOnly = false, retryPreparation, capturePreparation, streamingBaseline, hostOnly = false, display, snapshot} = {}) {
+  // recall: entry and figure keys the preparation offers whatever the round's text recalls (a plugin's change of scene names them).
+  async function prepare(chat, turn, {signal, preview = true, authorityOnly = false, retryPreparation, capturePreparation, streamingBaseline, hostOnly = false, display, snapshot, recall} = {}) {
     const assets = snapshot || await deps.assets.snapshot(chat.cardPath)
     if (!assets) return null
     const index = messageIndex(chat, turn), target = targetAt(chat, index)
@@ -302,7 +313,7 @@ export function createStageDirector(deps) {
     const info = hostOnly ? null : await deps.modelInfo?.(engine.directorModel)
     const judgeConfigured = !hostOnly && judgeEnabled(engine.judge)
     let mods=hostOnly ? undefined : await deps.mods?.prepare(chat,turn,{target,preview:true,isCurrent:live})
-    const input = {...assets,activeStageSkin:deps.activeStageSkin, modTurn:modStageTurn(chat,turn), playerName:chat.macroState?.userName, playerInput:playerInputBefore(chat,index,assets.raw), stateSource:await deps.stateSource?.(chat,assets.raw), ...(mods ? {mods,modPrompts:mods.fragments} : {}), items:prepareStageItems(assets.raw,chat,index), condition:settledCondition(chat,index), engine, target, units, imageUnits:displayUnits, pageIndex, generation:chat.messages[index].stageDirectionGeneration || 0, predecessor:recordsThrough(chat,index - 1).records, modelInfo:info, record:streamingBaseline ? undefined : record, ...(streamingBaseline ? {baseline:streamingBaseline,continuation:true} : {}), opening:greeting ? openingOf(assets, greeting).state : undefined}
+    const input = {...assets,activeStageSkin:deps.activeStageSkin, modTurn:modStageTurn(chat,turn), playerName:chat.macroState?.userName, ...await standInLooks(chat), playerInput:playerInputBefore(chat,index,assets.raw), stateSource:await deps.stateSource?.(chat,assets.raw), ...(mods ? {mods,modPrompts:mods.fragments} : {}), items:prepareStageItems(assets.raw,chat,index), condition:settledCondition(chat,index), engine, target, units, imageUnits:displayUnits, pageIndex, generation:chat.messages[index].stageDirectionGeneration || 0, predecessor:recordsThrough(chat,index - 1).records, modelInfo:info, record:streamingBaseline ? undefined : record, ...(streamingBaseline ? {baseline:streamingBaseline,continuation:true} : {}), opening:greeting ? openingOf(assets, greeting).state : undefined}
     let prepared = prepareAssetPackDirector(input), judge, judgeResult, judgeRecall
     // Retry keeps decisions, not authority: rebuild bindings/proofs against the current source and assets.
     const scope = JSON.stringify([chat.cardPath,target.branchId,target.sourceKey,prepared.binding.unitsDigest,engine.judge])
@@ -327,6 +338,7 @@ export function createStageDirector(deps) {
       }
     }
     if (reused) judgeRecall = new Set(reused.judgeRecall)
+    if (recall?.length) judgeRecall = new Set([...(judgeRecall || []), ...recall])
     const preparation = {scope,...(judgeResult ? {judgeResult} : {}),judgeRecall:[...(judgeRecall || [])]}
     capturePreparation?.(preparation)
     // The mods read only the recalled catalogue here; the full preparation follows with their result.
@@ -378,7 +390,7 @@ export function createStageDirector(deps) {
       const modMemo = new Map()
       try {
         const mods = await deps.mods?.prepare(chat,turn,{target,preview:true,isCurrent:current,streamSource:streamSource(''),memo:modMemo})
-        const input = {...assets,activeStageSkin:deps.activeStageSkin,playerInput:playerInputBefore(chat,chat.messages.length,assets.raw),stateSource:await deps.stateSource?.(chat,assets.raw),...(mods ? {mods} : {}),items:prepareStageItems(assets.raw,chat,chat.messages.length),condition:settledCondition(chat,chat.messages.length),engine,target,record,predecessor:recordsThrough(chat,chat.messages.length - 1,history).records,
+        const input = {...assets,activeStageSkin:deps.activeStageSkin,playerName:chat.macroState?.userName,playerInput:playerInputBefore(chat,chat.messages.length,assets.raw),stateSource:await deps.stateSource?.(chat,assets.raw),...(mods ? {mods} : {}),items:prepareStageItems(assets.raw,chat,chat.messages.length),condition:settledCondition(chat,chat.messages.length),engine,target,record,predecessor:recordsThrough(chat,chat.messages.length - 1,history).records,
           opening:greeting ? openingOf(assets,greeting).state : undefined,modelInfo:await deps.modelInfo?.(engine.directorModel)}
         job.pack = createStreamingPackDirector({input,twoChunks:true,identity:{sessionId:chat.sessionId,branchId:job.branchId,bodyOperationId:operation.id,nativeTurn:turn},
           current, openConversation:deps.openConversation,
@@ -394,7 +406,7 @@ export function createStageDirector(deps) {
             // Only the judge questions need a full preparation before the final one; the mods read the catalogue.
             let judgeRecall, catalogue
             if (deps.judge && judgeEnabled(engine.judge)) {
-              const prepared = prepareAssetPackDirector({...source,mods:windowMods,modPrompts:windowMods?.fragments || []})
+              const prepared = prepareAssetPackDirector({...source,...await standInLooks(chat),mods:windowMods,modPrompts:windowMods?.fragments || []})
               const questions = prepared.judgeQuestions
               const probabilities = await deps.judge.judge({sessionId:chat.sessionId,material:judgeMaterial(engine.judge.preamble,source.units),questions:questions.map(({id,text}) => ({id,text}))})
               judgeRecall = selectJudgeRecall(questions,probabilities,engine.judge)
@@ -402,7 +414,8 @@ export function createStageDirector(deps) {
             if (!current() || signal.aborted) throw expired()
             if (deps.mods) catalogue = assetPackDirectorCatalogue({...source,mods:windowMods,judgeRecall})
             windowMods = await deps.mods?.prepare(chat,turn,{...options,assetCatalogue:catalogue})
-            const prepared = prepareAssetPackDirector({...source,mods:windowMods,modPrompts:windowMods?.fragments || [],judgeRecall})
+            // a person cast while this reply streams is in no snapshot yet: the look they were lent comes from 自动素材 per window
+            const prepared = prepareAssetPackDirector({...source,...await standInLooks(chat),mods:windowMods,modPrompts:windowMods?.fragments || [],judgeRecall})
             return {prepared,mods:windowMods}
           },
           runAgent:({preparation,...request}) => {
@@ -431,7 +444,14 @@ export function createStageDirector(deps) {
     return {update(body, closed = false) {if (job.serial === serial) job.pack.update(units(body), closed)},
       finish(body) {if (job.serial === serial) job.pack.end(units(body))},
       discard() {if (job.serial === serial) job.pack.kernel.update([])},
-      cancel() {if (job.serial === serial) stop(job)}}
+      // The request this observer watched failed (or was aborted): that attempt's director leaves the registry, so a resend of the
+      // same body operation starts its own. A user stop (cancel above) leaves the stopped job registered: the turn stays stopped.
+      cancel() {
+        if (job.serial !== serial) return
+        const live = !job.stopped
+        stop(job)
+        if (live && !job.finishing && streams.get(id) === job) dropStream(job)
+      }}
   }
   function streamEnvelope(chat, turn, job) {
     const snapshot = job.pack.kernel.snapshot(), displayUnits = snapshot.paragraphs.slice(0,snapshot.through).map(item => item.unit)
@@ -474,7 +494,7 @@ export function createStageDirector(deps) {
         const finalDisplay = await frozenDisplay(task.chat,turn)
         if (prepared.prepared.binding.unitsDigest !== assetPackDigest(frozen.units) || prepared.prepared.binding.pageDigest !== assetPackDigest(frozen.pageIndex) ||
           canonicalJson(finalDisplay.units) !== canonicalJson(frozen.units) || canonicalJson(finalDisplay.pageIndex) !== canonicalJson(frozen.pageIndex)) throw expired()
-        const binding = {...prepared.prepared.binding,...(job.pack.binding.items ? {items:job.pack.binding.items} : {}),generation:snapshot.epoch,stream:{version:1,operationId:job.operationId,epoch:snapshot.epoch,committed:true}}
+        const binding = {...prepared.prepared.binding,generation:snapshot.epoch,stream:{version:1,operationId:job.operationId,epoch:snapshot.epoch,committed:true}}
         const effect = job.pack.complete(binding,frozen.units.length)
         const result = await task.commit({apply(draft) {
           if (disposed || streams.get(key(chat,turn)) !== job || job.pack.kernel.snapshot().phase !== 'settled' || canonicalJson(withoutRevision(targetAt(draft,index))) !== canonicalJson(withoutRevision(prepared.target))) throw expired()
@@ -674,6 +694,17 @@ export function createStageDirector(deps) {
     const index = messageIndex(chat, turn)
     // A chain-only view restores its own round and the earlier rounds it names, never another floor's identity row.
     if (index >= 0 && stageReadIdentityOnly(chat,index)) throw Object.assign(new Error('This stage view does not carry round ' + turn),{code:'STAGE_HISTORY_UNLOADED'})
+    const items = await deps.itemsEnabled?.(chat) !== false
+    // While a director task of this session runs, its stream and task state answer instead of the chat alone.
+    const sealedKey = Object.isFrozen(chat) && !options.history && ![...jobs.values(),...streams.values()].some(job=>job.sessionId===chat.sessionId)
+      ? JSON.stringify([turn,deps.assets.revision || 0,items]) : null
+    const known = sealedKey && sealedReads.get(chat)?.get(sealedKey)
+    if (known) {
+      const result = observation(chat,turn,known.body,known.displayDigest,known.unitsDigest,known.pageDigest,options)
+      if (result.unchanged || !options.includePredecessor) return result
+      known.predecessor ||= known.loadPredecessor()
+      return {...result,predecessor:await known.predecessor}
+    }
     const history = await measure('direction.historyIdentity', () => historyCache.read(chat,index))
     // The round's own record, or the predecessor whose end an undirected round shows (one sub-path read when thin).
     if (index >= 0) await measure('direction.historyRecord', () => history.load(chat,index))
@@ -702,12 +733,20 @@ export function createStageDirector(deps) {
       ...(binding ? {binding, bindingKey:token.bindingKey, prefixRevision, baseline:record?.baseline || preview.baseline,
         entries:record?.entries || preview.entries} : value.baseline ? {baseline:value.baseline} : {}),
       ...(record ? {record} : {}), ...(preview ? {preview} : {}), ...(value.opening ? {opening:value.opening} : {}), ...(value.error ? {error:value.error, ...(value.code ? {code:value.code} : {})} : {})}
-    Object.assign(body,roundPerformances(chat,index,target,{binding,record,preview,items:await deps.itemsEnabled?.(chat) !== false}))
-    const result = observation(chat,turn,body,displayDigest,unitsDigest,pageDigest,options)
-    if (result.unchanged || !options.includePredecessor) return result
+    Object.assign(body,roundPerformances(chat,index,target,{binding,record,preview,items}))
     // a page folds the performance chain only; a round that starts at a boundary needs no earlier record.
     const checked = record || preview
-    return {...result,predecessor:checked && !isPerformanceChainBoundary(checked) ? (await history.load(chat,index - 1,{chain:true})).records : []}
+    const loadPredecessor = async () => checked && !isPerformanceChainBoundary(checked) ? (await history.load(chat,index - 1,{chain:true})).records : []
+    // Only a sealed record is the same answer for the same view; an opening follows today's card and a preview its task.
+    if (sealedKey && record && !value.opening) {
+      if (!sealedReads.has(chat)) sealedReads.set(chat,new Map())
+      sealedReads.get(chat).set(sealedKey,{body:freezeJson(body),displayDigest,unitsDigest,pageDigest,loadPredecessor})
+    }
+    const result = observation(chat,turn,body,displayDigest,unitsDigest,pageDigest,options)
+    if (result.unchanged || !options.includePredecessor) return result
+    const entry = sealedKey && sealedReads.get(chat)?.get(sealedKey)
+    if (entry) return {...result,predecessor:await (entry.predecessor ||= loadPredecessor())}
+    return {...result,predecessor:await loadPredecessor()}
   }
   // The round's stored performances (modPerformances, modCorrectionRevision): mod corrections for its source and core
   // items sealed against its record, or the item intents of an in-flight preview. Of the record it reads only the
@@ -770,8 +809,51 @@ export function createStageDirector(deps) {
     const request = buildAssetPackRequest(input.prepared, true, undefined, '', true)
     return {...(input.judge ? {judge:input.judge} : {}),...(input.mods?.selection ? {modSelection:input.mods.selection} : {}),format:input.prepared.format, ...request, sections:nameModSections(request.sections, input.mods?.names), ...(request.commands ? {commands:nameModCommands(request.commands, input.mods?.names)} : {}), selection:input.prepared.selection, recall:input.prepared.context.catalogue.rows.filter(row => row.sent).map(row => ({ref:row.ref,reasons:row.reasons,consumer:row.consumer})), diagnostics:input.prepared.diagnostics}
   }
+  // 插件换场景 (stage-plugin-scene.js): a card plugin's change of background, music or cast, as the director's commands folded
+  // into the latest round's record after its last paragraph. Only a finished latest round with its stage directed takes it;
+  // the write checks that round and record are still the ones read (a regenerated or rewound round is another record).
+  async function placePluginScene(sessionChat, input) {
+    const scene = readPluginScene(input)
+    const chat = await deps.readTaskChat(sessionChat.id)
+    if (disposed || !chat?.cardPath || !await deps.assets.hasBindings(chat.cardPath)) throw sceneRefused('这局游戏没有开舞台')
+    const turn = latestTurn(chat), index = messageIndex(chat, turn), id = key(chat, turn)
+    if (!turn || index < 0 || chat.messages[index].greeting === true) throw sceneRefused('故事还没开始，等第一轮写完再换')
+    // (a reply being written for the next round has taken this round's stage as its start)
+    const writing = Object.values(chat.timeline?.operations || {}).some(op => op.kind === 'body' && op.status === 'running')
+    if (writing || !proseFence(chat, turn) || jobs.has(id) || [...streams.values()].some(job => job.sessionId === chat.sessionId)) throw sceneRefused('这一轮还在生成，等读完再换', 'STAGE_SCENE_BUSY')
+    const record = recordAt(chat, index)
+    if (!record || record.binding.unitsDigest === undefined) throw sceneRefused('这一轮的舞台还没排好，稍后再换', 'STAGE_SCENE_BUSY')
+    const assets = await deps.assets.snapshot(chat.cardPath)
+    if (!assets) throw sceneRefused('这局游戏没有开舞台')
+    const refs = pluginSceneRefs(assets, scene)
+    const cast = scene.cast ? pluginSceneCast((await prepare(chat, turn, {hostOnly:true, preview:false, snapshot:assets})).prepared.context.figureRows, scene.cast) : []
+    const input2 = await prepare(chat, turn, {hostOnly:true, preview:false, snapshot:assets, recall:pluginSceneRecall(refs, cast)})
+    const next = applyPluginScene({prepared:input2.prepared, record, ops:pluginSceneOps(scene, refs, cast)})
+    if (next.digest === record.digest) return {applied:true, changed:false}
+    await deps.updateChat(chat.id, draft => {
+      const at = messageIndex(draft, turn)
+      if (latestTurn(draft) !== turn || draft.messages[at]?.[RECORD]?.digest !== record.digest || !proseFence(draft, turn)) throw sceneRefused('这一轮刚刚变了，请再换一次', 'STAGE_SCENE_BUSY')
+      draft.messages[at][RECORD] = next
+      rebindPluginScene(draft.messages[at], record.digest, next.digest)
+      return draft
+    })
+    publish({sessionId:chat.sessionId, turn})
+    return {applied:true, changed:true}
+  }
+  async function musicView(chat) {
+    const assets = await deps.assets.snapshot(chat.cardPath)
+    if (!assets) return null
+    const history = await historyCache.read(chat)
+    const records = await history.recentRecords(chat, musicFreshness.recentRounds)
+    const greeting = !records.length && chat.messages.findLast(m => m.role === 'assistant' && m.greeting)
+    const baseline = records.at(-1)?.end ?? (greeting ? openingOf(assets, greeting).state : undefined)
+    const catalogue = assetPackDirectorCatalogue({...assets, units:[], baseline, activeStageSkin:deps.activeStageSkin,
+      condition:settledCondition(chat,chat.messages.length)})
+    const music = catalogue.rows.filter(row => row.ref.kind === 'music' && (!row.excluded || row.excluded === 'no-trigger'))
+    return {music, current:baseline?.music ?? null, usage:recentMusicStarts(records)}
+  }
   async function drain() {await Promise.all([...streamStarts.values()]); await Promise.all([...streams.values()].map(job => job.pack?.kernel.drain())); await Promise.all([...tasks])}
-  return {get, modPerformances, preview, retry, observe, drain, beginStream, activity, cancel,
+  return {get, modPerformances, preview, retry, observe, drain, beginStream, activity, cancel, musicView, placePluginScene,
     pendingCount: () => tasks.size + streamStarts.size + retryPreparations.size,
     // Offline migrations use the same input assembler; never run an agent.
     async prepareSnapshot(chat,turn,{authorityOnly = false} = {}) { return (await prepare(chat,turn,{authorityOnly}))?.prepared },

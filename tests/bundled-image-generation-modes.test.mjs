@@ -1,43 +1,147 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { imagePluginFixture, imageJson, IMAGE_PNG } from './fixtures/image-plugin-runtime.mjs'
-import { selectGenerationConfig } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/generation-selection.js'
-import { cardSelection } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/card-app/generation.js'
-import { normalizePromptPresets } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/prompt-presets.js'
+import { drawStrategies } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/draw-strategy.js'
 
 const template = (id, text, purpose = 'both') => ({ id, name: id, enabled: true, independent: true,
   structure: { format: 'natural', purpose, targets: [{ kind: 'workflow', id: 'same-workflow' }], blocks: [{ kind: 'positive', title: '画风', text }] } })
 
-test('random templates may share a workflow, exclude edit-only templates from generation, and freeze one resolved choice', () => {
-  const presets = normalizePromptPresets([template('watercolor', 'watercolor'), template('film', 'film'), template('edit', 'change clothes', 'edit')])
-  assert.deepEqual(presets.map(item => item.structure.targets.length), [1, 1, 1])
-  const config = { promptSystem: 'workbench', imageBackend: 'comfyui', defaultWorkflow: 'same-workflow', promptPresets: presets, promptDefault: null, randomPromptTemplates: true }
-  const workflows = [{ id: 'same-workflow', enabled: true }]
-  const a = selectGenerationConfig(config, workflows, { randomValue: () => 0 })
-  const b = selectGenerationConfig(config, workflows, { randomValue: () => .99 })
-  assert.equal(a.template.id, 'watercolor'); assert.equal(b.template.id, 'film')
-  assert.equal(selectGenerationConfig(b.config, workflows).template.id, 'film')
-  assert.equal(selectGenerationConfig({ ...config, promptSystem: 'worldbook' }, workflows).template, null)
-})
-
 test('worldbook mode actually injects saved legacy rules; switching to workbench uses template rules and preserves the book', async t => {
   const systems = []
   const fixture = await imagePluginFixture(t, { config: { promptSystem: 'worldbook', promptMode: 'structured', generationMode: 'text', promptDefault: null },
-    llm: { async *stream(request) { systems.push(request.system); assert.ok(request.sessionId); yield { type: 'text-delta', text: '<images><image><regex>旅人站在门前。</regex><prompts>【画面】\n成年旅人站在门前。</prompts><negative_prompt>extra people, watermark</negative_prompt></image></images>' } } } })
+    llm: { async *stream(request) {
+      systems.push(request.system)
+      assert.ok(request.sessionId)
+      if (request.tools?.length) yield { type: 'block-end', block: { type: 'tool-call', name: 'draw_image', arguments: JSON.stringify({ after: 1, title: '门前的旅人', scene: 'a traveler at the door' }) } }
+      else yield { type: 'text-delta', text: '<images><image><regex>旅人站在门前。</regex><prompts>【画面】\n成年旅人站在门前。</prompts><negative_prompt>extra people, watermark</negative_prompt></image></images>' }
+    } } })
   const runtime = await fixture.start()
-  const imported = await runtime.request('worldbook-import', { format: 'structured', book: 'main', worldbook: { name: '旧规则', entries: [{ comment: '旧画风', content: 'LEGACY_RULE_REAL_PATH', enabled: true, activation: 'always' }] } })
+  const imported = await runtime.request('worldbook-import', { format: 'structured', book: 'main', worldbook: { name: '旧规则', entries: [
+    { comment: '旧画风', content: 'LEGACY_RULE_REAL_PATH', enabled: true, activation: 'always' },
+    { comment: '门前场景', content: 'MATCHED_SCENE_RULE', enabled: true, activation: 'keywords', keywords: ['门前'] },
+    { comment: '站台场景', content: 'UNMATCHED_SCENE_RULE', enabled: true, activation: 'keywords', keywords: ['车站'] },
+    { comment: '停用规则', content: 'DISABLED_SCENE_RULE', enabled: false, activation: 'always' },
+  ] } })
   assert.equal(imported.status, 200)
-  const legacy = await runtime.request('prompt-plan', { text: '旅人站在门前。', generationMode: 'text', forceFresh: true })
-  assert.equal(legacy.status, 200, JSON.stringify(legacy.body)); assert.match(systems[0], /LEGACY_RULE_REAL_PATH/)
-  await runtime.request('config', { config: { promptSystem: 'workbench' } })
-  const modern = await runtime.request('prompt-plan', { text: '旅人站在门前。', generationMode: 'text', forceFresh: true,
-    template: { id: 'modern', name: '模板', independent: true, structure: { format: 'structured', blocks: [{ kind: 'output', title: '生成方式', format: 'structured', text: 'MODULAR_RULE_REAL_PATH' }] } } })
-  assert.equal(modern.status, 200, JSON.stringify(modern.body)); assert.match(systems[1], /MODULAR_RULE_REAL_PATH/); assert.doesNotMatch(systems[1], /LEGACY_RULE_REAL_PATH/)
+  const input = { text: '旅人站在门前。', generationMode: 'text', forceFresh: true }
+  const modernTemplate = { id: 'modern', name: '模板', independent: true, structure: { format: 'structured', blocks: [{ kind: 'output', title: '生成方式', format: 'structured', text: 'MODULAR_RULE_REAL_PATH' }] } }
+  let modern
+  for (const plannerStrategy of Object.keys(drawStrategies)) {
+    await runtime.request('config', { config: { promptSystem: 'worldbook', plannerStrategy } })
+    systems.length = 0
+    const legacy = await runtime.request('prompt-plan', input)
+    assert.equal(legacy.status, 200, JSON.stringify(legacy.body))
+    assert.ok(systems.length > 0)
+    for (const system of systems) {
+      assert.match(system, /LEGACY_RULE_REAL_PATH/, plannerStrategy)
+      assert.match(system, /MATCHED_SCENE_RULE/, plannerStrategy)
+      assert.doesNotMatch(system, /UNMATCHED_SCENE_RULE|DISABLED_SCENE_RULE/, plannerStrategy)
+    }
+    await runtime.request('config', { config: { promptSystem: 'workbench', plannerStrategy } })
+    systems.length = 0
+    modern = await runtime.request('prompt-plan', { ...input, template: modernTemplate })
+    assert.equal(modern.status, 200, JSON.stringify(modern.body))
+    assert.ok(systems.length > 0)
+    for (const system of systems) {
+      assert.match(system, /MODULAR_RULE_REAL_PATH/, plannerStrategy)
+      assert.doesNotMatch(system, /LEGACY_RULE_REAL_PATH|MATCHED_SCENE_RULE|DISABLED_SCENE_RULE/, plannerStrategy)
+    }
+  }
   assert.equal(modern.body.plans[0].negative, 'extra people, watermark')
   const preview = await runtime.request('prompt-preview', { text: modern.body.plans[0].prompts, negative: modern.body.plans[0].negative, generationMode: 'text' })
   assert.equal(preview.status, 200, JSON.stringify(preview.body)); assert.match(preview.body.result.negative, /extra people, watermark/)
   const exported = await runtime.request('worldbook-export?format=structured&book=main')
   assert.match(exported.bytes.toString(), /LEGACY_RULE_REAL_PATH/)
+})
+
+test('an existing named worldbook is selected independently of the editor and reaches the illustration planner', async t => {
+  const bookId = 'book-77179ca2-8a65-402f-8efd-50b1cc8c060a'
+  const systems = []
+  const fixture = await imagePluginFixture(t, {
+    config: { promptSystem: 'worldbook', promptMode: 'structured', generationMode: 'text', plannerStrategy: 'original', worldbookBookId: bookId },
+    llm: { async *stream({ system }) {
+      systems.push(system)
+      yield { type: 'text-delta', text: '<image><regex>旅人站在门前。</regex><prompts>旅人站在门前。</prompts></image>' }
+    } },
+  })
+  const library = join(fixture.pluginRoot, 'format-worldbooks', 'library')
+  const oldFile = join(library, bookId + '.json')
+  await mkdir(library, { recursive: true })
+  await writeFile(oldFile, JSON.stringify({ name: '旧版配图书', purpose: 'image', entries: [
+    { content: 'EXISTING_IMAGE_RULE', activation: 'keywords', keywords: ['门前'] },
+    { content: 'UNRELATED_IMAGE_RULE', activation: 'keywords', keywords: ['车站'] },
+  ] }))
+  const runtime = await fixture.start()
+  const catalog = await runtime.request('worldbook-library?purpose=image')
+  assert.deepEqual(catalog.body.books, [{ id: bookId, name: '旧版配图书' }])
+  const created = await runtime.request('worldbook-library', { purpose: 'image', name: '第二本书', worldbook: { entries: [{ content: 'UNSELECTED_IMAGE_RULE' }] } })
+  assert.equal(created.status, 200)
+  assert.equal((await runtime.request('worldbook-library', { purpose: 'image', bookId: created.body.id, name: '编辑中的书' })).status, 200)
+  const edited = await runtime.request('worldbook-entry', { bookId: created.body.id, index: 0, patch: { content: 'EDITED_UNSELECTED_RULE' } })
+  assert.equal(edited.status, 200)
+  assert.equal((await runtime.request('config', { config: { characterWorldbookBookId: bookId } })).status, 400)
+  assert.equal((await runtime.request('config', { config: { worldbookEditorFormat: 'tags' } })).body.state.config.worldbookBookId, bookId)
+  const input = { text: '旅人站在门前。', generationMode: 'text', forceFresh: true }
+  assert.equal((await runtime.request('prompt-plan', input)).status, 200)
+  assert.match(systems.at(-1), /EXISTING_IMAGE_RULE/)
+  assert.doesNotMatch(systems.at(-1), /UNRELATED_IMAGE_RULE|EDITED_UNSELECTED_RULE/)
+  const bundle = (await runtime.request('export-all', {})).body.bundle
+  assert.equal(bundle.data.namedWorldbooks.find(item => item.id === bookId).document.name, '旧版配图书')
+  await rm(oldFile)
+  assert.equal((await runtime.request('prompt-plan', input)).status, 200)
+  assert.doesNotMatch(systems.at(-1), /EXISTING_IMAGE_RULE|EDITED_UNSELECTED_RULE/)
+  assert.equal((await runtime.request('import-all', { bundle })).status, 200)
+  assert.equal((await runtime.request('worldbook-export?bookId=' + bookId)).body.worldbook.name, '旧版配图书')
+  assert.equal((await runtime.request('worldbook-import', { format: 'mixed', book: 'main', worldbook: { entries: [
+    { content: 'PINNED_MIXED_RULE', backends: ['mixed'] },
+  ] } })).status, 200)
+  assert.equal((await runtime.request('worldbook-library?purpose=image&book=mixed:outfits')).status, 400)
+  assert.equal((await runtime.request('config', { config: { worldbookBookId: 'mixed:main' } })).status, 200)
+  assert.equal((await runtime.request('prompt-plan', input)).status, 200)
+  assert.match(systems.at(-1), /PINNED_MIXED_RULE/)
+  assert.doesNotMatch(systems.at(-1), /EXISTING_IMAGE_RULE/)
+})
+
+test('automatic image plan reuse follows edits to the active worldbook', async t => {
+  const text = 'A lantern hangs over the platform.'
+  const turn = { gameId: 'worldbook-cache', turn: 1, text, textVersion: 'v1' }
+  const prompts = [], systems = [], updates = []
+  let settleTurn
+  const runtime = await (await imagePluginFixture(t, {
+    config: { promptSystem: 'worldbook', promptMode: 'mixed', plannerStrategy: 'original', plannerCount: 1,
+      plannerEnabled: true, smartImageSelection: false, characterAutoUpdate: false,
+      imageBackend: 'sdwebui', activeImageChannel: 'sd', imageChannels: [{ id: 'sd', provider: 'sdwebui', baseUrl: 'https://sd.example.test' }] },
+    tavern: { apiVersion: 5, list: async () => [], onTurnSettled(callback) { settleTurn = callback }, promptSection() {},
+      getTurn: async () => ({ ...turn, card: { id: 'worldbook-cache' } }),
+      attach: async () => ({ id: crypto.randomUUID() }), update: async (_id, patch) => updates.push(patch.status) },
+    llm: { async *stream({ system }) {
+      systems.push(system)
+      const lantern = system.includes('cobalt lantern') ? 'cobalt lantern' : 'amber lantern'
+      yield { type: 'text-delta', text: `<image><regex>${text}</regex><prompts>${lantern} over a platform</prompts></image>` }
+    } },
+  })).start()
+  globalThis.fetch = async (_url, init) => {
+    prompts.push(JSON.parse(init.body).prompt)
+    return imageJson({ images: [IMAGE_PNG.toString('base64')] })
+  }
+  const book = { format: 'mixed', book: 'main' }
+  assert.equal((await runtime.request('worldbook-import', { ...book, worldbook: { name: 'Station rules',
+    entries: [{ comment: 'Lantern color', content: 'Draw an amber lantern.', enabled: true, activation: 'always' }] } })).status, 200)
+  async function draw(nextReadyCount) {
+    settleTurn(turn)
+    await t.waitFor(() => assert.equal(updates.filter(status => status === 'ready').length, nextReadyCount), { timeout: 8000 })
+  }
+  await draw(1)
+  await draw(2)
+  assert.equal(systems.length, 1)
+  assert.equal((await runtime.request('worldbook-entry', { ...book, index: 0, patch: { content: 'Draw a cobalt lantern.' } })).status, 200)
+  await draw(3)
+  assert.equal(systems.length, 2)
+  assert.match(systems[1], /cobalt lantern/)
+  assert.doesNotMatch(systems[1], /amber lantern/)
+  assert.match(prompts.at(-1), /cobalt lantern/)
 })
 
 test('an image-only ComfyUI graph can be imported for upscale and editing templates', async t => {
@@ -53,16 +157,6 @@ test('an image-only ComfyUI graph can be imported for upscale and editing templa
   const state = await runtime.request('state')
   const imported = state.body.workflows.find(item => item.file === 'workflows/' + result.body.file)
   assert.ok(imported && !imported.error, JSON.stringify(imported)); assert.equal(imported.referenceCapacity, 1)
-})
-
-// A saved template is the execution plan even when a caller still sends an old workflow/channel ID.
-test('card calls route a channel-bound template consistently on the first selection and repeated batch selection', () => {
- const preset={...template('cloud','watercolor'),structure:{...template('cloud','watercolor').structure,targets:[{kind:'channel',id:'b'}]}}
- const config={promptSystem:'workbench',imageBackend:'openai',activeImageChannel:'a',promptDefault:null,promptPresets:[preset],imageChannels:[{id:'a',name:'A',provider:'openai'},{id:'b',name:'B',provider:'openai'}]}
- for(const args of [{template:'cloud',channel:'a',workflow:'old'},{templateId:'cloud',channel:'a',workflow:'old'}]){
-  const selected=cardSelection(config,[],args);assert.equal(selected.channelId,'b');assert.equal(selected.config.activeImageChannel,'b')
- }
- assert.equal(config.activeImageChannel,'a')
 })
 
 

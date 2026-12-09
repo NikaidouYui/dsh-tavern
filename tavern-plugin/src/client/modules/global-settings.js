@@ -1,15 +1,39 @@
 // Settings owns its initial snapshot; each editor saves only its own resource.
-function createGlobalSettingsModule({ React, rpc, notifySettingsChanged, TavernDefaultModelSetting, TavernModelSlotGroups, TavernConversationWritingSkills, DisplayPreferencesSettings, CandidatePreferencesSettings, PromptTemplateSettingsEntry, ContextCompactionSettings, HeaderItemsSettings, TavernUserPluginsSettings, DebugSetting, SpineRuntimeEntry, ForkModManagerEntry, TavernSettingRow, InlineField, Switch, HelpTip }) {
+function createGlobalSettingsModule({ React, rpc, notifySettingsChanged, TavernDefaultModelSetting, TavernModelSlotGroups, PromptTemplateSettingsEntry, ContextCompactionSettings, HeaderItemsSettings, TavernUserPluginsSettings, DebugSetting, SpineRuntimeEntry, ForkModManagerEntry, TavernSettingRow, InlineField, Switch, HelpTip }) {
     // explanations live in a 「?」 beside the name (ui-design R3), never as grey lines.
-    const help = (label, text) => HelpTip && text ? React.createElement(HelpTip, { label: label + "说明" }, text) : null;
-    function GlobalPlayDefaults({ settings }) {
+    const help = (label, text) => HelpTip && text ? React.createElement(HelpTip, { label: (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.b6f80951", { p0: label }) : (label + "说明")) }, text) : null;
+    // 每个存档逐字节核对后才切换格式。
+    function ConversationStorageConversion() {
+        const h = React.createElement;
+        const askConfirm = useTavernConfirm();
+        const [busy, setBusy] = React.useState(false), [notice, setNotice] = React.useState("");
+        async function run(format) {
+            const toSqlite = format === 3;
+            const ok = await askConfirm(toSqlite
+                ? (globalThis.__dshTavernT?.("globalSettings.cb2272f3") ?? "逐个升级现有存档，校验通过后切换，失败的存档保持原样。存档多时可能需要几分钟，请等升级完成后再游玩。旧版本 DSH Tavern 打不开升级后的存档，可用「全部转回」恢复。")
+                : (globalThis.__dshTavernT?.("globalSettings.d8bcb885") ?? "把单文件格式的存档逐个转回原格式，同样逐字节核对后才切换。期间不要游玩。要让之后的新存档也用原格式，请同时关掉上面的开关。"),
+                { title: toSqlite ? (globalThis.__dshTavernT?.("globalSettings.af792956") ?? "升级所有现有存档的格式？") : (globalThis.__dshTavernT?.("globalSettings.fba2b06e") ?? "把存档全部转回原格式？"), confirmText: toSqlite ? (globalThis.__dshTavernT?.("common.d1d33317") ?? "开始升级") : (globalThis.__dshTavernT?.("globalSettings.78450cd2") ?? "全部转回") });
+            if (!ok) return;
+            setBusy(true); setNotice(toSqlite ? (globalThis.__dshTavernT?.("common.312f3934") ?? "升级中…") : (globalThis.__dshTavernT?.("globalSettings.43fefaf6") ?? "正在转回…"));
+            try {
+                const result = await rpc("convertConversationStorage", { format });
+                setNotice((toSqlite ? (globalThis.__dshTavernT?.("globalSettings.7436fe29") ?? "已升级 ") : (globalThis.__dshTavernT?.("globalSettings.ca7204f9") ?? "已转回 ")) + result.converted + (globalThis.__dshTavernT?.("common.6ee50f2d") ?? " 个") + (result.failed.length ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("globalSettings.cb892f70", { p0: result.failed.length }) : ("，" + result.failed.length + " 个失败已保持原样")) : ""));
+                if (result.converted) notifySettingsChanged();
+            } catch (err) { setNotice((toSqlite ? (globalThis.__dshTavernT?.("globalSettings.c70c9110") ?? "升级失败：") : (globalThis.__dshTavernT?.("globalSettings.d85e9482") ?? "转回失败：")) + err.message); }
+            finally { setBusy(false); }
+        }
+        return h(TavernSettingRow, { title: (globalThis.__dshTavernT?.("common.59b679bf") ?? "升级存档格式（更快更省空间）"), help: (globalThis.__dshTavernT?.("globalSettings.47ef7c1f") ?? "在这里批量升级，或从「酒馆状态」只升级当前一局。更早的存档须先完成存档迁移。"), note: notice },
+            h("button", { type: "button", className: "dsh-tavern-btn", disabled: busy, onClick: () => run(3) }, (globalThis.__dshTavernT?.("globalSettings.65e01f0c") ?? "升级所有存档")),
+            h("button", { type: "button", className: "dsh-tavern-btn", disabled: busy, onClick: () => run(2) }, (globalThis.__dshTavernT?.("globalSettings.78450cd2") ?? "全部转回")));
+    }
+    function GlobalPlayDefaults({ settings, children }) {
         const h = React.createElement;
         const [data, setData] = React.useState(null), [busy, setBusy] = React.useState(false), [message, setMessage] = React.useState("");
         React.useEffect(() => {
             let active = true;
-            Promise.all([rpc("listPresets"), rpc("getUserPreferenceProfile", { globalDefaults: true })]).then(([presets, profile]) => {
-                if (active) setData({ ...settings.defaultPlaySettings, presets: presets.presets || [], preset: presets.activePresetPath || "", profile: profile.userProfile });
-            }, err => { if (active) setMessage("读取失败：" + err.message); });
+            rpc("listPresets").then(presets => {
+                if (active) setData({ ...settings.defaultPlaySettings, presets: presets.presets || [], preset: presets.activePresetPath || "" });
+            }, err => { if (active) setMessage((globalThis.__dshTavernT ? globalThis.__dshTavernT("common.26edb8a5", { p0: err.message }) : ("读取失败：" + err.message))); });
             return () => { active = false; };
         }, []);
         async function save(patch, method, args) {
@@ -17,13 +41,10 @@ function createGlobalSettingsModule({ React, rpc, notifySettingsChanged, TavernD
             try {
                 const result = await rpc(method || "updateTavernSettings", args || { patch: { defaultPlaySettings: patch } });
                 if (method === "selectPreset") setData(current => ({ ...current, preset: args.path }));
-                else if (method === "manageUserPreferenceProfile") {
-                    const profile = await rpc("getUserPreferenceProfile", { globalDefaults: true });
-                    setData(current => ({ ...current, profile: profile.userProfile }));
-                } else setData(current => ({ ...current, ...result.settings.defaultPlaySettings }));
+                else setData(current => ({ ...current, ...result.settings.defaultPlaySettings }));
                 if (patch && Object.hasOwn(patch, "statusBarPlacement")) notifySettingsChanged();
-                setMessage("已保存");
-            } catch (err) { setMessage("保存失败：" + err.message); }
+                setMessage((globalThis.__dshTavernT?.("common.cdfab96f") ?? "已保存"));
+            } catch (err) { setMessage((globalThis.__dshTavernT ? globalThis.__dshTavernT("common.1a1cb2ff", { p0: err.message }) : ("保存失败：" + err.message))); }
             finally { setBusy(false); }
         }
         const disabled = !data || busy;
@@ -33,35 +54,33 @@ function createGlobalSettingsModule({ React, rpc, notifySettingsChanged, TavernD
             return h(TavernSettingRow, { key, title, help: text, className: "dsh-tavern-background-task" },
                 h(Switch, { label: title, disabled, checked: task ? data?.backgroundTasks[key] === true : data?.[key] === true, onChange: checked => save(task ? { backgroundTasks: { [key]: checked } } : { [key]: checked }) }));
         }
-        function menu(title, value, options, commit) {
-            return h(TavernSettingRow, { title },
+        function menu(title, value, options, commit, help) {
+            return h(TavernSettingRow, { title, help },
                 h(InlineField, { kind: "menu", label: title, hideLabel: true, disabled, value, options, onCommit: commit }));
         }
         const loading = !data && !message;
-        return h("div", { className: "dsh-tavern-settings-section dsh-local-settings dsh-tavern-global-defaults", "aria-busy": loading || undefined },
-            h("section", { className: "dsh-local-section" }, h("h3", null, "基本信息"),
-                h(TavernSettingRow, { title: "默认玩家称呼" },
-                    h(InlineField, { kind: "text", label: "默认玩家称呼", hideLabel: true, disabled, maxLength: 80, value: data?.playerName || "", placeholder: "你", onCommit: value => save({ playerName: value }) })),
-                menu("状态栏位置（所有对局）", data?.statusBarPlacement || "sidebar", [{ value: "sidebar", label: "侧边栏" }, { value: "body", label: "正文下方" }], value => save({ statusBarPlacement: value })),
-                menu("默认预设", data?.preset || "", [{ value: "", label: "不使用酒馆预设" }].concat((data?.presets || []).filter(item => item.valid && item.recognized).map(item => ({ value: item.path, label: item.title }))),
-                    value => save(null, "selectPreset", { path: value })),
-                menu("默认长期偏好", data?.profile.defaultProfileId || "", [{ value: "", label: "不启用" }].concat((data?.profile.profiles || []).filter(item => item.hasConfirmed).map(item => ({ value: item.id, label: item.name }))),
-                    value => save(null, "manageUserPreferenceProfile", { action: "default", profileId: value }))),
-            h("section", { className: "dsh-local-section" }, h("h3", null, "功能"),
-                toggle("posture", "人物姿势", "总结本轮结束时人物的位置、动作和姿势。", true),
-                toggle("styleReference", "文风联想", "仅自由模式。前台写正文前，结合本轮场景联想一段笔调参考；与写作共享上下文，不另开后台任务。", true),
-                toggle("foregroundCandidates", "前台生成候选项", "仅自由模式。让主模型在正文结尾后直接生成本轮候选项，写完即显示，不等待后台任务。", true),
-                toggle("preset", "后台任务附加预设", "默认关闭。开启后，新游戏的全部后台 Agent 任务在生成时也会附加当前对局的三段预设提示词，不执行预设正则。", true),
-                toggle("webSearchEnabled", "联网搜索", "允许新游戏的前台和后台按需搜索。")),
+        return h("div", { className: "dsh-tavern-settings-section dsh-tavern-global-defaults", "aria-busy": loading || undefined },
+            h("section", { className: "dsh-local-section" }, h("h3", null, (globalThis.__dshTavernT?.("common.b122f813") ?? "基本信息")),
+                h(TavernSettingRow, { title: (globalThis.__dshTavernT?.("globalSettings.4821ce04") ?? "默认玩家称呼"), help: (globalThis.__dshTavernT?.("globalSettings.feb09298") ?? "用于没有应用人设的新游戏。") },
+                    h(InlineField, { kind: "text", label: (globalThis.__dshTavernT?.("globalSettings.4821ce04") ?? "默认玩家称呼"), hideLabel: true, disabled, maxLength: 80,
+                        value: data?.playerName || "", placeholder: (globalThis.__dshTavernT?.("common.5630b886") ?? "你"), onCommit: value => save({ playerName: value }) })),
+                menu((globalThis.__dshTavernT?.("globalSettings.4e6090e0") ?? "状态栏位置（所有对局）"), data?.statusBarPlacement || "sidebar", [{ value: "sidebar", label: (globalThis.__dshTavernT?.("globalSettings.08c93d01") ?? "侧边栏") }, { value: "body", label: (globalThis.__dshTavernT?.("globalSettings.2e15ab27") ?? "正文下方") }], value => save({ statusBarPlacement: value })),
+                menu((globalThis.__dshTavernT?.("globalSettings.0c9c11d5") ?? "默认预设"), data?.preset || "", [{ value: "", label: (globalThis.__dshTavernT?.("common.12c90f4d") ?? "不使用酒馆预设") }].concat((data?.presets || []).filter(item => item.valid && item.recognized).map(item => ({ value: item.path, label: item.title }))),
+                    value => save(null, "selectPreset", { path: value }))),
+            h("section", { className: "dsh-local-section", "aria-label": (globalThis.__dshTavernT?.("common.4e1ff3eb") ?? "功能") }, h("h3", null, (globalThis.__dshTavernT?.("common.4e1ff3eb") ?? "功能")),
+                children,
+                toggle("preset", (globalThis.__dshTavernT?.("common.6f5ac753") ?? "后台任务附加预设"), (globalThis.__dshTavernT?.("globalSettings.114d5188") ?? "默认关闭。开启后，新游戏的全部后台 Agent 任务在生成时也会附加当前对局的三段预设提示词，不执行预设正则。"), true),
+                toggle("webSearchEnabled", (globalThis.__dshTavernT?.("common.45e62e47") ?? "联网搜索"), (globalThis.__dshTavernT?.("globalSettings.13a6671b") ?? "允许新游戏的前台和后台按需搜索。"))),
             message ? h("p", { role: "status", className: "dsh-tavern-gs-notice" }, message) : null);
     }
 
     function TavernSettingsSection({ renderSlot }) {
-        const [state, setState] = React.useState({ loading: true, busy: false, defaultForegroundModel: null, defaultBackgroundModel: null, defaultWorkbenchModel: null, notice: "", settings: null, modelCatalog: [], modModelSlots: [], error: "" });
+        const askConfirm = useTavernConfirm();
+        const [state, setState] = React.useState({ loading: true, busy: false, notice: "", settings: null, modelCatalog: [], modModelSlots: [], error: "" });
         React.useEffect(function () {
             let active = true;
             rpc("getTavernSettings").then(function (result) {
-                if (active) setState({ loading: false, busy: false, defaultForegroundModel: result.settings?.defaultForegroundModel || null, defaultBackgroundModel: result.settings?.defaultBackgroundModel || null, defaultWorkbenchModel: result.settings?.defaultWorkbenchModel || null, notice: "", bodyGenerationProviders: result.bodyGenerationProviders || [], settings: result.settings, modModelSlots: result.modModelSlots || [], scoringCatalog: result.scoringCatalog || [], modelCatalog: Array.isArray(result.modelCatalog) ? result.modelCatalog : [], error: "" });
+                if (active) setState({ loading: false, busy: false, notice: "", settings: result.settings, modModelSlots: result.modModelSlots || [], scoringCatalog: result.scoringCatalog || [], modelCatalog: Array.isArray(result.modelCatalog) ? result.modelCatalog : [], error: "" });
             }, function (error) {
                 if (active) setState(function (current) { return Object.assign({}, current, { loading: false, busy: false, error: String(error && error.message || error) }); });
             });
@@ -69,22 +88,26 @@ function createGlobalSettingsModule({ React, rpc, notifySettingsChanged, TavernD
         }, []);
         React.useEffect(() => {
             let active=true;
-            const refresh=()=>rpc('getTavernSettings').then(result=>{if(active)setState(current=>({...current,modModelSlots:result.modModelSlots || [],settings:result.settings,bodyGenerationProviders:result.bodyGenerationProviders || []}));},error=>{if(active)setState(current=>({...current,error:String(error.message || error)}));});
+            const refresh=()=>rpc('getTavernSettings').then(result=>{if(active)setState(current=>({...current,modModelSlots:result.modModelSlots || [],settings:result.settings}));},error=>{if(active)setState(current=>({...current,error:String(error.message || error)}));});
             window.addEventListener('dsh-tavern-mods-changed',refresh);
             return ()=>{active=false;window.removeEventListener('dsh-tavern-mods-changed',refresh);};
         },[]);
-        async function saveDefault(name, selection) {
+        async function saveDefault(name, selection, noticeGroup = (globalThis.__dshTavernT?.("common.b5bff31c") ?? "默认模型")) {
             if (state.loading || state.busy) return;
-            setState(current => ({ ...current, busy: true, error: "", notice: "" }));
+            setState(current => ({ ...current, busy: true, error: "", notice: "", noticeGroup }));
             try {
                 const result = await rpc("updateTavernSettings", { patch: { [name]: selection } });
-                notifySettingsChanged();
-                setState(current => ({ ...current, [name]: result.settings[name], settings: result.settings, busy: false, notice: "已保存" }));
+                if (name === "candidatePickMode" || name === "candidateDismissMode") {
+                    window.dispatchEvent(new CustomEvent("dsh-tavern-candidate-preferences", { detail: result.settings }));
+                } else if (name !== "defaultPlaySettings") {
+                    notifySettingsChanged();
+                }
+                setState(current => ({ ...current, settings: result.settings, busy: false, notice: (globalThis.__dshTavernT?.("common.cdfab96f") ?? "已保存") }));
             } catch (err) { setState(current => ({ ...current, busy: false, error: String(err.message || err) })); }
         }
         async function saveSlot(modModelSelection) {
-            setState(current=>({...current,busy:true,error:"",notice:""}));
-            try { const result = await rpc("updateTavernSettings", {patch:{modModelSelection}}); notifySettingsChanged(); setState(current=>({...current,settings:result.settings,busy:false,notice:"已保存"})); }
+            setState(current=>({...current,busy:true,error:"",notice:"",noticeGroup:(globalThis.__dshTavernT?.("common.b5bff31c") ?? "默认模型")}));
+            try { const result = await rpc("updateTavernSettings", {patch:{modModelSelection}}); notifySettingsChanged(); setState(current=>({...current,settings:result.settings,busy:false,notice:(globalThis.__dshTavernT?.("common.cdfab96f") ?? "已保存")})); }
             catch(error) { setState(current=>({...current,busy:false,error:String(error.message || error)})); }
         }
         const h = React.createElement;
@@ -99,65 +122,104 @@ function createGlobalSettingsModule({ React, rpc, notifySettingsChanged, TavernD
         }
         const card = (...rows) => h("div", { className: "dsh-tavern-gs-card" }, ...rows);
         // a switch row of the page (Switch, explanation in the 「?」); `on` is the shipped default.
-        const sw = (name, title, text, on) => h(TavernSettingRow, { key: name, title, help: text },
-            h(Switch, { label: title, disabled: state.loading || state.busy, checked: on ? (state[name] ?? state.settings?.[name]) !== false : (state[name] ?? state.settings?.[name]) === true, onChange: value => saveDefault(name, value) }));
+        const disabled = state.loading || state.busy;
+        const sw = (name, title, text, on, save = saveDefault) => h(TavernSettingRow, { key: name, title, help: text },
+            h(Switch, { label: title, disabled, checked: on ? state.settings?.[name] !== false : state.settings?.[name] === true, onChange: value => save(name, value) }));
+        const candidateDefaults = state.settings?.defaultPlaySettings;
+        const candidatePickMode = state.settings?.candidatePickMode || "fill";
+        const saveCandidate = (name, selection) => saveDefault(name, selection, (globalThis.__dshTavernT?.("globalSettings.1b94acb0") ?? "候选项"));
+        async function saveCleanHistoryToolTraces(_name, value) {
+            if (value === true) {
+                const ok = await askConfirm(
+                    (globalThis.__dshTavernT?.("globalSettings.047dee31") ?? "开启后会改写发给模型的历史消息前缀：已完成轮次的前台工具调用与结果将被清除，Claude 等带签名思考的模型也会因此丢弃更早轮次的思考过程（仅保留当前轮思考），可能降低跨轮连贯性及过往检定的复述准确度。\n\n关闭后下一轮可能触发一次签名重发以恢复完整历史。确定开启吗？"),
+                    { title: (globalThis.__dshTavernT?.("globalSettings.59e8ecf6") ?? "开启「清除历史正文工具调用痕迹」？"), confirmText: (globalThis.__dshTavernT?.("globalSettings.1016fbf3") ?? "仍然开启") }
+                );
+                if (!ok) return;
+            }
+            return saveDefault("cleanHistoryToolTraces", value);
+        }
+        const settingsStatus = state.error ? h("span", { className: "dsh-tavern-gs-notice is-alert", role: "alert" }, (globalThis.__dshTavernT ? globalThis.__dshTavernT("globalSettings.595ba729", { p0: state.error }) : ("⚠ 保存失败：" + state.error)))
+            : state.notice ? h("span", { className: "dsh-tavern-gs-notice", role: "status" }, state.notice) : null;
         return h("div", { className: "dsh-tavern-settings-section dsh-tavern-global-settings", "aria-busy": state.loading || undefined },
-            group("默认模型", { help: "用于新游戏和新的卡片工作台对话，已有对话保持当前配置。建议使用 High 推理强度；Max 容易过度思考、增加等待。",
-                status: state.error ? h("span", { className: "dsh-tavern-gs-notice is-alert", role: "alert" }, "⚠ 保存失败：" + state.error)
-                    : state.notice ? h("span", { className: "dsh-tavern-gs-notice", role: "status" }, state.notice) : null },
+            group((globalThis.__dshTavernT?.("common.b5bff31c") ?? "默认模型"), { help: (globalThis.__dshTavernT?.("globalSettings.e18871bb") ?? "用于新游戏和新的卡片工作台对话，已有对话保持当前配置。建议使用 High 推理强度；Max 容易过度思考、增加等待。"),
+                status: state.noticeGroup === "候选项" ? null : settingsStatus },
             h("div", { className: "dsh-tavern-gs-card" },
-            React.createElement(TavernDefaultModelSetting, { label: "默认前台模型", title: "前台模型", description: "写正文、扮演角色，直接决定剧情质量", fallback: "使用 DSH 默认模型", selection: state.defaultForegroundModel, catalog: state.modelCatalog, disabled: state.loading || state.busy, onChange: selection => saveDefault("defaultForegroundModel", selection) }),
-            React.createElement(TavernDefaultModelSetting, { label: "默认后台模型", title: "后台模型", description: "变量结算、世界书筛选、候选回复、手机消息等幕后任务", fallback: "跟随前台", selection: state.defaultBackgroundModel, catalog: state.modelCatalog, disabled: state.loading || state.busy, onChange: selection => saveDefault("defaultBackgroundModel", selection) }),
-            React.createElement(TavernDefaultModelSetting, { label: "卡片工作台默认模型", title: "工作台模型", description: "卡片工作台里创建和修改人物卡", fallback: "跟随前台", selection: state.defaultWorkbenchModel, catalog: state.modelCatalog, disabled: state.loading || state.busy, onChange: selection => saveDefault("defaultWorkbenchModel", selection) }),
+            React.createElement(TavernDefaultModelSetting, { label: (globalThis.__dshTavernT?.("globalSettings.9fe10663") ?? "默认前台模型"), title: (globalThis.__dshTavernT?.("globalSettings.22663f7f") ?? "前台模型"), description: (globalThis.__dshTavernT?.("globalSettings.8e68aa40") ?? "写正文、扮演角色，直接决定剧情质量"), fallback: (globalThis.__dshTavernT?.("globalSettings.ac04cc8a") ?? "使用 DSH 默认模型"), selection: state.settings?.defaultForegroundModel || null, catalog: state.modelCatalog, disabled: state.loading || state.busy, onChange: selection => saveDefault("defaultForegroundModel", selection) }),
+            React.createElement(TavernDefaultModelSetting, { label: (globalThis.__dshTavernT?.("globalSettings.c864b131") ?? "默认后台模型"), title: (globalThis.__dshTavernT?.("common.24c10ad7") ?? "后台模型"), description: (globalThis.__dshTavernT?.("globalSettings.6d829fa5") ?? "变量结算、世界书筛选、候选回复、手机消息等幕后任务"), fallback: (globalThis.__dshTavernT?.("common.a06f8d4c") ?? "跟随前台"), selection: state.settings?.defaultBackgroundModel || null, catalog: state.modelCatalog, disabled: state.loading || state.busy, onChange: selection => saveDefault("defaultBackgroundModel", selection) }),
+            React.createElement(TavernDefaultModelSetting, { label: (globalThis.__dshTavernT?.("globalSettings.4458b137") ?? "卡片工作台默认模型"), title: (globalThis.__dshTavernT?.("globalSettings.e037772b") ?? "工作台模型"), description: (globalThis.__dshTavernT?.("globalSettings.a81664af") ?? "卡片工作台里创建和修改人物卡"), fallback: (globalThis.__dshTavernT?.("common.a06f8d4c") ?? "跟随前台"), selection: state.settings?.defaultWorkbenchModel || null, catalog: state.modelCatalog, disabled: state.loading || state.busy, onChange: selection => saveDefault("defaultWorkbenchModel", selection) }),
+            React.createElement(TavernDefaultModelSetting, { label: (globalThis.__dshTavernT?.("globalSettings.417f0519") ?? "前台对话压缩模型"), title: (globalThis.__dshTavernT?.("globalSettings.b8573336") ?? "压缩模型"), description: (globalThis.__dshTavernT?.("globalSettings.8fe14fa4") ?? "用于整理较早的前台对话内容（手动 /compact 与自动压缩）；设为「跟随前台」时使用当前对话的前台模型"), fallback: (globalThis.__dshTavernT?.("common.a06f8d4c") ?? "跟随前台"), selection: state.settings?.defaultCompactionModel || null, catalog: state.modelCatalog, disabled: state.loading || state.busy, onChange: selection => saveDefault("defaultCompactionModel", selection) }),
             null),
-                // the core's own slots; the stage's and its mods' (手机 · 通话模型) are on 设置 › 舞台 › 舞台模型.
+                // the core's own slots; the stage's and its mods' (手机 · 通话模型) are on the 舞台引擎 tab.
                 h(TavernModelSlotGroups,{slots:state.modModelSlots.filter(slot=>slot.owner === 'core'),values:state.settings?.modModels,catalog:state.modelCatalog,scoringCatalog:state.scoringCatalog,disabled:state.loading || state.busy,onChange:saveSlot})),
-            group("开局默认", "开局时继承，开局后可在本局设置中单独修改。",
-                state.settings ? h(GlobalPlayDefaults, { settings: state.settings }) : null,
-                h(TavernConversationWritingSkills, { globalDefaults: true })),
-            group("剧情", "所有游戏都按这些设置，下一轮生效。",
+            group((globalThis.__dshTavernT?.("globalSettings.f400268c") ?? "开局默认"), (globalThis.__dshTavernT?.("globalSettings.7c1fae02") ?? "新对局继承开局设置。精修适用于所有对局。"),
+                state.settings ? h(GlobalPlayDefaults, { settings: state.settings },
+                    sw("polishEnabled", (globalThis.__dshTavernT?.("globalSettings.f8baa355") ?? "启用精修"), (globalThis.__dshTavernT?.("globalSettings.50c1012b") ?? "开启后可在重新生成面板中手动精修，并在顶部「精修」页查看对比、撤销或开启自动精修。"), false)) : null),
+            group((globalThis.__dshTavernT?.("globalSettings.1b94acb0") ?? "候选项"), { status: state.noticeGroup === "候选项" ? settingsStatus : null },
                 card(
-                    h(TavernSettingRow, { title: "正文生成插件", help: "先选择插件，再启用插件生成。插件需已加载并完成自身配置。" },
-                        h(InlineField, { kind: "menu", label: "正文生成插件", hideLabel: true, disabled: state.loading || state.busy,
-                            value: state.settings?.storyGenerationProvider || "", options: [{ value: "", label: "未选择" },
-                                ...(state.settings?.storyGenerationProvider && !(state.bodyGenerationProviders || []).some(item => item.id === state.settings.storyGenerationProvider)
-                                    ? [{ value: state.settings.storyGenerationProvider, label: "已选插件不可用" }] : []),
-                                ...(state.bodyGenerationProviders || []).map(item => ({ value: item.id, label: item.title + "（" + item.owner + "）" }))],
-                            onCommit: value => saveDefault("storyGenerationProvider", value) })),
-                    h(TavernSettingRow, { title: "正文生成方式", help: "直接生成由插件组织上下文并请求正文；检索模式先由前台收集资料。正文完成后一次性显示。本局设置可覆盖此选择。" },
-                        h(InlineField, { kind: "menu", label: "正文生成方式", hideLabel: true, disabled: state.loading || state.busy,
-                            value: state.settings?.storyGenerationMode || "host", options: [{ value: "host", label: "宿主生成" }, { value: "plugin-direct", label: "插件直接生成" }, { value: "plugin-tool-call", label: "前台检索后由插件生成" }],
-                            onCommit: value => saveDefault("storyGenerationMode", value) })),
-                    sw("storyPluginOutputRegex", "插件生成正文后仍应用宿主正则", "插件处理完成后，继续应用全局、预设和人物卡正则。若两边配置相同规则，可能先后执行。", false),
-                    sw("candidateAutoGenerate", "自动生成候选项", "正文写完后自动生成候选项；关闭后仍可手动生成。只对之后的新回复生效。", false))),
+                    sw("candidateAutoGenerate", (globalThis.__dshTavernT?.("globalSettings.e5b7f752") ?? "自动生成候选项"), (globalThis.__dshTavernT?.("globalSettings.06c8cb79") ?? "正文写完后自动生成候选项。关闭后可手动生成。适用于所有对局之后的新回复。"), false, saveCandidate),
+                    h(TavernSettingRow, { title: (globalThis.__dshTavernT?.("common.85cdaa24") ?? "前台生成候选项"), help: (globalThis.__dshTavernT?.("globalSettings.1e1f1c08") ?? "新开的自由故事继承此设置。让主模型在正文结尾后直接生成本轮候选项，写完即显示，不等待后台任务。") },
+                        h(Switch, { label: (globalThis.__dshTavernT?.("common.85cdaa24") ?? "前台生成候选项"), disabled, checked: candidateDefaults?.backgroundTasks?.foregroundCandidates === true,
+                            onChange: value => saveCandidate("defaultPlaySettings", { backgroundTasks: { foregroundCandidates: value } }) })),
+                    h(TavernSettingRow, { title: (globalThis.__dshTavernT?.("common.f7e97e5a") ?? "候选项数量"), help: (globalThis.__dshTavernT?.("globalSettings.e7cd15cc") ?? "新开的自由故事继承此设置。少量候选为 4 条行动和 1 条场景切换，大量候选按角色和全局事件分组，另有精选。剧本模式固定生成 1 条。") },
+                        h(InlineField, { kind: "menu", label: (globalThis.__dshTavernT?.("common.f7e97e5a") ?? "候选项数量"), hideLabel: true, disabled, value: candidateDefaults?.candidateTabs === true ? "expanded" : "compact",
+                            options: [{ value: "compact", label: (globalThis.__dshTavernT?.("common.3c3c1890") ?? "少量候选") }, { value: "expanded", label: (globalThis.__dshTavernT?.("common.4ff8741c") ?? "大量候选") }],
+                            onCommit: value => saveCandidate("defaultPlaySettings", { candidateTabs: value === "expanded" }) })),
+                    h(TavernSettingRow, { title: (globalThis.__dshTavernT?.("globalSettings.149c8cc3") ?? "点击候选项"), help: (globalThis.__dshTavernT?.("globalSettings.749a90a2") ?? "选择点击候选项时填入输入框还是直接发送，对所有游戏生效。") },
+                        h(InlineField, { kind: "menu", label: (globalThis.__dshTavernT?.("globalSettings.149c8cc3") ?? "点击候选项"), hideLabel: true, disabled, value: candidatePickMode,
+                            options: [{ value: "fill", label: (globalThis.__dshTavernT?.("globalSettings.3f09b53f") ?? "填入输入框") }, { value: "send", label: (globalThis.__dshTavernT?.("globalSettings.d4776d42") ?? "直接发送") }],
+                            onCommit: value => saveCandidate("candidatePickMode", value) })),
+                    candidatePickMode === "fill" ? h(TavernSettingRow, { title: (globalThis.__dshTavernT?.("globalSettings.46c659f9") ?? "候选项收起时机") },
+                        h(InlineField, { kind: "menu", label: (globalThis.__dshTavernT?.("globalSettings.46c659f9") ?? "候选项收起时机"), hideLabel: true, disabled, value: state.settings?.candidateDismissMode || "after-send",
+                            options: [{ value: "after-fill", label: (globalThis.__dshTavernT?.("globalSettings.48e95e8f") ?? "选择一项后即隐藏") }, { value: "after-send", label: (globalThis.__dshTavernT?.("globalSettings.e40ec0aa") ?? "可选择多项发送后才隐藏") }],
+                            onCommit: value => saveCandidate("candidateDismissMode", value) })) : null)),
             // one card per group; each entry (incl. the UI plugin's 界面大小 slot) is a row of it.
-            group("显示与交互", "",
-                card(sw("autoOpenStatusPanel", "进入游戏时打开酒馆状态", "进入或切换到一局游戏时，右侧面板自动展开并显示本局设置和酒馆状态。关闭后右侧面板保持你上次的样子。", true),
-                    h(DisplayPreferencesSettings),
+            group((globalThis.__dshTavernT?.("globalSettings.5b2a914d") ?? "显示与交互"), "",
+                card(sw("autoOpenStatusPanel", (globalThis.__dshTavernT?.("globalSettings.00f9c830") ?? "进入游戏时打开酒馆状态"), (globalThis.__dshTavernT?.("globalSettings.900d1223") ?? "进入或切换到一局游戏时，右侧面板自动展开并显示本局设置和酒馆状态。关闭后右侧面板保持你上次的样子。"), true),
+                    h(DebugSetting),
                     renderSlot("settings.tavern.appearance", {}),
-                    DebugSetting ? h(DebugSetting) : null,
-                    h(CandidatePreferencesSettings), h(HeaderItemsSettings))),
+                    h(HeaderItemsSettings))),
             // the anti-truncation block: the tool-call plumbing that keeps long outputs from being
             // cut mid-body on channels that support tool calls (Gemini especially), grouped out of 高级.
-            group("防截断", "本区域可以帮助支持工具调用的渠道改善 Gemini 模型输出截断问题。",
-                card(sw("retryOnFailure", "请求失败自动重试", "模型请求因网络中断、服务端错误或限流失败时，自动再发一次（一轮最多两次请求）。关闭后失败即停在这一步，等你手动重发；DSH 自身的重试也不会介入。下一轮生效。", true),
-                    sw("storyInputToolCall", "输入走工具调用", "把发给模型的历史以工具记录形式回放，而不是普通对话文字；可降低续写被退回概率。只影响请求，存档和界面保持不变。需要模型支持工具调用。", false),
-                    sw("storyOutputToolCall", "输出走工具调用", "仅用于宿主生成方式。通过协议级 tool_choice 强制模型调用 submit_story 提交本轮正文，并在 Gemini 渠道自动维护 thoughtSignature 签名链。需要模型支持工具调用。", false),
-                    sw("storyToolThinking", "工具内思考槽", "开启「输出走工具调用」时，在 submit_story 参数首位增加必填 think 思考字段并锁定生成顺序（先构思再写正文），结算后自动归入思维链折叠行。遇到强制工具与原生思考互斥的渠道时也会自动启用。", false),
-                    h(TavernSettingRow, { title: "工具回放结构", help: "开启「输入走工具调用」时生效。双端转调用把历史玩家消息与正文都作为 submit_story 参数；仅正文保留玩家消息为 user；全信封模式将系统设定下沉进只读上下文工具回执，并把玩家输入装入上一轮工具返回 JSON。" },
-                        h(InlineField, { kind: "menu", label: "工具回放结构", hideLabel: true, disabled: state.loading || state.busy,
+            group((globalThis.__dshTavernT?.("globalSettings.df5e72e0") ?? "防截断"), (globalThis.__dshTavernT?.("globalSettings.e7ba6016") ?? "本区域可以帮助支持工具调用的渠道改善 Gemini 模型输出截断问题。"),
+                card(sw("retryOnFailure", (globalThis.__dshTavernT?.("globalSettings.9f305ec1") ?? "请求失败自动重试"), (globalThis.__dshTavernT?.("globalSettings.bf60d3dc") ?? "模型请求因网络中断、服务端错误或限流失败时，自动再发一次（一轮最多两次请求）。关闭后失败即停在这一步，等你手动重发；DSH 自身的重试也不会介入。下一轮生效。"), true),
+                    sw("storyInputToolCall", (globalThis.__dshTavernT?.("globalSettings.c2e85338") ?? "输入走工具调用"), (globalThis.__dshTavernT?.("globalSettings.44ed5d4c") ?? "把发给模型的历史以工具记录形式回放，而不是普通对话文字；可降低续写被退回概率。只影响请求，存档和界面保持不变。需要模型支持工具调用。"), false),
+                    sw("storyOutputToolCall", (globalThis.__dshTavernT?.("globalSettings.49cdf972") ?? "输出走工具调用"), (globalThis.__dshTavernT?.("globalSettings.2597a6ee") ?? "仅用于宿主生成方式。通过协议级 tool_choice 强制模型调用 submit_story 提交本轮正文，并在 Gemini 渠道自动维护 thoughtSignature 签名链。需要模型支持工具调用。"), false),
+                    sw("storyToolThinking", (globalThis.__dshTavernT?.("globalSettings.c10726ed") ?? "工具内思考槽"), (globalThis.__dshTavernT?.("globalSettings.2158e0d0") ?? "开启「输出走工具调用」时，在 submit_story 参数首位增加必填 think 思考字段并锁定生成顺序（先构思再写正文），结算后自动归入思维链折叠行。遇到强制工具与原生思考互斥的渠道时也会自动启用。"), false),
+                    h(TavernSettingRow, { title: (globalThis.__dshTavernT?.("globalSettings.ee8e5dbb") ?? "工具回放结构"), help: (globalThis.__dshTavernT?.("globalSettings.d9703a74") ?? "开启「输入走工具调用」时生效。双端转调用把历史玩家消息与正文都作为 submit_story 参数；仅正文保留玩家消息为 user；全信封模式将系统设定下沉进只读上下文工具回执，并把玩家输入装入上一轮工具返回 JSON。") },
+                        h(InlineField, { kind: "menu", label: (globalThis.__dshTavernT?.("globalSettings.ee8e5dbb") ?? "工具回放结构"), hideLabel: true, disabled: state.loading || state.busy,
                             value: state.settings?.storyToolHistoryMode || "story",
                             options: [
-                                { value: "story", label: "双端转调用（默认）" },
-                                { value: "bodies", label: "仅历史正文转调用" },
-                                { value: "envelope", label: "全信封模式（设定+输入全入工具）" }
+                                { value: "story", label: (globalThis.__dshTavernT?.("globalSettings.12e7917d") ?? "双端转调用（默认）") },
+                                { value: "bodies", label: (globalThis.__dshTavernT?.("globalSettings.9bd87975") ?? "仅历史正文转调用") },
+                                { value: "envelope", label: (globalThis.__dshTavernT?.("globalSettings.6bbd66a8") ?? "全信封模式（设定+输入全入工具）") }
                             ],
                             onCommit: value => saveDefault("storyToolHistoryMode", value) })))),
-            group("高级", "",
-                card(sw("reasoningStreamOnly", "流式显示思维链", "思考内容在生成过程中自动铺开，本次思考写完立即收起；不改变宿主「工作步骤展示」的档位。关闭后宿主怎么显示就怎么显示。", true),
-                    sw("longPressSendRegenerate", "长按 1 秒发送键重新生成", "按住输入框右侧的发送键 1 秒，直接重新生成本轮正文，不打开「重新生成正文」的意见面板；触发前松开或移开即取消。默认关闭。", false),
-                    sw("recentReplyFirst", "对话按最新回复排序", "关闭时左侧对话按创建时间固定排列（默认），打开或继续一个对话都不改变它的位置。打开后改成最近回复优先：只有生成出新回复的对话才会排到最前，单纯切换/打开对话不会把它顶上去，一行右侧的时间也换成最近回复时间。只改变列表顺序，不改动存档。", false),
-                    sw("candidateTabs", "候选多角色 / 全局 Tab", "候选项按在场角色和全局事件分成「精选 / 角色 / 全局」几组 Tab 切换，默认停在精选。关闭后候选卡只显示精选一组，不再出现 Tab 条。改动立即生效。", false),
+            group((globalThis.__dshTavernT?.("globalSettings.c009d0ab") ?? "高级"), "",
+                card(sw("reasoningStreamOnly", (globalThis.__dshTavernT?.("globalSettings.2c0523d5") ?? "流式显示思维链"), (globalThis.__dshTavernT?.("globalSettings.fad70d8f") ?? "思考内容在生成过程中自动铺开，本次思考写完立即收起；不改变宿主「工作步骤展示」的档位。关闭后宿主怎么显示就怎么显示。"), true),
+                    sw("cleanHistoryToolTraces", (globalThis.__dshTavernT?.("globalSettings.1cafee0e") ?? "清除历史正文工具调用痕迹"), (globalThis.__dshTavernT?.("globalSettings.19579de1") ?? "开启后，发给模型时会非破坏式清除已完成历史轮次中的所有前台工具调用、结果与 Skill 注入痕迹（保留当前轮次，不影响存档、界面显示与「输入走工具调用」回放）。注意：改写历史前缀会连带丢弃 Claude 等带签名思考模型更早轮次的思考过程，可能降低连贯性或过往检定复述准确度。默认关闭。"), false, saveCleanHistoryToolTraces),
+                    sw("longPressSendRegenerate", (globalThis.__dshTavernT?.("globalSettings.a8f30b32") ?? "长按 1 秒发送键重新生成"), (globalThis.__dshTavernT?.("globalSettings.ecc46346") ?? "按住输入框右侧的发送键 1 秒，直接重新生成本轮正文，不打开「重新生成正文」的意见面板；触发前松开或移开即取消。默认关闭。"), false),
+                    sw("disableEnterSend", (globalThis.__dshTavernT?.("globalSettings.a58d6a5c") ?? "关闭回车键发送消息"), (globalThis.__dshTavernT?.("globalSettings.7daf84ca") ?? "开启后，在输入框按回车键只换行不发送，需要点击发送按钮（或按 Ctrl/Cmd + 回车）发送消息。默认关闭。"), false),
+                    sw("recentReplyFirst", (globalThis.__dshTavernT?.("globalSettings.4a9902bc") ?? "对话按最新回复排序"), (globalThis.__dshTavernT?.("globalSettings.243cdff2") ?? "关闭时左侧对话按创建时间固定排列（默认），打开或继续一个对话都不改变它的位置。打开后改成最近回复优先：只有生成出新回复的对话才会排到最前，单纯切换/打开对话不会把它顶上去，一行右侧的时间也换成最近回复时间。只改变列表顺序，不改动存档。"), false),
+                    sw("backgroundTaskMinCharsEnabled", (globalThis.__dshTavernT?.("globalSettings.77fe6936") ?? "后台任务最小字数限制"), (globalThis.__dshTavernT?.("globalSettings.05c78232") ?? "开启后，只有本轮正文字数大于下方设置的最小字数（默认 50 字），才会自动继续后台任务（变量结算、自动候选项、自动精修、舞台导演、配音补译、自动生图及插件后台任务等）；未超过时跳过本轮自动后台任务，不影响手动触发与重试。默认关闭。"), false),
+                    state.settings?.backgroundTaskMinCharsEnabled === true ? h(TavernSettingRow, {
+                        key: "backgroundTaskMinChars",
+                        title: (globalThis.__dshTavernT?.("globalSettings.03150ce3") ?? "后台任务触发最小字数"),
+                        help: (globalThis.__dshTavernT?.("globalSettings.0b8b785f") ?? "正文字数须大于此数值（1–100000 的整数，默认 50 字）才继续自动后台任务。")
+                    },
+                        h(InlineField, {
+                            kind: "number",
+                            label: (globalThis.__dshTavernT?.("globalSettings.03150ce3") ?? "后台任务触发最小字数"),
+                            hideLabel: true,
+                            integer: true,
+                            min: 1,
+                            max: 100000,
+                            unit: (globalThis.__dshTavernT?.("globalSettings.582c5006") ?? "字"),
+                            disabled,
+                            value: state.settings?.backgroundTaskMinChars ?? 50,
+                            onCommit: value => saveDefault("backgroundTaskMinChars", value)
+                        })) : null,
+                    sw("experimentalSqliteStorage", (globalThis.__dshTavernT?.("globalSettings.134e97c8") ?? "新存档使用新版格式"), (globalThis.__dshTavernT?.("globalSettings.ece445b1") ?? "默认开启。新版格式更快更省空间。旧版本 DSH Tavern 打不开新版存档。关闭后，新建存档使用原格式。用下一行的「全部转回」可恢复已有新版存档。"), true),
+                    h(ConversationStorageConversion),
                     h(PromptTemplateSettingsEntry),
                     h(ContextCompactionSettings)))
         );
@@ -172,54 +234,25 @@ function createGlobalSettingsModule({ React, rpc, notifySettingsChanged, TavernD
     function TavernPluginsSettingsSection() {
         const h = React.createElement;
         return h("div", {className:"dsh-tavern-settings-section dsh-tavern-global-settings"},
-            h(SettingsGroup, {title:"酒馆插件"},
-                h("p", null, "插件获取：前往 ",
-                    h("a", { href: "https://discord.gg/hYAEjKnpra", target: "_blank", rel: "noopener noreferrer" }, "Discord 交流群"),
-                    "的插件分享，查找社区作者发布的插件及使用说明。"),
-                h("p", null, "给酒馆加功能：粘贴插件作者的 GitHub 地址，或上传 ZIP 安装包。不支持 SillyTavern 插件。"),
+            h(SettingsGroup, {title:(globalThis.__dshTavernT?.("common.18b29b1e") ?? "酒馆插件")},
+                h("p", null, (globalThis.__dshTavernT?.("globalSettings.de02dd09") ?? "插件获取：前往 "),
+                    h("a", { href: "https://discord.gg/hYAEjKnpra", target: "_blank", rel: "noopener noreferrer" }, (globalThis.__dshTavernT?.("globalSettings.79b2bae1") ?? "Discord 交流群")),
+                    (globalThis.__dshTavernT?.("globalSettings.b0b228a8") ?? "的插件分享，查找社区作者发布的插件及使用说明。")),
+                h("p", null, (globalThis.__dshTavernT?.("globalSettings.5817c4bd") ?? "给酒馆加功能：粘贴插件作者的 GitHub 地址，或上传 ZIP 安装包。不支持 SillyTavern 插件。")),
                 h(TavernUserPluginsSettings)));
     }
-    // 设置 › 舞台 is the stage package's page (global-settings.js in dsh-tavern-stage, stageViews.GlobalSettings): opening it holds the
-    // stage client (stage-client-loader.cjs hold) so the page loads for any card; the core only draws the wait. The names the
-    // page needs from the core travel as the stage view options (gal-stage.js bindStageViews, globalSettings);
-    const stageGlobalSettingsOptions = {rpc, notifySettingsChanged, TavernModelSlotGroups, SettingsGroup, SpineRuntimeEntry, ForkModManagerEntry};
-    function TavernStageSettingsSection() {
+    // Opening this workbench loads its settings even without an open game. The 舞台引擎 tab speaks the stage panel's
+    // language (StageSection captions, one row per setting); the stage client draws the page (global-settings.js there).
+    const stageGlobalSettingsOptions = {rpc, notifySettingsChanged, TavernModelSlotGroups, InlineRow, HelpTip, SpineRuntimeEntry, ForkModManagerEntry,
+        StageSection: props => React.createElement(packUi.StageSection, props)};
+    function TavernStageConfigTab() {
         const h = React.createElement;
         React.useEffect(() => galStageHold(), []);
         const enabled = React.useSyncExternalStore(galStageAvailable.subscribe, galStageAvailable.get);
-        const [runtime, setRuntime] = React.useState(null), [busy, setBusy] = React.useState(false), [error, setError] = React.useState("");
-        React.useEffect(() => {
-            let active = true, timer;
-            async function refresh() {
-                try {
-                    const value = await rpc("getStageRuntimeStatus", {});
-                    if (!active) return;
-                    setRuntime(value);
-                    if (["loading", "loaded"].includes(value.status)) timer = setTimeout(refresh, 500);
-                } catch (err) { if (active) setError(err.message); }
-            }
-            if (!busy) void refresh();
-            return () => { active = false; clearTimeout(timer); };
-        }, [enabled, busy]);
-        async function set(method, value) {
-            setBusy(true); setError("");
-            try { setRuntime(await rpc(method, {enabled:value})); }
-            catch (err) { setError(err.message); }
-            finally { setBusy(false); }
-        }
         const Page = enabled && stageViews ? stageViews.GlobalSettings : null;
-        return h(React.Fragment, null,
-            h("div", {className:"dsh-tavern-settings-section dsh-tavern-global-settings"},
-                h(SettingsGroup, {title:"舞台启动"},
-                    runtime?.installed ? h(TavernSettingRow, {title:"启动时加载舞台", help:"关闭后，下次启动会跳过舞台。需要时可以在这里为本次运行加载舞台。"},
-                        h(Switch, {label:"启动时加载舞台", checked:runtime.loadOnStartup !== false, disabled:busy, onChange:value => set("setStageLoadOnStartup", value)})) : null,
-                    !Page && runtime?.installed && (!runtime.enabled || runtime.status === "failed") ?
-                        h("button", {type:"button", className:"dsh-tavern-btn", disabled:busy, onClick:() => set("setStageEnabled", true)}, "本次加载舞台") : null,
-                    !Page && (!runtime || runtime.installed && runtime.enabled && runtime.status !== "failed") ?
-                        h("p", {className:"dsh-tavern-settings-desc", role:"status"}, "正在加载舞台…") : null,
-                    runtime?.installed === false ? h("p", {role:"status"}, "舞台插件不可用") : null,
-                    error ? h("p", {role:"alert"}, error) : null)),
-            Page ? h(Page) : null);
+        return h("div", {className:"fork-tab-scroll"},
+            h("div", {className:"ap-ui ap-stage dsh-session-settings dsh-stage-models", role:"region", "aria-label":(globalThis.__dshTavernT?.("common.62fff889") ?? "舞台引擎")},
+                Page ? h(Page) : h(StageClientWait, {shape:"fields", label:(globalThis.__dshTavernT?.("globalSettings.7e318cda") ?? "正在加载舞台引擎…")})));
     }
-    return { TavernSettingsSection, TavernPluginsSettingsSection, TavernStageSettingsSection, stageGlobalSettingsOptions };
+    return { TavernSettingsSection, TavernPluginsSettingsSection, TavernStageConfigTab, stageGlobalSettingsOptions };
 }

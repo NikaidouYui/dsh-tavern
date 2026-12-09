@@ -65,3 +65,59 @@ export const BUILTIN_PROMPT_ENTRIES = [
   {"id":"builtin-visual-8-7","group":"画面表现","title":"素描","content":"pencil drawing, graphite strokes","format":"tags","injection":"guidance","any":["素描","铅笔画","pencil drawing"],"all":[],"exclude":[],"always":false,"enabled":true,"priority":0},
   {"id":"builtin-visual-8-8","group":"画面表现","title":"赛璐璐","content":"cel shading, clean linework, flat colors","format":"tags","injection":"guidance","any":["赛璐璐","cel shading"],"all":[],"exclude":[],"always":false,"enabled":true,"priority":0}
 ]
+
+// Saved edits (including disabled entries) take precedence over their starter copies.
+export function promptEntryShelf(saved = []) {
+  const ids = new Set(saved.map(entry => entry.id))
+  return [...saved, ...BUILTIN_PROMPT_ENTRIES.filter(entry => !ids.has(entry.id))]
+}
+
+const promptSearchText = value => String(value ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+const containsPromptPhrase = (text, phrase) => Boolean(phrase) && (/[^\x00-\x7F]/.test(phrase)
+  ? text.includes(phrase)
+  : (' ' + text + ' ').includes(' ' + phrase + ' '))
+const promptSearchStop = new Set(['and', 'the', 'with', 'for', 'from', 'not', 'into', 'shot', 'image', 'light', 'colors', 'background'])
+
+export function createPromptEntrySearch(entries) {
+  let rows
+  return (value, { group = '', limit = 8, scene = false } = {}) => {
+    const query = promptSearchText(String(value ?? '').slice(0, 8000))
+    const groupKey = promptSearchText(group)
+    if (!query && !groupKey) return []
+    rows ??= entries.filter(entry => entry.enabled !== false).map(entry => {
+      const title = promptSearchText(entry.title)
+      const category = promptSearchText(entry.group)
+      const all = (entry.all || []).map(promptSearchText).filter(Boolean)
+      const any = (entry.any || []).map(promptSearchText).filter(Boolean)
+      const triggers = [...new Set([...any, ...all])]
+      const excludes = (entry.exclude || []).map(promptSearchText).filter(Boolean)
+      const content = String(entry.content || '').split(/[,，。;；\n]/).map(promptSearchText).filter(term => term.length > 2)
+      const searchable = [title, category, ...any, ...all, ...content].join(' ')
+      return { entry, title, category, triggers, excludes, all, searchable,
+        content: content.filter(term => !promptSearchStop.has(term)) }
+    })
+    const words = scene ? [] : query.split(' ').filter(word => word.length > 1 && !promptSearchStop.has(word))
+    const matches = []
+    for (const { entry, title, category, triggers, excludes, all, searchable, content } of rows) {
+      if (groupKey && category !== groupKey) continue
+      if (scene && (excludes.some(term => containsPromptPhrase(query, term)) || !all.every(term => containsPromptPhrase(query, term)))) continue
+      const titleHit = containsPromptPhrase(query, title)
+      const triggerHits = triggers.filter(term => containsPromptPhrase(query, term)).length
+      const contentHits = content.filter(term => containsPromptPhrase(query, term)).length
+      let score = (titleHit ? 8 : 0) + (triggerHits ? 7 + triggerHits : 0) + Math.min(contentHits, 3) * 4
+      if (!scene) {
+        if (query === title) score += 16
+        if (query && searchable.includes(query)) score += 7
+        score += Math.min(words.filter(word => searchable.includes(word)).length, 4) * 2
+      }
+      if (score || (!query && groupKey)) matches.push({ entry, score })
+    }
+    return matches.sort((a, b) => b.score - a.score || (b.entry.priority || 0) - (a.entry.priority || 0))
+      .slice(0, Math.max(1, Math.min(20, Math.trunc(Number(limit) || 8))))
+      .map(({ entry }) => entry)
+  }
+}
+
+export function searchPromptEntries(entries, value, options) {
+  return createPromptEntrySearch(entries)(value, options)
+}

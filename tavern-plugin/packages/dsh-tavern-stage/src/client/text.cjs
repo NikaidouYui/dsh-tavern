@@ -111,12 +111,29 @@ function GalNarrationLines(props) {
                 width:(parent.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight))+'px' });
             probe.textContent = text; parent.appendChild(probe);
             const node = probe.firstChild, range = document.createRange(), result = [];
-            let offset = 0, top = null;
-            for (const glyph of stageGlyphs(text)) {
-                range.setStart(node, offset); range.setEnd(node, offset + glyph.length); offset += glyph.length;
-                const y = Math.round(range.getBoundingClientRect().top);
-                if (top !== y || !result.length) { result.push(''); top = y; }
-                result[result.length - 1] += glyph;
+            const list = stageGlyphs(text);
+            if (node && list.length) {
+                // 预计算每个 grapheme 的 UTF-16 偏移，按行二分定位换行边界，将 O(N) Range 测高降至 O(L log N)。
+                const startsAt = new Array(list.length + 1);
+                startsAt[0] = 0;
+                for (let i = 0; i < list.length; i++) startsAt[i + 1] = startsAt[i] + list[i].length;
+                const rowY = idx => {
+                    range.setStart(node, startsAt[idx]);
+                    range.setEnd(node, startsAt[idx + 1]);
+                    return Math.round(range.getBoundingClientRect().top);
+                };
+                let cursor = 0;
+                while (cursor < list.length) {
+                    const y = rowY(cursor);
+                    let lo = cursor, hi = list.length - 1;
+                    while (lo < hi) {
+                        const mid = (lo + hi + 1) >> 1;
+                        if (rowY(mid) === y) lo = mid;
+                        else hi = mid - 1;
+                    }
+                    result.push(text.slice(startsAt[cursor], startsAt[lo + 1]));
+                    cursor = lo + 1;
+                }
             }
             probe.remove();
             setLines(old => old.join('\u0000') === result.join('\u0000') ? old : result);
@@ -245,7 +262,10 @@ function GalTypewriter(props) {
     // A glyph holds each of its `poses` entrance poses `hold` steps (stageSkinReveal), then joins the shown run.
     const span = stepped ? reveal.poses * reveal.hold : 0;
     const landed = stepped ? hop.current.born.findIndex((born, i) => i < visible && born + span > skinStep) : -1;
-    const done = instant ? visible : stepped ? (landed < 0 ? visible : landed) : Math.min(visible, Math.max(0, settled, visible - tail));
+    // props.glyphFade false (画质 below high): glyphs appear without the fade, so typing only rewrites the shown and hidden
+    // runs' text. Each fading glyph is an element put in and taken out, and on the host page every element inserted or
+    // removed restyles the whole stage (its :has() rules), a phone's largest reading cost.
+    const done = instant || props.glyphFade === false && !stepped ? visible : stepped ? (landed < 0 ? visible : landed) : Math.min(visible, Math.max(0, settled, visible - tail));
     const h = React.createElement;
     const fx = stepped ? props.skin.textFx : null;
     // The page's line starts as laid out whole (one run, as the typed page shows it). A revealing page is several runs
@@ -259,11 +279,20 @@ function GalTypewriter(props) {
     React.useLayoutEffect(() => {
         const type = typeRef.current, host = type && type.parentElement;
         if (instant || !fontsReady || !host || !host.parentNode || typeof ResizeObserver !== "function") return;
-        const measure = () => { const starts = galTypeLineStarts(type, whole, glyphs); setLaid(old => old && old.text === whole && old.starts.join() === starts.join() ? old : { text: whole, starts }); };
-        measure();
-        const observer = new ResizeObserver(measure); observer.observe(host);
-        document.fonts?.addEventListener('loadingdone', measure);
-        return () => { observer.disconnect(); document.fonts?.removeEventListener('loadingdone', measure); };
+        // The probe is an element put into the page (a whole-stage restyle on the host page), so the observer's calls that
+        // leave the text's width and font as they were (its first call, the box growing a line taller) measure nothing.
+        let laidFor = null;
+        const measure = force => {
+            const style = getComputedStyle(host), key = [host.clientWidth, style.font, style.letterSpacing, style.padding].join('|');
+            if (force !== true && key === laidFor) return;
+            laidFor = key;
+            const starts = galTypeLineStarts(type, whole, glyphs); setLaid(old => old && old.text === whole && old.starts.join() === starts.join() ? old : { text: whole, starts });
+        };
+        const fontLoaded = () => measure(true);
+        measure(true);
+        const observer = new ResizeObserver(() => measure()); observer.observe(host);
+        document.fonts?.addEventListener('loadingdone', fontLoaded);
+        return () => { observer.disconnect(); document.fonts?.removeEventListener('loadingdone', fontLoaded); };
     }, [whole, instant, fontsReady]);
     const glyphNode = (glyph, at) => {
         const mark = markOf(at);
@@ -274,12 +303,15 @@ function GalTypewriter(props) {
                 style:jitter ? {'--gj-x':jitter[0] + 'em','--gj-y':jitter[1] + 'em'} : undefined}) : null);
     };
     // the shown run, the fading glyphs and the hidden rest within [from, to)
+    // Typing without the fade keeps both runs of every line in place (empty while unused), so a line starting or ending
+    // changes text, not elements.
+    const steady = props.glyphFade === false && !stepped && !instant;
     const runs = (from, to) => {
         const a = Math.max(from, 0), b = Math.min(to, done), out = [];
-        if (b > a) out.push(h("span", { key: "shown", className: "fork-gal-type-shown" }, ...stepRun(a, b)));
+        if (b > a || steady) out.push(h("span", { key: "shown", className: "fork-gal-type-shown" }, ...stepRun(a, Math.max(a, b))));
         for (let at = Math.max(from, done); at < Math.min(to, visible); at++) out.push(glyphNode(glyphs[at], at));
         const r = Math.max(from, visible);
-        if (to > r) out.push(h("span", { key: "rest", className: "fork-gal-type-rest" }, ...stepRun(r, to)));
+        if (to > r || steady) out.push(h("span", { key: "rest", className: "fork-gal-type-rest" }, ...stepRun(Math.min(r, to), to)));
         return out;
     };
     const lines = !instant && done < glyphs.length && laid && laid.text === whole && laid.starts.length ? [0, ...laid.starts, glyphs.length] : null;
@@ -298,14 +330,50 @@ function galTypeLineStarts(type, text, steps = stageGlyphs(text)) {
     host.parentNode.appendChild(probe);
     const node = copy.firstChild, range = document.createRange(), starts = [], style = getComputedStyle(copy);
     const half = (parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2) / 2;
-    let offset = 0, top = null;
-    if (node) steps.forEach((glyph, i) => {
-        range.setStart(node, offset); range.setEnd(node, offset += glyph.length);
-        const rect = range.getClientRects()[0];
-        if (!rect) return;
-        if (top !== null && rect.top > top + half) starts.push(i);
-        if (top === null || rect.top > top + half) top = rect.top;
-    });
+    if (node && steps.length) {
+        // 先收集所有拥有布局矩形的字形索引与偏移，再按行二分查找下一行起点，避免 O(N) 同步几何查询。
+        const offsets = new Array(steps.length + 1);
+        offsets[0] = 0;
+        for (let i = 0; i < steps.length; i++) offsets[i + 1] = offsets[i] + steps[i].length;
+        const rectTop = idx => {
+            range.setStart(node, offsets[idx]);
+            range.setEnd(node, offsets[idx + 1]);
+            const rect = range.getClientRects()[0];
+            return rect ? rect.top : null;
+        };
+        const nextMeasured = from => {
+            for (let i = from; i < steps.length; i++) {
+                const y = rectTop(i);
+                if (y !== null) return { index: i, top: y };
+            }
+            return null;
+        };
+        let current = nextMeasured(0);
+        while (current) {
+            const lineTop = current.top;
+            let lo = current.index, hi = steps.length - 1, firstNext = null;
+            // 若末字形（或最后一个可测字形）仍在本行，直接结束无需二分。
+            let tail = hi;
+            let tailY = null;
+            while (tail > lo && (tailY = rectTop(tail)) === null) tail--;
+            if (tail <= lo || tailY <= lineTop + half) break;
+            hi = tail;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                let probeIdx = mid, probeY = rectTop(probeIdx);
+                while (probeY === null && probeIdx < hi) probeY = rectTop(++probeIdx);
+                if (probeY !== null && probeY > lineTop + half) {
+                    hi = mid;
+                } else {
+                    lo = Math.max(mid + 1, probeIdx + 1);
+                }
+            }
+            firstNext = nextMeasured(lo);
+            if (!firstNext || firstNext.top <= lineTop + half) break;
+            starts.push(firstNext.index);
+            current = firstNext;
+        }
+    }
     probe.remove();
     return starts;
 }

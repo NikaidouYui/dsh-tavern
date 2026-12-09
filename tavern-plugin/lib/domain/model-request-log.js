@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { compareRequestCachePrefix, withRequestCacheUsage } from './request-cache-diff.js'
 
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
@@ -36,6 +37,11 @@ function serializableRequest(options) {
   // The complete evidence record is serialized and detached once below. Keeping
   // prompt/tool references here avoids a second JSON round trip of the largest field.
   return result
+}
+
+function requestToolNames(tools) {
+  return [...new Set((Array.isArray(tools) ? tools : []).map(tool => tool?.name)
+    .filter(name => typeof name === 'string' && name !== ''))].sort()
 }
 
 // Keep the public evidence shape stable; phases are a projection of the request.
@@ -78,6 +84,12 @@ export function createModelRequestLog(options = {}) {
   // Cache only durable ownership, never request bodies. Bound idle-session memory.
   const sessionOwners = new Map()
   const ownerWrites = new Map()
+  const cacheDiffs = new Map()
+  function rememberCacheDiff(key, value) {
+    cacheDiffs.delete(key)
+    cacheDiffs.set(key, value)
+    while (cacheDiffs.size > 8) cacheDiffs.delete(cacheDiffs.keys().next().value)
+  }
   function rememberOwner(sessionId, chatId) {
     sessionOwners.delete(sessionId)
     sessionOwners.set(sessionId, chatId)
@@ -103,6 +115,7 @@ export function createModelRequestLog(options = {}) {
 
   // Writes run off the request path, in order per chat: completion follows its record.
   const queues = new Map()
+  const runningCreatedAt = new Map()
   function enqueue(chatId, task) {
     const next = (queues.get(chatId) || Promise.resolve()).then(task)
     const settled = next.catch(function (error) { console.error('dsh-tavern: 模型请求日志写入失败', str(error && error.message || error)) })
@@ -168,6 +181,11 @@ export function createModelRequestLog(options = {}) {
     const requestId = stamp.toString(36) + '-' + id()
     const scope = context && context.scope === 'background' ? 'background' : 'foreground'
     const turn = scope === 'background' ? Math.max(0, Number(context.turn) || 0) : Math.max(0, Number(coordinates && coordinates.turn) || 0)
+    const systemSections = Array.isArray(input.systemSections)
+      ? input.systemSections
+          .filter(item => item && typeof item === 'object' && typeof item.name === 'string' && Number.isInteger(item.start) && Number.isInteger(item.end) && item.start >= 0 && item.end > item.start)
+          .map(item => ({ name: item.name, start: item.start, end: item.end }))
+      : []
     const draft = {
       version: 2,
       id: requestId,
@@ -186,6 +204,7 @@ export function createModelRequestLog(options = {}) {
         : null,
       frame: coordinates && coordinates.frame ? JSON.parse(JSON.stringify(coordinates.frame)) : null,
       ...(context && context.window ? { window: { first: context.window.first, through: context.window.through } } : {}),
+      ...(systemSections.length ? { systemSections } : {}),
       bypassPlan: {
         id: str(chat.bypassPlanId || chat.runtimePresetSnapshot && chat.runtimePresetSnapshot.planId),
         name: str(chat.runtimePresetSnapshot && chat.runtimePresetSnapshot.planName),
@@ -197,7 +216,11 @@ export function createModelRequestLog(options = {}) {
     // text write. The queue changes only scheduling; it no longer stringifies MBs again.
     const serialized = JSON.stringify(draft)
     const record = JSON.parse(serialized)
+    const toolNames = requestToolNames(record.request.tools)
     const base = 'model-requests/' + chat.id + '/'
+    const createdKey = chat.id + ':' + requestId
+    if (runningCreatedAt.size >= 128) runningCreatedAt.delete(runningCreatedAt.keys().next().value)
+    runningCreatedAt.set(createdKey, stamp)
     // The body was cloned above; the model request itself must not wait for the disk.
     enqueue(chat.id, async function () {
       const bytes = Buffer.byteLength(serialized)
@@ -213,13 +236,16 @@ export function createModelRequestLog(options = {}) {
           chatId: chat.id,
           requests: retainRecentBodies(requests.concat([{
             id: requestId, scope, task: record.task, sessionId: record.sessionId,
+            provider: record.request.provider, model: record.request.model,
             turn: record.turn, agentTurn: record.agentTurn, step: record.step,
-            createdAt: record.createdAt, preset: record.preset, bytes, ...(record.window ? { window: record.window } : {})
+            createdAt: record.createdAt, preset: record.preset, bytes, toolNames, ...(record.window ? { window: record.window } : {})
           }]), Math.max(turn, record.agentTurn), pruned)
         }
       })
       for (const prunedId of pruned) await remove(base + prunedId + '.json')
       await ensureSessionOwner(record.sessionId, chat.id)
+      if (record.sessionId) options.onChange?.(record.sessionId, requestId + ':running')
+      if (chat.sessionId) options.onToolSurface?.(chat.sessionId, requestId)
     })
     return evidenceRecord({ ...draft, request: record.request, compatibility: record.compatibility, frame: record.frame })
   }
@@ -228,11 +254,16 @@ export function createModelRequestLog(options = {}) {
     return enqueue(str(input.chatId), function () { return completeNow(input) })
   }
   async function completeNow(input) {
-    const base = 'model-requests/' + str(input.chatId) + '/'
-    const path = base + str(input.id) + '.json'
-    const resultPath = base + str(input.id) + '.result.json'
+    const chatId = str(input.chatId)
+    const id = str(input.id)
+    const base = 'model-requests/' + chatId + '/'
+    const path = base + id + '.json'
+    const resultPath = base + id + '.result.json'
+    const createdKey = chatId + ':' + id
+    const cachedCreatedAt = runningCreatedAt.get(createdKey)
+    runningCreatedAt.delete(createdKey)
     // Old records have no sidecar. Read them once when completing, without rewriting.
-    const previous = await readJson(resultPath) || await readJson(path)
+    const previous = cachedCreatedAt !== undefined ? { createdAt: cachedCreatedAt } : (await readJson(resultPath) || await readJson(path))
     if (!previous) return null
     const completedAt = now()
     const createdAt = Number.isFinite(previous.createdAt) ? previous.createdAt : completedAt
@@ -252,6 +283,7 @@ export function createModelRequestLog(options = {}) {
       }
     }
     await writeJson(resultPath, result)
+    if (input.sessionId) options.onChange?.(input.sessionId, id + ':' + result.status)
     // Callers needing the full request use evidence(); completion returns only state.
     return result
   }
@@ -280,6 +312,55 @@ export function createModelRequestLog(options = {}) {
     const index = await readJson('model-requests/' + chatId + '/index.json')
     return Array.isArray(index?.requests) ? index.requests : []
   }
+  async function sessionBilling(chatId, sessionId, quote) {
+    const base = 'model-requests/' + chatId + '/'
+    const prices = new Map(), tasks = new Map()
+    let cache = null, unpriced = 0, priced = 0, total = 0
+    for (const entry of await list(chatId)) {
+      const result = await readJson(base + entry.id + '.result.json')
+      const usage = result?.usage
+      if (entry.scope === 'foreground' && entry.sessionId === sessionId) {
+        const minutes = usage?.cacheWrite5mTokens > 0 ? 5 : usage?.cacheWrite1hTokens > 0 ? 60 : null
+        cache = minutes ? { minutes, startedAt: entry.createdAt } : null
+      }
+      if (!usage) { if (result?.status !== 'running') unpriced++; continue }
+      let { provider, model } = entry
+      if ((!provider || !model) && !entry.pruned) {
+        const body = await readJson(base + entry.id + '.json')
+        provider = body?.request?.provider; model = body?.request?.model
+      }
+      if (!provider || !model) { unpriced++; continue }
+      const key = JSON.stringify([provider, model])
+      if (!prices.has(key)) prices.set(key, (await quote({ provider, model }))?.rates)
+      const rates = prices.get(key)
+      if (!rates) { unpriced++; continue }
+      const long = usage.cacheWrite1hTokens || 0
+      const usd = ((usage.inputTokens || 0) * rates.input + (usage.cacheReadTokens || 0) * rates.cacheRead +
+        ((usage.cacheWriteTokens || 0) - long) * rates.cacheWrite + long * rates.input * 2 + (usage.outputTokens || 0) * rates.output) / 1e6
+      tasks.set(entry.task, (tasks.get(entry.task) || 0) + usd)
+      total += usd; priced++
+    }
+    return { total: priced ? total : null, tasks: Object.fromEntries(tasks), unpriced, cache }
+  }
+  async function latestToolsByTask(chatId, sessionId) {
+    const entries = await list(chatId)
+    const byTask = new Map()
+    for (const entry of entries.toReversed()) {
+      if (entry.scope === 'foreground' && entry.sessionId !== sessionId) continue
+      const key = entry.scope + ':' + entry.task
+      if (!byTask.has(key) && (!entry.pruned || Array.isArray(entry.toolNames))) byTask.set(key, entry)
+    }
+    return (await Promise.all([...byTask.values()].map(async entry => {
+      let names = entry.toolNames
+      if (!Array.isArray(names)) {
+        // Older index rows do not have a tool summary. Read just the last available body per task.
+        const record = await readJson('model-requests/' + chatId + '/' + entry.id + '.json')
+        if (!record) return null
+        names = requestToolNames(record.request?.tools)
+      }
+      return { scope: entry.scope, task: entry.task, createdAt: entry.createdAt, turn: entry.turn, step: entry.step, names }
+    }))).filter(Boolean)
+  }
   async function detail(chatId, id) {
     const entries = await list(chatId)
     const entry = entries.find(item => item.id === id)
@@ -290,20 +371,97 @@ export function createModelRequestLog(options = {}) {
     if (!record) throw new Error('请求记录已缺失')
     return evidenceRecord(record, await readJson(base + id + '.result.json'))
   }
-  async function latest(chatId, knownId, sessionId) {
+  function isForegroundTurnEntry(item) {
+    return (Number(item?.turn) || 0) > 0 || (Number(item?.agentTurn) || 0) > 0
+  }
+  function filterEntriesForScope(entries, sessionId, options = {}) {
+    const requestedScope = options && (options.scope === 'foreground' || options.scope === 'background') ? options.scope : ''
+    let matched = (Array.isArray(entries) ? entries : []).filter(item => {
+      // 前台切换查看本局后台上下文时，后台条目的 sessionId 属于后台子代理而非前台会话
+      if (sessionId && item.sessionId && item.sessionId !== sessionId && requestedScope !== 'background') return false
+      if (requestedScope) return item.scope === requestedScope
+      return sessionId ? true : item.scope === 'foreground'
+    })
+    const primary = matched.filter(item => item.task !== 'compaction')
+    if (primary.length > 0) matched = primary
+    if (matched.some(item => item.scope === 'foreground' && isForegroundTurnEntry(item))) {
+      const foregroundTurns = matched.filter(item => item.scope !== 'foreground' || isForegroundTurnEntry(item))
+      if (foregroundTurns.length > 0) matched = foregroundTurns
+    }
+    return matched
+  }
+  async function latest(chatId, knownId, sessionId, options = {}) {
     const entries = await list(chatId)
-    const entry = entries.findLast(item => sessionId ? item.sessionId === sessionId : item.scope === 'foreground')
+    const matched = filterEntriesForScope(entries, sessionId, options)
+    const entry = matched.at(-1)
     if (!entry) return null
-    if (knownId === entry.id) return { unchanged: true, id: entry.id }
     const base = 'model-requests/' + chatId + '/'
+    const result = await readJson(base + entry.id + '.result.json')
+    const currentStatus = result?.status || 'running'
+    const knownStatus = options && typeof options.knownStatus === 'string' ? options.knownStatus : ''
+    if (knownId === entry.id && (!knownStatus || knownStatus === currentStatus)) return { unchanged: true, id: entry.id }
     const record = await readJson(base + entry.id + '.json')
-    return record ? evidenceRecord(record, await readJson(base + entry.id + '.result.json')) : null
+    if (!record) return null
+    const full = evidenceRecord(record, result)
+    let previousEntry = null
+    for (let i = matched.length - 2; i >= 0; i--) {
+      const candidate = matched[i]
+      if (!candidate) continue
+      if (candidate.scope !== entry.scope) continue
+      if ((candidate.task === 'compaction') !== (entry.task === 'compaction')) continue
+      previousEntry = candidate
+      break
+    }
+    const diffKey = JSON.stringify([chatId, entry.id, previousEntry?.id, Boolean(previousEntry?.pruned)])
+    let prefix = cacheDiffs.get(diffKey)
+    if (!prefix) {
+      const previousRecord = previousEntry && !previousEntry.pruned ? await readJson(base + previousEntry.id + '.json') : null
+      prefix = compareRequestCachePrefix(full, previousRecord, previousEntry)
+    }
+    rememberCacheDiff(diffKey, prefix)
+    // The prefix is immutable, but usage arrives separately when the request completes.
+    return { ...full, cacheDiff: withRequestCacheUsage(prefix, full.usage) }
   }
-  async function latestForSession(sessionId, knownId, fallbackChatId) {
+  async function recentSeries(chatId, options = {}) {
+    if (!chatId) return []
+    const entries = Array.isArray(options.entries) ? options.entries : await list(chatId)
+    let matched = filterEntriesForScope(entries, options.sessionId, {
+      scope: options.scope === 'background' ? 'background' : 'foreground'
+    })
+    matched = matched.filter(item => item.task !== 'compaction')
+    const rawLimit = Number(options.limit)
+    const limit = Math.max(1, Math.min(24, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 12))
+    const slice = matched.slice(-limit)
+    const base = 'model-requests/' + chatId + '/'
+    const results = await Promise.all(slice.map(entry => readJson(base + entry.id + '.result.json')))
+    return slice.map((entry, index) => {
+      const result = results[index] || null
+      const usage = result && typeof result.usage === 'object' ? result.usage : null
+      const inputTokens = Number(usage?.inputTokens) || 0
+      const cacheReadTokens = Number(usage?.cacheReadTokens) || 0
+      const cacheWriteTokens = Number(usage?.cacheWriteTokens) || 0
+      const totalInput = inputTokens + cacheReadTokens + cacheWriteTokens
+      return {
+        id: entry.id,
+        turn: Number(entry.turn) || 0,
+        step: Number(entry.step) || 0,
+        createdAt: result?.createdAt || entry.createdAt || 0,
+        status: result?.status || 'running',
+        tokens: totalInput > 0 ? totalInput : null,
+        cacheReadTokens: usage ? cacheReadTokens : null
+      }
+    })
+  }
+  async function latestForSession(sessionId, knownId, fallbackChatId, options = {}) {
     if (!sessionId) return null;
-    const owner = await readJson('model-request-sessions/' + encodeURIComponent(sessionId) + '.json');
-    const chatId = owner?.chatId || fallbackChatId;
-    return chatId ? latest(chatId, knownId, sessionId) : null;
+    let chatId = sessionOwners.get(sessionId)
+    if (!chatId) {
+      const owner = await readJson('model-request-sessions/' + encodeURIComponent(sessionId) + '.json');
+      chatId = owner?.chatId || ''
+      if (chatId) rememberOwner(sessionId, chatId)
+    }
+    chatId = chatId || fallbackChatId;
+    return chatId ? latest(chatId, knownId, sessionId, options) : null;
   }
-  return Object.freeze({ record, complete, evidence, list, detail, latest, latestForSession, prune })
+  return Object.freeze({ record, complete, evidence, list, sessionBilling, detail, latest, latestToolsByTask, recentSeries, latestForSession, prune })
 }

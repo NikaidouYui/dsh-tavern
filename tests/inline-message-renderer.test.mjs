@@ -1,5 +1,5 @@
 import { announceHelperDocument } from './fixtures/helper-document-handshake.mjs'
-import { helperLoaderSource } from './fixtures/helper-loader-source.mjs'
+import { embeddedImageGlobals, helperLoaderSource } from './fixtures/helper-loader-source.mjs'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
@@ -488,7 +488,7 @@ test('trusted script UI uses host body and its installed draggable; isolation re
       __dshTavernHelperReady: Promise.resolve(), addEventListener() {}, __dshTavernResolveCompanionScriptsReady() {} }
     const document = client.buildTavernHelperScriptDocument({ trustedCardMode, scripts: [] })
     const loader = helperLoaderSource(document)
-    await vm.runInNewContext('(async()=>{' + loader + '})()', { window })
+    await vm.runInNewContext('(async()=>{' + loader + '})()', { ...embeddedImageGlobals(), window })
     assert.equal(preparedHost, trustedCardMode)
     assert.equal(window.$('body'), trustedCardMode ? hostBody : localBody)
     if (trustedCardMode) assert.equal(typeof window.$.fn.draggable, 'function')
@@ -497,15 +497,18 @@ test('trusted script UI uses host body and its installed draggable; isolation re
 
 test('trusted parent facade exposes real EJS readiness and restores the previous host on disposal', () => {
   const previous = { native: true }, host = { SillyTavern: previous }
-  const frame = { SillyTavern: { getContext: () => ({ extensionSettings: { EjsTemplate: { enabled: true } } }) }, TavernHelper: {} }
+  const frame = { SillyTavern: { getContext: () => ({ extensionSettings: { EjsTemplate: { enabled: true } } }) }, TavernHelper: {},
+    EjsTemplate: { getFeatures: () => ({ enabled: true }) } }
   const dispose = client.installTavernTrustedHostFacade(host, frame)
   assert.equal(host.SillyTavern.getContext().extensionSettings.EjsTemplate.enabled, true)
   frame.SillyTavern = { getContext: () => ({ extensionSettings: { EjsTemplate: { enabled: false } } }) }
   assert.equal(host.SillyTavern.getContext().extensionSettings.EjsTemplate.enabled, false)
   assert.equal(host.TavernHelper, frame.TavernHelper)
+  assert.equal(host.EjsTemplate, frame.EjsTemplate)
   dispose()
   assert.equal(host.SillyTavern, previous)
   assert.equal(Object.hasOwn(host, 'TavernHelper'), false)
+  assert.equal(Object.hasOwn(host, 'EjsTemplate'), false)
 })
 
 test('trusted #chat compatibility mount measures as the conversation pane', () => {
@@ -753,6 +756,17 @@ test('正式会话支持分步 /send 与 /trigger await=true|false', async () =>
   assert.equal(calls[0][2], calls[1][2])
 })
 
+test('消息 iframe 的 EjsTemplate 读取当前上下文中的模板开关', () => {
+  const context = { messages: [], extensionSettings: { EjsTemplate: { generate_enabled: false } } }
+  const html = client.buildTavernFrameDocument({ content: '<div>floor</div>', helperContext: context })
+  const script = html.match(/<script data-dsh-tavern-frame-chat-context>([\s\S]*?)<\/script>/)[1]
+  const window = { SillyTavern: {}, __dshTavernReadHelperContext: () => context }
+  vm.runInNewContext(script, { window, structuredClone })
+  assert.deepEqual({ ...window.EjsTemplate.getFeatures() }, { enabled: true, generate_enabled: false, render_enabled: true })
+  context.extensionSettings = { EjsTemplate: { enabled: false } }
+  assert.deepEqual({ ...window.EjsTemplate.getFeatures() }, { enabled: false, generate_enabled: true, render_enabled: true })
+})
+
 test('消息 iframe 在 /trigger 前触发 GENERATION_AFTER_COMMANDS 并排空 injectPrompts', async () => {
   const html = client.buildTavernFrameDocument({ content: '<div>floor</div>', token: 'msg-prompt-token', helperContext: { messages: [] }, turn: 1 })
   const helperScript = html.match(/<script data-dsh-tavern-helper>([\s\S]*?)<\/script>/)[1]
@@ -870,4 +884,36 @@ test('iframe 默认元素样式放入底层 @layer dsh-tavern-base，避免无�
   })
   assert.match(doc, /@layer dsh-tavern-base,theme,base,components,utilities;/)
   assert.match(doc, /@layer dsh-tavern-base\{[\s\S]*?img,video,svg,canvas\{max-width:100%;height:auto\}[\s\S]*?\}<\/style>/)
+})
+
+test('卡片音频从 raw.githubusercontent.com 加载失败时改用 jsDelivr 同一提交的地址', async t => {
+  const { JSDOM } = await import('jsdom')
+  const script = client.buildTavernFrameDocument({ content: '' }).match(/<script data-dsh-tavern-static-cache>([\s\S]*?)<\/script>/)[1]
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { runScripts: 'outside-only', url: 'https://tavern.example/' })
+  t.after(() => dom.window.close())
+  const { window } = dom, { document } = window
+  window.eval(script)
+  const raw = 'https://raw.githubusercontent.com/1798547983tt/re0/3a7a36a3e16809e8d53faabb2a453a5d48f30abd/music/Memento.mp3'
+  const mirror = 'https://cdn.jsdelivr.net/gh/1798547983tt/re0@3a7a36a3e16809e8d53faabb2a453a5d48f30abd/music/Memento.mp3'
+
+  const audio = new window.Audio()
+  audio.src = raw
+  assert.equal(audio.src, raw, '媒体保持原生地址以便流式播放')
+  audio.dispatchEvent(new window.Event('error'))
+  assert.equal(audio.src, mirror)
+  audio.dispatchEvent(new window.Event('error'))
+  assert.equal(audio.src, mirror, '镜像也失败时不再循环重试')
+
+  const element = document.createElement('audio')
+  element.setAttribute('src', raw)
+  element.dispatchEvent(new window.Event('error'))
+  assert.equal(element.src, mirror)
+
+  document.body.insertAdjacentHTML('beforeend', '<audio src="' + raw + '"></audio><audio src="https://media.example/a.mp3"></audio>')
+  await new Promise(resolve => window.setTimeout(resolve, 0))
+  const [inserted, other] = document.querySelectorAll('body > audio')
+  inserted.dispatchEvent(new window.Event('error'))
+  assert.equal(inserted.src, mirror)
+  other.dispatchEvent(new window.Event('error'))
+  assert.equal(other.src, 'https://media.example/a.mp3')
 })

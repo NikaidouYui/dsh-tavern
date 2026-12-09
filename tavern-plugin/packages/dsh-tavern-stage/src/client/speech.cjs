@@ -1,12 +1,13 @@
 // Stage speech identity and lookahead policy; the shared player owns synthesis and playback.
-function createStageSpeech({player,available=()=>false,speechInput,character:characterOf,language,open,allowed}={}) {
+function createStageSpeech({player,available=()=>false,subscribe=()=>()=>{},speechInput,character:characterOf,language,open,allowed}={}) {
 let closed=false;
 function readVoice(sessionId,input){
     if(closed)return Promise.reject(Object.assign(new Error('Stage speech disposed'),{name:'AbortError'}));
     return open(sessionId,input);
 }
 // A line over covered words (descriptor.cover, the controller's text marks): synthesized whole and turned down under noise
-// where a cover is still shut (stage-audio.js mask); a voice that reads other words (a translation) is not heard.
+// where a cover is still shut (stage-audio.js mask); a voice that reads other words (a translation) is covered where the
+// shown words fall (text-marks.cjs textMarkVoice), so it still plays and auto mode waits for it.
 // (the stage bundle defines stageTextMarks; a page fixture that loads this file alone has no marks)
 const voiceMarks = typeof stageTextMarks !== 'undefined' ? stageTextMarks : typeof require === 'function' ? require('../../../dsh-presentation-protocol/src/text-marks.cjs') : null;
 function covered(request, cover) {
@@ -29,8 +30,8 @@ function stageVoiceHandle(sessionId, descriptor, config, paragraphId, availabili
     const selectionKey=descriptor.lineIdentity ? JSON.stringify([sessionId,...descriptor.lineIdentity]) : undefined;
     const request = covered({...input, owner, id, selectionKey, cacheKey:JSON.stringify([cacheKey,selectionKey])}, descriptor.cover);
     if (!request) return null;
-    const resource = () => readVoice(sessionId,input.general ? {general:true} : {alias:character.alias});
-    return {...request, prefetch:() => closed ? Promise.resolve() : player.prefetch(resource, request),
+    const resource = () => readVoice(sessionId,input.general ? {general:true} : character.lent ? {alias:character.alias,figure:character.ref} : {alias:character.alias});
+    return {...request, prefetch:() => closed ? Promise.resolve() : player.prefetch(resource, request), retryIn:() => player.retryIn(request),
         click:options => closed ? Promise.resolve() : player.play(resource, {...request, handoff:options?.handoff === true, automatic:options?.automatic === true})};
 }
 
@@ -50,7 +51,7 @@ function stageNarratorHandle(sessionId, descriptor, config, paragraphId, availab
     if (!request) return null;
     const resource = () => readVoice(sessionId,{narrator:true});
     // options.id: a 履历 narration row plays its pages under the row's one id (galBacklogNarration).
-    return {...request, narration:true, prefetch:() => closed ? Promise.resolve() : player.prefetch(resource, request),
+    return {...request, narration:true, prefetch:() => closed ? Promise.resolve() : player.prefetch(resource, request), retryIn:() => player.retryIn(request),
         click:options => closed ? Promise.resolve() : player.play(resource, {...request, id:options?.id || id, handoff:options?.handoff === true, automatic:options?.automatic === true})};
 }
 
@@ -74,8 +75,8 @@ function stageVoiceWindowFromIndex(sessionId,index,turn,pages,page,config,limit 
     return handles;
 }
 
-function stop(sessionId){if(!closed && player?.get()?.owner===sessionId+':stage')player.stopPlayback();}
-return {handle:stageVoiceHandle,window:stageVoiceWindowFromIndex,available:()=>!closed&&available(),allowed,
+function stop(sessionId){if(!closed)player?.stopPlayback(sessionId+':stage');}
+return {handle:stageVoiceHandle,window:stageVoiceWindowFromIndex,available:()=>!closed&&available(),subscribe,allowed,
     retain:handles=>{if(!closed)player.cancelPrefetch(handles);},stop,stopPlayback:stop,
     dispose(){closed=true;}};
 }

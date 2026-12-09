@@ -8,6 +8,7 @@ export interface ImageChannel {
 export interface ImageConfiguration {
   promptSystem?: 'workbench' | 'worldbook'; randomPromptTemplates?: boolean; randomTemplateIds?: string[];
   imageBackend: string; activeImageChannel?: string; imageChannels: ImageChannel[]; maxImageBytes?: number;
+  imageStoryResolution?: string; negativePromptEnabled?: boolean;
   activePromptPreset?: string; promptMode?: string; promptPresets?: unknown[]; promptDefault?: unknown;
   activePreset?: string; stylePresets?: unknown[]; styleArtists?: string; styleNegative?: string;
   promptManualPositive?: string; promptManualNegative?: string; promptEntries?: unknown[];
@@ -44,6 +45,10 @@ export interface ComposedImagePrompt {
 export interface PromptPresetSummary {
   id: string; name: string; origin: 'builtin' | 'registered' | 'saved'; source?: string;
   status: 'stable' | 'experimental';
+  /** Whether it paints a style (not 'no-style' nor a structured scene template). */
+  addsStyle: boolean;
+  /** The preset selected in the settings. */
+  active?: true;
   /** Usages with their own style text; text without a usage applies to every request. */
   usages: string[];
 }
@@ -53,11 +58,13 @@ export interface ImageGenerator {
   status(input?: { modelId?: string }): ImageStatus;
   /** Read-only list of the style presets `generate({ promptPreset })` accepts. */
   presets(): PromptPresetSummary[];
+  /** Register a read-only style a host carries (a card's or a pack's own); returns the undo. */
+  registerPreset(definition: import('./modules.js').PromptPresetDefinition): () => void;
   generate(input: GenerateRequest): Promise<ImageResult>;
 }
 export type ImageAdapter = (channel: ImageChannel, request: {
   positive: string; negative?: string; promptMode?: string; references: ImageReference[]; width?: number; height?: number; exactSize: true;
-  seed?: number; steps?: number; cfg?: number;
+  seed?: number; steps?: number; cfg?: number; resolutionOverride?: boolean; negativePromptEnabled?: boolean;
   background?: string; quality?: string;
 }, options: { signal?: AbortSignal; maxImageBytes?: number }) => Promise<{ bytes: Uint8Array; mediaType: string; seed?: number; usage?: Record<string, unknown> }>;
 /** Server-side, stateless online generator. No UI, jobs, gallery or story hooks are installed. */

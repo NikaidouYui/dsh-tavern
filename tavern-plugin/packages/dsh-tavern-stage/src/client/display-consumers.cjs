@@ -2,8 +2,11 @@
 function createStageDisplayConsumers({React,displays,ambience,sfx,voice}){
 let disposed=false;const instances=new Set();
 // The runner awaits these actual consumer acknowledgements before retiring outgoing pins.
-function useStageConsumers(sessionId, store, onEvent, performanceAdapter, cgAdapter, modAdapter) {
+// voiceCover(value, token, state): the voice a shown page speaks, as the stage reads that page's voice (controller.cjs
+// stageShownVoice: over its covered words) - the line it plays is the one the stage's AUTO waits for.
+function useStageConsumers(sessionId, store, onEvent, performanceAdapter, cgAdapter, modAdapter, voiceCover) {
     const event = React.useRef(onEvent); event.current = onEvent;
+    const coverSink=React.useRef(voiceCover);coverSink.current=voiceCover;
     const performanceSink=React.useRef(performanceAdapter);performanceSink.current=performanceAdapter;
     const cgSink=React.useRef(cgAdapter);cgSink.current=cgAdapter;
     const modSink=React.useRef(modAdapter);modSink.current=modAdapter;
@@ -44,8 +47,10 @@ function useStageConsumers(sessionId, store, onEvent, performanceAdapter, cgAdap
                 if (store.getSnapshot().accepted.cg && ['act','emote','focus'].includes(value.kind)) return;
                 if (value.kind === 'voice') {
                     const state=store.getSnapshot();
-                    if(!voice.allowed(state.director,token.anchor.para,state.settings?.config?.stage?.director===true))return;
-                    const handle = voice.handle(sessionId, value, state.settings?.config, token.anchor.paragraphId);
+                    // the runtime already waited for the page's direction (runtime-kernel.cjs stageVoiceDirectionComing); a phone
+                    // page that direction chose since still never speaks on the stage.
+                    if(!voice.allowed(state.director,token.anchor.para,state.settings?.config?.stage?.director===true,true))return;
+                    const handle = voice.handle(sessionId, coverSink.current ? coverSink.current(value, token, state) : value, state.settings?.config, token.anchor.paragraphId);
                     return handle?.click({handoff:true,automatic:true});
                 }
                 if (value.url) {
@@ -66,6 +71,7 @@ function useStageConsumers(sessionId, store, onEvent, performanceAdapter, cgAdap
         };
         const connection=displays.attach(sessionId,consume);
         display.current=connection;
+        const stopVoiceStatus=voice.subscribe(() => store.dispatch({type:'STAGE_VOICE_AVAILABLE', available:voice.available()}));
         let closed=false;
         const close=()=>{
             if(closed)return;closed=true;instances.delete(close);
@@ -73,13 +79,13 @@ function useStageConsumers(sessionId, store, onEvent, performanceAdapter, cgAdap
             if(display.current===connection)display.current=null;
             const errors=[];
             // Leaving the display preserves the scene's page-wide ambience and BGM.
-            for(const cleanup of [()=>store.dispatch({type:'STAGE_OPEN',opened:false}),()=>ambience.performance(null,true),()=>sfx.stop(),()=>voice.stop(sessionId)]){
+            for(const cleanup of [stopVoiceStatus,()=>store.dispatch({type:'STAGE_OPEN',opened:false}),()=>ambience.performance(null,true),()=>sfx.stop(),()=>voice.stop(sessionId)]){
                 try{cleanup();}catch(error){errors.push(error);}
             }
             if(errors.length)throw new AggregateError(errors,'Stage display cleanup failed');
         };
         instances.add(close);
-        try{store.dispatch({type:'STAGE_OPEN', opened:true, revealed:false});}
+        try{store.dispatch({type:'STAGE_OPEN', opened:true, revealed:false, voiceAvailable:voice.available()});}
         catch(error){try{close();}catch(cleanup){throw new AggregateError([error,cleanup],'Stage display startup failed');}throw error;}
         return close;
     }, [sessionId, store]);

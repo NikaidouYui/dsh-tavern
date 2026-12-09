@@ -1,30 +1,26 @@
 import { tavernStContract, projectPluginBody } from './domain/st-contract-service.js'
+import playFeatures from '../shared/play-features.cjs'
 import {installHttpStreamPatch} from './domain/http-stream-patch.js'
 import {selectSessionModel} from './domain/session-model-selection.js'
 import { promptSection } from './domain/prompt-section.js'
 import {createExtensionRequests} from './domain/extension-requests.js'
-import {createModelSlotRegistry} from './domain/model-slot-registry.js'
 import {mvuConditionHolds} from './domain/mvu-visibility.js'
 import {createPresentationObservers} from './domain/presentation-observers.js'
 import {createReplyStreamRewriters} from './domain/reply-stream-rewrite.js'
-import {createSpeechRecognitionHost} from './speech-recognition-host.js'
 import { installPluginSettingsMigration } from './settings-config.js'
 export { Config } from './settings-config.js'
-import { CORE_MODEL_MANIFESTS, modelSlotRows, resolveModelSlotOffered } from './domain/model-slots.js'
+import { createModelSlotRuntime } from './domain/model-slot-runtime.js'
 import { isWorldBookTemplateEntry, projectWorldBookTemplates } from './domain/worldbook-recall.js'
 import { createSkillTextContext } from './domain/skill-text-context.js'
-import { resolveWorldbookSkillChat } from './domain/worldbook-skill-scope.js'
-import { appendWorldbookSkillChanges } from './domain/worldbook-skill-changes.js'
 // Must stay first: it has to run before anything loads jsdom.
-import { createSessionViewProjection, sessionViewMessageFields } from './domain/session-view-projection.js'
+import { createSessionViewProjection, openingWindowReadOptions } from './domain/session-view-projection.js'
 import { restoreGameModeForeground } from './domain/game-mode-foreground.js'
 import { createNetworkToolPolicy, installNetworkToolPolicy } from './domain/network-tools.js'
 import { clearRetiredSearchProvider } from './domain/retired-search-provider.js'
 import { createConversationBackgroundSettings } from './domain/conversation-background-settings.js'
 import { createChatWrites } from './domain/chat-writes.js'
-import { upgradeReferences, upgradedAnchor } from './domain/session-upgrade-references.js'
 import { createGameSaveImporter } from './domain/game-save-import.js'
-import { createGameSaveSnapshot } from './domain/game-save-snapshot.js'
+import { assertGameSaveExportable, createGameSaveSnapshot } from './domain/game-save-snapshot.js'
 import { createGameSaveResources } from './domain/game-save-resources.js'
 import { createCardEditor, CARD_PROJECTION_REVISIONS, cardProjectionRevisionOf, bumpCardProjectionState } from './domain/card-editor.js'
 import { ensureSessionVariableDirectory } from './domain/session-variable-directory.js'
@@ -39,7 +35,8 @@ import { registerRequestHooks } from './hooks/request.js'
 import { createWholeReadGuard, scopeTurnHooks } from './domain/whole-read-guard.js'
 import { createChatReads } from './domain/chat-reads.js'
 import { diffJson } from './domain/json-mutation.js'
-import { runningUserPlugins, loaderOrigin, reconcileUserPluginsAtStartup, loaderReload, readPatchedUserPlugins, syncUserPlugins, watchUserPlugins, userPluginPaths } from './domain/user-plugins.js'
+import { DISABLED_FILE, runningUserPlugins, loaderOrigin, userPluginPaths } from './domain/user-plugins.js'
+import { createCardPluginRuntime } from './domain/card-plugin-runtime.js'
 import { createUserPluginInstaller } from './domain/user-plugin-install.js'
 import { createPluginDataStore } from './domain/plugin-data-store.js'
 import { createPluginAssets } from './domain/plugin-assets.js'
@@ -48,13 +45,14 @@ import { registerTurnLifecycleHooks } from './hooks/turn-lifecycle.js'
 import { createNarrativeDamper, readDamperStateSnapshot } from './domain/narrative-damper.js'
 import { createDamperSettings } from './domain/damper-settings.js'
 import { registerGameplayTools } from './tools/gameplay.js'
-import { cardGoverns, cardOffer, modTools, withModHidden } from './mod-tools.js'
+import { cardGoverns, cardOffer, cardVariableRules, cardWriteGate, modTools } from './mod-tools.js'
 import { settleToolResults, toolResultTexts, toolSettlementContext } from './domain/tool-settlement-context.js'
-import { registerUserProfileTools } from './tools/user-profile.js'
 import { registerSkillTools } from './tools/skills.js'
 import { registerCardReadingTools } from './tools/card-reading.js'
 import { registerCardCoverTools } from './tools/card-cover.js'
+import { registerCardMigrationTools } from './tools/card-migration.js'
 import { createCardValidationCheck } from './tools/card-validation-check.js'
+import { validateCardFile } from './domain/card-validation.js'
 import { createSkillGatedTools } from './domain/skill-gated-tools.js'
 import { registerPlayChatTool } from './tools/play-chat.js'
 import { registerRuntimeHealthTool } from './tools/runtime-health.js'
@@ -64,16 +62,13 @@ import { registerPresetTools } from './tools/preset.js'
 import { registerRegexLibraryTools } from './tools/regex-library.js'
 import { registerCardEditingTools } from './tools/card-editing.js'
 import { createConversationGuides } from './domain/conversation-guides.js'
-import { withConversationReadLane } from './domain/conversation-read-lanes.js'
-import {recoverRuntimeHistory as recoverHistory} from './domain/runtime-history-recovery.js'
+import { scheduleRuntimeHistoryRecovery } from './domain/runtime-history-recovery.js'
 import { createGuideLibrary } from './domain/guide-library.js'
 import { createRegexLibrary } from './domain/regex-library.js'
 import { createTavernRegexSettings } from './domain/regex-settings.js'
 import { createRegexManager } from './domain/regex-manager.js'
-import { copyJsonTree } from './domain/copy-json-tree.js'
 import { createCandidateContextReader } from './domain/candidate-context-reader.js'
 import { createCandidateWorldbookPreparation } from './domain/candidate-worldbook-preparation.js'
-import { createPlayWorldBook } from './domain/play-world-book.js'
 import { createTemplateWindowReader, templateStateFields } from './domain/template-window-reader.js'
 import { createSessionResourceAccess } from './domain/session-resource-access.js'
 import { createSaveUpgrade, detachSaveSessions, prepareSaveUpgrade, saveSessionIds, unreadySaveSessions } from './domain/save-upgrade.js'
@@ -84,18 +79,15 @@ import { installHostTurnRailFilter } from './domain/host-turn-rail.js'
 import { createBoundedHistory, readRecentWindow, readRowsAt, storyContextMessageFields, windowCoversHistory } from './domain/bounded-history.js'
 import { createStoryTranscriptReader, storyTranscriptMessageFields } from './domain/story-transcript-reader.js'
 import { createHelperHistoryAccess } from './domain/helper-history-access.js'
-import { isScopedMessages } from './domain/scoped-messages.js'
-import {registerVariableReadTool} from './domain/read-variables.js'
-import { createBackgroundSessionRetirement, installRetiredBackgroundFilter, installRetiredCatalogView } from './domain/background-session-retirement.js'
-import { createBackgroundCatalogBackfill } from './domain/background-catalog.js'
-import { createBranchOriginRepair } from './domain/branch-origin-repair.js'
-import { createDirectorDescriptorRepair } from './domain/director-descriptor-repair.js'
+import { fillScopedMessages, isScopedMessages, unloadedMessageIndices } from './domain/scoped-messages.js'
+import { readVariables, registerVariableReadTool, VARIABLE_READ_TOOL } from './domain/read-variables.js'
+import { installBackgroundSessionLifecycle } from './domain/background-session-lifecycle.js'
+import { startLegacySessionRepairs } from './domain/legacy-session-repairs.js'
 import { createGameTitles } from './domain/game-titles.js'
 import { createCardMemory, CARD_MEMORY_TOOLS } from '../packages/dsh-tavern-card-memory/index.js'
 import { installSkillCatalogSessionScope } from './domain/skill-catalog-session-scope.js'
 import { projectCardSummary } from './domain/card-preparation.js'
 import { createCardSummaryCache } from './domain/card-summary-cache.js'
-import { openingPreviewPayload } from './domain/opening-transport.js'
 import { createLiveCardUpdate } from './domain/live-card-update.js'
 import { createSessionViewReader, createSessionChatReader } from './domain/session-view-reader.js'
 import { createSettlementJobs } from './domain/settlement-jobs.js'
@@ -111,83 +103,81 @@ import { installHostSubprocessPatch } from './domain/host-subprocess-patch.js'
 import { installSessionLogAutoRepair, repairStoredSessionLog } from './domain/session-log-repair.js'
 import { measureForegroundPressure } from './domain/foreground-context-pressure.js'
 import { replaceSessionSurface } from './domain/session-surface-mutations.js'
-import { createPresetDiagnostics } from './domain/preset-diagnostics.js'
 import { materializeSnapshotDocuments } from './domain/preset-snapshot-pool.js'
 import { createRequestPerformance } from './domain/request-performance.js'
 import { createFrameStorage } from './domain/frame-storage.js'
 import { createScriptReader } from './domain/script-reader.js'
 import { createScriptNavigation } from './domain/script-navigation.js'
+import { createBoundScriptActivation } from './domain/bound-script-activation.js'
 import { createSessionInventory } from './domain/session-inventory.js'
 import { createSessionViewSync } from './domain/session-view-sync.js'
-import { createCharacterDesignPublisher } from './domain/character-design-worldbook.js'
-import { createManualCharacterDesign } from './domain/manual-character-design.js'
+import { createCharacterDesignPublisher, removeCharacterDesignWorldbook } from './domain/character-design-worldbook.js'
 import { prepareTemplateHistory, synchronizeTemplateHistory } from './domain/template-history.js'
 import { createServerTemplateSync, serverTemplateSyncState } from './domain/server-template-sync.js'
 import { createServerTemplateRuntime } from './domain/server-template-runtime.js'
-import { createForegroundStyleReferenceTool, foregroundStyleReferencePrompt, rememberStyleReference } from './domain/style-reference.js'
+import { STYLE_REFERENCE_TOOL_NAME } from './domain/style-reference-protocol.cjs'
+import { createStyleReferenceRecall } from './domain/style-reference-recall.js'
 import { adoptConversationFeatures, adoptConversationBackground } from './domain/conversation-background.js'
 import { clearLegacyTavernDefault } from './domain/legacy-agent-default.js'
-import { conversationStateAtMessage, conversationStateAtTurn, conversationForkBoundary, conversationDuplicateBoundary, FORK_BOUNDARY_MISSING, FORK_BOUNDARY_UNSAFE } from './domain/conversation-fork-point.js'
-import { legacyMessageUid } from './domain/message-uid.js'
-import { createCardResponseTest } from './domain/card-response-test.js'
 import { createGameplayApi } from './gameplay-api.js'
-import { cardOpeningChoices } from './domain/card-openings.js'
 import { projectCardPageOpening } from './domain/card-page-opening.js'
-import { marked } from 'marked'
 import { resolveAgentCompaction, compactNativePlayIfNeeded } from './agent-compaction.js'
 import { warnCompactionPressureOnce } from './domain/compaction-pressure-guard.js'
 import { compactForegroundIfNeeded } from './domain/foreground-compaction.js'
 import { compactBackgroundIfNeeded, measureBackgroundBudget } from './domain/background-compaction.js'
 import { createAutoCompaction, installCompactionPolicy } from './domain/auto-compaction.js'
 import { RETAINED_ROUNDS_WINDOW_SHARE, STORY_VOLUMES_WINDOW_SHARE, storyHistoryFullyRetained, estimateStoryTokens } from './domain/story-compaction.js'
+import { chatHistoryFullyRetained, compactChatHistory, measureChatContextPressure } from './domain/chat-compaction.js'
+import { ensureMessageUid } from './domain/message-uid.js'
 import { createPerformanceDiagnostics } from './domain/performance-diagnostics.js'
 import { createBackgroundSuppressionReader } from './domain/background-surface.js'
 import { ensureCardWorkspaceMessage } from './domain/card-workspace-message.js'
 import { createPromptTemplateGlobalVariables } from './domain/prompt-template-global-variables.js'
 import { createTavernApiDiagnostics } from './domain/tavern-api-diagnostics.js'
-import { generateHelper, generateHelperRaw, defaultOrderedRawConfig } from './domain/helper-generation.js'
-import { validateHelperGenerateConfig, resolveHelperGenerationPreset } from './domain/helper-generation-prompts.js'
+import { resolveHelperGenerationPreset } from './domain/helper-generation-prompts.js'
 import { createHelperGenerationTasks } from './domain/helper-generation-tasks.js'
 import { createBodyEditor } from './domain/body-editor.js'
 import { createMessageDeletion } from './domain/message-deletion.js'
+import { createMessageVisibility } from './domain/message-visibility.js'
 import { appendHelperUserSessionContext } from './domain/helper-user-session-context.js'
 import { userMessageForTurn, requestIdForTurn, requestIdForMessages } from './domain/session-turn-input.js'
 import { createStoryReconciliation } from './domain/story-reconciliation.js'
 import { sessionOpeningDescriptor } from './domain/session-opening.js'
-import { scriptPromptScanText } from './domain/tavern-script-prompts.js'
-import { createOpeningPreparation } from './domain/opening-preparation.js'
+import { createWorkbenchResources } from './domain/workbench-resources.js'
+import { createCardOpeningRuntime } from './domain/card-opening-runtime.js'
 import { createChatHistoryImportService } from './domain/chat-history-import-service.js'
+import { createScriptLibrary } from './domain/script-library.js'
 import { appendSessionEvent, sessionEvents } from './domain/session-events.js'
 import { setAgentResolver } from './domain/agent-lookup.js'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { acquireHostSession, readHostSessionEvents, withHostAgent, withHostSession } from './host/sessions.js'
+import { acquireHostSession, readHostSessionEvents, withHostAgent } from './host/sessions.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createBackgroundAgentRunner, executeBackgroundCompaction } from './background-agent-runner.js'
-import { resolveRuntimePresetMacros } from './domain/runtime-presets.js'
+import { lastUserMessageOf, resolveRuntimePresetMacros } from './domain/runtime-presets.js'
 import { createApplicationUpdater } from './application-updater.js'
-import { CANDIDATE_SUBMIT_TOOL, SCRIPT_POINT_TOOL, SCRIPT_READ_TOOL, createCandidateGenerator, foregroundCandidatePrompt } from './domain/candidate-generation.js'
-import { computeSceneTarget, projectedSceneText } from './domain/scene-illustration.js'
+import { CANDIDATE_SUBMIT_TOOL, FOREGROUND_CHOICES_OPEN_TAG, SCRIPT_POINT_TOOL, SCRIPT_READ_TOOL, createCandidateGenerator, extractForegroundStoryChoices, foregroundCandidatePrompt } from './domain/candidate-generation.js'
+import { projectedSceneText } from './domain/scene-illustration.js'
 import { createPluginMedia } from './domain/plugin-media.js'
 import { createPluginMediaViews } from './domain/plugin-media-views.js'
 import { createAssetGeneration, assetGenerationResult } from './domain/asset-generation.js'
 import { createPluginData } from './domain/plugin-data.js'
-import { createPluginTurnReader, RECENT_FLOORS } from './domain/plugin-turns.js'
+import { createPluginTurnReader } from './domain/plugin-turns.js'
 import { createPluginVariableWriter } from './domain/plugin-variables.js'
 import { createTavernPluginApi } from './plugin-api.js'
+import { createWritingPreparationSources } from './domain/writing-preparation-sources.js'
 import { createSceneWorldbooks } from './domain/scene-worldbook.js'
-import { createSessionStablePrefixStorage, ensureSessionStablePrefix, readSessionStablePrefix } from './domain/session-stable-prefix.js'
+import { createSessionStablePrefixStorage, ensureSessionStablePrefix, readSessionStablePrefix, sessionStablePrefixSections, withCurrentWorldbook } from './domain/session-stable-prefix.js'
 import { waitForWritableSession } from './domain/agent-readiness.js'
 import { createCardDeletion } from './domain/card-deletion.js'
-import { createCardOrganization } from './domain/card-organization.js'
-import { countGamesByCard, orderCardsForLibrary } from './domain/card-list-order.js'
+import { createCardOrganization, createScriptOrganization } from './domain/card-organization.js'
+import { countGamesByCard, lastPlayedByCard, orderCardsForLibrary } from './domain/card-list-order.js'
 import { createCardPreparation,rawData } from './domain/card-preparation.js'
 import { cardAssetWorkspaceRevision, hasCardAssetBindings } from './card-asset-bindings.js'
 import { withoutPlayerChoices } from './domain/card-export-settings.js'
-import { withGlobalRegexScripts, composeTavernRegexScripts } from './domain/card-extension-reading.js'
-import { projectCardOpeningPreviews } from './domain/card-opening-previews.js'
+import { cardGameMode, withGlobalRegexScripts, composeTavernRegexScripts } from './domain/card-extension-reading.js'
 import { createConversationInitialization } from './domain/conversation-initialization.js'
-import { assertConversationForkable, conversationForkReceipt, forkConversationChat } from './domain/conversation-fork.js'
+import { createConversationForkRuntime } from './domain/conversation-fork-runtime.js'
 import { readBackgroundModelReasoning } from './domain/background-model-selection.js'
 import { createModelCalls } from './domain/model-calls.js'
 import { createPlayCardSnapshots } from './domain/play-card-snapshots.js'
@@ -199,7 +189,8 @@ import { createSessionSignalTransport } from './domain/session-signal-transport.
 import { createCandidateTasks } from './domain/candidate-tasks.js'
 import { createAutoChoices } from './domain/auto-choices.js'
 import { assistantResultForTurn } from './domain/session-turn-result.js'
-import { extractEpubText } from './domain/epub-text.js'
+import { prepareTextImport } from './domain/text-resource-import.js'
+import { createCardWorkspaceReader } from './domain/card-workspace-reader.js'
 import { createFileResourceStore, normalizeResourcePath } from './domain/file-resources.js'
 import { createMobileCardImport } from './domain/mobile-card-import.js'
 import { createForegroundHandoff } from './domain/foreground-handoff.js'
@@ -209,14 +200,16 @@ import { compactWholeTurnsNow } from './domain/whole-turn-maintenance.js'
 import { compactionFailureMessage } from './domain/compaction-failure.js'
 import { createForegroundFrameSessionAdapter } from './domain/foreground-frame-session-adapter.js'
 import { HISTORY_RECALL_TOOL, createHistoryRecall, renderHistoryRecall } from './domain/history-recall.js'
-import { createModelRequestLog } from './domain/model-request-log.js'
+import { createContextHost, projectContextHistory } from './domain/context-host.js'
+export { createContextHost, projectContextHistory }
+import { createModelRequestLog, MODEL_REQUEST_KEEP_TURNS, MODEL_REQUEST_KEEP_BYTES } from './domain/model-request-log.js'
 import { createDisplayRuntimeCoalescer } from './domain/display-runtime-coalescer.js'
 import { MVU_SUBMIT_UPDATE_TOOL, createMvuSettlementModule } from './domain/mvu-background-settlement.js'
 import { createMvuSettlementEngine } from './domain/mvu-settlement-engine.js'
-import { createPlainSettlementEngine } from './domain/plain-settlement-engine.js'
 import { createSettlementRun } from './domain/settlement-run.js'
+import { checkBackgroundTaskMinChars, latestAssistantReply } from './domain/background-task-min-chars.js'
 import { createSettlementParticipants } from './domain/settlement-participants.js'
-import { createSettlementControls } from './domain/settlement-controls.js'
+import { createSettlementControls, installSettlementSubagentStop } from './domain/settlement-controls.js'
 import { createMvuSettlementResume } from './domain/mvu-settlement-resume.js'
 import {
   CHARACTER_DESIGN_READ_TOOL,
@@ -228,30 +221,31 @@ import {
 import { createLedgerEditor } from './domain/ledger-editor.js'
 import { LEDGER_SUBMIT_TOOL } from './domain/story-ledger.js'
 import { createManualLedger } from './domain/manual-ledger.js'
-import { POSTURE_SUBMIT_TOOL } from './domain/posture-submission.js'
-import { bubbleCastLines } from './domain/cast-annotation.js'
 import { createPolishRecords } from './domain/polish-records.js'
 import { createPolishPrereview, createPolishReviewer } from './domain/polish-run.js'
 import { applyPolishEdits } from './domain/polish-review.js'
 import { createPlayCardUpdate } from './domain/card-auto-reload.js'
 import { createRuntimeLogBuffer, runtimeHealthReport } from './domain/runtime-health.js'
+import { createCastRuntime } from './domain/cast-runtime.js'
 import { createCastAssets } from './domain/cast-assets.js'
 import { createLineSpeech, createSpeechProviderBridge } from './domain/speech.js'
 import { speechAudioToWav } from './speech-wav.js'
+import { createSpeechRecognitionHost } from './speech-recognition-host.js'
 import { deploymentActivity } from './domain/deployment-activity.js'
-import { buildCharx, cardImport, cardImportFromCard, pngCardTextChunk, pngWithTextChunks } from './domain/card-assets.js'
 import { createAssetPacks } from './domain/asset-packs.js'
 import { createMediaStore } from '../packages/dsh-asset-library/lib/pack-v2/media-store.js'
 import { readCardArchive } from './domain/card-archive.js'
 import { openZipFile } from './domain/zip-file.js'
-import { createUploads } from './domain/uploads.js'
+import { createCardArchiveUploads, createUploads } from './domain/uploads.js'
 import { createCardPlugins, createCardPluginUpdates } from './domain/card-plugins.js'
 import { tmpdir } from 'node:os'
 import { createCardFiles } from './domain/card-files.js'
-import { createPostureItem, createSettlementItems } from './domain/background-pipeline.js'
+import { createCardStoryGraphs } from './domain/card-story-graph.js'
+import { createStoryGraphRuntime } from './domain/story-graph-runtime.js'
+import { createSettlementItems } from './domain/background-pipeline.js'
 import { createTavernCompatibilityDiagnosticStore } from './domain/tavern-compatibility-diagnostics.js'
-import { createMvuDiagnosticStore, createMvuDiagnosticExport } from './domain/mvu-diagnostics.js'
-import { createPlayChatDebugReference, readPlayChatDebugTurn } from './domain/play-chat-debug.js'
+import { createMvuDiagnosticStore } from './domain/mvu-diagnostics.js'
+import { createTavernLogExporter } from './domain/tavern-log-export.js'
 import { createSaveMaintenance } from './domain/save-maintenance.js'
 import { blockVisits, RELAYOUT_COLD_VISITS } from './domain/conversation-page-store.js'
 import { createServerScriptExecutor } from './domain/server-script-executor.js'
@@ -262,69 +256,75 @@ import { clearFailedTurnSurface, rollbackAvailability, reshadowRolledBackRounds,
 import { replyBody, voiceBackfillLines, voiceBackfillKept } from './domain/round-body.js'
 import { paragraphSpeech } from './domain/paragraph-speech.js'
 import { createDisplayRuntimeCapture } from './domain/display-runtime-capture.js'
-import { createPluginBodyGeneration, configuredBodyGeneration } from './domain/plugin-body-generation.js'
+import { createPluginBodyGeneration } from './domain/plugin-body-generation.js'
 import { regenerationFrameKey } from './domain/regeneration-frame-cache.js'
+import { resolveTurnGuides } from './domain/turn-guides.js'
 import { STORY_CONTEXT_TOOL_NAME, STORY_GENERATE_TOOL_NAME, createStoryContextTool, createStorySubmissionTool, foldStorySubmission, STORY_SUBMIT_TOOL_NAME } from './domain/story-tool-submission.js'
 import { readHistoryLayoutOverrideFile } from './domain/history-tool-call.js'
-import { installToolCallIdleTimeoutPatch, installToolProtocolFetchPatch } from './domain/tool-protocol-enforcement.js'
+import { installLlmAdapterPatches, installToolProtocolFetchPatch } from './domain/tool-protocol-enforcement.js'
 import { createTavernRetryLimiter } from './domain/tavern-retry-limiter.js'
 import { lastTavernHelperVariables, HELPER_MESSAGE_COLD_WINDOW } from './domain/tavern-helper-context.js'
 import { projectTavernHelperWorldbook } from './domain/tavern-helper-worldbook.js'
-import { projectTavernHelperScripts, hasTavernScriptRuntime } from './domain/tavern-helper-scripts.js'
+import { hasTavernScriptRuntime } from './domain/tavern-helper-scripts.js'
 import { createCardScripts } from './card-scripts.js'
-import { projectCardStage } from './domain/card-stage.js'
 import { createTavernScriptDispatch } from './domain/tavern-script-dispatch.js'
 import { createTavernExtensionSettings } from './domain/tavern-extension-settings.js'
 import { createDialogueBubblePresets, DEFAULT_BUBBLE_TEMPLATE } from './domain/dialogue-bubble-presets.js'
-import { bubbleCharacter } from '../src/client/bubble-line.cjs'
+import { bubbleCharacter, parseBubbles } from '../src/client/bubble-line.cjs'
+import { allocateFigureColor } from '../packages/dsh-asset-library/lib/asset-packs/figure.js'
 import { modLibrary } from './mod-library.js'
 import { normalizeBubbleConfig, bubbleVoiceSwitches, effectiveBubbleMoods, resolveBubbleMood, bubbleInstructionPreview, bubbleInjection, readDialogueBubblePlacement } from './domain/dialogue-bubbles.js'
-import { createCardStorage } from './card-storage.js'
+import { CARD_ID, createCardStorage } from './card-storage.js'
+import { createCardLeftovers } from './card-leftovers.js'
 import { isAbsolute, join as joinPath } from 'node:path'
 import { createStageChatCache } from './domain/stage-chat-cache.js'
 import { createStageReads, markStageRead, stageReadCarries, stageReadScope } from './domain/stage-read-projection.js'
 import { modStageContributions } from './domain/mods/stage-contributions.js'
 import {createOptionalStage} from './optional-stage.js'
 import {createStageSwitch} from './stage-switch.js'
-import {cardAssetExtensionPointer, readCardAssetExtension} from './domain/card-asset-bindings.js'
-import {activeStageSkin} from './domain/card-stage-settings.js'
+import {createAssetEngineSettings} from './asset-engine-settings-owner.js'
+import {cardAssetExtensionPointer, cardAssetExtensionView, readCardAssetExtension} from './domain/card-asset-bindings.js'
+import {activeStageSkin, cardBubbleChoice} from './domain/card-stage-settings.js'
+import {createForegroundCapabilities} from './domain/foreground-capabilities.js'
 import { createTavernScriptHostAdapter } from './domain/tavern-script-host-adapter.js'
 import { createTavernRemoteAssetPinStore } from './domain/tavern-remote-assets.js'
-import { OFFICIAL_MVU_VERSION, inspectOfficialMvuAsset } from './domain/official-mvu-assets.js'
 import { createTavernStaticResourceCache } from './domain/tavern-static-resource-cache.js'
 import { createRoundHistory } from './domain/round-history.js'
 import { buildBodyRegenerationMaterials } from './domain/body-regeneration-materials.js'
-import { createResourceWorkspaceProjection } from './domain/resource-workspace-projection.js'
 import { projectAgentContent, projectAgentMessageText, projectRuntimeReply } from './domain/runtime-content-projection.js'
 import { plainReplyProse } from './domain/reply-prose.js'
 import { createScriptContinuity } from './domain/script-continuity.js'
 import { scriptForState } from './domain/script-layout.js'
 import { appendWritingSkillState } from './domain/skill-visibility.js'
-import { createStoryTimeline, markCompactedParticipant } from './domain/story-timeline.js'
+import { closeBodyOperationAsTerminal, createStoryTimeline, isUncommittedBodyPlaceholder, retireUncommittedBodyPlaceholders } from './domain/story-timeline.js'
 import { resolveTavernDataRoot } from './domain/tavern-data.js'
 import { FileSystemSkillProvider } from '@deepseek-ai/dsh-skill-filesystem'
-import { createTavernSkillProvider } from './domain/tavern-skill-provider.js'
+import { createTavernSkillProvider, installTavernPlaySkillScope } from './domain/tavern-skill-provider.js'
 import { canonicalTavernSkillName, createTavernSkillModule } from './domain/tavern-skills.js'
 import { readZipEntries } from './domain/zip-entries.js'
 import { createGameFootprint } from './domain/game-footprint.js'
+import { createConversationDeletionWorkflow } from './domain/conversation-deletion.js'
+import { createForegroundSessionReaper } from './domain/foreground-session-reaper.js'
+import { createForegroundSessionRotation } from './domain/foreground-session-rotation.js'
 import { createGameSaveExporter } from './domain/game-save-export.js'
 import { existsSync, readFileSync } from 'node:fs'
-import { readdir, readFile, rm, mkdir, writeFile } from 'node:fs/promises'
+import { readdir, readFile, rm, mkdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 const TAVERN_PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 import { createTavernConversationRegistry } from './domain/tavern-conversation-registry.js'
+import { createConversationIndexStore } from './domain/conversation-index.js'
 import { installTavernTokenMeter } from './domain/tavern-token-meter.js'
 import { cordisToolNames, createTurnOrchestrator, dshFileToolNames } from './domain/turn-orchestration.js'
 import { resourceWorkspaceContext } from './domain/workspace-resources.js'
 import { createWorldBookLibrary } from './domain/worldbook-library.js'
+import { migrateChatBubbleTitles } from './domain/worldbook-entry-title.js'
 import { createWorldbookRecallLog } from './domain/worldbook-recall-log.js'
-import { createForegroundWorldbook } from './domain/foreground-worldbook.js'
-import { createWorldbookStrategies } from './domain/worldbook-strategies.js'
-import { createWorldbookFiles } from './domain/worldbook-files.js'
-import { registerWorldbookFileTools } from './tools/worldbook-files.js'
-import { projectVirtualWorldbookPrefix } from './domain/worldbook-virtual-state.js'
-import { installWorldbookSkillRead, nativeWorldbookReadAvailable } from './domain/worldbook-skill-read.js'
+import { installWorldbookHost } from './host/worldbook.js'
+import { resolveHostToolSchemas } from './host/tools.js'
+import { hasWorldbookCooldownHistory } from './domain/worldbook-auto-injection.js'
+import { normalizeDisabledForegroundTools, QUERY_LOREBOOK_TOOL, USE_SKILL_TOOL, WORLDBOOK_ACCESS_TOOLS, WORKBENCH_READ_LOREBOOK_TOOL, WORKBENCH_RUNTIME_TOOLS, WORKBENCH_UPDATE_LOREBOOK_TOOL } from './domain/foreground-tools.js'
+import { resolvePlayPluginCatalog } from './domain/play-request-policy.js'
 import {
   createBackgroundTaskCoordinator,
   isOpeningAwaitingSettlement
@@ -333,14 +333,16 @@ import { createProfileDataStore, TAVERN_SETTINGS_PATH } from './profile-data-sto
 import { createChatPersistence } from './domain/chat-persistence.js'
 import { createChatJournalStore } from './domain/chat-journal-store.js'
 import { createResourceGraph } from './domain/resource-graph.js'
-import { normalizeBackgroundTasks, applyTavernSettingsPatch, presentTavernSettings, resolveSystemPrompt } from './domain/tavern-settings.js'
+import { conversationUsesExpandedCandidates, providerParallelism } from './domain/tavern-settings.js'
+import { createProviderConcurrency } from './domain/provider-concurrency.js'
+import { createTavernSettingsRuntime } from './domain/tavern-settings-runtime.js'
 import { registerModelSamplingHook } from './hooks/model-sampling.js'
 import { createSettingsTransfer } from './domain/settings-transfer.js'
 import { createSystemPromptDocuments } from './domain/system-prompt-documents.js'
 // Runtime reads go through runtimePrompt() so panel overrides apply; the raw
 // file catalog only supplies built-in defaults.
-import { prompt as promptFile, SYSTEM_PROMPT_NAMES } from './prompt-catalog.js'
 import { activeCardPersonaText } from './domain/card-personas.js'
+import { boundPlayerPersonaChange, findPlayerPersona, playerPersonas } from './domain/player-personas.js'
 import { createMaintenanceHandlers } from './rpc/maintenance.js'
 import { createCardHandlers } from './rpc/cards.js'
 import { createTemplateHandlers } from './rpc/template.js'
@@ -353,11 +355,12 @@ import { createSettingsHandlers } from './rpc/settings.js'
 import { createGenerationStreamModeHandlers } from './rpc/generation-stream-mode.js'
 import { createPluginHandlers } from './rpc/plugins.js'
 import { createConversationHandlers } from './rpc/conversations.js'
-import { createPlayHandlers } from './rpc/play.js'
+import { createPlayHandlers, PLUGIN_REGENERATION_TARGET } from './rpc/play.js'
 import { createTransferHandlers } from './rpc/transfer.js'
 import { createImageCharacterHandlers } from './rpc/image-characters.js'
-import { followImageCharacters } from './image-character-follow.js'
-import { appearanceFromImageCharacter, findFigureImageCharacter, imageAliasesFromFigure, imageCharacterExtension } from './domain/image-character-appearance.js'
+import { createFigureRecords } from './image-character-records.js'
+import { createFigurePictures } from './image-character-pictures.js'
+import { appearanceFromImageCharacter, figurePackPictures, findFigureImageCharacter, imageCharacterExtension, imageCharacterFromFigure } from './domain/image-character-appearance.js'
 import { createTransferExportStore } from './domain/transfer-store.js'
 // dsh-tavern 宿主插件（profile 组合行）
 // RPC：同源 HTTP 路由 /api/dsh-tavern/<method>（客户端 fetch 调用）
@@ -369,222 +372,40 @@ function historyLayoutFile() {
   return path.join(process.env.DSH_HOME || path.join(process.env.HOME || '/', '.dsh'), 'tavern-history-layout.txt')
 }
 
-// Keep the existing recall algorithm; only its visible input is projected.
-export function projectContextHistory(chat, { anchor, scope }, display) {
-  if (chat.id !== scope.chatId || chat.timeline?.branchId !== anchor.branchId || String(chat.timeline?.revision) !== anchor.textVersion) {
-    throw Object.assign(new Error('History anchor is stale'), { code: 'TAVERN_SHARED_SNAPSHOT_UNAVAILABLE' })
+// The bubble projection lives in the stage package's files; a profile without that package keeps the core running with
+// bubbles off (an absent package, not a disabled stage: a disabled stage still has the files and keeps its bubbles).
+async function createCardStageIfPresent(options) {
+  try {return (await import('../packages/dsh-tavern-stage/lib/card-stage.js')).createCardStage(options)}
+  catch(error) {
+    if(error?.code !== 'ERR_MODULE_NOT_FOUND') throw error
+    const off = () => normalizeBubbleConfig({enabled:false})
+    return {bubbles:{read:async () => off(), snapshot:async () => ({config:off(), requireAvailable:off}), sync:async () => {}}}
   }
-  const end = chat.messages.findLastIndex(row => row.role === 'assistant' && Number(row.turn) === anchor.turn)
-  if (end < 0) throw new Error('History anchor has no committed round')
-  const messages = chat.messages.slice(0, end + 1).map(row => ({ ...row }))
-  if (anchor.para !== undefined) {
-    const body = display?.projections.find(row => row.turn === anchor.turn)?.body
-    if (!body?.displayUnits) throw new Error('Bound paragraph projection is unavailable')
-    messages[end].text = body.displayUnits.slice(0, anchor.para).map(unit => unit.text).join('\n\n')
-  }
-  return { ...chat, messages }
-}
-// Fork-only host binding. Declaration ownership remains in plugin-api; these are
-// ephemeral consumer handles, not another source registry.
-export function createContextHost({ pluginApi, chatForSession, recallHistoryForSession, callModel, runner }) {
-  const bindings = new Map(), shared = new Map()
-  let serial = 0, provider = null
-  const prepared = new Map()
-  function releasePrepared(sessionId) {
-    prepared.get(sessionId)?.release()
-    prepared.delete(sessionId)
-  }
-  function registerSharedProvider({ prepare }) {
-    if (typeof prepare !== 'function') throw new TypeError('Shared provider requires prepare')
-    if (provider) throw new Error('A shared provider is already registered')
-    const entry = { prepare, controller: new AbortController() }
-    provider = entry
-    return () => {
-      if (provider !== entry) return
-      provider = null
-      entry.controller.abort()
-      for (const sessionId of prepared.keys()) releasePrepared(sessionId)
-    }
-  }
-  async function prepareSharedContext(input) {
-    if (input.persistent !== true || input.member || input.ownPrefix === true) return
-    releasePrepared(input.sessionId)
-    const entry = provider
-    if (!entry || !input.requestAnchor) return
-    const signal = input.signal ? AbortSignal.any([input.signal, entry.controller.signal]) : entry.controller.signal
-    let removeAbort, bound
-    try {
-      signal.throwIfAborted()
-      const requestAnchor = structuredClone(input.requestAnchor)
-      const aborted = new Promise((_, reject) => {
-        const abort = () => reject(signal.reason)
-        signal.addEventListener('abort', abort, { once: true })
-        removeAbort = () => signal.removeEventListener('abort', abort)
-      })
-      const spec = await Promise.race([Promise.resolve().then(() => entry.prepare({ sessionId: input.sessionId, requestAnchor: structuredClone(requestAnchor), signal })), aborted])
-      signal.throwIfAborted()
-      if (spec == null) return
-      // Creation authority is fixed by the producer, never by the provider or current chat.
-      const installing = bind({ owner: spec.owner, name: spec.name, consumer: spec.consumer,
-        scope: { ...spec.scope, chatId: requestAnchor.chatId }, sessionId: input.sessionId, shared: true, signal,
-        anchor: { branchId: requestAnchor.branchId, turn: requestAnchor.turn, textVersion: String(requestAnchor.revision) } }).then(value => {
-        if (signal.aborted) { value.release(); signal.throwIfAborted() }
-        return value
-      })
-      bound = await Promise.race([installing, aborted])
-      signal.throwIfAborted()
-      prepared.set(input.sessionId, bound)
-    } catch (error) {
-      bound?.release()
-      if (!signal.aborted) console.warn('dsh-tavern: 共享后台准备失败', String(error?.message || error))
-      input.signal?.throwIfAborted()
-    } finally { removeAbort?.() }
-  }
-  const unavailable = () => Object.assign(new Error('Context binding is unavailable or stale'), { code: 'TAVERN_SHARED_SNAPSHOT_UNAVAILABLE' })
-  async function current(binding) {
-    if (!bindings.has(binding.token)) throw unavailable()
-    const chat = await chatForSession(binding.sessionId)
-    if (!chat || chat.id !== binding.scope.chatId || chat.timeline?.branchId !== binding.anchor.branchId ||
-      String(chat.timeline?.revision) !== binding.anchor.textVersion) throw unavailable()
-    return chat
-  }
-  async function view(binding) {
-    await current(binding)
-    const result = await pluginApi.resolveReadCapability({ ...binding, readHistory: async ({ args, signal }) => {
-      if (!args || Object.keys(args).some(key => !Object.hasOwn(HISTORY_RECALL_TOOL.parameters.properties, key)) ||
-        (args.turn !== undefined && (!Number.isSafeInteger(args.turn) || args.turn < 1 || args.turn > binding.anchor.turn))) {
-        throw new Error('Query exceeds the bound history scope')
-      }
-      signal?.throwIfAborted()
-      const value = await recallHistoryForSession(binding.sessionId, args, binding.scope, 'background', binding)
-      signal?.throwIfAborted()
-      return renderHistoryRecall(value)
-    } })
-    await current(binding)
-    if (!result || (binding.generation !== undefined && binding.generation !== result.generation)) throw unavailable()
-    binding.generation = result.generation
-    const guard = reader => async context => {
-      await view(binding)
-      const result = await reader(context)
-      await view(binding)
-      return result
-    }
-    return { ...result, generation: binding.serial + ':' + result.generation,
-      readHistory: guard(result.readHistory), readSource: guard(result.readSource) }
-  }
-  const get = token => { const binding = bindings.get(token); if (!binding) throw unavailable(); return binding }
-  async function runSharedTask({ binding: token, instruction, signal }) {
-    const binding = get(token)
-    if (shared.get(binding.sessionId) !== binding) throw unavailable()
-    await view(binding)
-    const result = await runner().runSharedTask({ sessionId: binding.sessionId, anchor: binding.anchor, instruction, signal })
-    await view(binding)
-    return result
-  }
-  async function readHistory({ binding: token, args, signal }) {
-    return (await view(get(token))).readHistory({ args, signal })
-  }
-  async function callWithTools({ binding: token, ...options }) {
-    const binding = get(token), capability = await view(binding)
-    const sourceTool = { name: 'tavern_read_source', description: 'Read an authorized source at or before the bound anchor.',
-      parameters: { type: 'object', additionalProperties: false, required: ['sourceId', 'turn'], properties: {
-        sourceId: { type: 'string', enum: capability.sources }, turn: { type: 'integer', minimum: 1 }, para: { type: 'integer', minimum: 0 }
-      } } }
-    const result = await callModel({ ...options, sessionId: binding.sessionId,
-      tools: [HISTORY_RECALL_TOOL, ...(capability.sources.length ? [sourceTool] : [])],
-      async onToolCall(call, { signal }) {
-        const args = JSON.parse(call.arguments)
-        const reader = call.name === HISTORY_RECALL_TOOL.name ? capability.readHistory
-          : call.name === sourceTool.name ? capability.readSource : null
-        if (!reader) throw new Error('Undeclared read tool')
-        const value = await reader({ args, signal })
-        return { content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] }
-      } })
-    await view(binding)
-    return result
-  }
-  async function bind({ owner, name, sessionId, consumer, anchor, scope = {}, shared: useShared = false, signal }) {
-    signal?.throwIfAborted()
-    if (!owner || !name || !sessionId || !consumer || !anchor?.branchId || typeof anchor.textVersion !== 'string' ||
-      !Number.isSafeInteger(anchor.turn) || anchor.turn < 1 ||
-      (anchor.para !== undefined && (!Number.isSafeInteger(anchor.para) || anchor.para < 0))) throw new TypeError('Explicit consumer and anchor required')
-    if (useShared && (shared.has(sessionId) || anchor.para !== undefined)) throw new Error('A shared binding must be unique and cover a full round')
-    const chat = await chatForSession(sessionId)
-    if (!chat || (scope.chatId !== undefined && scope.chatId !== chat.id) ||
-      (scope.branchId !== undefined && scope.branchId !== anchor.branchId) ||
-      anchor.turn > Number(chat.messages?.findLast(row => row.role === 'assistant')?.turn || 0)) throw unavailable()
-    signal?.throwIfAborted()
-    const token = Object.freeze({})
-    const binding = { token, serial: ++serial, owner, name, sessionId, consumer: structuredClone(consumer), anchor: structuredClone(anchor),
-      scope: { ...structuredClone(scope), chatId: chat.id, branchId: anchor.branchId, turn: anchor.turn, ...(anchor.para === undefined ? {} : { para: anchor.para }) } }
-    bindings.set(token, binding)
-    const release = () => { bindings.delete(token); if (shared.get(sessionId) === binding) shared.delete(sessionId) }
-    signal?.addEventListener('abort', release, { once: true })
-    try { await view(binding); signal?.throwIfAborted() } catch (error) { release(); throw error }
-    finally { signal?.removeEventListener('abort', release) }
-    if (useShared) shared.set(sessionId, binding)
-    return Object.freeze({ release,
-      runSharedTask: input => runSharedTask({ ...input, binding: token }),
-      readHistory: input => readHistory({ ...input, binding: token }),
-      callWithTools: input => callWithTools({ ...input, binding: token }) })
-  }
-  return Object.freeze({ bind, runSharedTask, readHistory, callWithTools, registerSharedProvider, prepareSharedContext,
-    requestAnchor(snapshot, taskRun) {
-      if (!provider && !shared.has(snapshot.sessionId)) return {}
-      return { requestAnchor: { chatId: snapshot.id, branchId: taskRun.basedOn.branchId, revision: taskRun.basedOn.revision,
-        turn: Number(snapshot.messages?.findLast(row => row.role === 'assistant')?.turn) || 0 } }
-    },
-    async resolveSharedTaskAnchor(input) {
-      const binding = shared.get(input.sessionId)
-      if (!binding) {
-        await input.onSharedContextUnavailable?.()
-        return null
-      }
-      const automatic = prepared.has(input.sessionId)
-      try {
-        await view(binding)
-        const anchor = input.requestAnchor
-        if (!anchor || anchor.chatId !== binding.scope.chatId || anchor.branchId !== binding.anchor.branchId ||
-          String(anchor.revision) !== binding.anchor.textVersion || anchor.turn !== binding.anchor.turn) throw unavailable()
-        return structuredClone(binding.anchor)
-      } catch (error) {
-        if (!automatic) throw error
-        releasePrepared(input.sessionId)
-        await input.onSharedContextUnavailable?.()
-        console.warn('dsh-tavern: 共享后台绑定失效', String(error?.message || error))
-        return null
-      }
-    },
-    async resolveSharedReadTools({ sessionId }) {
-      const binding = shared.get(sessionId)
-      if (!binding) return null
-      try { return await view(binding) } catch (error) {
-        if (prepared.has(sessionId)) {
-          releasePrepared(sessionId)
-          console.warn('dsh-tavern: 共享后台绑定失效', String(error?.message || error))
-          return null
-        }
-        if (error.code === 'TAVERN_SHARED_SNAPSHOT_UNAVAILABLE') return null
-        throw error
-      }
-    },
-    dispose() { provider?.controller.abort(); provider = null; prepared.clear(); bindings.clear(); shared.clear() }
-  })
 }
 export async function apply(ctx) {
   const restoreHttpStreams = installHttpStreamPatch()
   ctx.effect(() => restoreHttpStreams)
   // 插件侧的联网请求（更新检查、插件市场、内置搜索）都走 fetch，
-  // 而 Node 的 fetch 不认系统代理：启动时先应用一次，进程内所有请求生效。
-  try {
-    const { applySystemProxy, describeProxy } = await import('../../bin/system-proxy.mjs')
-    const proxy = applySystemProxy()
-    if (proxy?.source) console.log('dsh-tavern: ' + describeProxy(proxy))
-  } catch (error) { console.warn('dsh-tavern: 系统代理未能应用：' + (error?.message || error)) }
+  // 而 Node 的 fetch 不认系统代理：启动时安排应用一次，不阻塞主线程启动。
+  const applyProxyNow = async () => {
+    try {
+      const { applySystemProxy, describeProxy } = await import('../../bin/system-proxy.mjs')
+      const proxy = applySystemProxy()
+      if (proxy?.source) console.log('dsh-tavern: ' + describeProxy(proxy))
+    } catch (error) { console.warn('dsh-tavern: 系统代理未能应用：' + (error?.message || error)) }
+  }
+  const bootAppReady = ctx.get('appReady')
+  if (bootAppReady && typeof bootAppReady.onReady === 'function') {
+    let proxyFired = false
+    const unsubProxy = bootAppReady.onReady(() => { proxyFired = true; void applyProxyNow() })
+    if (!proxyFired) ctx.effect(() => () => unsubProxy?.(), 'dsh-tavern: deferred system proxy')
+  } else {
+    await applyProxyNow()
+  }
   const restoreToolProtocolFetch = installToolProtocolFetchPatch()
   ctx.effect(() => restoreToolProtocolFetch)
-  const restoreToolCallIdleTimeout = installToolCallIdleTimeoutPatch(ctx)
-  ctx.effect(() => restoreToolCallIdleTimeout)
+  const restoreLlmAdapters = installLlmAdapterPatches(ctx)
+  ctx.effect(() => restoreLlmAdapters)
   // Per-turn paths must not load a whole save; see whole-read-guard.js.
   const wholeReads = createWholeReadGuard({ mode: process.env.DSH_TAVERN_WHOLE_READ_GUARD || 'warn' })
   ctx = scopeTurnHooks(ctx, wholeReads)
@@ -640,7 +461,20 @@ export async function apply(ctx) {
   setAgentResolver(sessionId => agentRegistry.get(String(sessionId || '')))
   const agentDefaultModel = ctx.get('agentDefaultModel')
   const sessionHost = { sessions: sessionStore, agents: agentRegistry, persistence }
-  const foregroundSessionHost = { ...sessionHost, resume(sessionId) {
+  let isBackgroundSession = () => false
+  const foregroundSessionHost = { ...sessionHost, async resume(sessionId) {
+    // 优先经由宿主 sessionController 提升冷前台会话并保持常驻（与 follow() 的 promote 一致），
+    // 避免临时 resume 后立即 handle.dispose() 触发 session/disposed -> api-session/removed，
+    // 导致前端正打开的会话变成「会话不可用」。
+    if (!isBackgroundSession(sessionId)) {
+      const controller = ctx.get('sessionController')
+      if (typeof controller?.agents?.resolveAgent === 'function') {
+        const resolved = await controller.agents.resolveAgent(sessionId)
+        if (resolved && !('error' in resolved) && resolved.agent) {
+          return { agent: resolved.agent, async dispose() {} }
+        }
+      }
+    }
     // Cold foreground writers share the same preset, including its compaction engine.
     const selection = agentDefaultModel?.currentSelection?.() || {}
     return agentRegistry.resume({ resumeSessionId: sessionId, setup: tavernPresetSetup(),
@@ -693,34 +527,31 @@ export async function apply(ctx) {
   })
   const sourceRoot = fileURLToPath(new URL('../../', import.meta.url))
   const dataRoot = resolveTavernDataRoot()
-  const cardPluginJournal = path.join(dataRoot, 'card-plugin-update.journal.json')
-  const cardPluginUpdatePending = () => existsSync(cardPluginJournal)
-  // Folders in <data>/plugins become profile patch entries, so both plugin halves load without editing Tavern.
-  // The entries DSH started with: a later sync that moves one (managed mods republished below) restarts it from its new
-  // folder through the loader, or the old release's code would run against the new release's files until a restart.
-  const loadedUserPlugins = await readPatchedUserPlugins({ dataRoot })
   const fileResources = createFileResourceStore({ dataRoot })
-  const reloadUserPlugin = loaderReload(ctx.get('loader'), ctx.fiber)
-  try {
-    const result = await syncUserPlugins({ dataRoot, cardPaths: () => fileResources.list('card'), pending: cardPluginUpdatePending })
-    await reconcileUserPluginsAtStartup({ result, loaded: loadedUserPlugins, reload: reloadUserPlugin })
-  } catch (error) { console.warn('dsh-tavern: 同步用户插件失败', error?.message || error) }
-  ctx.effect(() => watchUserPlugins({ dataRoot, cardPaths: () => fileResources.list('card'), pending: cardPluginUpdatePending, loaded: loadedUserPlugins, reload: reloadUserPlugin }))
+  const cardPluginRuntime = await createCardPluginRuntime({
+    dataRoot, cardPaths: () => fileResources.list('card'), loader: ctx.get('loader'), fiber: ctx.fiber,
+    appReady: ctx.get('appReady'),
+  })
+  ctx.effect(cardPluginRuntime.watch)
   const cardMemory = createCardMemory({ dataRoot })
   const stablePrefixStorage = createSessionStablePrefixStorage(dataRoot + '/session-prefixes')
   const profileData = createProfileDataStore({ dataRoot })
+  const writingPreparationBindingPath = sessionId => 'writing-preparation-sessions/' + encodeURIComponent(sessionId) + '.json'
   const generationStreamModes = createGenerationStreamModeStore(profileData)
   ctx.effect(() => installGenerationStreamModeHook(ctx, () => generationStreamModes.get()))
   const frameStorage = createFrameStorage(profileData)
   const transferExports = createTransferExportStore({ root: dataRoot + '/tmp-exports' })
   const displayRuntimeStore = createDisplayRuntimeStore({ store: profileData })
   const gameFootprint = createGameFootprint({ dataRoot })
-  const deletedSessionIds = new Set()
   // Maintenance: deleted games' sessions are never opened again, so their removal does not hold up host-ready.
   void gameFootprint.processDeferredDeletions().then(removed => { if (removed) console.log('dsh-tavern: 已清理已删除游戏的原生会话', removed) },
     error => console.warn('dsh-tavern: 清理已删除游戏的原生会话失败', error?.message || error))
-  void gameFootprint.sweepDeletedGameImages().then(removed => { if (removed) console.log('dsh-tavern: 已清理已删除游戏遗留的插图记录', removed) },
-    error => console.warn('dsh-tavern: 清理已删除游戏遗留的插图记录失败', error?.message || error))
+  const sweepImagesTimer = setTimeout(() => {
+    void gameFootprint.sweepDeletedGameImages().then(removed => { if (removed) console.log('dsh-tavern: 已清理已删除游戏遗留的插图记录', removed) },
+      error => console.warn('dsh-tavern: 清理已删除游戏遗留的插图记录失败', error?.message || error))
+  }, 60 * 1000)
+  sweepImagesTimer.unref?.()
+  ctx.effect(() => () => clearTimeout(sweepImagesTimer), 'dsh-tavern: deleted game image sweep')
   // Oldest floor each browser session has viewed; the template window covers it.
   const templateHistoryFrom = new Map()
   const fullTemplateRuntime = createServerTemplateRuntime({ store: profileData,
@@ -754,6 +585,7 @@ export async function apply(ctx) {
   ctx.effect(() => () => templateSync.dispose())
   ctx.effect(() => () => fullTemplateRuntime.dispose())
   const cardOrganization = createCardOrganization(profileData)
+  const scriptOrganization = createScriptOrganization(profileData)
   const worldbookRecallLog = createWorldbookRecallLog({ store: profileData })
   const guideLibrary = createGuideLibrary({ store: profileData })
   const regexLibrary = createRegexLibrary({ store: profileData })
@@ -763,7 +595,7 @@ export async function apply(ctx) {
   const tavernExtensionSettings = createTavernExtensionSettings(profileData)
   const dialogueBubblePresets = createDialogueBubblePresets(profileData)
   const cardStorage = createCardStorage({ dataRoot, profileData })
-  const cardScripts = createCardScripts({ profileData, cardIdFor: cardStorage.resolve })
+  const cardScripts = createCardScripts({ profileData, cardIdFor: cardStorage.findId })
   const mvuDiagnostics = createMvuDiagnosticStore(profileData)
   ctx.effect(() => () => mvuDiagnostics.dispose(), 'dsh-tavern: flush diagnostic logs')
   const apiDiagnostics = createTavernApiDiagnostics(profileData)
@@ -783,43 +615,29 @@ export async function apply(ctx) {
     readJson: async function (path) { return await profileData.readJson(path) },
     updateJson: async function (path, updater) { return await profileData.updateJson(path, updater) }
   })
-  let tavernSettingsDocument = await profileData.readJson(TAVERN_SETTINGS_PATH)
+  const tavernSettings = await createTavernSettingsRuntime({ profileData, llm })
+  const { readTavernSettings, readRawTavernSettings, updateTavernSettings, runtimePrompt } = tavernSettings
+  async function movePlayerPersonaBinding(cardPath, nextCardPath) {
+    if (!playerPersonas(tavernSettings.snapshot()).cardDefaults[cardPath]) return
+    await updateTavernSettings({ playerPersona: { action: 'moveCardBinding', cardPath, nextCardPath } })
+  }
   const tavernStaticResources = createTavernStaticResourceCache({
     rootDir: dataRoot + '/cache/static-assets',
     verifyHostname(url) {
-      const configured = tavernSettingsDocument?.allowCdnFakeIp
+      const configured = tavernSettings.snapshot()?.allowCdnFakeIp
       return verifyPublicHostname(url, undefined, typeof configured === 'boolean' ? configured : undefined)
     }
   })
   const promptTemplateGlobalVariables = createPromptTemplateGlobalVariables(profileData)
   const readPromptTemplateGlobalVariables = promptTemplateGlobalVariables.read
   const writePromptTemplateGlobalVariables = promptTemplateGlobalVariables.save
-  function promptDefaults() {
-    return Object.fromEntries(SYSTEM_PROMPT_NAMES.map(function (name) { return [name, promptFile(name)] }))
+  async function readExpandedCandidates(chat) {
+    const legacy = typeof chat?.candidateTabs === 'boolean' ? undefined : (await readRawTavernSettings())?.candidateTabs
+    return conversationUsesExpandedCandidates(chat, legacy)
   }
-  async function readTavernSettings() {
-    return presentTavernSettings(await readRawTavernSettings(), promptDefaults())
-  }
-  // Import dedupe needs the stored overrides; the presented settings drop them for inactive sets.
-  async function readRawTavernSettings() {
-    tavernSettingsDocument = await profileData.readJson(TAVERN_SETTINGS_PATH)
-    return tavernSettingsDocument
-  }
-  async function updateTavernSettings(patch, { beforeWrite } = {}) {
-    if (patch && (Object.hasOwn(patch, 'backgroundModel') || Object.hasOwn(patch, 'backgroundTasks') || Object.hasOwn(patch, 'webSearchEnabled'))) throw new Error('后台配置已移至顶栏的本局设置')
-    for (const name of ['defaultForegroundModel', 'defaultBackgroundModel', 'defaultWorkbenchModel']) {
-      if (patch?.[name] != null) await llm.resolveCallConfig(patch[name])
-    }
-    tavernSettingsDocument = await profileData.updateJson(TAVERN_SETTINGS_PATH, async function (current) {
-      const next = applyTavernSettingsPatch(current, patch)
-      await beforeWrite?.(current)
-      return next
-    })
-    return presentTavernSettings(tavernSettingsDocument, promptDefaults())
-  }
-  function runtimePrompt(name) {
-    if (name === 'system-append' && tavernSettingsDocument?.systemAppendEnabled === false) return ''
-    return resolveSystemPrompt(tavernSettingsDocument, name, promptFile)
+  async function extractConfiguredForegroundChoices(text, context) {
+    const expanded = text.toLowerCase().includes(FOREGROUND_CHOICES_OPEN_TAG) && await readExpandedCandidates(context.chat)
+    return extractForegroundStoryChoices(text, { ...context, expanded })
   }
   ctx.inject(['settings'], async sctx => { await clearRetiredSearchProvider(sctx.settings) })
   const promptDocuments = createSystemPromptDocuments()
@@ -832,13 +650,18 @@ export async function apply(ctx) {
     runtimeHost: nativeProfile?.dir && nativeProfile.dir === ctx.get('profileContext')?.dir ? 'next' : desktopHost ? 'desktop' : undefined,
     hostDependencyAnchor: fileURLToPath(import.meta.url),
   })
+  if (process.env.DSH_TAVERN_RUNTIME_HOST === 'cli' && process.env.DSH_TAVERN_UPDATE_CHANNEL !== 'apk') {
+    ctx.provide('tavernApplicationUpdater', applicationUpdater)
+  }
   const modelRequestLog = createModelRequestLog({
     readJson: async function (path) { return await profileData.readJson(path) },
     writeJson: async function (path, value) { return await profileData.writeJson(path, value) },
     updateJson: async function (path, updater) { return await profileData.updateJson(path, updater) },
     writeText: async function (path, text) { return await profileData.writeBytes(path, Buffer.from(text, 'utf8')) },
     remove: async function (path) { return await profileData.remove(path) },
-    size: path => profileData.size(path)
+    size: path => profileData.size(path),
+    onChange: (sessionId, version) => sessionSignals.publish(sessionId, { kind: 'model-request', version }),
+    onToolSurface: (sessionId, version) => sessionSignals.publish(sessionId, { kind: 'request-tools', version })
   })
   // A single SKILL.md arrives as text; a skill folder arrives as a ZIP. Only UTF-8 Markdown is read.
   function skillImportFiles(args) {
@@ -862,22 +685,34 @@ export async function apply(ctx) {
     const sessionId = agent?.session?.id
     if (!sessionId) return null
     if (backgroundAgentRunner.owns(sessionId)) return 'background'
-    const chat = await backgroundConfigForSession(sessionId)
-    return chat ? (chat.mode === 'card' ? 'card' : 'foreground') : null
+    const chat = await chatHeaderForSession(sessionId, ['mode'])
+    if (chat) return groupOfMode(chat.mode) === 'play' ? 'foreground' : 'card'
+    const visited = new Set([sessionId])
+    let parent = agent.session.header?.parentSession
+    while (parent && !visited.has(parent)) {
+      visited.add(parent)
+      if (backgroundAgentRunner.owns(parent)) return 'background'
+      const owner = await chatHeaderForSession(parent, ['mode'])
+      if (owner) return groupOfMode(owner.mode) === 'play' ? 'background' : null
+      parent = (sessionStore.get(parent) || agentRegistry.get(parent)?.session)?.header?.parentSession
+    }
+    return null
   }
   async function skillEnabledFor(skill, agent) {
     if (await skillRoleFor(agent) !== 'foreground') return true
     const chat = await chatHeaderForSession(agent?.session?.id, ['disabledWritingSkills'])
     return !(chat?.disabledWritingSkills || []).map(canonicalTavernSkillName).includes(skill.name)
   }
+  async function playSkillsFor(sessionId, state, role = 'foreground') {
+    if (!sessionId || backgroundAgentRunner.owns(sessionId)) return null
+    const chat = state || await chatHeaderForSession(sessionId, ['mode', 'disabledWritingSkills'])
+    if (!chat || groupOfMode(chat.mode) !== 'play') return null
+    const disabled = new Set((chat.disabledWritingSkills || []).map(canonicalTavernSkillName))
+    return (await tavernSkills.list()).filter(skill => skill.agents.includes(role) && !disabled.has(skill.name))
+  }
   let invalidateTavernSkills = () => {}
-  // 0.2.x 适配：官方桌面的宿主没有 sessionSkillCatalog 服务；DSH NEXT 有，但它的 scopeFor 改成
-  // scopeFor(agentPreset) 返回可释放的 lease，installSkillCatalogSessionScope 认出后不安装（静默降级）。
-  // tavern 的 Skill 来源仍由下方 host `skills` registry 的 registerProvider 提供；冷菜单查询
-  // 在这个宿主上拿不到 session 身份，按角色过滤（enabledFor）只对活会话生效。
-  // 若宿主后续给出等价接缝，改挂到那个服务上；在此之前保留注入与模块，避免留下孤儿模块。
   ctx.inject(['sessionSkillCatalog'], scope => {
-    scope.effect(() => installSkillCatalogSessionScope(scope.get('sessionSkillCatalog')))
+    scope.effect(() => installSkillCatalogSessionScope(scope.get('sessionSkillCatalog'), playSkillsFor))
   })
   // Plugins' own skills directories (tavern.skillSource): one read-only file provider each.
   const pluginSkillRoots = new Set()
@@ -904,6 +739,10 @@ export async function apply(ctx) {
   }
   const skillRegistry = ctx.get('skills')
   if (!skillRegistry) throw new Error('dsh-tavern: 缺少原生 Skills 服务')
+  ctx.effect(() => installTavernPlaySkillScope(skillRegistry, async scope => {
+    const role = await skillRoleFor(scope)
+    return role === 'foreground' || role === 'background'
+  }))
   skillRegistry.registerProvider(control => {
     invalidateTavernSkills = () => control.invalidate()
     const providers = [
@@ -991,18 +830,33 @@ export async function apply(ctx) {
   const scriptContinuity = createScriptContinuity()
   const storyTimeline = createStoryTimeline({ id: uid, now: Date.now })
   const cardPreparation = createCardPreparation({ id: function () { return uid('card') }, now: Date.now })
+  const { readCardWorkspace, readSharedCardWorkspace, readCard, readChatCard, readLatestCard,
+    cardStageExtension, readLiveCardStage, readCardExtensionSources, readCardExtensions } = createCardWorkspaceReader({
+    fileResources, cardStorage, cardPreparation, cardScripts, tavernExtensionSettings
+  })
   installPluginSettingsMigration(ctx)
   // 舞台的素材与判断（stage-module.js）。
-  const modelSlots = createModelSlotRegistry({warn:error => console.warn('dsh-tavern: 模型槽读取失败',error?.message)})
-  ctx.effect(() => modelSlots.register('core',{rows:() => modelSlotRows(CORE_MODEL_MANIFESTS,CORE_MODEL_MANIFESTS.map(row=>row.id))}))
+  const { modelSlots, registerCore, scoringCatalog, slotDeclarations, resolveSlot, checkSlotSelection } = createModelSlotRuntime({
+    readTavernSettings, backgroundConfigForSession, llm, modelSelection: (...args) => modelSelection(...args),
+    warn: error => console.warn('dsh-tavern: 模型槽读取失败', error?.message)
+  })
+  ctx.effect(registerCore)
   const clientAssets = createTavernClientAssets()
   ctx.provide('tavernClientAssets', clientAssets)
   // hostLibrary: the core helpers a mod may use (lib/mod-library.js holds their one list; a mod never imports core files).
   const hostLibrary = modLibrary
-  const stageRuntime = await createOptionalStage({ctx, cardStorage, measure:(name,run)=>requestPerformance.stage(name,run), modelSlots, presentationObservers, resolveSlot, readCardWorkspace, coordinationEvents,
+  const workbenchAuthority = Object.freeze({})
+  const assetEngineSettings = createAssetEngineSettings(ctx)
+  // 对话气泡 (its settings, format and worldbook entry) and the card's skin: the core's own, whether or not the stage
+  // runs; the stage is one place bubbles show and adds its own part on top.
+  const cardStage = await createCardStageIfPresent({cardStorage, measure:(name,run)=>requestPerformance.stage(name,run), getTts:() => ctx.get('tts'),
+    getEngine:() => assetEngineSettings.read().values, getAssetLibrary:() => ctx.get('assetLibrary'),
+    getGlobalEnabledPackIds:() => ctx.get('assetPackSettings')?.read().values.globalEnabledPackIds || []})
+  const dialogueBubbles = cardStage.bubbles
+  const stageRuntime = await createOptionalStage({ctx, cardStorage, cardStage, measure:(name,run)=>requestPerformance.stage(name,run), modelSlots, presentationObservers, resolveSlot, readCardWorkspace:readSharedCardWorkspace, coordinationEvents, sessionSignals,
+    assetEngineSettings, ensureStage:() => stageSwitch.ensure(),
     // The mods' stage contributions (their host extensions) and the stage reads a mod's stage service scopes its chat with.
     modStageContributions, stageReads:Object.freeze({readCarries:stageReadCarries, readScope:stageReadScope, markRead:markStageRead})}, {enabled:false,onStatus:status=>sessionSignals.publish('plugin:dsh-tavern-stage',{kind:'plugin-lifecycle',version:status+':'+Date.now()+':'+Math.random()})})
-  const {dialogueBubbles} = stageRuntime.assets
 
   // ---------- 模型调用 ----------
   const helperGenerationTasks = createHelperGenerationTasks()
@@ -1010,63 +864,13 @@ export async function apply(ctx) {
   const { modelSelection, backgroundModelSelection, tavernModelCatalog, callModel } = createModelCalls({
     llm, agentDefaultModel, agents: () => ctx.get('agents'), sessionProjections: () => ctx.get('sessionProjections'), backgroundConfigForSession
   })
-  function scoringCatalog() {return [modelSlots.scoring()].filter(config => config && config.provider !== 'unset').map(({provider,model}) => ({provider,model}))}
-  async function slotDeclarations() {
-    return modelSlots.rows()
-  }
-  async function resolveSlot(modId, slotId, sessionId, declaration) {
-    const slot = declaration || (await modelSlots.rows()).find(row => row.modId === modId && row.id === slotId)
-    if (!slot) throw new Error('模型槽未启用')
-    const settings = await readTavernSettings(), chat = sessionId ? await backgroundConfigForSession(sessionId) || {} : {}
-    return resolveModelSlotOffered({slot,modId,chat,settings,foreground:sessionId ? modelSelection(sessionId, false) : null,defaultModel:slot.kind === 'scoring' ? null : modelSelection(),scoringConfig:modelSlots.scoring()},
-      async selection => (await readBackgroundModelReasoning(llm, selection))?.efforts)
-  }
-  async function checkSlotSelection({modId,slotId,selection}) {
-    const slot = (await modelSlots.rows()).find(row=>row.modId===modId && row.id===slotId)
-    if (!slot) throw new Error('模型槽未启用')
-    if (selection === null) return
-    if (slot.kind === 'scoring') {
-      const config = modelSlots.scoring()
-      if (!config || selection.provider !== config.provider || selection.model !== config.model) throw new Error('请选择已配置的概率判断模型')
-    } else { const {reasoningEffort, ...route} = selection; await llm.resolveCallConfig(reasoningEffort === null ? route : selection) }
-  }
-
   // ---------- 角色卡 ----------
-  // 会话列表和资源图每次刷新都要这份索引：按文件版本缓存解析结果，命中时只花一次
-  // stat。返回值带着自己的外层对象和两个数组，调用方的 filter/map/sort 改不到缓存
-  // 里的那一份；行对象本身只读共享（现有调用方只读）。
-  let indexCache
-  function indexView(value) {
-    return { ...value, cards: [...(Array.isArray(value.cards) ? value.cards : [])], chats: [...(Array.isArray(value.chats) ? value.chats : [])] }
-  }
-  async function readIndex() {
-    const stamp = await profileData.version('index.json')
-    if (indexCache !== undefined && indexCache.stamp === stamp) return indexView(indexCache.value)
-    const idx = await readJson('index.json')
-    const value = (idx !== undefined && typeof idx === 'object') ? idx : { cards: [], chats: [] }
-    indexCache = { stamp, value }
-    return indexView(value)
-  }
-  // 写入后立刻换成刚写下的那一份：下一次列表读取不必再解析一遍磁盘。
-  async function cacheWrittenIndex(value) {
-    indexCache = { stamp: await profileData.version('index.json'), value }
-  }
-  async function writeIndex(idx) {
-    await writeJson('index.json', idx)
-    await cacheWrittenIndex(idx)
-  }
-  async function updateIndex(updater) {
-    const next = await profileData.updateJson('index.json', value => updater(value || { cards: [], chats: [] }))
-    if (next !== undefined && typeof next === 'object') await cacheWrittenIndex(next)
-    else indexCache = undefined
-    return next
-  }
+  const { readIndex, writeIndex, updateIndex, readLinks, updateLinks } = createConversationIndexStore({ dataRoot, store: profileData })
   const updateCard = createCardEditor({ readCardWorkspace, cardPreparation, fileResources, bumpCardProjectionRevision, syncCardName,
     cardRevision: path => cardProjectionRevision(normalizeResourcePath(path, 'card')),
     withCardLock: (id, edit) => cardStorage.withCardLock(id, edit), cardAssetWorkspaceRevision })
-  const resourceWorkspaceProjection = createResourceWorkspaceProjection({ root: dataRoot + '/resources' })
   const mobileCardImport = createMobileCardImport({ runtimeHost: process.env.DSH_TAVERN_RUNTIME_HOST })
-  const cardDeletion = createCardDeletion({ resources: fileResources })
+  const cardDeletion = createCardDeletion({ resources: fileResources, cardStorage })
   const cardTaskPrompts = Object.freeze({
     edit: 'card-task-edit',
     extract: 'card-task-extract',
@@ -1076,21 +880,6 @@ export async function apply(ctx) {
     preset: 'card-task-preset',
     'debug-play': 'card-task-debug-play'
   })
-  // A card's stage extension (null without stage settings): the card layer of its narrator.
-  async function cardStageExtension(cardPath) {
-    const raw = (await readCardWorkspace(cardPath))?.raw
-    return raw && hasCardAssetBindings(raw) ? readCardAssetExtension(raw) : null
-  }
-  async function readCardWorkspace(cardPath) {
-    if (str(cardPath) === '') return undefined
-    const normalized = normalizeResourcePath(cardPath, 'card')
-    const existing = await fileResources.readCard(normalized)
-    if (existing === undefined) return undefined
-    if (cardPreparation.isWorkspace(existing)) return existing
-    return await fileResources.ensureCardWorkspace(normalized, function (working, payload) {
-      return cardPreparation.migrate({ working, payload })
-    })
-  }
   let assetCardsActive = true
   ctx.effect(() => () => { assetCardsActive = false })
   const {cardZipTargets} = stageRuntime.cards({
@@ -1098,54 +887,6 @@ export async function apply(ctx) {
     syncBubbles:path => dialogueBubbles.sync(worldBooks,path),readCharacterBook:path => worldBooks.characterBookForCard(path),
     readSessionMap, persistence:() => chatPersistence,cardId:() => uid('card'),cardPreparation,cardStorage,bumpCardProjectionRevision,syncCardName
   })
-  async function readCard(cardPath) {
-    const normalized = str(cardPath) === '' ? '' : normalizeResourcePath(cardPath, 'card')
-    const workspace = await readCardWorkspace(normalized)
-    const card = workspace === undefined ? undefined : cardPreparation.project(workspace)
-    if (card !== undefined) {
-      card.path = normalized
-      const raw = workspace.raw?.data || workspace.raw || {}
-      card.extensions = structuredClone(raw.extensions || {})
-    }
-    return card
-  }
-  async function readLiveCardStage(cardPath) {
-    try {
-      const workspace = await readCardWorkspace(cardPath)
-      const raw = workspace && (workspace.raw?.data || workspace.raw)
-      return projectCardStage(raw && raw.extensions)
-    } catch (_error) { return null }
-  }
-  // The card on disk for update checks on every read of a playing game: read again only when its
-  // file changed (any way of editing a card writes that file). Shared and read-only.
-  const latestCards = new Map()
-  async function readLatestCard(cardPath) {
-    const normalized = str(cardPath) === '' ? '' : normalizeResourcePath(cardPath, 'card')
-    const stamp = normalized ? (await fileResources.metadata(normalized).catch(() => null))?.updatedAt : 0
-    const cached = latestCards.get(normalized)
-    if (stamp && cached?.stamp === stamp) return cached.card
-    const card = await readCard(normalized)
-    latestCards.delete(normalized)
-    if (stamp && card) {
-      latestCards.set(normalized, { stamp, card })
-      while (latestCards.size > 8) latestCards.delete(latestCards.keys().next().value)
-    }
-    return card
-  }
-  async function readCardExtensionSources(cardPath, chat) {
-    const workspace = chat?.cardDefinitionSnapshot || await readCardWorkspace(cardPath)
-    if (workspace === undefined) return undefined
-    const extensions = cardPreparation.present({ card: workspace, as: 'card-extensions' })
-    // A workspace holds the card under raw; a game's definition snapshot is the card itself.
-    return { ...extensions, mvuVisibility: withModHidden(extensions.mvuVisibility, workspace.raw?.data || workspace.raw || workspace) }
-  }
-  async function readCardExtensions(cardPath, chat, includeMuted = false, settings) {
-    let extensions = await readCardExtensionSources(cardPath, chat)
-    if (extensions === undefined) return undefined
-    // shared by views, opening previews and script-work eligibility; no snapshot writes.
-    if (!includeMuted) extensions = { ...extensions, helperScripts: await cardScripts.filter(extensions.helperScripts, cardPath) }
-    return withGlobalRegexScripts(extensions, settings ?? await tavernExtensionSettings.read(), chat && chat.regexOverrides)
-  }
   function presetRegexScripts(chat) {
     if (!chat || groupOfMode(chat.mode) !== 'play') return []
     const snapshot = chat.runtimePresetSnapshot && typeof chat.runtimePresetSnapshot === 'object' ? chat.runtimePresetSnapshot : null
@@ -1167,56 +908,8 @@ export async function apply(ctx) {
     return composeTavernRegexScripts(extensions, presetRegexScripts(header), header?.regexOverrides?.preset)
   }
   const readScript = createScriptReader({ resources: fileResources, version: path => profileData.version('resources/' + path) })
-  function prepareTextImport(payload, emptyMessage) {
-    const source = payload !== null && typeof payload === 'object' ? payload : {}
-    const name = str(source.name).trim()
-    const isEpub = /\.epub$/i.test(name) || str(source.type).toLowerCase() === 'application/epub+zip'
-    let text
-    let originalText
-    if (isEpub) {
-      const encoded = str(source.fileB64).replace(/\s+/g, '')
-      if (encoded === '') throw new Error('EPUB 文件内容为空')
-      if (!/^[a-z0-9+/]*={0,2}$/i.test(encoded) || encoded.length % 4 !== 0) throw new Error('EPUB 文件编码无效')
-      text = extractEpubText(Buffer.from(encoded, 'base64'))
-    } else {
-      originalText = str(source.text)
-      text = originalText
-    }
-    text = text.replace(/\r\n?/g, '\n').trim()
-    if (text === '') throw new Error(emptyMessage)
-    return Object.assign({}, source, { name, text, ...(originalText === undefined ? {} : { originalText }) })
-  }
-  async function importScript(cardPath, payload) {
-    const prepared = prepareTextImport(payload, '剧本文件为空')
-    await fileResources.importBoundScript(cardPath, prepared)
-    const script = await readScript(cardPath)
-    return { path: script.path, title: script.title, sourceChars: script.sourceChars, chunkSize: 500, chunkCount: script.chunks.length, importedAt: Date.now() }
-  }
-  async function bindScript(cardPath, materialPath) {
-    await fileResources.bindMaterial(cardPath, materialPath)
-    const script = await readScript(cardPath)
-    return { path: script.path, title: script.title, sourceChars: script.sourceChars, chunkSize: 500, chunkCount: script.chunks.length }
-  }
-  async function deleteScript(cardPath) {
-    await fileResources.unbindMaterial(cardPath)
-    return { unbound: true }
-  }
-  // ---------- 剧本（可独立保存，也可与人物卡一对一绑定） ----------
-  async function readSource(sourcePath) {
-    return readScript(normalizeResourcePath(sourcePath, 'source'))
-  }
-  async function listSources() {
-    return await Promise.all((await fileResources.list('source')).map(async function (sourcePath) {
-      const source = await readSource(sourcePath)
-      return { path: sourcePath, title: source.title, sourceChars: source.sourceChars, chunkCount: source.chunks.length }
-    }))
-  }
-  async function importSource(payload) {
-    const prepared = prepareTextImport(payload, '剧本文件为空')
-    const sourcePath = await fileResources.importText('source', prepared)
-    const record = await readSource(sourcePath)
-    return { path: sourcePath, title: record.title, sourceChars: record.sourceChars, chunkCount: record.chunks.length, importedAt: Date.now() }
-  }
+  const scriptLibrary = createScriptLibrary({ fileResources, readScript })
+  const { importScript, bindScript, deleteScript, readSource, listSources, importSource } = scriptLibrary
   const presetLibrary = createPresetLibrary({ resources: fileResources, state: profileData, prepareImport: prepareTextImport })
   const { read: readPreset, readDocument: readPresetDocument, preview: previewPreset,
     import: importPreset, editor: presetEditor, runtime: runtimePresets } = presetLibrary
@@ -1242,8 +935,19 @@ export async function apply(ctx) {
       return worldBookSummaryCaches[kind].read(path)
     }
   }
+  const storyGraphEnabled = process.env.DSH_TAVERN_STORY_GRAPH === '1'
+  const cardStoryGraphs = createCardStoryGraphs({ dataRoot })
+  async function backupBubbleTitle(kind, identity, original) {
+    const folder = path.join(dataRoot, 'recovery', 'bubble-format-title', kind)
+    const file = path.join(folder, encodeURIComponent(identity) + '.json')
+    await mkdir(folder, {recursive:true})
+    try { await writeFile(file, JSON.stringify(original), {flag:'wx', flush:true}) }
+    catch (error) { if (error.code !== 'EEXIST') throw error }
+  }
   const worldBooks = createWorldBookLibrary({
     normalizePath: normalizeResourcePath,
+    backupBubbleTitle: (source, document) => backupBubbleTitle('worldbooks', source.cardPath || source.path, document),
+    storyGraphs: storyGraphEnabled ? cardStoryGraphs : undefined,
     summaries: { standalone: cachedWorldBookSummary('standalone'), card: cachedWorldBookSummary('card') },
     resources: {
       globalSources: async function () { return await fileResources.globalWorldBookSources() },
@@ -1275,7 +979,7 @@ export async function apply(ctx) {
     if (chat.requestMode !== 'sillytavern') chat.requestMode = 'dsh'
     if (typeof chat.cardPath !== 'string') chat.cardPath = ''
     if (chat.macroState === null || typeof chat.macroState !== 'object') chat.macroState = { userName: '你', local: {}, global: {} }
-    if (typeof chat.macroState.userName !== 'string' || chat.macroState.userName === '' || chat.macroState.userName === 'User') chat.macroState.userName = '你'
+    if (typeof chat.macroState.userName !== 'string' || chat.macroState.userName === '' || (!chat.playerPersona && chat.macroState.userName === 'User')) chat.macroState.userName = '你'
     if (chat.macroState.local === null || typeof chat.macroState.local !== 'object') chat.macroState.local = {}
     if (chat.macroState.global === null || typeof chat.macroState.global !== 'object') chat.macroState.global = {}
     if (chat.mode === 'card') {
@@ -1286,13 +990,22 @@ export async function apply(ctx) {
     }
     return chat
   }
+  // New saves default to Format 3. Read the setting at each creation.
   const chatJournalStore = createChatJournalStore({ dataRoot, legacyData: profileData, now: Date.now, logger: console, backgroundSnapshots: true, newConversations: true, wholeReadGuard: wholeReads, migrateLegacy: process.env.DSH_TAVERN_COMPATIBLE_STORAGE === '1',
+    conversationFormat: async () => (await readTavernSettings()).experimentalSqliteStorage ? 3 : 2,
     onCommit: (chatId, revision) => noteCommit(chatId, revision) })
   ctx.effect(() => () => chatJournalStore.flushMaintenance(), 'dsh-tavern: finish queued Chat snapshots')
   const chatPersistence = createChatPersistence({ store: chatJournalStore, normalize: normalizeChat, now: Date.now })
   async function readChat(chatId) {
     const chat = await chatPersistence.read(chatId)
-    return chat
+    return chat && migrateChatBubbleTitles(chat) ? await rawUpdateChat(chatId, migrateLoadedBubbleTitles, bubbleTitleWrite) ?? chat : chat
+  }
+  const bubbleTitleWrite = {source:'migration.bubble-format-title',touchUpdatedAt:false}
+  async function migrateLoadedBubbleTitles(chat) {
+    const next = migrateChatBubbleTitles(chat)
+    if (!next) return undefined
+    await backupBubbleTitle('chats', chat.id, {foregroundCapabilities:chat.foregroundCapabilities, openingWorldbookSnapshot:chat.openingWorldbookSnapshot})
+    return next
   }
   async function readChatRevision(chatId, revision) { return await chatPersistence.readRevision(chatId, revision) }
   async function rawUpdateChat(chatId, mutation, metadata) {
@@ -1309,8 +1022,7 @@ export async function apply(ctx) {
     } catch (error) { return skip(error) }
   }
   let conversationRegistry
-  // summaryOptions 与 metadata 分开：启动恢复只读到尾部一行窗口，不能拿它当首轮正文
-  // 写进索引预览，但又不能把「这是局部读取」混进展示观察者的写入元数据。
+  // Summary reads distinguish committed message changes from header-only projections.
   async function syncChatSummary(chat, metadata, summaryOptions) {
     if (chat) presentationObservers.saved(chat, metadata)
     if (!conversationRegistry || chat === undefined) return
@@ -1365,14 +1077,22 @@ export async function apply(ctx) {
   }
   conversationRegistry = createTavernConversationRegistry({
     trace: requestPerformance,
+    // History lists each game under its card's current name (the cached catalogue summary).
+    cardName: async cardPath => (await cardSummaries.read(cardPath)).name,
+    isDeleted: chatId => deletedChatIds.has(chatId),
+    onPreviewChange: summary => sessionSignals.publish(summary.sessionId, {
+      kind: 'conversation-preview', version: String(summary.preview.storageRevision ?? summary.updatedAt)
+    }),
     store: {
       readAutomationOwner: async sessionId => readJson('automation/' + sessionId + '.json'),
-      readLinks: async function () { return await readJson('sessions.json') },
-      updateLinks: async function (updater) { return await profileData.updateJson('sessions.json', updater) },
+      readLinks,
+      updateLinks,
       readIndex,
       updateIndex,
       readChat,
+      readChatReadOnly: chatPersistence.readReadOnly,
       readChatSlice: chatPersistence.readSlice,
+      readRecentSummaries: chatPersistence.readRecentSummaries,
       readChatState: id => chatPersistence.readSessionState(id, {scoped:true}),
       readBackgroundConfig: chatPersistence.readBackgroundConfig,
       readSceneImageState: chatPersistence.readSceneImageState,
@@ -1380,6 +1100,28 @@ export async function apply(ctx) {
       removeChat: async function (chatId) { await chatPersistence.remove(chatId) }
     }
   })
+  const conversationDeletion = createConversationDeletionWorkflow({
+    store: profileData, deletedChatIds, removeCore: conversationRegistry.remove, gameFootprint,
+    chats: { read: readChat, readSlice: chatPersistence.readSlice, readIndex, inspect: storyTimeline.inspect },
+    sessions: {
+      agents: agentRegistry, cancelSettlement,
+      open: sessionId => ctx.get('sessionPersistence').open(sessionId, 'read'),
+      notifyRemoved: sessionId => pluginApi.gameRemoved(sessionId),
+      async release(sessionId) {
+        await apiDiagnostics.forget(sessionId)
+        await backgroundAgentRunner.releaseFor(sessionId)
+        await profileData.remove(writingPreparationBindingPath(sessionId))
+      },
+    },
+    cleanupChatRecords: [
+      chatId => pluginMedia.removeChat(chatId),
+      chatId => pluginData.removeChat(chatId),
+      chatId => displayRuntimeStore.remove(chatId),
+      chatId => sceneWorldbookArchive.forgetChat(chatId),
+    ],
+  })
+  const { deleteChat, deleteChats } = conversationDeletion
+  const pendingChatDeletions = await conversationDeletion.loadPending()
   async function readSessionMap() { return await conversationRegistry.links() }
   // A game's session as its event log: the live one, else read from disk (a settlement resumed after a restart).
   async function readSessionLog(sessionId) {
@@ -1396,7 +1138,8 @@ export async function apply(ctx) {
   } catch (error) { console.warn('dsh-tavern: 核对存档登记失败', error?.message || error) }
   // A play conversation takes this install's background and feature configuration once (reader adoption, save import).
   function adoptConversationConfiguration(chat) {
-    return adoptConversationFeatures(adoptConversationBackground(chat, tavernSettingsDocument), tavernSettingsDocument)
+    const settings = tavernSettings.snapshot()
+    return adoptConversationFeatures(adoptConversationBackground(chat, settings), settings)
   }
   const sessionChats = createSessionChatReader({
     registry: conversationRegistry,
@@ -1406,15 +1149,12 @@ export async function apply(ctx) {
       return updateChat(chat.id, adoptConversationConfiguration, { source: 'background-config.adopt' })
     }
   })
-  // Plugin/extra tools last seen in a play request, per game. The settings
-  // switches need the real model-facing tools; a game shows them after its
-  // first request.
-  const foregroundExtraTools = new Map()
   function extraToolEntry(tool) {
     return { name: tool.name, label: tool.name,
       description: String(tool.description || '').replace(/\s+/g, ' ').trim().slice(0, 240) || '插件注册的前台工具。' }
   }
   function chatForSession(sessionId) { return sessionChats.read(sessionId) }
+  function readOnlyChatForSession(sessionId) { return sessionChats.readReadOnly(sessionId) }
   const tavernRegexSettings = createTavernRegexSettings({ extensionSettings: tavernExtensionSettings })
   const regexManager = createRegexManager({
     regexSettings: tavernRegexSettings,
@@ -1431,12 +1171,13 @@ export async function apply(ctx) {
   // By what the caller needs; see chat-reads.js for which reader a path should use.
   const chatReads = createChatReads({ links: readSessionMap, persistence: chatPersistence, whole: chatForSession, allow: wholeReads.allow })
   const { header: chatHeaderForSession, recentSummaries: recentStateForSession, latestFloors: chatHeaderWithLatestFloors, floors: chatSliceForSession } = chatReads
+  const boundedHistory = createBoundedHistory({ links: readSessionMap, readWindow: chatPersistence.readWindow })
   // The stage's turn views, read on storage's pinned snapshots (stage-read-projection.js).
   const stageReads = createStageReads({ open: chatJournalStore.openSnapshot, whole: chatJournalStore.read })
   const readStageChat = createStageChatCache({
     trace:requestPerformance,
     readHeader:sessionId => chatHeaderForSession(sessionId,['_storageRevision']),
-    readChat:chatForSession, readChanges:chatPersistence.readChangedSlice, readView:stageReads.readView, readFloors:stageReads.readFloors
+    readChat:readOnlyChatForSession, readChanges:chatPersistence.readChangedSlice, readView:stageReads.readView, readFloors:stageReads.readFloors
   })
   // A stage page's round view: earlier floors carry their record identity; a consumer
   // of earlier rounds names them (`rounds`, turns) and only those floors carry their records. Turn 0 is the latest round.
@@ -1475,11 +1216,15 @@ export async function apply(ctx) {
   saveMaintenance.catchUp()
   const historyRecall = createHistoryRecall()
   const foregroundRecallScopes = new WeakMap()
-  async function recallHistoryForSession(sessionId, args, scope, audience, binding) {
+  async function historyRecallChat(sessionId) {
     const chat = await chatForSession(sessionId)
     if (chat === undefined) throw new Error('当前 Session 没有对应的 Tavern Chat')
     const mode = chat.mode || 'story'
     if (mode !== 'story' && mode !== 'script') throw new Error('历史正文只能在游玩模式中检索')
+    return chat
+  }
+  async function recallHistoryForSession(sessionId, args, scope, audience, binding) {
+    const chat = await historyRecallChat(sessionId)
     if (binding) {
       const display = binding.anchor.para === undefined ? null : await replyDisplayForChat(chat, await readChatCard(chat), true)
       return historyRecall.recall({ ...args, chat: projectContextHistory(chat, binding, display), scope, audience })
@@ -1498,10 +1243,21 @@ export async function apply(ctx) {
   ctx.provide('tavernMediaStore', mediaStore)
   const assetPacks = createAssetPacks({ store: profileData, mediaStore })
   const uploads = createUploads({ root: dataRoot })
+  const cardArchiveUploads = createCardArchiveUploads({ root: dataRoot })
+  ctx.effect(() => {
+    const sweep = () => { void cardArchiveUploads.sweep().catch(() => {}) }
+    sweep()
+    const timer = setInterval(sweep, 60 * 1000)
+    timer.unref?.()
+    return () => clearInterval(timer)
+  }, 'dsh-tavern: card archive upload cleanup')
   const pluginDataStore = createPluginDataStore({ dataRoot })
-  const userPluginInstaller = createUserPluginInstaller({ dataRoot, sync: () => syncUserPlugins({ dataRoot, cardPaths: () => fileResources.list('card'), pending: cardPluginUpdatePending }) })
+  const userPluginInstaller = createUserPluginInstaller({
+    dataRoot, cardPaths: () => fileResources.list('card'),
+    sync: cardPluginRuntime.sync,
+  })
   const cardPlugins = createCardPlugins({ dataRoot, cardPaths: () => fileResources.list('card'), pluginsDir: userPluginPaths(dataRoot).plugins, keyOf: castAssets.keyOf,
-    journalPath: cardPluginJournal })
+    journalPath: cardPluginRuntime.journalPath })
   const cardPluginUploads = createUploads({ root: path.join(tmpdir(), 'dsh-card-plugin-update', castAssets.keyOf(dataRoot)), maxAgeMs: 10 * 60 * 1000 })
   ctx.effect(() => {
     const timer = setInterval(() => { void cardPluginUploads.sweep().catch(() => {}) }, 60 * 1000)
@@ -1510,16 +1266,18 @@ export async function apply(ctx) {
   })
   const cardPluginUpdates = createCardPluginUpdates({ cardPlugins: {
     ...cardPlugins,
-    updateBoundPlugin: async input => {
-      const result = await cardPlugins.updateBoundPlugin(input)
-      await syncUserPlugins({ dataRoot, cardPaths: () => fileResources.list('card'), pending: cardPluginUpdatePending })
+    updateBoundPlugin: input => cardPluginRuntime.commit(() => cardPlugins.updateBoundPlugin(input), async (result, reloadPlugins) => {
+      if (!result.plugin.enabled || !result.restartRequired && runningUserPlugins.get(result.plugin.name)?.sha256 === result.plugin.sha256) return result
+      const runtime = await reloadPlugins([result.plugin.name])
+      return {...result, reloaded:runtime.reloaded.length > 0, restartRequired:runtime.restartRequired.length > 0}
+    }),
+    recoverBoundPlugin: callbacks => cardPluginRuntime.commit(() => cardPlugins.recoverBoundPlugin(callbacks), async (result, reloadPlugins) => {
+      if (result.recovered) {
+        const {plugins = []} = await castAssets.read(result.cardPath)
+        await reloadPlugins(plugins.filter(plugin => plugin.enabled === true).map(plugin => plugin.name))
+      }
       return result
-    },
-    recoverBoundPlugin: async callbacks => {
-      const result = await cardPlugins.recoverBoundPlugin(callbacks)
-      await syncUserPlugins({ dataRoot, cardPaths: () => fileResources.list('card'), pending: cardPluginUpdatePending })
-      return result
-    }
+    })
   }, castAssets, backup: async cardPath => {
     const directory = path.join(dataRoot, '..', 'backups', 'card-plugin-update')
     await mkdir(directory, { recursive: true })
@@ -1541,6 +1299,8 @@ export async function apply(ctx) {
     castAssets,
     cardPlugins,
     cardOrganization,
+    movePlayerPersonaBinding,
+    scriptOrganization,
     resources: fileResources,
     presets: runtimePresets,
     chats: { readIndex, updateIndex, updateRefs: (chatId, mutate) => updateChatHeader(chatId, ['cardPath', 'runtimePresetPath', 'runtimePresetSnapshot', 'workspace'], mutate, { source: 'resource-graph' }) },
@@ -1550,13 +1310,6 @@ export async function apply(ctx) {
       remove: async function () { await profileData.remove('resource-graph-operation.json') }
     }
   })
-  async function readChatCard(chat) {
-    if (chat.mode !== 'card' && chat.cardDefinitionSnapshot) return copyJsonTree(chat.cardDefinitionSnapshot)
-    if (chat.mode === 'card' && str(chat.cardPath) === '') return null
-    const card = await readCard(chat.cardPath)
-    if (card === undefined) throw new Error('人物卡不存在: ' + chat.cardPath)
-    return card
-  }
   const cardSummaries = createCardSummaryCache({
     absolute: cardPath => fileResources.absolute(cardPath),
     read: async cardPath => {
@@ -1565,10 +1318,28 @@ export async function apply(ctx) {
     }
   })
   // Card files in and out: imports (JSON, PNG, CHARX, DSH card, plugin formats) and exports.
-  const { replaceCard, revertCardUpdate, importCard, importCardArchiveFile, previewCardArchiveFile, importPluginCardFile, presentCardText, exportCardPng, exportCardFile } = createCardFiles({
+  const { replaceCard: replaceCardFiles, revertCardUpdate: revertCardFiles, importCard, importCardArchiveFile, importPackArchiveFile, previewCardArchiveFile, discardCardArchivePreview, importPluginCardFile, presentCardText, exportCardPng, exportCardFile, cardArchives, listCardExportPacks, listCardReleases, clearCardReleases, addCardReleaseFromFile, estimateCardUpdate, recoverCardUpdates } = createCardFiles({
     cardPreparation, fileResources, castAssets, assetPacks, cardPlugins, cardSummaries, presetLibrary, importPreset,
-    readCardWorkspace, worldBooks, pluginApi: () => pluginApi, assetLibrary: () => ctx.get('assetLibrary'), withCardBackup: (...args) => ctx.get('assetLibraryCardBackup')(...args), backupPack: (...args) => ctx.get('assetLibraryPackBackup')(...args), exportRoot: path.join(dataRoot, 'exports'),
+    readCardWorkspace, worldBooks, cardStoryGraphs, pluginApi: () => pluginApi, pluginData: pluginDataStore, assetLibrary: () => ctx.get('assetLibrary'), prepareCardAssets: () => stageSwitch.ensure(),
+    withCardBackup: (...args) => ctx.get('assetLibraryCardBackup')(...args), backupPack: (...args) => ctx.get('assetLibraryPackBackup')(...args), exportRoot: path.join(dataRoot, 'exports'), mediaStore,
     syncBubbles: path => dialogueBubbles.sync(worldBooks, path)
+  })
+  const replaceCard = (cardPath, input) => cardPluginRuntime.commit(async () => {
+    const before = (await castAssets.read(normalizeResourcePath(cardPath, 'card'))).plugins || []
+    const card = await replaceCardFiles(cardPath, input)
+    const after = (await castAssets.read(card.path)).plugins || []
+    return {card, before, after}
+  }, async ({card, before, after}, reloadPlugins) => {
+    if (!before.length && !after.length) return card
+    const existing = new Map(before.filter(plugin => plugin.enabled === true).map(plugin => [plugin.name, plugin.sha256]))
+    const changed = after.filter(plugin => plugin.enabled === true && (existing.get(plugin.name) !== plugin.sha256
+      || runningUserPlugins.get(plugin.name)?.sha256 !== plugin.sha256))
+    return {...card, pluginRuntime:await reloadPlugins(changed.map(plugin => plugin.name))}
+  })
+  const revertCardUpdate = updateId => cardPluginRuntime.commit(() => revertCardFiles(updateId), async (result, reloadPlugins) => {
+    const {plugins = []} = await castAssets.read(result.path)
+    await reloadPlugins(plugins.filter(plugin => plugin.enabled === true).map(plugin => plugin.name))
+    return result
   })
   async function listCards() {
     const cardPaths = await fileResources.list('card')
@@ -1587,6 +1358,8 @@ export async function apply(ctx) {
           importedAt: card.importedAt,
           hasOpeningForm: card.hasOpeningForm,
           ...(card.openingPage ? { openingPage: card.openingPage } : {}),
+          ...(card.entryStart ? { entryStart: true } : {}),
+          ...(card.gameMode ? { gameMode: card.gameMode } : {}),
           hasImage,
           script: scriptPath === undefined ? null : { path: scriptPath, title: scriptPath.split('/').pop() }
         }
@@ -1600,50 +1373,14 @@ export async function apply(ctx) {
         }
       }
     }))
-    const gameCounts = countGamesByCard(await conversationRegistry.list().catch(() => []))
-    return await cardOrganization.project(orderCardsForLibrary(cards, { gameCounts }))
+    const conversations = await conversationRegistry.list().catch(() => [])
+    const gameCounts = countGamesByCard(conversations), lastPlayed = lastPlayedByCard(conversations)
+    return await cardOrganization.project(orderCardsForLibrary(cards, { gameCounts })
+      .map(card => lastPlayed.has(card.path) ? { ...card, lastPlayedAt: lastPlayed.get(card.path) } : card))
   }
-  async function resourceBindingProjection() {
-    const cards = await listCards()
-    return await Promise.all(cards.map(async function (card) {
-      return {
-        card: { path: card.path, name: card.name },
-        script: card.script === null ? null : { path: card.script.path },
-        worldbook: await fileResources.worldBookBindingForCard(card.path)
-      }
-    }))
-  }
-  async function resourceDiagnosticProjection(chat) {
-    const references = Array.isArray(chat && chat.workspace && chat.workspace.mountedResources)
-      ? chat.workspace.mountedResources.filter(function (item) { return item && item.kind === 'play-chat' })
-      : []
-    return await Promise.all(references.map(async function (reference) {
-      try {
-        const sourceChat = await readChat(reference.chatId)
-        if (sourceChat === undefined) return { ref: reference.path, chatId: reference.chatId, turn: reference.turn, status: 'missing' }
-        const overview = readPlayChatDebugTurn(chat, sourceChat, reference, { turn: reference.turn, layer: 'overview', limit: 6000 })
-        return { ref: overview.ref, chatId: overview.chatId, turn: overview.turn, status: 'available', overview: overview.text,
-          sourceUpdatedAt: Math.max(0, Number(reference.sourceUpdatedAt) || 0), cardSnapshotVersion: overview.cardSnapshotVersion, cardSnapshotDigest: overview.cardSnapshotDigest }
-      } catch (error) {
-        return { ref: str(reference && reference.path), chatId: str(reference && reference.chatId), turn: Math.max(0, Number(reference && reference.turn) || 0),
-          status: 'unavailable', error: str(error && error.message || error).slice(0, 1000) }
-      }
-    }))
-  }
-  async function publishResourceWorkspace(sessionId, chat) {
-    if (!chat || (chat.mode || 'story') !== 'card') return null
-    return await resourceWorkspaceProjection.publish({
-      sessionId,
-      context: {
-        chatId: str(chat.id), mode: 'card',
-        card: str(chat.cardPath) === '' ? null : { path: str(chat.cardPath), name: str(chat.cardName) },
-        // Only linked play records are session resources; files are addressed by path.
-        playChats: (Array.isArray(chat.workspace && chat.workspace.mountedResources) ? chat.workspace.mountedResources : []).filter(item => item && item.kind === 'play-chat')
-      },
-      bindings: await resourceBindingProjection(),
-      diagnostics: await resourceDiagnosticProjection(chat)
-    })
-  }
+  const { publishResourceWorkspace, attachPlayChatDebug } = createWorkbenchResources({
+    root: dataRoot + '/resources', listCards, fileResources, readChat, chatForSession, writeChat
+  })
   const helperGenerationPreset = async (name, snapshot) => {
     const resolved = await resolveHelperGenerationPreset(name, snapshot, {
       catalog: () => presetLibrary.catalog(), read: readPreset, readDocument: readPresetDocument, selected: () => runtimePresets.state()
@@ -1654,98 +1391,67 @@ export async function apply(ctx) {
       load: digest => presetLibrary.snapshotDocuments.load(digest), readPreset, readDocument: readPresetDocument
     })
   }
-  const openingPreparation = createOpeningPreparation({ readCard, worldBooks, extensionSettings: tavernExtensionSettings, trace: requestPerformance,
-    // the card's extensions with its remote script assets pinned, as getCardOpenings reads them (openingSetup included)
-    readRuntimeExtensions: async cardPath => { const extensions = await readCardExtensions(cardPath); return { ...extensions, ...await tavernRemoteAssets.pinExtensions(extensions) } },
-    generateRaw: (config, context) => defaultOrderedRawConfig(config) ? openingGenerate(defaultOrderedRawConfig(config), context)
-      : generateHelperRaw(config, { ...context, callModel: opts => callModel({ ...opts, background: true, signal: context.signal }) }),
-    generate: (config, context) => openingGenerate(config, context)
+  const { openingPreparation, getCardOpenings, beginOpeningPreparation } = createCardOpeningRuntime({
+    readCard, worldBooks, tavernExtensionSettings, readCardExtensions, tavernRemoteAssets,
+    helperGenerationPreset, callModel, readTavernSettings, requestPerformance, performanceDiagnostics, fullTemplateRuntime,
+    writeGate: cardWriteGate, readCardImageProjection: castAssets.cardImageProjection
   })
-  async function openingGenerate(config, context) {
-    validateHelperGenerateConfig(config)
-    const presetSnapshot = await helperGenerationPreset(config.preset_name, context.presetSnapshot)
-    const activeSnapshot = config.preset_name && config.preset_name !== 'in_use'
-      ? await helperGenerationPreset('in_use', context.presetSnapshot) : presetSnapshot
-    context.signal?.throwIfAborted()
-    return generateHelper(config, { ...context, presetSnapshot, presetRegexScripts: activeSnapshot?.regexScripts || [], callModel: opts => callModel({ ...opts, background: true, signal: context.signal }) })
-  }
   ctx.effect(() => () => openingPreparation.dispose())
-  async function getCardOpenings(cardPath, userName, previewTransport) {
-    const startedAt = performance.now(), stages = {}
-    let success = false
-    async function timedStage(stage, operation) {
-      const started = performance.now()
-      try { return await requestPerformance.stage(stage, operation) } finally { stages[stage] = Math.round(performance.now() - started); performanceDiagnostics.opening({ stage, durationMs: stages[stage] }) }
-    }
-    try {
-    const card = await timedStage('readCard', () => readCard(cardPath))
-    if (card === undefined) throw new Error('人物卡不存在: ' + cardPath)
-    const settings = await readTavernSettings()
-    const defaultPlayerName = settings.defaultPlaySettings.playerName
-    const playerName = str(userName).trim().slice(0, 80) || defaultPlayerName
-    const cardExtensions = await timedStage('readExtensions', () => readCardExtensions(cardPath))
-    const extensions = { ...cardExtensions, ...await timedStage('resources', () => tavernRemoteAssets.pinExtensions(cardExtensions)) }
-    const previews = await timedStage('preview', () => projectCardOpeningPreviews({
-      card,
-      extensions,
-      userName: playerName,
-      presetRegexScripts: []
-    }))
-    const hasOpeningScript = opening => /<script\b/i.test(opening.projection.text) || opening.projection.parts.some(part => /<script\b/i.test(part.content || ''))
-    const hasHelperScripts = projectTavernHelperScripts(extensions.helperScripts).scripts.length > 0
-    const interactive = hasHelperScripts || previews.openings.some(opening => opening.setup || hasOpeningScript(opening))
-    const preparation = interactive ? await timedStage('prepare', () => openingPreparation.create(cardPath, { card, extensions, runtime: (extensions.mvuResources || []).some(item => item.enabled !== false), userName: playerName })) : null
-    if (preparation) {
-      const choices = cardOpeningChoices(card)
-      const swipes = choices.map(opening => opening.text)
-      const openingIds = choices.map(opening => opening.id)
-      for (const opening of previews.openings) if (hasHelperScripts || opening.setup || hasOpeningScript(opening)) {
-        opening.openingPreview = { swipes, openingIds, selectedIndex: openingIds.indexOf(opening.id),
-          messageHtml: opening.projection.parts.map(part => part.kind === 'markdown' ? marked.parse(str(part.text), { gfm: true }) : str(part.content)).join('\n'),
-          preparationId: preparation.id, characterName: card.name, playerName, ...openingPreviewPayload(preparation, previewTransport) }
-      }
-    }
-    success = true
-    return {
-      preparationId: preparation?.id || '',
-      defaultPlayerName,
-      previewTransport: previewTransport === 'deferred-v1' ? previewTransport : undefined,
-      openings: previews.openings,
-      diagnostics: previews.diagnostics,
-      trustedCardMode: settings.trustedCardMode
-    }
-    } finally {
-      console.info('[dsh-tavern.opening]', JSON.stringify({ success, durationMs: Math.round(performance.now() - startedAt), stages }))
-    }
-  }
   function presentUserPreferenceProfile(value) {
-    const confirmed = value && value.hasConfirmed && value.confirmed ? value.confirmed : null
-    return {
-      defaultProfileId: value?.defaultProfileId || '', profileId: value?.profileId, name: value?.name, profiles: value?.profiles || [],
-      hasDraft: Boolean(value && value.hasDraft),
-      draftRevision: value && value.hasDraft ? Number(value.draft && value.draft.revision) || 0 : 0,
-      hasConfirmed: confirmed !== null,
-      confirmedRevision: confirmed === null ? 0 : Number(confirmed.profileRevision) || 0,
-      defaultEnabled: confirmed !== null && value.defaultEnabled === true,
-      confirmed: confirmed === null ? null : {
-        summary: str(confirmed.summary),
-        injectionText: str(confirmed.injectionText),
-        dimensions: Array.isArray(confirmed.dimensions) ? confirmed.dimensions : [],
-        rawAnswers: Array.isArray(confirmed.rawAnswers) ? confirmed.rawAnswers : [],
-        uncertainties: Array.isArray(confirmed.uncertainties) ? confirmed.uncertainties : [],
-        confirmedAt: Number(confirmed.confirmedAt) || 0
+    const confirmed = value?.confirmed || null
+    const draft = value?.draft || null
+    function presentEntry(entry) {
+      return entry && {
+        summary: str(entry.summary),
+        injectionText: str(entry.injectionText),
+        dimensions: Array.isArray(entry.dimensions) ? entry.dimensions : [],
+        rawAnswers: Array.isArray(entry.rawAnswers) ? entry.rawAnswers : [],
+        uncertainties: Array.isArray(entry.uncertainties) ? entry.uncertainties : [],
       }
+    }
+    return {
+      defaultProfileId: '', profileId: value?.profileId, name: value?.name, profiles: value?.profiles || [],
+      hasDraft: draft !== null,
+      draftRevision: Number(draft?.revision) || 0,
+      hasConfirmed: confirmed !== null,
+      confirmedRevision: Number(confirmed?.profileRevision) || 0,
+      defaultEnabled: false,
+      draft: presentEntry(draft),
+      confirmed: confirmed && { ...presentEntry(confirmed), confirmedAt: Number(confirmed.confirmedAt) || 0 },
     }
   }
   async function listTavernResources() {
-    const cards = await listCards()
-    const sources = await listSources()
+    const [cards, sources, styleBindings] = await Promise.all([
+      listCards(),
+      listSources(),
+      fileResources.styleReferenceBindings()
+    ])
+    const styleCards = styleBindings.cards || {}
+    const globalStyle = styleBindings.global || { source: '', enabled: false }
     return {
-      cards,
-      resources: sources.map(function (source) {
+      cards: cards.map(function (card) {
+        return {
+          ...card,
+          styleReference: Object.prototype.hasOwnProperty.call(styleCards, card.path) ? styleCards[card.path] : ''
+        }
+      }),
+      globalStyleReference: globalStyle,
+      resources: await scriptOrganization.project(sources.map(function (source) {
         const boundCards = cards.filter(function (card) { return card.script !== null && card.script.path === source.path }).map(function (card) { return { path: card.path, name: card.name } })
-        return { path: source.path, previewPath: fileResources.absolute(source.path), title: source.title, sourceChars: Number(source.sourceChars) || 0, chunkCount: Number(source.chunkCount) || 0, boundCards }
-      })
+        const styleReferenceCards = cards.filter(function (card) { return styleCards[card.path] === source.path }).map(function (card) { return { path: card.path, name: card.name } })
+        return {
+          path: source.path,
+          previewPath: fileResources.absolute(source.path),
+          title: source.title,
+          sourceChars: Number(source.sourceChars) || 0,
+          chunkCount: Number(source.chunkCount) || 0,
+          chapterCount: Number(source.chapterCount) || 0,
+          ...(source.readError ? { readError: source.readError } : {}),
+          boundCards,
+          styleReferenceCards,
+          styleReferenceGlobal: globalStyle.enabled === true && globalStyle.source === source.path
+        }
+      }))
     }
   }
   async function replaceCardVariables(cardPath, variables) {
@@ -1816,152 +1522,37 @@ export async function apply(ctx) {
     else if (binding.kind === 'standalone' && binding.available) await fileResources.bindWorldBook(copy.path, binding.path)
     else if (binding.kind === 'embedded' && binding.available) await fileResources.bindWorldBook(copy.path, { kind: 'embedded', cardPath: own(binding) })
     else if (binding.kind === 'none') await fileResources.unbindWorldBook(copy.path)
-    const group = (await cardOrganization.read()).cards[source]?.group
-    if (group) await cardOrganization.update({ action: 'cards', paths: [copy.path], group }, [copy.path])
+    const tags = (await cardOrganization.read()).cards[source]?.tags
+    if (tags?.length) await cardOrganization.update({ action: 'cards', paths: [copy.path], tags }, [copy.path])
     return { path: copy.path, sourcePath: source, imageCopied: copy.imageCopied }
   }
   async function deleteCard(cardPath) {
     const normalized = normalizeResourcePath(cardPath, 'card')
-    const cardId = await cardStorage.resolve(normalized)
     const plugins = (await castAssets.read(normalized)).plugins || []
-    const result = await cardStorage.withCardLock(cardId,() => cardDeletion.remove(cardPath))
+    const cardId = await cardStorage.findId(normalized)
+    const result = await cardDeletion.remove(normalized)
     if (result.deleted) {
       if (plugins.length) await cardPlugins.remove({ cardKey: castAssets.keyOf(normalized), cardPath: normalized, plugins })
+      await cardStoryGraphs.remove(normalized)
       await cardOrganization.movePath(normalized, null)
+      await movePlayerPersonaBinding(normalized)
+      await cardLeftovers.remove({ cardPath: normalized, cardId })
     }
     return result
+  }
+  // A card deleted before deleteCard cleaned up after it: the same cleanup, once the card is gone. cardId is the id its
+  // storage knew (per-card records such as the stage's CG gallery are named by it).
+  async function removeDeletedCardLeftovers(cardPath, cardId) {
+    const normalized = normalizeResourcePath(cardPath, 'card')
+    if (cardId !== undefined && !CARD_ID.test(cardId)) throw new Error('人物卡身份不合法')
+    if (await fileResources.readCard(normalized) !== undefined || await cardStorage.findId(normalized) !== undefined) throw Object.assign(new Error('人物卡还在，请用删除人物卡'), { code: 'CARD_EXISTS' })
+    await movePlayerPersonaBinding(normalized)
+    return await cardLeftovers.remove({ cardPath: normalized, cardId })
   }
   const sessionInventory = createSessionInventory({
     persistence: ctx.get('sessionPersistence'), sessions: sessionStore, agents: agentRegistry,
     references: () => conversationRegistry.list(), archived: () => ctx.get('workspaceRegistry')?.archivedSessionIds
   })
-  async function stopChatForDeletion(chatId) {
-    const chat = await readChatForDeletion(str(chatId))
-    if (!chat) return undefined
-    const ids = new Set([chat.sessionId, ...Object.values(storyTimeline.inspect({ chat }).participants || {}).map(item => item.sessionId)])
-    const workers = [...ids].map(id => agentRegistry.get(id)).filter(Boolean)
-    for (const worker of workers) {
-      if (typeof worker.cancel === 'function') worker.cancel({ kind: 'user' })
-    }
-    await cancelSettlement(chat.id)
-    for (const worker of workers) {
-      if (typeof worker.whenIdle === 'function') await worker.whenIdle()
-    }
-    return chat
-  }
-  // Stopping and deleting a game needs a handful of header fields, never the whole save.
-  // A play save carries a ~1 MB preset snapshot and megabytes of foreground frames, so a
-  // full readChat here decoded hundreds of blocks per deletion just to reach sessionId
-  // and the timeline. Saves outside the current header layout still take the whole read,
-  // which is what upgrades session aliases and configuration.
-  const DELETION_HEADER_FIELDS = ['id', 'sessionId', 'mode', 'cardPath', 'timeline', 'candidates', 'candidateAgent',
-    'backgroundSessionId', 'backgroundHistoryIds', 'importHistory', 'backgroundTasks',
-    'backgroundConfigVersion', 'conversationFeaturesVersion']
-  async function readChatForDeletion(chatId) {
-    try {
-      const chat = (await chatPersistence.readSlice(chatId, [], DELETION_HEADER_FIELDS))?.chat
-      if (chat && chat.id === chatId && chat.sessionId !== undefined
-        && chat.backgroundConfigVersion === 1 && chat.conversationFeaturesVersion === 1) return chat
-    } catch { /* a damaged save reports the same failure through the whole read */ }
-    return await readChat(chatId)
-  }
-  // Deleting a batch stops every game first, describes the whole batch in one disk
-  // scan, then removes them one by one. Each game used to repeat all three phases,
-  // re-reading the same index and re-listing the same sessions tree per game.
-  async function deleteChats(chatIds, prepareOnly = false) {
-    if (!Array.isArray(chatIds) || chatIds.some(id => typeof id !== 'string' || !id.trim())) throw new Error('请选择有效的对话')
-    const unique = [...new Set(chatIds)]
-    const outcomes = new Map()
-    if (prepareOnly) {
-      for (const chatId of unique) {
-        try { await stopChatForDeletion(chatId); outcomes.set(chatId, { chatId, ok: true }) }
-        catch (error) { outcomes.set(chatId, { chatId, ok: false, error: String(error?.message || error) }) }
-      }
-      return { results: unique.map(chatId => outcomes.get(chatId)) }
-    }
-    const prepared = []
-    for (const chatId of unique) {
-      try { prepared.push({ chatId, chat: await stopChatForDeletion(chatId) }) }
-      catch (error) { outcomes.set(chatId, { chatId, ok: false, error: String(error?.message || error) }) }
-    }
-    const known = prepared.filter(item => item.chat !== undefined)
-    const footprints = new Map()
-    let described = null
-    let indexSnapshot
-    const readChatIndex = async function () {
-      if (indexSnapshot === undefined) indexSnapshot = await readIndex()
-      return indexSnapshot
-    }
-    try {
-      described = typeof gameFootprint.describeMany === 'function'
-        ? await gameFootprint.describeMany(known.map(item => item.chat), { ownsSession: (id, chat) => ownsBackgroundSession(chat || {}, id, readChatIndex) })
-        : await Promise.all(known.map(item => gameFootprint.describe(item.chat, { ownsSession: id => ownsBackgroundSession(item.chat, id, readChatIndex) })))
-    } catch (error) { described = null }
-    for (let index = 0; described !== null && index < known.length; index++) footprints.set(known[index].chatId, described[index])
-    // A batch-wide description can fail on one damaged save; retry per game so the rest still go.
-    if (described === null) {
-      for (const item of known) {
-        try { footprints.set(item.chatId, await gameFootprint.describe(item.chat, { ownsSession: id => ownsBackgroundSession(item.chat, id, readChatIndex) })) }
-        catch (error) { outcomes.set(item.chatId, { chatId: item.chatId, ok: false, error: String(error?.message || error) }) }
-      }
-    }
-    const deferred = []
-    for (const item of prepared) {
-      if (outcomes.has(item.chatId)) continue
-      try {
-        await finishChatDeletion(item.chatId, item.chat, footprints.get(item.chatId) || null, deferred)
-        outcomes.set(item.chatId, { chatId: item.chatId, ok: true })
-      } catch (error) { outcomes.set(item.chatId, { chatId: item.chatId, ok: false, error: String(error?.message || error) }) }
-    }
-    // Two games can name the same loaded session; queue each directory once.
-    const pendingDeletions = [...new Map(deferred.map(item => [item.path, item])).values()]
-    if (pendingDeletions.length) await gameFootprint.deferSessionDeletion(pendingDeletions).catch(error => console.warn('dsh-tavern: 延迟删除队列写入失败', error?.message || error))
-    return { results: unique.map(chatId => outcomes.get(chatId)) }
-  }
-  // A background session is this game's only if its stored parent is this game's foreground
-  // session and no other game still refers to it (imports used to keep foreign ids).
-  async function ownsBackgroundSession(chat, sessionId, readIndexOnce) {
-    const index = readIndexOnce ? await readIndexOnce() : await readIndex()
-    if ((index.chats || []).some(row => row.id !== chat.id && (row.backgroundSessionId === sessionId || (row.backgroundHistoryIds || []).includes(sessionId)))) return false
-    try {
-      const handle = await ctx.get('sessionPersistence').open(sessionId, 'read')
-      try { return handle.header?.parentSession === chat.sessionId } finally { await handle.close() }
-    } catch { return false }
-  }
-  // A batch hands every loaded session to one deferred queue write instead of one per game.
-  async function finishChatDeletion(chatId, chat, footprint, deferred) {
-    const result = await conversationRegistry.remove(chatId)
-    await worldbookSkillProvider?.removeChat(chat)
-    deletedChatIds.add(chatId)
-    await pluginMedia.removeChat(chatId).catch(() => console.warn('dsh-tavern: 插件媒体记录清理失败', chatId))
-    await pluginData.removeChat(chatId).catch(() => console.warn('dsh-tavern: 插件数据清理失败', chatId))
-    await displayRuntimeStore.remove(chatId).catch(() => {})
-    await sceneWorldbookArchive.forgetChat(chatId).catch(() => {})
-    pluginApi.gameRemoved(footprint?.foregroundSessionId || chat?.sessionId)
-    if (footprint) {
-      deletedSessionIds.add(footprint.foregroundSessionId)
-      await apiDiagnostics.forget(footprint.foregroundSessionId).catch(() => {})
-      await backgroundAgentRunner.releaseFor(footprint.foregroundSessionId)
-      // A session DSH still holds loaded would be written back; delete it on the next start.
-      const live = footprint.items.filter(item => item.category === 'subsession' && agentRegistry.get(item.sessionId))
-      footprint.items = footprint.items.filter(item => !live.includes(item))
-      if (deferred) deferred.push(...live)
-      else await gameFootprint.deferSessionDeletion(live)
-      const cleanup = await gameFootprint.removeLeftovers(footprint)
-      if (cleanup.failures.length) console.warn('dsh-tavern: 删除游戏后有残留未清理', chatId, cleanup.failures.slice(0, 5))
-    }
-    return result
-  }
-  async function deleteChat(chatId) {
-    const chat = await stopChatForDeletion(chatId)
-    let indexSnapshot
-    const readChatIndex = async function () {
-      if (indexSnapshot === undefined) indexSnapshot = await readIndex()
-      return indexSnapshot
-    }
-    const footprint = chat ? await gameFootprint.describe(chat, { ownsSession: id => ownsBackgroundSession(chat, id, readChatIndex) }) : null
-    return await finishChatDeletion(chatId, chat, footprint)
-  }
   async function exportConversation(chatId, sessionId, title) {
     const chat = str(chatId) === '' ? await chatForSession(str(sessionId)) : await readChat(str(chatId))
     if (chat === undefined) throw new Error('当前 Session 没有绑定 Tavern 对话')
@@ -1972,7 +1563,10 @@ export async function apply(ctx) {
   }
   const gameSaveSnapshot = createGameSaveSnapshot({
     readChat, readWorldSnapshot: chatPersistence.readWorldSnapshot,
-    assertIdle: chat => assertConversationForkable(chat, { agentRunning: agentRegistry.get(chat.sessionId)?.phase?.kind === 'running' }),
+    assertIdle: chat => assertGameSaveExportable(chat, {
+      agentRunning: agentRegistry.get(chat.sessionId)?.phase?.kind === 'running',
+      settlementRunning: Boolean(settlementJobs.pending(chat.id))
+    }),
     readSession: async sessionId => {
       const live = sessionStore.get(sessionId)
       if (live) await sessionStore.flush(live)
@@ -1994,7 +1588,7 @@ export async function apply(ctx) {
   })
   const importGameSave = createGameSaveImporter({
     tavernVersion: TAVERN_PACKAGE_VERSION, dataRoot, readCard,
-    prepareGameSaveResources: createGameSaveResources({ resources: fileResources, cardPreparation }),
+    prepareGameSaveResources: createGameSaveResources({ resources: fileResources, cardPreparation, cardArchives, removeMigrationCard: deleteCard }),
     getAttachments: () => ctx.get('attachments'), newChatId: () => uid('chat'),
     rawWriteChat, conversationRegistry, profileData, sceneWorldbookArchive, adoptConfiguration: adoptConversationConfiguration,
     // 导出时可以不带预设快照（同包已带预设），导入时按这局记下的预设重新冻结一份：
@@ -2033,81 +1627,23 @@ export async function apply(ctx) {
       remove: (sessionId, cwd) => rm(path.dirname(ctx.get('sessionPersistence').locate({ id: sessionId, cwd }).path), { recursive: true, force: true }),
     }
   })
-  async function exportTavernLogs(requestedSessionId) {
-    let sessionId = str(requestedSessionId)
-    let chat = await chatForSession(sessionId)
-    // Opened from a background session: export its game's logs, which include this session.
-    if (!chat) {
-      let header = (sessionStore.get(sessionId) || agentRegistry.get(sessionId)?.session)?.header
-      if (!header && sessionId) {
-        try {
-          const handle = await ctx.get('sessionPersistence').open(sessionId, 'read')
-          try { header = handle.header } finally { await handle.close() }
-        } catch {}
-      }
-      const parentId = str(backgroundAgentRunner.requestContext(sessionId)?.parentSessionId || header?.parentSession)
-      chat = parentId ? await chatForSession(parentId) : undefined
-      if (chat) sessionId = parentId
-    }
-    if (!chat) throw new Error('当前 Session 没有绑定 Tavern 对话')
-    const diagnostic = await mvuDiagnostics.read(sessionId)
-    const backgroundSessionIds = [...new Set(diagnostic.records.map(record => record.traceSessionId).filter(Boolean))]
-    let compatibilityDiagnostic
-    try { compatibilityDiagnostic = await compatibilityDiagnostics.read(sessionId) }
-    catch { compatibilityDiagnostic = { version: 1, records: [], error: '兼容能力诊断读取失败，仍导出其他日志。' } }
-    const cardDiagnostics = { version: 1, capturedAt: Date.now(), source: 'export-time', cardPath: chat.cardPath, errors: [] }
-    try { cardDiagnostics.card = await readChatCard(chat) }
-    catch { cardDiagnostics.errors.push('人物卡读取失败') }
-    try { cardDiagnostics.extensions = await readCardExtensions(chat.cardPath, chat) }
-    catch { cardDiagnostics.errors.push('脚本与正则配置读取失败') }
-    try {
-      const worldbook = cardDiagnostics.card ? await worldBooks.bound(chat.cardPath, cardDiagnostics.card, chat) : null
-      cardDiagnostics.worldbook = worldbook ? { source: worldbook.source, document: worldbook.view.raw } : null
-    } catch { cardDiagnostics.errors.push('绑定世界书读取失败') }
-    let presetDiagnostics
-    try {
-      const extensions = cardDiagnostics.extensions || {}
-      const pinned = await tavernRemoteAssets.pinExtensions(extensions)
-      presetDiagnostics = createPresetDiagnostics(chat, { ...extensions, regexScripts: pinned.regexScripts })
-    } catch {
-      presetDiagnostics = { ...createPresetDiagnostics(chat, cardDiagnostics.extensions || {}),
-        error: '远程正则解析失败，ordered 保留解析前配置。' }
-    }
-    const exported = await createMvuDiagnosticExport({ presetDiagnostics, cardDiagnostics, performanceDiagnostics: { ...performanceDiagnostics.read(), requests: requestPerformance.read(), replyProjection: sessionProjection.stats() }, updateDiagnostics: applicationUpdater.diagnostics(), sessionId, backgroundSessionIds, displayDiagnostics: { version: 1, frames: await displayDiagnosticFrames(chat) }, apiDiagnostics: await apiDiagnostics.read(sessionId).catch(() => null), compatibilityDiagnostics: compatibilityDiagnostic, store: mvuDiagnostics, sessions: sessionStore, persistence: ctx.get('sessionPersistence'), query: ctx.get('sessionQuery'), attachments: ctx.get('attachments'), environment: { templateRuntime: await fullTemplateRuntime.inspect(sessionId), mvu: OFFICIAL_MVU_VERSION, mvuAsset: inspectOfficialMvuAsset(), runtime: { hostCompatibility, sessionPatch: sessionPatch.view(), generation: runtimeGeneration, platform: process.platform, arch: process.arch, nodeVersion: process.version } } })
-    return { filename: exported.filename, base64: exported.buffer.toString('base64') }
-  }
-  // Captures from the diagnostics store, falling back to ones old saves kept inline.
-  async function displayDiagnosticFrames(chat) {
-    const stored = await displayRuntimeStore.recent(chat.id).catch(() => ({}))
-    return (chat.messages || []).filter(message => message.displayRuntime).slice(-20).flatMap(message => {
-      const runtime = message.displayRuntime.version === 2 ? stored[String(message.turn)] : message.displayRuntime
-      return (runtime?.frames || []).map(frame => ({ turn: message.turn, partIndex: frame.partIndex, panelId: frame.panelId, placement: frame.placement, capturedAt: frame.capturedAt, console: frame.console, errors: frame.errors, network: frame.network }))
-    })
-  }
-  async function attachPlayChatDebug(targetSessionId, sourceSessionId, turn) {
-    const editorChat = await chatForSession(str(targetSessionId))
-    const sourceChat = await chatForSession(str(sourceSessionId))
-    if (editorChat === undefined) throw new Error('卡片工作台对话不存在')
-    if (sourceChat === undefined) throw new Error('游玩对话不存在')
-    const reference = createPlayChatDebugReference(editorChat, sourceChat, turn)
-    const mounted = Array.isArray(editorChat.workspace && editorChat.workspace.mountedResources) ? editorChat.workspace.mountedResources : []
-    editorChat.workspace.mountedResources = mounted.filter(function (item) {
-      return !item || item.kind !== 'play-chat' || item.path !== reference.path
-    }).concat([reference])
-    await writeChat(editorChat, { source: 'play-chat.attach' })
-    return reference
-  }
-
   const captureDisplayRuntime = createDisplayRuntimeCapture({ readSessionMap, chatPersistence, chatForSession, displayRuntimeStore, patchChat })
   // A history import builds its frames before the draft Chat is published, so the
   // template runtime cannot find that Session on disk yet. The import service holds
   // the draft here while frames are built and releases it on success or failure.
   const importDrafts = new Map()
+  // The write gate of a chat's card (lib/mod-tools.js cardWriteGate): its $meta.limits and the mods' rule constraints.
+  async function mvuWriteGateFor(chat) {
+    return chat?.mvu?.enabled === true ? cardWriteGate(await readChatCard(chat), chat) : null
+  }
   const tavernScriptHostAdapter = createTavernScriptHostAdapter({
     replyRegexScripts,
     presetRegexScripts,
     recordResourceSave: (sessionId, summary) => apiDiagnostics.recordResourceSave(sessionId, summary),
     publishCreatedMessages: async function (chat, targets) {
+      // 前台 story/script 模型请求直接从权威 Chat.messages 投影（已包含非隐藏 tavern-helper 消息），
+      // 不再向原生 session.surface 重复追加脚本消息；仅保留给 card 工作台等非游玩会话。
+      if (['story', 'script'].includes(chat?.mode || 'story')) return
       const session = sessionStore.get(chat.sessionId) || agentRegistry.get(chat.sessionId)?.session
       appendHelperUserSessionContext(session, chat, targets)
       await sessionStore.flush(session)
@@ -2168,14 +1704,19 @@ export async function apply(ctx) {
     updateChat,
     readChatRevision,
     synchronizeTemplateHistory: async chat => {
+      if (['story', 'script'].includes(chat?.mode || 'story')) return
       const session = sessionStore.get(chat.sessionId) || agentRegistry.get(chat.sessionId)?.session
       if (session) await synchronizeTemplateHistory(session, chat, session => sessionStore.flush(session))
     },
     prepareTemplateHistory: (before, after) => {
+      if (['story', 'script'].includes(before?.mode || 'story')) return after
       const session = sessionStore.get(before.sessionId) || agentRegistry.get(before.sessionId)?.session
       return session ? prepareTemplateHistory(session, before, after) : after
     },
     readCard: readChatCard,
+    // Every host write of MVU variables (page scripts, the variable panel, setChatMessages) passes the card's write gate.
+    variableGate: mvuWriteGateFor,
+    readLibraryCard: readCard,
     modelFor: chat => modelSelection(chat.sessionId)?.model || '',
     worldBooks,
     scriptDispatch: tavernScriptDispatch,
@@ -2217,7 +1758,7 @@ export async function apply(ctx) {
   const readBackgroundSuppression = createBackgroundSuppressionReader(id => sessionDebugEvidence(id, true))
 
   // ---------- 聊天 ----------
-  function cardViewOf(card, chat) {
+  async function cardViewOf(card, chat) {
     if (card === null || card === undefined) {
       const draft = chat.workspace && chat.workspace.draft ? chat.workspace.draft : {}
       return {
@@ -2236,11 +1777,18 @@ export async function apply(ctx) {
         character_book: null
       }
     }
-    return Object.assign(cardPreparation.present({ card: card, as: 'view' }), { path: str(card.path || chat.cardPath) })
+    const view = Object.assign(cardPreparation.present({ card, as: 'view' }), { path: str(card.path || chat.cardPath) })
+    if (view.path && view.extensions) {
+      const projectImages = await castAssets.cardImageProjection(view.path)
+      if (projectImages) return projectImages(view)
+    }
+    return view
   }
   const liveCardUpdate = createLiveCardUpdate({readGlobals:readPromptTemplateGlobalVariables,
     // Games without their own copy still preview against the book they play with.
-    readWorldBook: (chat, card) => worldBooks.bound(chat.cardPath, card, chat)})
+    readWorldBook: (chat, card) => worldBooks.bound(chat.cardPath, card, chat),
+    // the migrated snapshots pass the card's write gate as migration (its limits and its rules)
+    writeGate: cardWriteGate})
   ctx.effect(() => () => liveCardUpdate.dispose())
   const cardUpdates = createPlayCardUpdate({
     chats: { header: chatHeaderForSession, forSession: chatForSession, update: updateChat },
@@ -2270,12 +1818,14 @@ export async function apply(ctx) {
   } })
   const activeRoundBodies = new Map()
   function replyDisplayForChat(...args) { return sessionProjection.replyDisplay(...args) }
-  async function startChat(cardPath, sessionId, mode, openingId, userName, requestMode, preparationId, cardTask) {
+  async function startChat(cardPath, sessionId, mode, openingId, userName, requestMode, preparationId, cardTask, playerPersonaId) {
+    const playable = groupOfMode(mode || 'story') === 'play'
+    if (playable) await stageRuntime.assets.cardStageMode(cardPath)
     // Plain greetings have no interactive preview draft, but need the same
     // game-local worldbook snapshot as scripted openings.
     const ownsDraft = !preparationId
-    if (ownsDraft && groupOfMode(mode || 'story') === 'play') {
-      preparationId = (await requestPerformance.stage('openingDraft', () => openingPreparation.begin(cardPath, { userName }))).id
+    if (ownsDraft && playable) {
+      preparationId = (await requestPerformance.stage('openingDraft', () => beginOpeningPreparation(cardPath, { userName, playerPersonaId }))).id
     }
     let preparation
     try { preparation = preparationId ? openingPreparation.resolve(preparationId, cardPath, openingId) : undefined }
@@ -2285,9 +1835,13 @@ export async function apply(ctx) {
       const source = await chatForSession(preparation.sourceSessionId)
       if (!source || !sessionOpeningDescriptor(source, await readChatCard(source)) || Number(source.tavernHelperLifecycleRevision || 0) !== preparation.sourceLifecycleRevision) throw new Error('原对话已变化，请重新选择开场')
     }
-    const started = await requestPerformance.stage('initializeConversation', () => conversationInitialization.start({ cardPath, sessionId, mode, openingId, userName, requestMode, preparation, cardTask }))
-    if (groupOfMode(mode || 'story') === 'play') {
+    const started = await requestPerformance.stage('initializeConversation', () => conversationInitialization.start({ cardPath, sessionId, mode, openingId, userName, requestMode, preparation, cardTask, playerPersonaId }))
+    if (playable) {
       const chat = await chatForSession(sessionId).catch(() => null)
+      if (storyGraphEnabled && chat && !chat.storyGraphState) {
+        const initialGraph = await storyGraphRuntime.initializeForCard(chat.cardPath).catch(() => null)
+        if (initialGraph) await updateChatHeader(chat.id, header => ({ ...header, storyGraphState: initialGraph }), { source: 'story-graph.init' }).catch(() => {})
+      }
       gameTitles.name(sessionId, chat?.cardName)
     }
     return started
@@ -2320,7 +1874,7 @@ export async function apply(ctx) {
     for (const source of binding.sources || [binding]) if (source.path || source.cardPath) paths.add(source.path || source.cardPath)
     if (scriptPath) paths.add(scriptPath)
     const versions = await Promise.all([...paths].map(file => profileData.version('resources/' + file)))
-    return [binding, [...paths], versions, scriptsVersion, stageRuntime.status()]
+    return [binding, [...paths], versions, scriptsVersion, stageRuntime.status(), cardUpdates.revision(chat.sessionId)]
   }
   const sessionProjection = createSessionViewProjection({
     readChanges: (id, revision) => chatPersistence.readChangedSlice(id, revision, 'settlement'),
@@ -2347,8 +1901,8 @@ export async function apply(ctx) {
     worldBooks,
     sessionDebugEvidence,
     cardViewOf,
+    readCardImageProjection: castAssets.cardImageProjection,
     projectLedgerTask: chat => manualLedger.project(chat),
-    projectCharacterDesignTask: chat => manualCharacterDesign.project(chat),
 
     readPromptTemplateGlobalVariables,
     readGlobalVariablesVersion: promptTemplateGlobalVariables.version,
@@ -2359,6 +1913,7 @@ export async function apply(ctx) {
   })
   function view(...args) { return sessionProjection.view(...args) }
   function projectOpeningWindow(...args) { return sessionProjection.project.opening(...args) }
+  const STORY_OPENING_WINDOW = 10
   // `historyFrom`: the oldest floor the browser has scrolled to; the window grows
   // to cover it instead of switching the whole session to a complete view.
   //
@@ -2371,14 +1926,14 @@ export async function apply(ctx) {
   // left to fill, and the projected window is the complete view without that cost.
   // Scrolling back to the first floor still asks for the complete view: the page then
   // needs the floors the window never carried, and only that reader can grow from there.
-  async function readOpeningWindow(sessionId, historyFrom) {
+  async function readOpeningWindow(sessionId, historyFrom, limit = STORY_OPENING_WINDOW) {
     const chatId = (await readSessionMap())[str(sessionId)]
     if (!chatId) return null
     // Scrolled back to the first floor: the window would be the whole history, read page by
     // page only to be refused. The complete view refreshes from changed floors instead.
     if (historyFrom === 0) return null
     const scrolled = Number.isSafeInteger(historyFrom) && historyFrom > 0
-    const window = await readRecentWindow(chatPersistence.readWindow,chatId,{limit:HELPER_MESSAGE_COLD_WINDOW,from:historyFrom,requirePartial:scrolled,messageFields:sessionViewMessageFields})
+    const window = await readRecentWindow(chatPersistence.readWindow, chatId, openingWindowReadOptions({ limit, from: historyFrom, requirePartial: scrolled }))
     if (!window || window.chat.sessionId!==sessionId
       || window.chat.backgroundConfigVersion!==1 || window.chat.conversationFeaturesVersion!==1
       || !['story','script'].includes(window.chat.mode || 'story')
@@ -2386,7 +1941,7 @@ export async function apply(ctx) {
     // `from === 0` is only usable when this window is the whole history (every floor is a
     // real row, nothing outside it): otherwise the page would lose the floors above it.
     if (window.from === 0) {
-      const complete = windowCoversHistory(window) && window.messageCount <= HELPER_MESSAGE_COLD_WINDOW
+      const complete = windowCoversHistory(window) && window.messageCount <= limit
       if (!complete) return null
     }
     return window
@@ -2396,6 +1951,10 @@ export async function apply(ctx) {
     readWindow: chatPersistence.readWindow,
     readRecentSummaries: chatPersistence.readRecentSummaries,
     readChat,
+    readVariableVisibility: async chat => {
+      const extensions = await readCardExtensionSources(chat.cardPath || chat.cardId, chat)
+      return extensions ? extensions.mvuVisibility : sessionProjection.visibility(chat)
+    },
     readToolEvents: async id => {
       try { return await readNativeEvents(id) }
       catch (error) {
@@ -2404,7 +1963,7 @@ export async function apply(ctx) {
       }
     },
     messageFields: storyTranscriptMessageFields,
-    limit: HELPER_MESSAGE_COLD_WINDOW
+    limit: STORY_OPENING_WINDOW
   })
   // Results of story operations: the same bounded window the browser keeps in
   // sync, never a complete-history view. Short and old saves keep view().
@@ -2417,7 +1976,7 @@ export async function apply(ctx) {
     return view(full, await readChatCard(full))
   }
   const sessionViews = createSessionViewReader({
-    readState: sessionStateForSession, readChat: chatForSession, readOpeningWindow,
+    readState: sessionStateForSession, readChat: readOnlyChatForSession, readOpeningWindow,
     readStoryWindow: readStoryTranscriptWindow,
     readStoryVersion: async (sessionId, chatId) => (await readSessionMap())[str(sessionId)] === chatId ? chatPersistence.version(chatId) : '',
     resourceVersion: async chat => {
@@ -2436,12 +1995,18 @@ export async function apply(ctx) {
   async function ensureNativeOpening(sessionId) {
     return await conversationInitialization.ensureOpening(sessionId)
   }
-  const contextPlanner = createContextPlanner({ prompt: runtimePrompt, callModel: callModel, now: Date.now, logger: console })
-  const foregroundCapabilities = stageRuntime.foreground({
+  let pluginApi = null
+  const contextPlanner = createContextPlanner({ prompt: runtimePrompt, callModel: callModel, now: Date.now, logger: console,
+    guideSections: (gameId, options) => pluginApi?.guideSections(gameId, options) })
+  const foregroundCapabilities = createForegroundCapabilities({
     session: id => sessionStore.get(id) || agentRegistry.get(id)?.session,
-    // A card that declares one of a mod's tools stands for that mod: the stage leaves out that mod's prompts.
-    cardGoverns,
+    // The stage mods' rules while the stage runs. A card that declares one of a mod's tools stands for that mod: the
+    // stage leaves out that mod's prompts.
+    modPrompts: (chat, options) => stageRuntime.foregroundMods(chat, {...options, cardGoverns}),
+    judge: () => assetEngineSettings.read().values.judge,
     readConfig: cardPath => dialogueBubbles.read(cardPath, {requireAvailable:true}),
+    // The tools the model may call in this game, one of the foreground capabilities a turn's update reports.
+    tools: chat => turnOrchestrator.callableTools(chat.sessionId),
     render: async (chat, worldBook) => {
       if (stageReadScope(chat) && worldBook.view.entries.some(isWorldBookTemplateEntry)) chat = await readStageChat(chat.sessionId)
       return projectWorldBookTemplates({worldBook,includeConstants:true,
@@ -2453,7 +2018,8 @@ export async function apply(ctx) {
       draft.foregroundCapabilities=snapshot;return draft
     }, {source:'foreground.capabilities',touchUpdatedAt:false,assertCurrent:options?.assertCurrent})
   })
-  const playCardSnapshots = createPlayCardSnapshots({ worldBooks, planner: contextPlanner, readCard: readChatCard, readLatestCard, writeChat, updateChat, userPreferenceProfile })
+  ctx.effect(() => () => foregroundCapabilities.dispose(), 'dsh-tavern: foreground capabilities')
+  const playCardSnapshots = createPlayCardSnapshots({ worldBooks, planner: contextPlanner, readCard: readChatCard, readLatestCard, writeChat, updateChat })
   const ensurePlayCardSnapshot = playCardSnapshots.ensure
   async function ensureNativeSystemPrefix(session, chat, { flush = true } = {}) {
     // Rebuilding the snapshot persists the complete Chat; a bounded history cannot.
@@ -2496,8 +2062,8 @@ export async function apply(ctx) {
     trace: requestPerformance,
     timeline: storyTimeline,
     snapshots: playCardSnapshots,
+    workbenchTaskForChat: chat => pluginApi.workbenchTasks.forChat(chat),
     pluginDataStore,
-    userPreferenceProfile,
     presets: runtimePresets,
     settings: readTavernSettings,
     emptyCardWorkspace,
@@ -2507,14 +2073,14 @@ export async function apply(ctx) {
         if (!sessionPatch.replacementAllowed()) throw new Error(sessionPatch.blockReason())
       },
       wait: function (sessionId) { return waitForWritableSession({ registry: agentRegistry, sessions: sessionStore, sessionId, sleep }) },
-      ensurePrefix: function (session, text) { return ensureSessionStablePrefix(session, text, stablePrefixStorage) },
+      ensurePrefix: function (session, text, revision) { return ensureSessionStablePrefix(session, text, stablePrefixStorage, revision) },
       ensureCardWorkspace: ensureNativeCardWorkspace,
       flush: function (session) { return sessionStore.flush(session) },
       selection: modelSelection,
       async selectModel(target, selection) {
+        const resolved = await llm.resolveCallConfig(selection)
         const controller = ctx.get('sessionController')
         if (!target.agent) throw new Error('无法设置新游戏默认前台模型')
-        const resolved = await llm.resolveCallConfig(selection)
         selectSessionModel({ agent: target.agent, controller, unsupported: '无法设置新游戏默认前台模型',
           selection: { provider: resolved.provider, model: resolved.model, ...(resolved.reasoningEffort ? { reasoningEffort: resolved.reasoningEffort } : {}) } })
         await sessionStore.flush(target.session)
@@ -2526,7 +2092,6 @@ export async function apply(ctx) {
       return result
     }
   })
-  let pluginApi = null
   // 叙事阻尼器设置的唯一实例：宿主 RPC 与内置插件面板（tavern.damperSettings）都读它。
   // 阻尼器引擎晚于 pluginApi 构造，所以插件面按调用时取，不在构造期抓快照。
   let damperSettingsService = null
@@ -2534,60 +2099,32 @@ export async function apply(ctx) {
     if (!damperSettingsService) throw Object.assign(new Error('叙事阻尼器服务未就绪'), { code: 'DAMPER_NOT_READY' })
     return damperSettingsService
   }
-  const projectBuiltinWorldbook = createForegroundWorldbook({
-    bound: (cardPath, card, chat) => playWorldBook(chat, card),
-    runtime: promptTemplateRuntime,
-    globalVariables: readPromptTemplateGlobalVariables,
-    scanText: async chat => {
-      const extras = typeof pluginApi?.worldbookScanTexts === 'function'
-        ? await pluginApi.worldbookScanTexts({ gameId: chat.sessionId }).catch(() => [])
-        : []
-      return [scriptPromptScanText(chat), ...extras].filter(Boolean).join('\n')
-    }
-  })
-  ctx.effect(() => () => projectBuiltinWorldbook.dispose())
-  const worldbookStrategies = createWorldbookStrategies({
-    nativeSkills: projectBuiltinWorldbook
-  })
-  const projectForegroundWorldbook = async input => {
-    const projected = await worldbookStrategies.project(input)
-    return projected
-  }
-  const worldbookSkillProvider = createWorldbookFiles({
+  const worldbookFileHistory = createBoundedHistory({ links: readSessionMap, readWindow: chatPersistence.readWindow, pageSize: 1 })
+  const playWorldbooks = installWorldbookHost(ctx, {
     directory: path.join(dataRoot, 'worldbook-files'),
-    resourcesAvailable: scope => nativeWorldbookReadAvailable(ctx.get('tools'), scope),
-    async load(agent) {
-      const binding = await resolveWorldbookSkillChat(agent, { background: backgroundAgentRunner, readChat: chatForSession })
-      if (!binding) return null
-      const { chat } = binding
-      try {
-        const card = await readChatCard(chat)
-        return { ...binding, card, worldBook: await playWorldBook(chat, card) }
-      } catch (error) {
-        console.warn('dsh-tavern: 本局世界书文件不可用:', str(error?.message || error))
-        return null
-      }
-    }
+    worldBooks, readChatCard,
+    readHeader: sessionId => chatHeaderForSession(sessionId, ['mode']),
+    async readChat(sessionId) {
+      const selected = await worldbookFileHistory.forSession(sessionId, {
+        lastAssistant: true, messageFields: ['role', 'turn'],
+        headerFields: ['mode', 'cardPath', 'cardName', 'cardDefinitionSnapshot', 'openingWorldbookSnapshot', 'worldBookVirtualState', 'macroState', 'storyGraphState']
+      })
+      return selected ? normalizeChat(selected.chat) : chatForSession(sessionId)
+    },
+    getAgent: id => agentRegistry.get(id), flushSession: session => sessionStore.flush(session),
+    getBackground: () => backgroundAgentRunner,
+    projectCapabilities: (chat, book, options) => foregroundCapabilities.project(chat, book, options),
+    templates: {
+      runtime: promptTemplateRuntime, readOnlyRuntime: fullTemplateRuntime.forReadOnlyProjection,
+      globalVariables: readPromptTemplateGlobalVariables, settings: async () => (await tavernExtensionSettings.read()).EjsTemplate
+    },
+    poolEntries: input => pluginApi.worldbookPoolEntries(input),
+    pluginScanTexts: async input => pluginApi?.worldbookScanTexts(input) ?? []
   })
-  // Like the other model tools (「模型可选工具」 below): a host without the tool service has none to add.
-  if (ctx.get('tools') !== undefined) registerWorldbookFileTools(ctx.get('tools'), worldbookSkillProvider)
-  installWorldbookSkillRead(ctx, worldbookSkillProvider, {
-    async virtualOnly(agent) {
-      // Background read is never a general filesystem capability, even when its lease ends.
-      if (backgroundAgentRunner.owns(agent?.session?.id)) return true
-      return Boolean(await resolveWorldbookSkillChat(agent, { background: backgroundAgentRunner, readChat: chatForSession }))
-    }
-  })
-  // Observe source changes before each step; tools also revalidate every access.
-  ctx.on('agent/pre-step', async (payload, next) => {
-    await worldbookSkillProvider.refresh(payload.agent, { signal: payload.signal })
-    const snapshot = worldbookSkillProvider.changeSnapshot(payload.agent)
-    if (appendWorldbookSkillChanges(payload, snapshot)) await sessionStore.flush(payload.agent.session)
-    return next()
-  }, { prepend: true })
+  const cardLeftovers = createCardLeftovers({ dataRoot, profileData, castAssets, worldbookFiles: playWorldbooks.files, presentationObservers })
   const chatHistoryImporter = createChatHistoryImportService({
-    projectWorldBookTemplates: nativeWorldBookTemplateContext,
-    projectForegroundWorldbook,
+    projectWorldBookTemplates: playWorldbooks.projectPrefix,
+    projectForegroundWorldbook: playWorldbooks.projectForeground,
     drafts: {
       hold: function (sessionId, chat) { importDrafts.set(str(sessionId), chat) },
       // The worker was initialized from the draft; the published Chat starts a fresh one.
@@ -2679,230 +2216,21 @@ export async function apply(ctx) {
     await updateChat(chat.id, current => { current.messages = [...(current.messages || []), ...appended.messages]; return current }, { source: 'test.append-rounds' })
     return { appended: rounds.length, lastTurn: appended.lastTurn }
   }
-  function upgradeMappedReferences(state, events) {
-    const references = upgradeReferences(events)
-    const mapped = structuredClone(state)
-    for (const message of mapped.messages || []) {
-      if (message.nativeAnchor) message.nativeAnchor = upgradedAnchor(message.nativeAnchor, references)
-      if (message.bodyEdit) message.bodyEdit = { ...message.bodyEdit, seq: references.sequence(message.bodyEdit.seq, message.bodyEdit.formatVersion), formatVersion: 4 }
-    }
-    return mapped
-  }
-
-  function assertDuplicateForkTarget(target, atSeq) {
-    const events = sessionEvents(target)
-    const boundaryEvent = events[atSeq]
-    if (!boundaryEvent || boundaryEvent.seq !== atSeq) {
-      throw new Error('原生复制没有停在指定边界，已拒绝绑定游戏状态')
-    }
-    const validTrailing = events.slice(atSeq + 1).every(event =>
-      event?.type === 'session/end-seed' ||
-      (event?.type === 'turn/end' && event?.data?.reason?.kind === 'forked')
-    )
-    if (!validTrailing) {
-      throw new Error('原生复制目标包含额外对话事件，已拒绝绑定游戏状态')
-    }
-  }
-
-  async function prepareConversationFork(sourceChatId, sourceSessionId, requestedTurn, requestedMessageIndex, requestedRevision, requestedMessageUid, options = {}) {
-    const duplicate = options?.duplicate === true
-    const source = str(sourceChatId) === '' ? await chatForSession(str(sourceSessionId)) : await readChat(str(sourceChatId))
-    if (!source) throw new Error(duplicate ? '找不到要复制的源对话' : '找不到要分叉的源对话')
-    assertConversationForkable(source, { agentRunning: agentRegistry.get(source.sessionId)?.phase?.kind === 'running', duplicate })
-    if (duplicate) {
-      let turn = 0
-      for (const message of source.messages || []) {
-        const messageTurn = Number(message?.turn)
-        if (Number.isSafeInteger(messageTurn) && messageTurn > turn) turn = messageTurn
-      }
-      return withHostSession(foregroundSessionHost, source.sessionId, session => {
-        const events = sessionEvents(session)
-        const atSeq = conversationDuplicateBoundary(session)
-        if (atSeq === null) {
-          return { source, state: source, turn, atSeq: null, storyDirect: true, duplicate: true }
-        }
-        return { source, state: upgradeMappedReferences(source, events), turn, atSeq, storyDirect: false, duplicate: true }
-      })
-    }
-    if (requestedMessageIndex !== undefined && requestedMessageIndex !== null) {
-      if (!Number.isSafeInteger(requestedMessageIndex) || requestedMessageIndex < 0) throw new Error('分叉消息位置无效')
-      const messageUid = requestedMessageUid === undefined || requestedMessageUid === null ? '' : str(requestedMessageUid)
-      if (requestedMessageUid !== undefined && requestedMessageUid !== null && messageUid === '') throw new Error('分叉消息身份无效')
-      let requestedIndex = requestedMessageIndex
-      if (messageUid) {
-        const matches = []
-        for (let index = 0; index < (source.messages || []).length; index++) {
-          if (legacyMessageUid(source.messages[index], index) === messageUid) matches.push(index)
-        }
-        if (matches.length !== 1) throw new Error('分叉消息已经变化，请重新选择')
-        requestedIndex = matches[0]
-      } else if (requestedRevision !== source._storageRevision) throw new Error('剧情已变化，请重新选择分叉消息')
-      const { state, turn, messageIndex } = await conversationStateAtMessage(source, requestedIndex, readChatRevision)
-      // A story fork starts a blank native Session. The committed Chat prefix is
-      // bound first; native repair then projects that prefix into model context.
-      return { source, state, turn, messageIndex, atSeq: null, storyDirect: true, ...(messageUid ? { messageUid } : {}) }
-    }
-    const { state, turn, messageIndex } = await conversationStateAtTurn(source, requestedTurn, readChatRevision)
-    return withHostSession(foregroundSessionHost, source.sessionId, session => {
-      const mapped = upgradeMappedReferences(state, sessionEvents(session))
-      // A turn whose body was rewritten after its own turn/end (an edit, a polish
-      // write-back, a rescued stream) no longer has a native boundary that carries that
-      // text. A story fork rebuilds native context from the message prefix, so take that
-      // path instead of refusing a branch the save can still cut.
-      let atSeq = null
-      try {
-        atSeq = conversationForkBoundary(session, state, turn)
-      } catch (error) {
-        if (error?.code !== FORK_BOUNDARY_MISSING && error?.code !== FORK_BOUNDARY_UNSAFE) throw error
-      }
-      if (atSeq === null) {
-        const messageUid = legacyMessageUid(source.messages?.[messageIndex], messageIndex)
-        return { source, state: mapped, turn, messageIndex, atSeq: null, storyDirect: true, ...(messageUid ? { messageUid } : {}) }
-      }
-      return { source, state: mapped, turn, atSeq, storyDirect: false }
-    })
-  }
-  // Plugin data and media are bound to text versions, whose keys hash the game id:
-  // map the fork's visible turns to the new game's keys. A failure never undoes the fork.
-  async function forkPluginState(source, state, fork, lastTurn, includedTurns) {
-    try {
-      const keyMap = new Map()
-      for (const turn of await pluginApi.forkTurns(source.id)) {
-        // The selected message prefix, not a numeric upper bound, defines the
-        // branch. Legacy saves may contain missing, duplicate or reordered turns.
-        if (!includedTurns.has(Number(turn))) continue
-        try { keyMap.set(turn + '\u0000' + computeSceneTarget({ ...state, id: source.id }, turn).key, computeSceneTarget(fork, turn).key) } catch {}
-      }
-      await pluginApi.gameForked({ sourceChatId: source.id, targetChatId: fork.id, targetSessionId: fork.sessionId, keyMap })
-      pluginApi.timelineChanged(fork.sessionId, { kind: 'fork', turn: lastTurn, fromGameId: source.sessionId })
-    } catch (error) { console.warn('dsh-tavern: 分叉时处理插件数据失败:', str(error?.message || error)) }
-  }
-
-  async function forkChat(sourceChatId, sourceSessionId, targetSessionId, requestedTurn, expectedRevision, expectedAtSeq, requestedMessageIndex, requestedMessageUid, options = {}) {
-    const duplicate = options?.duplicate === true
-    const { source, state, turn, atSeq, messageIndex, storyDirect, messageUid } = await prepareConversationFork(
-      sourceChatId, sourceSessionId, requestedTurn, requestedMessageIndex, expectedRevision, requestedMessageUid, { duplicate }
-    )
-    // Stable story identity covers unrelated writes between prepare and execute.
-    // Legacy story requests and native atSeq forks retain their original fences.
-    const sourceChanged = !(storyDirect && messageUid) && expectedRevision !== source._storageRevision
-    if (sourceChanged || (!storyDirect && expectedAtSeq !== atSeq)) {
-      throw new Error(duplicate ? '源对话已变化，请重新复制会话' : '源对话已变化，请重新选择分叉位置')
-    }
-    const verb = duplicate ? '复制' : '分叉'
-    const targetId = str(targetSessionId)
-    if (targetId === '') throw new Error(verb + '目标必须是尚未绑定对话的新 Session')
-    return await serializeSessionLifecycle(targetId, async () => {
-      if (await chatForSession(targetId) !== undefined) throw new Error(verb + '目标必须是尚未绑定对话的新 Session')
-      let targetHandle
-      let target = sessionStore.get(targetId) || agentRegistry.get(targetId)?.session
-      try {
-        if (!target) { targetHandle = await agentRegistry.resume({ resumeSessionId: targetId }); target = targetHandle.agent.session }
-        if (!target) throw new Error(verb + '目标原生会话尚未就绪')
-        if (storyDirect) assertBlankStoryForkTarget(targetId, target)
-        else if (duplicate) assertDuplicateForkTarget(target, atSeq)
-        else {
-          const targetEnd = sessionEvents(target).findLast(event => event.type === 'turn/end')
-          if (!targetEnd || targetEnd.seq !== atSeq) throw new Error('原生分叉没有停在指定回合，已拒绝绑定游戏状态')
-        }
-        const lastNativeTurn = storyDirect ? 0 : Number(sessionEvents(target).findLast(event => event.type === 'turn/start')?.data?.turn) || 0
-        const includedTurns = new Set((state.messages || []).filter(message => message?.role === 'assistant')
-          .map(message => Number(message.turn)).filter(turn => Number.isSafeInteger(turn) && turn >= 0))
-        const lastStoryTurn = [...includedTurns].reduce((highest, turn) => Math.max(highest, turn), 0)
-        // Imported rows may contain arbitrary turn labels. Bound how many synthetic
-        // events a blank Session can write before publishing a new Chat for it.
-        if (storyDirect && lastStoryTurn > 100_000) throw new Error(verb + '前缀的轮号超过原生上下文可重建范围')
-        const fork = forkConversationChat(state, {
-          chatId: uid('chat'),
-          sessionId: targetId,
-          id: uid,
-          now: Date.now,
-          lastNativeTurn,
-          duplicate,
-          preserveNativeCommits: duplicate && !storyDirect,
-          preserveNativeSync: duplicate && !storyDirect,
-          turn,
-          atSeq: storyDirect ? undefined : atSeq
-        })
-        fork.forkedFrom = {
-          ...fork.forkedFrom,
-          chatId: source.id,
-          sessionId: source.sessionId,
-          storageRevision: source._storageRevision,
-          stateChatId: state.id,
-          stateRevision: state._storageRevision,
-          turn,
-          ...(duplicate ? { kind: 'duplicate' } : {}),
-          ...(storyDirect ? { ...(messageIndex !== undefined ? { messageIndex } : {}), atSeq: null } : { atSeq })
-        }
-        if (storyDirect) {
-          fork.nativeSync = { status: 'stale', reason: duplicate ? '完整复制等待原生上下文同步' : '故事分叉等待原生上下文同步', at: Date.now() }
-          // Do not suppress opening recovery until the native prefix really exists.
-          fork.nativeOpeningAppended = false
-        }
-        await conversationRegistry.publish(fork, storyDirect ? {
-          assertUnboundSession: () => assertBlankStoryForkTarget(targetId, target)
-        } : undefined)
-        await saveMaintenance.recordFork(fork).catch(error => console.warn('dsh-tavern: 记录' + verb + '来源失败', str(error?.message || error)))
-        await sceneWorldbookArchive.copyRefs(state.id, fork.id, includedTurns).catch(() => {})
-        await forkPluginState(source, state, fork, turn, includedTurns)
-        if (storyDirect) {
-          const repaired = await seedNativeStory(targetId, target, lastStoryTurn, duplicate ? '完整复制后按消息历史建立原生上下文' : '故事分叉后按消息历史建立原生上下文')
-            .catch(error => { console.warn('dsh-tavern: ' + (duplicate ? '完整复制' : '故事分叉') + '原生上下文修复失败:', str(error?.message || error)); return null })
-          if (repaired && (repaired.applied || repaired.prefixed)) {
-            fork.nativeOpeningAppended = true
-            await updateChatHeader(fork.id, ['nativeOpeningAppended'], () => ({ nativeOpeningAppended: true }), { source: duplicate ? 'conversation.duplicate-native-ready' : 'conversation.story-fork-native-ready' })
-              .catch(error => console.warn('dsh-tavern: 保存' + (duplicate ? '完整复制' : '故事分叉') + '开场白状态失败:', str(error?.message || error)))
-          }
-        }
-        const receiptTurn = turn > 0 ? turn : lastStoryTurn
-        return conversationForkReceipt(fork, { lastTurn: receiptTurn, messageCount: fork.messages.length })
-      } finally {
-        if (targetHandle) await targetHandle.dispose().catch(error => console.warn('dsh-tavern: 释放' + verb + '目标 Session 句柄失败:', str(error?.message || error)))
-      }
-    })
-  }
-
-  const backgroundRetirement = createBackgroundSessionRetirement(profileData, { readState: taskStateReader.forSession, isRunning: id => agentRegistry.get(id)?.status === 'running' })
-  ctx.effect(() => installRetiredBackgroundFilter(ctx.get('subagents'), backgroundRetirement, ctx.get('sessionQuery')))
-  void backgroundRetirement.load().catch(error => console.warn('dsh-tavern: 读取已退休后台会话失败', str(error?.message || error)))
-  ctx.effect(() => installRetiredCatalogView(ctx.get('sessionProjections'), backgroundRetirement, { isRunning: id => agentRegistry.get(id)?.status === 'running' }))
-  // Games whose background agents predate their catalog entry get them listed when opened.
-  const backgroundCatalog = createBackgroundCatalogBackfill({ agents: agentRegistry, sessionQuery: ctx.get('sessionQuery'),
-    onListed: parentId => sessionSignals.publish(parentId, { kind: 'subagents', version: String(Date.now()) + ':' + Math.random().toString(36).slice(2) }) })
-  // Branches an older Tavern forked as subagent children have no subagent descriptor, so
-  // DSH 0.2.1 refuses their whole history ("subagent descriptor is corrupt"). Repair the
-  // header once at startup, while nothing is loaded, and again before a page reads one.
-  const branchOrigin = createBranchOriginRepair({
-    dataRoot: resolveTavernDataRoot(),
-    loadCatalog: sessionPatch.loadSessionCatalog,
+  const { backgroundRetirement, backgroundCatalog } = installBackgroundSessionLifecycle(ctx, {
+    profileData, readState: taskStateReader.forSession, agentRegistry, sessionStore, gameFootprint, sessionSignals
+  })
+  const branchOrigin = startLegacySessionRepairs(ctx, {
+    dataRoot, loadCatalog: sessionPatch.loadSessionCatalog,
     isLive: id => Boolean(sessionStore.get(id) || agentRegistry.get(id)),
-    // Ownership is the save's header; the page's windowed read must not load the whole save first.
-    ownsChat: async id => Boolean(await chatHeaderForSession(id, [])),
-    listSessions: () => ctx.get('sessionQuery')?.listSessions?.() ?? []
+    ownsChat: async id => Boolean(await chatHeaderForSession(id, []))
   })
-  void branchOrigin.sweep().catch(error => console.warn('dsh-tavern: 检查旧分支会话头部失败', error?.message || error))
-  // Stage-director children an earlier release wrote with a descriptor the host rejects.
-  const directorDescriptors = createDirectorDescriptorRepair({
-    dataRoot: resolveTavernDataRoot(),
-    loadCatalog: sessionPatch.loadSessionCatalog,
-    listSessions: async () => (await ctx.get('sessionQuery')?.listSessions?.()) ?? [],
-    hostIdentity: header => {
-      const values = ctx.get('sessionProjectionCache')?.cachedSnapshot(header, ['subagent'])?.values
-      return values && Object.hasOwn(values, 'subagent') ? values.subagent : undefined
-    },
-    // The cache would otherwise keep serving the empty identity folded from the old descriptor.
-    forgetProjections: id => ctx.get('sessionProjectionCache')?.table?.delete(id),
-    isLive: id => Boolean(sessionStore.get(id) || agentRegistry.get(id))
-  })
-  void directorDescriptors.sweep().catch(error => console.warn('dsh-tavern: 修复舞台导演会话描述失败', error?.message || error))
   const runtimePresetSnapshots = new Map()
   const backgroundPresetSeeds = new Map()
   // The stage director runs beside the game's background work: a game-wide stop or progress read leaves it alone.
   const parallelBackgroundTasks = ['stage-director']
-  // The background catalogue is fixed (a stable prefix); a task is allowed only its own. The mod tools that backfill in the
-  // variable settlement (lib/mod-tools.js) join it with their backfill definitions.
-  const BACKGROUND_TOOLS = [POSTURE_SUBMIT_TOOL, CHARACTER_DESIGN_READ_TOOL, CHARACTER_DESIGN_SAVE_TOOL, CHARACTER_DESIGN_REUSE_TOOL, MVU_SUBMIT_UPDATE_TOOL, CANDIDATE_SUBMIT_TOOL, SCRIPT_READ_TOOL, SCRIPT_POINT_TOOL, LEDGER_SUBMIT_TOOL,
+  // Reuse a fixed catalog of background registrations. Assembly selects the tools for each task.
+  // Mod tools join the catalog with their variable-settlement backfill definitions.
+  const BACKGROUND_TOOLS = [MVU_SUBMIT_UPDATE_TOOL, CANDIDATE_SUBMIT_TOOL, SCRIPT_READ_TOOL, SCRIPT_POINT_TOOL, LEDGER_SUBMIT_TOOL,
     ...modTools.filter(tool => tool.backfill).map(tool => tool.backfill.definition)]
   // What a background task asks of the runner beyond the game's background defaults, declared by the task's owner:
   // ownModel (keep the selection it brings), webSearch: false, cardContext: false (no card/worldbook injection),
@@ -2911,7 +2239,7 @@ export async function apply(ctx) {
   const backgroundTaskPolicies = new Map([['polish', { ownModel: true }]])
   const taskPolicy = input => backgroundTaskPolicies.get(input?.task) || {}
   const frozenContext = input => taskPolicy(input).frozenContext?.(input) || null
-  const contextHost = createContextHost({ pluginApi: { resolveReadCapability: input => pluginApi.resolveReadCapability(input) }, chatForSession, recallHistoryForSession, callModel, runner: () => backgroundAgentRunner })
+  const contextHost = createContextHost({ pluginApi: { resolveReadCapability: input => pluginApi.resolveReadCapability(input) }, chatForSession: readOnlyChatForSession, recallHistoryForSession, callModel, runner: () => backgroundAgentRunner })
   ctx.effect(() => () => contextHost.dispose())
   // The trusted shared-context surface a stage mod reaches through ctx (no mod ids here).
   ctx.provide('tavernContextHost', Object.freeze({ registerSharedProvider: contextHost.registerSharedProvider, bind: contextHost.bind, estimate: estimateStoryTokens,
@@ -2934,7 +2262,10 @@ export async function apply(ctx) {
     // Nor does it learn of a new one; the same signal reloads the list so the header counts it.
     onCreated: (_id, parentId) => sessionSignals.publish(parentId, { kind: 'subagents', version: String(Date.now()) + ':' + Math.random().toString(36).slice(2) }),
     systemAppend: () => runtimePrompt('system-append'),
-    resolveModelSelection: async input => taskPolicy(input).ownModel ? input.selection : backgroundModelSelection(await backgroundConfigForSession(input.sessionId)) || input.selection,
+    resolveModelSelection: async input => {
+      if (input.ownModel || taskPolicy(input).ownModel) return input.selection
+      return backgroundModelSelection(await backgroundConfigForSession(input.sessionId)) || input.selection
+    },
     resolveWebSearch: async input => taskPolicy(input).webSearch !== false && (await backgroundConfigForSession(input.sessionId))?.webSearchEnabled === true,
     resolveWorldbookSkills: async () => true,
     backgroundTools: BACKGROUND_TOOLS,
@@ -2961,10 +2292,10 @@ export async function apply(ctx) {
       if (taskPolicy(input).cardContext === false) return undefined
       // The server template engine owns absolute history and reads old floors
       // on demand. Only its variable scope needs a proven latest snapshot here.
-      const recent = await readOpeningWindow(input.sessionId)
+      const recent = await readOpeningWindow(input.sessionId, undefined, HELPER_MESSAGE_COLD_WINDOW)
       const chat = recent && (recent.chat.promptTemplateInput?.message || lastTavernHelperVariables(recent.chat.messages) !== undefined)
         ? recent.chat : await chatForSession(input.sessionId)
-      return chat ? await nativeWorldBookTemplateContext(chat, await readChatCard(chat)) : undefined
+      return chat ? await playWorldbooks.projectPrefix(chat, await readChatCard(chat)) : undefined
     },
     resolveStablePrefixRevision: async input => {
       const frozen = frozenContext(input)
@@ -2999,13 +2330,30 @@ export async function apply(ctx) {
       const parentSessionId = str(input && input.sessionId)
       const agentSessionId = str(input && input.agentSessionId) || parentSessionId
       if (!parentSessionId) return null
-      const config = await backgroundConfigForSession(parentSessionId)
-      if (config?.backgroundTasks?.preset !== true) {
+      const presetOpt = input && input.preset
+      if (presetOpt === 'off' || presetOpt === false) {
         backgroundPresetSeeds.delete(agentSessionId)
         return null
       }
+      if (presetOpt === undefined) {
+        const config = await backgroundConfigForSession(parentSessionId)
+        if (config?.backgroundTasks?.preset !== true) {
+          backgroundPresetSeeds.delete(agentSessionId)
+          return null
+        }
+      }
       const chat = await chatForSession(parentSessionId)
-      const rawSnapshot = chat ? await resolveChatRuntimePreset(chat) : null
+      if (!chat) return null
+      let rawSnapshot = null
+      if (presetOpt && typeof presetOpt === 'object' && typeof presetOpt.path === 'string' && presetOpt.path.trim()) {
+        try {
+          rawSnapshot = await runtimePresets.fullSnapshot(presetOpt.path.trim())
+        } catch {
+          rawSnapshot = null
+        }
+      } else {
+        rawSnapshot = await resolveChatRuntimePreset(chat)
+      }
       if (!rawSnapshot) return null
       const turn = Math.max(0, Number(input && input.turn) || 0)
       const step = Math.max(1, Number(input && input.step) || 1)
@@ -3019,6 +2367,7 @@ export async function apply(ctx) {
       return resolveRuntimePresetMacros(rawSnapshot, {
         charName: chat.cardName,
         macroState: chat.macroState,
+        lastUserMessage: lastUserMessageOf(chat),
         randomSeed
       }).snapshot
     },
@@ -3031,6 +2380,7 @@ export async function apply(ctx) {
       })
     }
   })
+  isBackgroundSession = id => backgroundAgentRunner.owns(id)
 
   // A new player input still cancels any optional independent polish pre-review.
   ctx.on('session/event', function (session, event) {
@@ -3038,14 +2388,6 @@ export async function apply(ctx) {
     if (!session?.id || backgroundAgentRunner.owns(session.id)) return
     polishPrereview.cancel(session.id)
   })
-  // Store a preference; the foreground chooses its reference when it next writes.
-  async function retryStyleReference(sessionId, { guidance = '' } = {}) {
-    const chat = await chatForSession(str(sessionId))
-    if (!chat || (chat.mode || 'story') !== 'story' || chat.backgroundTasks?.styleReference !== true) throw Error('请先开启本局文风联想')
-    if (agentRegistry.get(chat.sessionId)?.phase?.kind === 'running' || chat.regenInProgress) throw Error('前台正在生成，请完成后再修改文风要求')
-    await updateChatHeader(chat.id, ['styleReferenceGuidance'], current => ({ ...current, styleReferenceGuidance: str(guidance).slice(0, 500) || '请换一种贴合当前场景的笔调参考。' }), { source: 'foreground.style-guidance' })
-    return null
-  }
   const publishCharacterDesign = createCharacterDesignPublisher({ worldBooks, readCard })
   const characterDesignDocuments = createCharacterDesignDocumentTools({
     publishWorldbook: publishCharacterDesign,
@@ -3053,6 +2395,30 @@ export async function apply(ctx) {
     readWorldBook: async chat => worldBooks.bound(chat.cardPath, await readChatCard(chat), chat),
     now: Date.now
   })
+  async function removeCharacterDesignEntry(sessionId, name) {
+    const target = String(name || '').trim()
+    if (!target) throw new Error('缺少要删除的人物')
+    const chat = await chatForSession(sessionId)
+    if (!chat) throw Object.assign(new Error('这一局不存在'), { code: 'TAVERN_PLUGIN_NOT_FOUND' })
+    if (agentRegistry.get(chat.sessionId)?.phase?.kind === 'running' || chat.regenInProgress === true) {
+      throw new Error('前台正在生成，请完成后再删除人物档案。')
+    }
+    let result
+    await updateChat(chat.id, current => {
+      const document = current.characterDesignDocument
+      const characters = Array.isArray(document?.characters) ? document.characters : []
+      if (!characters.some(character => character?.name === target)) throw new Error('找不到人物档案：' + target)
+      current.characterDesignDocument = {
+        ...document,
+        characters: characters.filter(character => character?.name !== target),
+        revision: Math.max(0, Number(document.revision) || 0) + 1,
+        updatedAt: Date.now()
+      }
+      result = removeCharacterDesignWorldbook(current, target)
+      return current
+    })
+    return { name: target, worldbookRemoved: result.removed, worldbookEdited: result.edited }
+  }
   const manualLedger = createManualLedger({
     store: { chatForSession, updateChat },
     runAgent: input => backgroundAgentRunner.run(input), selection: backgroundModelSelection,
@@ -3066,21 +2432,9 @@ export async function apply(ctx) {
     // transitions so an open panel does not need a two-second full-view poll.
     onStatus: sessionId => { if (sessionId) sessionSignals.publish(sessionId, { kind: 'tavern-state', version: 'manual-task:' + Date.now() }) }
   })
-  const manualCharacterDesign = createManualCharacterDesign({
-    publishWorldbook: publishCharacterDesign,
-    store: { chatForSession, updateChat, readCard: readChatCard,
-      readWorldBook: (chat, card) => worldBooks.bound(chat.cardPath, card, chat) },
-    runAgent: input => backgroundAgentRunner.run(input), selection: backgroundModelSelection,
-    beginTask: async (chat, sessionId, onQueued) => {
-      if (agentRegistry.get(sessionId)?.phase?.kind === 'running' || chat.regenInProgress) throw new Error('前台正在生成，请完成后再设计人物。')
-      return await backgroundTasks.begin(chat, 'character-design', { queue: true, onQueued })
-    },
-    withForegroundAgent: withForegroundTaskAgent,
-    onStatus: sessionId => { if (sessionId) sessionSignals.publish(sessionId, { kind: 'tavern-state', version: 'manual-task:' + Date.now() }) }
-  })
   // Work other modules report as busy to the deployment gate (getDeploymentActivity).
   const deploymentWork = []
-  await stageRuntime.start({hostLibrary, contextHost, dataRoot, activeStageSkin,
+  await stageRuntime.start({hostLibrary, contextHost, dataRoot, uploads, activeStageSkin, workbenchAuthority,
     // the one reader of variable conditions (an asset's recall.when, revealWhen), for the stage's recall.
     variableConditionHolds: mvuConditionHolds,
     presentationObservers, settlementParticipants, workflow, modelSlots, chatHeaderForSession, dialogueBubbles, activeRoundBodies, voiceBackfillLines, voiceBackfillKept,
@@ -3091,8 +2445,7 @@ export async function apply(ctx) {
   const mvuSettlement = createMvuSettlementModule({
     model: backgroundAgentRunner,
     runtime: tavernScriptHostAdapter,
-    diagnostics: mvuDiagnostics,
-    characterDesign: characterDesignDocuments
+    diagnostics: mvuDiagnostics
   })
   ctx.effect(() => () => backgroundAgentRunner.dispose(), 'dsh-tavern: dispose resident background agents')
   // Asset pictures come from an image plugin (tavern.imageProvider); Tavern keeps no image channels.
@@ -3101,6 +2454,20 @@ export async function apply(ctx) {
     linkedAppearance: async ({packId, figureId, outfitKey}) => {
       const linked = await findFigureImageCharacter(pluginApi, {packId, figureId})
       return linked.status === 'linked' ? appearanceFromImageCharacter(linked.character, outfitKey) : null
+    },
+    // 画风: a card's own (extensions.dsh_tavern genStyle, styles), by path, or by id for the card a 自动素材 pack belongs to.
+    readCardStyle: async ({cardPath, cardId}) => {
+      let path = cardPath, workspace
+      if (cardId) {
+        for (const candidate of await fileResources.list('card')) {
+          const shared = await readSharedCardWorkspace(candidate)
+          if (shared?.meta?.id === cardId) { path = candidate; workspace = shared; break }
+        }
+      } else workspace = await readSharedCardWorkspace(cardPath)
+      const raw = workspace && (workspace.raw?.data || workspace.raw)
+      if (!raw) return null
+      const own = raw.extensions?.dsh_tavern
+      return {path, name:String(raw.name || ''), genStyle:own?.genStyle, styles:own?.styles}
     }})
   ctx.effect(() => () => assetGeneration.dispose(), 'dsh-tavern: dispose asset generation')
   // Public extension service for third-party DSH plugins (docs/plugin-api.md).
@@ -3114,7 +2481,8 @@ export async function apply(ctx) {
     slice: (sessionId, indices) => chatSliceForSession(sessionId, indices, []),
     fullChat: chatForSession,
     readChatCard,
-    regexScripts: pluginTurnRegexScripts
+    regexScripts: pluginTurnRegexScripts,
+    cardImageStyle: cardPath => assetGeneration.cardImageStyle(cardPath)
   })
   const pluginSettlementProgress = createPluginSettlementProgress()
   // What each 精修 changed, shown on the 精修对比 page.
@@ -3133,8 +2501,9 @@ export async function apply(ctx) {
   }, data: pluginData })
   // 自动精修 (setting polishPrereview, off by default): each reply is reviewed as soon as it is
   // written, beside settlement, and the review is written back into the reply in place.
+  const autoPolishEnabled = async () => (await readTavernSettings()).polishPrereview === true
   const polishPrereview = createPolishPrereview({
-    enabled: async () => (await readTavernSettings()).polishPrereview === true,
+    enabled: autoPolishEnabled,
     // Read-only: the review runs beside settlement, which holds the editing lock.
     readTexts: sessionId => bodyEditor.peek(sessionId),
     review: (sessionId, texts, signal) => polishReviewer.review(sessionId, texts, signal),
@@ -3162,6 +2531,7 @@ export async function apply(ctx) {
       const current = edit.parts.filter(part => part.kind === 'text').map(part => part.text)
       // The reply changed meanwhile (an edit, a regeneration, a 精修): this review is not for it.
       if (JSON.stringify(current) !== JSON.stringify(texts)) return
+      if (!await autoPolishEnabled()) return
       signal.throwIfAborted()
       const polished = applyPolishEdits(texts, edits)
       // Settled before the write: writing the reply announces 正文写完 again, and the polished
@@ -3176,100 +2546,11 @@ export async function apply(ctx) {
   }
   // Work riding on the main settlement call: the plugins' tools and notes.
   const settlementItems = createSettlementItems({ plugins: () => pluginApi.settlement })
-  const postureItem = createPostureItem({ prompt: () => runtimePrompt('posture-settlement'), tool: POSTURE_SUBMIT_TOOL })
-  function castAssetView(cardPath, manifest) {
-    const key = castAssets.keyOf(cardPath)
-    const url = file => file ? '/api/dsh-tavern/cast-asset?' + new URLSearchParams({ card: key, file }).toString() : ''
-    return manifest.characters.map(character => ({ name: character.name, aliases: character.aliases || [], avatarUrl: url(character.avatar), avatars: {}, voices: character.voices || {},
-      sprites: Object.fromEntries(Object.entries(character.sprites || {}).map(([emotion, file]) => [emotion, url(file)])) }))
-  }
-  // The cast as everyone sees it: the player's own assets, then what plugins offer (a DSH card's packs).
-  // A character both have keeps the player's pictures and fills only what the player left empty.
-  async function castView(sessionId, cardPath, manifest) {
-    const own = castAssetView(cardPath, manifest)
-    const offered = await pluginApi.castAssetSources({ gameId: str(sessionId) }).catch(() => [])
-    const names = character => [character.name, ...character.aliases]
-    for (const item of offered) {
-      const match = own.find(character => names(character).some(name => names(item).includes(name)))
-      if (!match) { own.push({ ...item, voices: {} }); continue }
-      if (!match.avatarUrl) match.avatarUrl = item.avatarUrl
-      match.avatars = { ...item.avatars, ...match.avatars }
-      match.sprites = { ...item.sprites, ...match.sprites }
-    }
-    return own
-  }
-  async function castCardOf(sessionId) {
-    const header = await chatHeaderForSession(str(sessionId), ['cardPath', 'cardName', 'mode', 'macroState'])
-    if (!header || !header.cardPath || !['story', 'script'].includes(header.mode || 'story')) throw new Error('这一局没有绑定人物卡')
-    return { path: str(header.cardPath), name: str(header.cardName), player: str(header.macroState && header.macroState.userName).trim() || '你' }
-  }
-  // Each turn's spoken lines (getCast, onCastAnnotated, getStage, registerTurnView): its round body's bubble paragraphs,
-  // as the chat shows them (the read getRoundBody makes); the round view names the earlier turns so their floors carry their text.
-  async function castLinesFor(sessionId, turns) {
-    const last = Math.max(...turns)
-    const chat = await readRoundView(sessionId, last, turns.filter(turn => turn !== last))
-    const display = await replyDisplayForChat(chat, await readChatCard(chat), true)
-    return new Map(turns.map(turn => [turn, bubbleCastLines(display.projections.find(row => row.turn === turn)?.body)]))
-  }
-  async function readCast(sessionId, turn) {
-    const material = await pluginTurns.readTurn(sessionId, turn)
-    const lines = material ? (await castLinesFor(material.sessionId, [material.turn])).get(material.turn) : []
-    return lines.length ? { turn: material.turn, textVersion: material.key, lines } : null
-  }
-  // A settled or edited reply: its lines came with its text, so tell plugins they are there.
-  async function announceCast(sessionId) {
-    const material = await pluginTurns.readLatestSettledTurn(sessionId)
-    const cast = material && !material.greeting ? await readCast(material.sessionId, material.turn) : null
-    if (cast) pluginApi.castAnnotated(material.sessionId, cast)
-  }
-  // The stage reads the latest turns as plain text, with their spoken lines and the card's cast.
-  async function castStage(sessionId, count) {
-    const card = await castCardOf(sessionId)
-    // At most ten turns: the latest floors hold them.
-    const state = await recentStateForSession(str(sessionId), RECENT_FLOORS) || await sessionStateForSession(str(sessionId))
-    const storyTurns = [...new Set((state?.messages || []).filter(message => message?.role === 'assistant').map(message => Number(message.turn || (message.greeting ? 1 : 0))).filter(turn => turn > 0))]
-    const wanted = storyTurns.slice(-Math.max(1, Math.min(10, Number(count) || 5)))
-    const turns = []
-    for (const turn of wanted) {
-      const material = await pluginTurns.readTurn(str(sessionId), turn).catch(() => null) || (turn === wanted.at(-1) ? await pluginTurns.readPendingTurn(str(sessionId)).catch(() => null) : null)
-      if (material && material.turn === turn) turns.push({ turn, text: material.text })
-    }
-    const lines = turns.length ? await castLinesFor(str(sessionId), turns.map(item => item.turn)) : new Map()
-    for (const item of turns) item.lines = lines.get(item.turn)
-    const manifest = await castAssets.read(card.path)
-    const background = (manifest.backgrounds || [])[0]
-    // Whether this card's games show the stage: the player's 舞台 switch, for a card with bound packs.
-    return { enabled: (await dialogueBubbles.read(card.path).catch(() => null))?.stage?.enabled === true, player: card.player, card: { name: card.name, imageUrl: '/api/dsh-tavern/card-image?path=' + encodeURIComponent(card.path) },
-      background: background ? '/api/dsh-tavern/cast-asset?' + new URLSearchParams({ card: castAssets.keyOf(card.path), file: background.file }).toString() : '',
-      cast: await castView(sessionId, card.path, manifest), turns }
-  }
-  // One line in its voice through the voice service (domain/speech.js): { url, mediaType, loudness }, { browser, voice, text }
-  // or { skip, reason } (TTS_UNAVAILABLE without a voice service). A figure voice needs the stage's card speech, which only
-  // a page's authenticated origin opens; without it the line uses the 台词朗读 voice.
-  async function speakLine(sessionId, { speaker, text, emotion, narration } = {}, origin) {
-    const card = await castCardOf(str(sessionId)).catch(() => null)
-    const figures = card && origin ? await stageRuntime.assets.cardSpeech({ sessionId: str(sessionId), cardPath: card.path }, origin) : null
-    const extension = card && !figures && narration === true ? await cardStageExtension(card.path).catch(() => null) : null
-    return speech.speak({ text, speaker: str(speaker), emotion: str(emotion) || 'neutral', narration: narration === true, figures, extension: extension || undefined })
-  }
-  // The asset packs this game's card carries, with the base address of their files.
-  async function cardPacksOf(sessionId) {
-    const card = await castCardOf(str(sessionId))
-    return ((await castAssets.read(card.path)).packs || []).map(pack => ({ ...pack,
-      baseUrl: '/api/dsh-tavern/pack-file?' + new URLSearchParams({ pack: pack.id, v: pack.contentHash }).toString() + '&path=' }))
-  }
-  // A card's cast or packs changed outside the stage page: games of that card re-read them.
-  async function castAssetsChanged(cardPath) {
-    for (const item of await conversationRegistry.list().catch(() => [])) {
-      if (item && item.cardPath === cardPath && item.sessionId) sessionSignals.publish(item.sessionId, { kind: 'cast', version: String(Date.now()) + ':' + Math.random().toString(36).slice(2) })
-    }
-  }
-  async function castEdit(sessionId, edit) {
-    const card = await castCardOf(sessionId)
-    const result = await edit(card.path, card)
-    const manifest = result?.cast || result
-    return { ...(result?.cast ? { imported: result.imported, skipped: result.skipped, characters: result.characters } : {}), cast: await castView(sessionId, card.path, manifest) }
-  }
+  const { castView, castCardOf, readCast, announceCast, castStage, speakLine, cardPacksOf, castAssetsChanged, castEdit } = createCastRuntime({
+    castAssets, chatHeaderForSession, readRoundView, replyDisplayForChat, readChatCard, pluginTurns,
+    recentStateForSession, sessionStateForSession, dialogueBubbles, readCardWorkspace, speech, conversationRegistry, sessionSignals,
+    pluginApi: () => pluginApi, cardSpeech: (input, origin) => stageRuntime.assets.cardSpeech(input, origin)
+  })
   // ---------- 插件接口：读人物卡与历史、改变量、后台任务（docs/plugin-api.md） ----------
   const pluginStoryTurn = message => Number(message?.turn || (message?.greeting ? 1 : 0))
   const pluginSource = message => str(message?.projectionText ?? message?.sourceText ?? message?.text)
@@ -3313,38 +2594,61 @@ export async function apply(ctx) {
     activity: state => backgroundTasks.activity(state),
     generating: sessionId => agentRegistry.get(sessionId)?.phase?.kind === 'running',
     currentKey: (sessionId, turn) => pluginTurns.currentKey(sessionId, turn),
-    patch: patchChat
+    patch: patchChat,
+    gate: async sessionId => mvuWriteGateFor(await chatHeaderForSession(sessionId, ['mode', 'cardPath', 'cardDefinitionSnapshot', 'mvu']))
   })
   // A plugin's one-off task: a fresh background Session, never the resident one settlement uses.
   // A member with a prefix of its own (`system`): that prefix, and the prompt as the task's one
   // message; the plugin hands it whatever story it needs.
-  async function runPluginTask({ gameId, owner, prompt, tools, call, signal, member = '', system, selection: customSelection, temperature, maxToolCalls, stopToolsWhen, acceptWithoutText, id = '', rewindTo, rewindFormatVersion, resolvePersistentSessionId, onPersistentSessionReady }) {
-    const selection = customSelection || backgroundModelSelection(await backgroundConfigForSession(gameId))
-    if (!selection) throw new Error('这局没有可用的后台模型')
+  async function runPluginTask({ gameId, owner, prompt, taskContext, fromUser, tools, call, signal, member = '', system, selection: customSelection, temperature, maxToolCalls, stopToolsWhen, acceptWithoutText, includeIntermediateText, taskInfo, onProgress, id = '', rewindTo, rewindFormatVersion, resolvePersistentSessionId, onPersistentSessionReady, writingPreparation, continueOwnConversation, ephemeralTurn, conversationOpening, preset, idleTimeoutMs }) {
+    const selection = customSelection || (writingPreparation ? modelSelection(gameId) : backgroundModelSelection(await backgroundConfigForSession(gameId)))
+    if (!selection) throw new Error(writingPreparation ? '这局没有可用的前台模型' : '这局没有可用的后台模型')
     const chat = await storyContext({ sessionId: gameId })
     const recent = (chat?.messages || []).filter(message => message && !message.greeting && ['user', 'assistant'].includes(message.role)).slice(-2)
       .map(message => ({ role: message.role, content: [{ type: 'text', text: pluginSource(message).slice(-2400) }] }))
     // With a plugin member, its resident Session (one per game) instead of a fresh one.
-    const own = system !== undefined ? { ownPrefix: true, system, taskText: prompt, messages: [] } : { system: prompt, messages: recent }
+    const ownSystem = writingPreparation?.system ?? system
+    const own = ownSystem !== undefined ? { ownPrefix: true, system: ownSystem, taskText: prompt, ...(taskContext ? { taskContext } : {}), ...(fromUser ? { fromUser: true } : {}), messages: [] } : { system: prompt, messages: recent }
+    if (writingPreparation) {
+      const file = writingPreparationBindingPath(gameId)
+      let boundId = ''
+      resolvePersistentSessionId = async () => {
+        boundId = str((await profileData.readJson(file))?.sessionId)
+        return boundId
+      }
+      onPersistentSessionReady = async sessionId => {
+        if (boundId !== sessionId) await profileData.writeJson(file, { sessionId })
+      }
+    }
     return await backgroundAgentRunner.run({
       task: 'plugin',
       pluginName: id ? owner + '/' + id : owner,
+      ...(taskInfo?.name ? { pluginTask: taskInfo.name, title: taskInfo.title } : {}),
+      ...(includeIntermediateText === true ? { includeIntermediateText: true } : {}),
+      writingPreparation,
       member,
-      persistent: Boolean(member),
+      persistent: Boolean(member || writingPreparation),
       sessionId: gameId,
       selection,
+      ownModel: Boolean(customSelection),
       signal,
       rewindTo,
       rewindFormatVersion,
       resolvePersistentSessionId,
       onPersistentSessionReady,
-      turn: Number(chat?.messages?.at(-1)?.turn) || 0,
+      continueOwnConversation,
+      ...(ephemeralTurn === true ? { ephemeralTurn: true } : {}),
+      conversationOpening,
+      onProgress,
+      turn: Number(taskInfo?.turn ?? chat?.messages?.at(-1)?.turn) || 0,
       ...own,
       tools,
       maxToolCalls: Number.isSafeInteger(Number(maxToolCalls)) ? Math.max(1, Math.min(32, Number(maxToolCalls))) : 16,
       ...(typeof temperature === 'number' && Number.isFinite(temperature) ? { temperature } : {}),
       ...(typeof stopToolsWhen === 'function' ? { stopToolsWhen } : {}),
       ...(typeof acceptWithoutText === 'function' ? { acceptWithoutText } : acceptWithoutText === true ? { acceptWithoutText: () => true } : {}),
+      ...(preset !== undefined ? { preset } : {}),
+      ...(Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0 ? { idleTimeoutMs: Number(idleTimeoutMs) } : {}),
       onToolCall: request => call(request.name, typeof request.arguments === 'string' ? JSON.parse(request.arguments || '{}') : request.arguments)
     })
   }
@@ -3355,43 +2659,66 @@ export async function apply(ctx) {
     return header ? { sessionId: id, cardPath: str(header.cardPath) } : null
   }
   const gameForegroundQueues = new Map()
+  let figureRecords = null
+  const figurePictures = createFigurePictures(() => ctx.get('assetLibrary'))
   pluginApi = createTavernPluginApi({
     ctx,get modHost() {return ctx.get('tavernManagedModules')},
+    scriptLibrary,
+    toolInstructions: true,
+    // A new turn sees the plugin manager's switch as soon as it is written,
+    // even when the host has not disposed the old plugin fiber yet.
+    writingPluginEnabled: folder => !existsSync(path.join(dataRoot, 'plugins', folder, DISABLED_FILE)),
+    writingSources: createWritingPreparationSources({
+      tavernSkills, chatForSession, historyRecall,
+      worldbookForChat: async chat => playWorldbooks.read(chat, await readChatCard(chat))
+    }),
     replyStreamRewriters,
     logger: console,
-    // tavern.beforeImageGenerate: a landed 人设图 is on its 人物库 record once the follower below has caught up.
-    imageCharactersSettled: () => follow?.settled(),
     // The asset packs a card plays with: its own and the ones every card uses.
     async cardAssetPacks(cardPath) {
       const own = (await cardStageExtension(cardPath))?.assetBindings.boundPackIds || []
       const global = ctx.get('assetPackSettings')?.read().values.globalEnabledPackIds || []
       return [...new Set([...own, ...global])]
     },
-    async editLinkedFigures(changes, receipt, save) {
+    // A 人物库 came or went: figures shown from its records read again.
+    // Back: what was stored whole while it was away moves into the records (image-character-records.js foldWhole).
+    imageLibrariesChanged() {
       const library = ctx.get('assetLibrary')
-      if (typeof library?.editFigureIdentities !== 'function') throw Object.assign(new Error('素材库未启用或版本过旧'), { code: 'NOT_CONFIGURED' })
-      return await library.editFigureIdentities(changes, receipt, identities => save(identities.map(figure => ({
-        packId: figure.packId, figureId: figure.figureId, name: figure.name, match: imageAliasesFromFigure(figure).join(', '),
-      }))))
+      library?.figureRecordsChanged?.({}).then(() => figureRecords?.foldWhole(library)).catch(error => console.warn('dsh-tavern: 素材库人物刷新失败', str(error?.message || error)))
     },
-    // A linked image record's name or alias edit, written to its figure (tavern.editLinkedFigure).
-    async editLinkedFigure({ packId, figureId, name, addAliases, removeAliases }) {
+    writingFigureRecords: () => figureRecords?.writing() === true,
+    // A figure's 设定图 and borrowed 立绘, which 配图 reads by a record's link from the pack, their one store (ADR 0012).
+    figurePictures: figures => figurePictures.list(figures),
+    readFigurePicture: input => figurePictures.read(input),
+    async imagePackCharacters(packIds, selections, includeReferences) {
       const library = ctx.get('assetLibrary')
-      if (!library) throw Object.assign(new Error('素材库未启用'), { code: 'NOT_CONFIGURED' })
-      const pack = await library.getPackSnapshot({ packId }), figure = pack?.figures[figureId]
-      if (!figure) throw Object.assign(new Error('素材库人物已删除'), { code: 'NOT_FOUND' })
-      const had = figure.aliases || [], aliases = [...had.filter(word => !removeAliases.includes(word)), ...addAliases.filter(word => !had.includes(word))]
-      const patch = { ...(name && name !== figure.name ? { name } : {}), ...(aliases.join('\n') !== had.join('\n') ? { aliases } : {}) }
-      if (Object.keys(patch).length) await library.patchFigure({ packId, expectedRevision: pack.revision, figureId, patch })
-      return { changed: Object.keys(patch).length > 0 }
+      if (!library) return []
+      const packs = await Promise.all(packIds.map(packId => library.getPackSnapshot({ packId, readOnly: true })))
+      return (await Promise.all(packs.filter(Boolean).flatMap(pack => Object.values(pack.figures)
+        .filter(figure => figure.enabled !== false)
+        .map(async figure => {
+          const character = imageCharacterFromFigure(figure, pack.manifest.id)
+          const id = `pack:${pack.manifest.id}:${figure.id}`
+          const selection = selections?.find(item => item.characterId === id)
+          if (selections && !selection) return null
+          const outfits = figure.outfits.filter(outfit => outfit.enabled !== false)
+          const outfit = selection && (selection.outfitId ? outfits.find(item => item.key === selection.outfitId) : outfits[0])
+          const hash = includeReferences && outfit && figurePackPictures(pack, figure).outfits[outfit.key]?.hash
+          const reference = hash ? await library.readMedia({ packId: pack.manifest.id, expectedRevision: pack.revision, hash }) : null
+          return { ...character, id, consistencyText: figure.description, outfits: character.outfits.filter(item => outfits.some(outfit => outfit.key === item.id)),
+            ...(outfit && { outfitId: outfit.key }), ...(reference && { reference: { data: Buffer.from(reference.bytes).toString('base64'), mediaType: reference.descriptor.mime, name: character.name + ' · ' + outfit.label } }) }
+        })))).filter(Boolean)
     },
+    // A save of 人物库 records linked to figures (ADR 0011: the record is the figure's identity, so only a link that ends writes
+    // the pack, giving the figure its identity back in the same save). Then the library reads the changed figures again.
+    saveLinkedRecords: (changes, receipt, save) => figureRecords.saveLinked(ctx.get('assetLibrary'), changes, receipt, save),
     storyEvents,
     workflow,
     // A plugin's settings changed in a game: its page side re-reads them (tavernUi.watchGameSettings).
     settingsChanged: (gameId, plugin) => sessionSignals.publish(gameId, { kind: 'plugin-settings', version: plugin + ':' + Date.now() + ':' + Math.random().toString(36).slice(2) }),
     // A plugin published new state for its page side (tavernUi.watchState re-reads it).
     publishState: (gameId, plugin, name) => sessionSignals.publish(gameId, { kind: 'plugin-state:' + plugin + ':' + name, version: Date.now() + ':' + Math.random().toString(36).slice(2) }),
-    reservedToolNames: [...BACKGROUND_TOOLS, HISTORY_RECALL_TOOL].map(tool => tool?.name).concat(['style_reference_submit', STORY_SUBMIT_TOOL_NAME, STORY_CONTEXT_TOOL_NAME, STORY_GENERATE_TOOL_NAME, 'character_design_finish', 'worldbook_search', 'web_search', 'web_fetch', 'skill']).filter(Boolean),
+    reservedToolNames: [...BACKGROUND_TOOLS, HISTORY_RECALL_TOOL, VARIABLE_READ_TOOL, CHARACTER_DESIGN_READ_TOOL, CHARACTER_DESIGN_SAVE_TOOL, CHARACTER_DESIGN_REUSE_TOOL].map(tool => tool?.name).concat(['posture_submit', STYLE_REFERENCE_TOOL_NAME, STORY_SUBMIT_TOOL_NAME, STORY_CONTEXT_TOOL_NAME, STORY_GENERATE_TOOL_NAME, 'character_design_finish', 'worldbook_search', QUERY_LOREBOOK_TOOL, USE_SKILL_TOOL, ...WORLDBOOK_ACCESS_TOOLS.filter(name => name !== 'read'), WORKBENCH_READ_LOREBOOK_TOOL, WORKBENCH_UPDATE_LOREBOOK_TOOL, 'web_search', 'web_fetch', 'skill']).filter(Boolean),
     media: pluginMedia,
     data: pluginData,
     projectGameForeground(gameId, projection) {
@@ -3419,6 +2746,7 @@ export async function apply(ctx) {
     ...pluginTurns,
     resolveGalleryContext,
     backgroundModel: async sessionId => backgroundModelSelection(await backgroundConfigForSession(sessionId)),
+    modelCatalog: tavernModelCatalog,
     foregroundModel: async sessionId => {
       const id = str(sessionId)
       if (!id) return null
@@ -3434,7 +2762,7 @@ export async function apply(ctx) {
       let worldbookEntries = []
       let constantWorldbookText = ''
       try {
-        const bound = card ? await playWorldBook(chat, card) : null
+        const bound = card ? await playWorldbooks.read(chat, card) : null
         worldbookEntries = Array.isArray(bound?.view?.entries)
           ? bound.view.entries.map(entry => ({
               title: str(entry?.title || entry?.comment).trim(),
@@ -3469,10 +2797,13 @@ export async function apply(ctx) {
           }
         } catch {}
       }
+      const playGuides = await resolveTurnGuides({
+        stage: 'read-material', chat, guideSections: pluginApi?.guideSections
+      }).catch(() => ({ texts: Array.isArray(chat.guides) ? chat.guides.map(g => str(g?.text ?? g).trim()).filter(Boolean) : [] }))
       return {
-        posture: str(chat.posture),
-        guides: Array.isArray(chat.guides) ? chat.guides.map(g => str(g?.text ?? g).trim()).filter(Boolean) : [],
-        ledger: chat.ledger && typeof chat.ledger === 'object' ? chat.ledger : null,
+          posture: '',
+        guides: playGuides.texts,
+        ledger: playFeatures.storyLedger && chat.ledger && typeof chat.ledger === 'object' ? chat.ledger : null,
         constantWorldbookText,
         worldbookEntries,
         activatedWorldbookTitles: Array.from(activatedTitles).filter(Boolean),
@@ -3494,18 +2825,247 @@ export async function apply(ctx) {
       setKey: input => requireDamperSettings().setKey(input),
       test: config => requireDamperSettings().test(config)
     },
+    readTavernSettings,
+    updateTavernSettings,
+    async presetCatalog(sessionId) {
+      const cat = await presetLibrary.catalog()
+      const presets = (Array.isArray(cat?.presets) ? cat.presets : [])
+        .filter(item => item && item.valid === true && item.recognized === true)
+        .map(item => ({
+          path: str(item.path),
+          title: str(item.title || item.path),
+          phaseCounts: item.phaseCounts && typeof item.phaseCounts === 'object'
+            ? {
+                front: Number(item.phaseCounts.front) || 0,
+                middle: Number(item.phaseCounts.middle) || 0,
+                back: Number(item.phaseCounts.back) || 0
+              }
+            : { front: 0, middle: 0, back: 0 }
+        }))
+      let gamePresetPath = ''
+      let gamePresetTitle = ''
+      if (sessionId) {
+        const chat = await chatForSession(str(sessionId))
+        const snap = chat ? await resolveChatRuntimePreset(chat).catch(() => null) : null
+        gamePresetPath = str(snap?.presetPath || chat?.runtimePresetPath)
+        gamePresetTitle = str(snap?.presetTitle || '')
+        if (gamePresetPath && !gamePresetTitle) {
+          const found = presets.find(item => item.path === gamePresetPath)
+          if (found) gamePresetTitle = found.title
+        }
+      }
+      return { presets, gamePresetPath, gamePresetTitle }
+    },
     readDefaultPlayerName: async () => (await readTavernSettings()).defaultPlaySettings.playerName,
     readPlayerName: async sessionId => (await chatHeaderForSession(sessionId, ['macroState']))?.macroState?.userName,
     writeDefaultPlayerName: async playerName => (await updateTavernSettings({ defaultPlaySettings: { playerName } })).defaultPlaySettings.playerName,
     writePlayerName: setPlayerName,
     readCard: readPluginCard,
+    readCharacterDesign: async (sessionId, input) => {
+      const chat = await chatForSession(sessionId)
+      if (!chat) throw Object.assign(new Error('这一局不存在'), { code: 'TAVERN_PLUGIN_NOT_FOUND' })
+      return JSON.parse(await characterDesignDocuments.execute(chat.id, { name: CHARACTER_DESIGN_READ_TOOL.name, arguments: input || {} }))
+    },
     readCharacterDesigns: async sessionId => projectCharacterDesignDocument((await chatForSession(sessionId))?.characterDesignDocument),
     saveCharacterDesign: async (sessionId, input) => {
       const chat = await chatForSession(sessionId)
       if (!chat) throw Object.assign(new Error('这一局不存在'), { code: 'TAVERN_PLUGIN_NOT_FOUND' })
       return JSON.parse(await characterDesignDocuments.execute(chat.id, { name: CHARACTER_DESIGN_SAVE_TOOL.name, arguments: input }))
     },
+    removeCharacterDesign: removeCharacterDesignEntry,
     listCards,
+    listGames: async ({ includeWorkbench = false } = {}) => (await listTavernSessions())
+      .filter(row => includeWorkbench ? (groupOfMode(row?.mode) === 'play' || str(row?.mode) === 'card') : groupOfMode(row?.mode) === 'play')
+      .map(row => ({
+        gameId: str(row.sessionId),
+        chatId: str(row.id),
+        title: str(row.title),
+        card: str(row.cardPath),
+        cardName: str(row.cardName),
+        mode: str(row.mode || 'story'),
+        updatedAt: Number(row.updatedAt) || 0,
+        createdAt: Number(row.createdAt) || 0,
+      })),
+    exportGameMarkdown: async (sessionId, title) => await exportConversation('', sessionId, title),
+    exportGameSave: async (sessionId, options = {}) => await exportGameSave(sessionId, { images: options.images !== false, format: 'buffer' }),
+    readTranscript: async (sessionId, from, to) => {
+      const header = await chatForSession(sessionId)
+      if (!header) return null
+      const full = (await readChat(header.id)) || header
+      const messages = Array.isArray(full.messages) ? full.messages : []
+      const turnOf = []
+      let inferred = 1
+      for (let i = 0; i < messages.length; i++) {
+        const msg = messages[i]
+        if (msg?.role === 'user') inferred += 1
+        if (msg?.role === 'assistant') turnOf[i] = Math.max(1, Number(msg.turn) || (msg.greeting === true ? 1 : inferred))
+      }
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]?.role !== 'user') continue
+        let assigned = Number(messages[i].turn) || 0
+        if (!assigned) {
+          for (let j = i + 1; j < messages.length; j++) {
+            if (messages[j]?.role === 'assistant') { assigned = turnOf[j] || 0; break }
+          }
+        }
+        turnOf[i] = assigned
+      }
+      const rows = []
+      for (let i = 0; i < messages.length; i++) {
+        const msg = messages[i]
+        if (!msg || (msg.role !== 'user' && msg.role !== 'assistant')) continue
+        const turn = turnOf[i] || 0
+        if (from !== undefined && turn > 0 && turn < from) continue
+        if (to !== undefined && turn > to) continue
+        rows.push({
+          index: i,
+          turn,
+          role: msg.role,
+          greeting: msg.greeting === true,
+          text: str(msg.text),
+          sourceText: str(msg.sourceText ?? msg.text),
+          ...(Object.prototype.hasOwnProperty.call(msg, 'projectionText') ? { projectionText: str(msg.projectionText) } : {}),
+          ...(msg.variables && typeof msg.variables === 'object' ? { variables: msg.variables } : {}),
+          createdAt: Number(msg.createdAt) || 0,
+        })
+      }
+      return { gameId: str(full.sessionId), chatId: str(full.id), rows }
+    },
+    getTimeline: async sessionId => {
+      const header = await chatForSession(sessionId)
+      if (!header) return null
+      const full = (await readChat(header.id)) || header
+      const messages = Array.isArray(full.messages) ? full.messages : []
+      const turns = []
+      let inferred = 1
+      for (const msg of messages) {
+        if (msg?.role === 'user') inferred += 1
+        if (msg?.role !== 'assistant') continue
+        const turn = Math.max(1, Number(msg.turn) || (msg.greeting === true ? 1 : inferred))
+        const rawSwipes = Array.isArray(msg.swipes) && msg.swipes.length ? msg.swipes : [str(msg.sourceText ?? msg.text)]
+        const swipeId = Math.max(0, Math.min(rawSwipes.length - 1, Number(msg.swipeId) || 0))
+        turns.push({
+          turn,
+          greeting: msg.greeting === true,
+          swipeId,
+          swipeCount: rawSwipes.length,
+          swipes: rawSwipes.map((item, index) => ({
+            index,
+            current: index === swipeId,
+            length: str(typeof item === 'string' ? item : item?.text).length,
+          })),
+        })
+      }
+      return {
+        gameId: str(full.sessionId),
+        chatId: str(full.id),
+        branchId: str(full.timeline?.branchId),
+        revision: Number(full.timeline?.revision) || 0,
+        turns,
+      }
+    },
+    readModelRequests: async (sessionId, turn) => {
+      const chat = await chatForSession(sessionId)
+      if (!chat) return null
+      const index = await modelRequestLog.list(chat.id)
+      const availableTurns = [...new Set(index.map(item => Number(item?.turn) || 0).filter(n => n > 0))].sort((a, b) => a - b)
+      const ev = await modelRequestLog.evidence(chat.id, turn)
+      return {
+        chatId: chat.id,
+        availableTurns,
+        keepTurns: MODEL_REQUEST_KEEP_TURNS,
+        keepBytes: MODEL_REQUEST_KEEP_BYTES,
+        requests: ev.requests || [],
+      }
+    },
+    readWorldbookRecall: async (sessionId, turn) => {
+      const chat = await chatForSession(sessionId)
+      if (!chat) return null
+      return await worldbookRecallLog.read(chat, turn)
+    },
+    readGameSnapshot: async sessionId => {
+      const header = await chatForSession(sessionId)
+      if (!header) return null
+      const full = (await readChat(header.id)) || header
+      const snapshot = str(full.cardContextSnapshot)
+      return {
+        gameId: str(full.sessionId),
+        chatId: str(full.id),
+        card: str(full.cardPath),
+        cardName: str(full.cardName),
+        cardSnapshotVersion: Math.max(0, Number(full.cardContextSnapshotVersion) || 0),
+        cardSnapshotDigest: snapshot === '' ? '' : createHash('sha256').update(snapshot).digest('hex').slice(0, 16),
+        presetPath: str(full.runtimePresetPath),
+        presetSnapshot: full.runtimePresetSnapshot ?? null,
+        regexOverrides: full.regexOverrides ?? null,
+        macroState: full.macroState ?? null,
+      }
+    },
+    readRegexComposition: async sessionId => {
+      const header = await chatForSession(sessionId)
+      if (!header) return null
+      const full = (await readChat(header.id)) || header
+      const extensions = await readCardExtensions(full.cardPath || full.cardId, full)
+      const scripts = composeTavernRegexScripts(extensions, full.runtimePresetSnapshot?.regexScripts, full.regexOverrides?.preset)
+      return { gameId: str(full.sessionId), scripts }
+    },
+    readRegexLibrary: async () => {
+      const state = await regexManager.read('')
+      return { revision: str(state?.revision), global: Array.isArray(state?.global) ? state.global : [] }
+    },
+    readDisplayRuntime: async (sessionId, turn) => {
+      const chat = await chatForSession(sessionId)
+      if (!chat) return null
+      const recent = await displayRuntimeStore.recent(chat.id)
+      const availableTurns = Object.keys(recent || {}).map(Number).filter(n => Number.isFinite(n) && n > 0).sort((a, b) => a - b)
+      if (turn !== undefined) return { turn, capture: recent?.[String(turn)] ?? null, availableTurns }
+      return { availableTurns, turns: recent || {} }
+    },
+    readRuntimeHealth: () => runtimeHealthReport({ version: TAVERN_PACKAGE_VERSION, performance: requestPerformance, logs: runtimeLogs }),
+    validateCard: async card => {
+      const cardPath = normalizeResourcePath(card, 'card')
+      if (await readCardWorkspace(cardPath) === undefined) throw Object.assign(new Error('人物卡不存在：' + card), { code: 'TAVERN_PLUGIN_NOT_FOUND' })
+      return await validateCardFile({ path: cardPath, readText: fileResources.readText, cardChecks: modTools.filter(tool => tool.checkCard).map(tool => tool.checkCard) })
+    },
+    worldBooks: {
+      list: async () => await worldBooks.catalog(),
+      read: async locator => {
+        const record = await worldBooks.get(locator)
+        return record ? {
+          source: record.source,
+          name: str(record.view?.displayName),
+          revision: record.revision ?? null,
+          globalEnabled: Boolean(record.globalEnabled),
+          entries: Array.isArray(record.view?.entries) ? record.view.entries.map(({ rawEntry: _raw, ...entry }) => entry) : [],
+        } : null
+      },
+      update: async (locator, request, expectedRevision) => {
+        if (expectedRevision !== undefined && expectedRevision !== null) {
+          const current = await worldBooks.revision(locator)
+          if (current !== expectedRevision) {
+            throw Object.assign(new Error('世界书版本已变化，请重新读取后再修改'), { code: 'TAVERN_PLUGIN_REVISION_CONFLICT', revision: current })
+          }
+        }
+        const result = await worldBooks.update(locator, request)
+        return {
+          source: result.source,
+          name: str(result.view?.displayName),
+          revision: result.revision ?? (await worldBooks.revision(locator).catch(() => null)),
+          entryCount: Number(result.view?.entryCount) || 0,
+        }
+      },
+    },
+    sendPlayerInput: async (sessionId, text) => {
+      const requestId = randomUUID()
+      await ctx.get('sessionController').prompt({ sessionId, requestId, content: [{ type: 'text', text }], mode: 'followup' }, new AbortController().signal)
+      return { requestId }
+    },
+    rollbackToTurn: async (sessionId, turn) => {
+      await reconcileStory(sessionId)
+      const view = await rollbackToTurn(sessionId, '', turn)
+      notifyPluginTimeline(sessionId, 'rollback', { turn: view?.rolledBackTo?.latest ?? turn })
+      return { turn: view?.rolledBackTo?.latest ?? turn }
+    },
     readCardRaw: async card => {
       const cardPath = normalizeResourcePath(card, 'card')
       const workspace = await readCardWorkspace(cardPath)
@@ -3550,10 +3110,7 @@ export async function apply(ctx) {
     isControlledTool: name => controlledToolNames.has(name),
     skills: tavernSkills,
     addSkillRoot: addPluginSkillRoot,
-    worldbookStrategies,
-    worldbookStrategyEntries: input => input.worldBook || playWorldBook(input.chat, input.card),
-    projectWorldbookSelection: (input, refs) => projectBuiltinWorldbook({ ...input,
-      selectedRefs: refs || [] }),
+    registerWorldbookStrategy: playWorldbooks.registerStrategy,
     readCardImage: async sessionId => {
       const header = await chatHeaderForSession(sessionId, ['cardPath'])
       const cardPath = str(header?.cardPath)
@@ -3563,6 +3120,18 @@ export async function apply(ctx) {
     readHistory: readPluginHistory,
     readCast,
     readRequestContext: async (sessionId, turn) => foregroundRequestContext(await chatHeaderForSession(sessionId, ['foregroundFrames', 'timeline']), turn),
+    async readStorySettingPrefix(sessionId) {
+      const window = await boundedHistory.forSession(sessionId, { lastAssistant: true, messageFields: ['role', 'turn'] })
+      const chat = window ? normalizeChat(window.chat) : await chatForSession(sessionId)
+      if (!chat || !['story', 'script'].includes(chat.mode || 'story')) return ''
+      const card = chat.cardPath || chat.cardDefinitionSnapshot ? await readChatCard(chat).catch(() => null) : null
+      const saved = playCardSnapshots.settled(chat)
+      const prefix = saved ?? (card ? (await contextPlanner.plan({ purpose: 'play-card-snapshot', chat, card })).text : '')
+      const fixed = sessionStablePrefixSections(null, prefix).filter(section =>
+        ['tavern:character-card', 'tavern:player-persona', 'tavern:card-system-prompt'].includes(section.name))
+      const worldbook = card || chat.openingWorldbookSnapshot ? await playWorldbooks.projectPrefix(chat, card, { restore: false }) : null
+      return withCurrentWorldbook(fixed, worldbook?.prefixContext).map(section => section.text).join('\n\n')
+    },
     listCardPacks: sessionId => cardPacksOf(sessionId),
     runningUserPlugins,
     loaderOrigin: fiber => loaderOrigin(ctx.get('loader'), fiber),
@@ -3593,23 +3162,33 @@ export async function apply(ctx) {
       await bodyEditor.replaceText(material.sessionId, text, { polish: options?.polish === true })
       notifyPluginTimeline(material.sessionId, 'edit', { settled: true })
     },
+    regenerateLatest: async (sessionId, guidance, target) => {
+      const { view } = await dispatchMethod('regenBody', { sessionId, guidance, [PLUGIN_REGENERATION_TARGET]: target })
+      return view?.aborted ? { aborted: true } : view.pluginRegeneration
+    },
     runTask: runPluginTask,
+    async readTaskVariables(sessionId, args) {
+      return readVariables(await readOnlyChatForSession(sessionId), args, { settledOnly: true })
+    },
+    async recallTaskHistory(sessionId, args, scope, throughTurn) {
+      const chat = await historyRecallChat(sessionId)
+      return historyRecall.recall({ ...args, chat, scope, audience: 'background', throughTurn })
+    },
     startManualTask: ({ gameId, key, input }) => startPluginTask(gameId, key, input),
     publish: sessionId => sessionSignals.publish(sessionId, { kind: 'plugin-media', version: String(Date.now()) + ':' + Math.random().toString(36).slice(2) })
   })
-  const pluginBodyGeneration = createPluginBodyGeneration({ chatForSession, routeChatForSession: sessionId => chatHeaderForSession(sessionId, ['mode', 'foregroundFrames', 'timeline', 'storyGenerationMode', 'storyGenerationProvider', 'storyPluginOutputRegex']), readRevision: readChatRevision,
+  const pluginBodyGeneration = createPluginBodyGeneration({ chatForSession, routeChatForSession: sessionId => chatHeaderForSession(sessionId, ['mode', 'foregroundFrames', 'timeline']), readRevision: readChatRevision,
     updateChat, settings: readTavernSettings, providers: pluginApi.bodyGenerators,
-    isWorldbookPath: filePath => worldbookSkillProvider.ownsPath(filePath),
+    writingPreparationFor: pluginApi.writingPreparation.forGame,
+    isWorldbookPath: playWorldbooks.files.ownsPath,
     isBackground: sessionId => backgroundAgentRunner.owns(sessionId),
     regenerateWithProvider: input => regenerateWithProvider(input) })
   ctx.provide('tavern', pluginApi.service)
-  let follow = null
-  ctx.inject(['assetLibrary'], scope => {
-    const current = follow = followImageCharacters({ library: scope.get('assetLibrary'), api: pluginApi, log: text => console.warn('dsh-tavern: ' + text) })
-    scope.effect(() => () => { current.dispose(); if (follow === current) follow = null })
-  })
+  // A figure's name, 触发词 and outfit names: in its 配图 人物库 record, the one place (image-character-records.js, ADR 0011).
+  figureRecords = createFigureRecords({ api: pluginApi, recordFile: path.join(dataRoot, 'plugins', 'dsh-tavern-image', 'definitions.json'), log: text => console.warn('dsh-tavern: ' + text) })
+  ctx.provide('tavernFigureRecords', figureRecords)
   // A pack leaving this library (export, copy) takes its figures' 配图 外貌 and 参考图 along as dsh.image-character; the
-  // asset library asks here, the follower above moves it back into a record where the pack lands.
+  // asset library asks here, the figure records (image-character-records.js) move it back into a record where the pack lands.
   ctx.provide('tavernFigureImageExtras', { async forFigures({ packId, figureIds }) {
     const extras = {}
     for (const figureId of figureIds) {
@@ -3628,7 +3207,7 @@ export async function apply(ctx) {
     return { bytes: data }
   },
   // an update confirmed with 「用导入的外貌」 for these figures (asset library applyImport adoptLooks), before it is written
-  adopt(input) { follow?.adopt(input) } })
+  adopt(input) { figureRecords.adopt(input) } })
   ctx.provide('tavernStContract', tavernStContract)
   cardRevisionListeners.add((cardPath, revision) => pluginApi.cardChanged(cardPath, revision))
   // Tell plugins the story line changed (informational: their turn data follows text versions
@@ -3685,29 +3264,129 @@ export async function apply(ctx) {
   function withCompactionSession(id, work) {
     return withHostAgent(foregroundSessionHost, id, work)
   }
+  async function resolveCompactionSelection(session, signal) {
+    const dedicated = (await readTavernSettings()).defaultCompactionModel
+    if (dedicated?.provider && dedicated?.model) return dedicated
+    const header = session?.requestHeader?.()?.config
+    if (header?.provider && header?.model) return header
+    const fallback = agentDefaultModel?.currentSelection?.()
+    if (fallback?.provider && fallback?.model) return fallback
+    return null
+  }
+  async function measureChatForegroundPressure({ agent, sessionId, signal, pendingMessages = [] }) {
+    const targetSessionId = str(agent?.session?.id || sessionId)
+    if (!targetSessionId) return null
+    const session = agent?.session || sessionStore.get(targetSessionId) || agentRegistry.get(targetSessionId)?.session || null
+    const header = session?.requestHeader?.()?.config || agentDefaultModel?.currentSelection?.()
+    const info = header?.provider && header?.model
+      ? await Promise.resolve(ctx.llm.resolveModelInfo?.(header.provider, header.model, signal)).catch(() => undefined)
+      : undefined
+    const modelWindow = Number(info?.context?.contextWindow) || 0
+    if (!(modelWindow > 0)) return null
+    const chat = await wholeReads.allow('计算权威上下文压力', () => chatForSession(targetSessionId))
+    if (!chat || !['story', 'script'].includes(chat.mode)) return null
+    const meter = ctx.get('tokenMeter')
+    return measureChatContextPressure({
+      chat,
+      session,
+      pendingMessages,
+      estimateMessage: meter?.estimateMessage ? message => meter.estimateMessage(message) : null,
+      modelWindow
+    })
+  }
+  async function streamCompactionText(selection, messages, signal, sessionId) {
+    let closedText = ''
+    let deltaText = ''
+    const rawSessionId = str(sessionId)
+    const compactionSessionId = rawSessionId ? `tavern-compaction:${rawSessionId}` : `tavern-compaction:${randomUUID()}`
+    for await (const event of ctx.llm.stream({
+      sessionId: compactionSessionId,
+      provider: selection.provider,
+      model: selection.model,
+      purpose: 'compaction',
+      signal,
+      ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+      messages
+    })) {
+      if (event?.type === 'block-end' && event.block?.type === 'text') closedText += event.block.text
+      else if (event?.type === 'text-delta' && typeof event.text === 'string') deltaText += event.text
+      if (event?.type === 'finish' && event.reason?.kind !== 'stop') {
+        throw new Error('剧情压缩未完成：' + (event.reason?.failure?.message || event.reason?.kind))
+      }
+    }
+    return (closedText || deltaText).trim()
+  }
+  async function compactChatForeground(sessionId, { agent = null, signal, retainRoundsOverride } = {}) {
+    const chat = await wholeReads.allow('剧情上下文压缩', () => chatForSession(sessionId))
+    if (!chat || !['story', 'script'].includes(chat.mode)) return null
+    const session = agent?.session || sessionStore.get(sessionId) || agentRegistry.get(sessionId)?.session || null
+    const header = session?.requestHeader?.()?.config || agentDefaultModel?.currentSelection?.()
+    const retention = await storyRetention({ sessionId, provider: header?.provider, model: header?.model, signal })
+    const retainRounds = Number.isInteger(retainRoundsOverride) ? retainRoundsOverride : retention.rounds
+    if (retainRounds > 0 && chatHistoryFullyRetained({ chat, session, retainRounds, budget: retention.budget, estimate: retention.estimate })) {
+      return { changed: false, compaction: chat.compaction || null, message: `最近 ${retainRounds} 轮剧情保留原文，暂无更早的历史需要压缩` }
+    }
+    const selection = await resolveCompactionSelection(session, signal)
+    if (!selection?.provider || !selection?.model) throw new Error('未找到可用的剧情压缩模型')
+    const notes = await pluginApi?.compactionNotes?.({ gameId: str(sessionId) }).catch(() => []) || []
+    const result = await compactChatHistory({
+      chat,
+      session,
+      retainRounds,
+      retainBudget: retention.budget,
+      volumeBudget: retention.volumeBudget,
+      estimate: retention.estimate,
+      baseInstruction: runtimePrompt('story-compaction'),
+      notes,
+      streamSummary: messages => streamCompactionText(selection, messages, signal, sessionId),
+      mergeVolumes: mergeSpec => streamCompactionText(selection, [{ id: 'tavern-story-volume-merge', role: 'user', content: [{ type: 'text', text: mergeSpec.prompt }] }], signal, sessionId)
+    })
+    if (result.changed && result.compaction) {
+      await updateChat(chat.id, current => {
+        if (result.compaction.throughMessageUid && Array.isArray(current.messages)) {
+          const cutIdx = current.messages.findLastIndex(row => row?.role === 'assistant' && Number(row.turn) === Number(result.compaction.throughTurn))
+          if (cutIdx >= 0 && !current.messages[cutIdx].messageUid) {
+            current.messages[cutIdx].messageUid = result.compaction.throughMessageUid
+          }
+        }
+        current.compaction = result.compaction
+        return current
+      }, { source: 'compaction.chat' })
+    }
+    return result
+  }
   autoCompaction = createAutoCompaction({
-    readChat: chatForSession, readState: sessionStateForSession, readMetadata: taskStateReader.forSession, updateChat,
+    readChat: chatForSession, readState: sessionStateForSession, readMetadata: taskStateReader.forSession,
+    readMetadataById: id => chatPersistence.readSlice(id, [], ['id', 'sessionId', 'mode', 'contextCompaction', 'compaction']).then(selected => selected?.chat),
+    updateChat,
     onState: (id, chat) => { const sessionId = String(chat?.sessionId || ''); if (sessionId) sessionSignals.publish(sessionId, { kind: 'tavern-state', version: 'compaction:' + Date.now() }) },
     onForegroundCompacted: sessionId => { if (sessionId) storyEvents.emit('context-compacted', { sessionId }) },
     policy: async () => (await readTavernSettings()).contextCompaction,
     activity: chat => backgroundTasks.activity(chat),
     exclusive: backgroundTasks.exclusive,
     settle: chat => queueSettlement(chat.id),
-    pressure: (agent, signal, pendingMessages = [], sessionId) => {
-      const measure = target => measureForegroundPressure({
-        agent: target, signal, pendingMessages, projections: ctx.get('sessionProjections'),
-        defaultModel: agentDefaultModel, llm: ctx.llm, meter: ctx.get('tokenMeter'), logger: ctx.logger
-      })
-      return agent ? measure(agent) : withCompactionSession(sessionId, measure)
+    pressure: (agent, signal, pendingMessages = [], sessionId) => measureChatForegroundPressure({ agent, sessionId, signal, pendingMessages }),
+    checkpoint: async id => {
+      if (backgroundAgentRunner.owns(id)) return withCompactionSession(id, agent => agent.session.seq)
+      const head = await chatHeaderForSession(id, ['mode', 'compaction.updatedAt'])
+      if (head && ['story', 'script'].includes(head.mode)) return Number(head.compaction?.updatedAt || 0)
+      return withCompactionSession(id, agent => agent.session.seq)
     },
-    checkpoint: id => withCompactionSession(id, agent => agent.session.seq),
-    recover: (id, before) => withCompactionSession(id, agent => {
-      const events = sessionEvents(agent.session).filter(event => event.seq >= before)
-      const summary = events.find(event => event.type === 'compaction/summary')
-      const completed = summary && events.some(event => event.type === 'compaction/end' && event.data?.compactionId === summary.data.compactionId && !event.data?.error)
-      const replaced = summary && events.some(event => event.type === 'user/message' && event.surfaceOp?.op === 'replace' && event.data?.source?.compactionId === summary.data.compactionId)
-      return completed && replaced ? 'succeeded' : 'unknown'
-    }),
+    recover: async (id, before) => {
+      if (!backgroundAgentRunner.owns(id)) {
+        const head = await chatHeaderForSession(id, ['mode', 'compaction.updatedAt'])
+        if (head && ['story', 'script'].includes(head.mode)) {
+          return Number(head.compaction?.updatedAt || 0) > Number(before || 0) ? 'succeeded' : 'unknown'
+        }
+      }
+      return withCompactionSession(id, agent => {
+        const events = sessionEvents(agent.session).filter(event => event.seq >= before)
+        const summary = events.find(event => event.type === 'compaction/summary')
+        const completed = summary && events.some(event => event.type === 'compaction/end' && event.data?.compactionId === summary.data.compactionId && !event.data?.error)
+        const replaced = summary && events.some(event => event.type === 'user/message' && event.surfaceOp?.op === 'replace' && event.data?.source?.compactionId === summary.data.compactionId)
+        return completed && replaced ? 'succeeded' : 'unknown'
+      })
+    },
     markBackground: (id, target, member = 'background') => updateChat(id, chat => {
       const participant = chat.timeline?.participants?.[member]
       if (participant?.sessionId === target) markCompactedParticipant(participant)
@@ -3715,19 +3394,7 @@ export async function apply(ctx) {
     }, { source: 'compaction.background' }),
     async compact(id, side, options, signal) {
       if (side === 'background') return backgroundAgentRunner.compact({ sessionId: id, signal })
-      // Kept rounds stay verbatim, so a history they cover entirely has nothing to summarize.
-      const covered = async session => {
-        const header = session.requestHeader?.()?.config
-        const retention = await storyRetention({ sessionId: id, provider: header?.provider, model: header?.model, signal })
-        return storyHistoryFullyRetained(session, retention.rounds, retention) ? retention.rounds : 0
-      }
-      const compactForeground = async agent => {
-        const retained = await covered(agent.session)
-        if (retained) return { message: `最近 ${retained} 轮剧情保留原文，暂无更早的历史需要压缩` }
-        if (options.openTurnCompact) return options.openTurnCompact()
-        return (await configureAgentCompaction(agent)).compactNow(agent, signal)
-      }
-      return options.agent ? compactForeground(options.agent) : withCompactionSession(id, compactForeground)
+      return compactChatForeground(id, { agent: options.agent, signal })
     }
   })
   async function configureAgentCompaction(agent) {
@@ -3739,8 +3406,19 @@ export async function apply(ctx) {
       finally { overflowingCompactions.delete(target.session.id) }
     }, { compactNow: async (native, target, signal, sourceCommandId) => {
       const chat = backgroundAgentRunner.owns(target.session.id) ? null : await sessionStateForSession(target.session.id)
-      return backgroundAgentRunner.owns(target.session.id) || chat && ['story', 'script', 'card'].includes(chat.mode)
+      if (chat && ['story', 'script'].includes(chat.mode)) {
+        return autoCompaction.run(target.session.id, { manual: true, agent: target, signal })
+      }
+      return backgroundAgentRunner.owns(target.session.id) || chat?.mode === 'card'
         ? compactWholeTurnsNow(engine, native, target, signal, sourceCommandId) : native.call(engine, target, signal, sourceCommandId)
+    }, compactPressure: async (native, target, proposedHeader, signal, modelSwitch) => {
+      // 堵住 DSH 宿主切换模型时绕过 compactIfNeeded 直接调用 compactPressure 报错 MODEL_SWITCH_COMPACTION_FAILED 的缺口：
+      // 前台 story/script 的模型请求历史由权威 Chat 投影构建，不再以膨胀的原生 session.surface 判定压力。
+      if (!backgroundAgentRunner.owns(target.session.id)) {
+        const chat = await chatHeaderForSession(target.session.id, ['mode'])
+        if (chat && ['story', 'script'].includes(chat.mode)) return null
+      }
+      return native.call(engine, target, proposedHeader, signal, modelSwitch)
     }, selectRegion: async (target, range) => {
       if (backgroundAgentRunner.owns(target.session.id)) return wholeTurnCompactionRange(target.session, range.start, range.end)
       const chat = await sessionStateForSession(target.session.id)
@@ -3771,15 +3449,15 @@ export async function apply(ctx) {
       const chat = await chatHeaderForSession(target.session.id, ['mode'])
       if (!chat || !['story', 'script'].includes(chat.mode)) return fallback()
       const pendingMessages = pendingCompactionMessages.get(target) || []
+      const forcedChatCompact = () => compactChatForeground(target.session.id, { agent: target, signal, retainRoundsOverride: 0 })
       return compactForegroundIfNeeded({
         trigger, automatic: !(await manualPolicy()),
-        native: () => compactNativePlayIfNeeded(engine, target, trigger, signal, fallback), forced,
-        pressure: () => measureForegroundPressure({
-          agent: target, signal, pendingMessages, projections: ctx.get('sessionProjections'),
-          defaultModel: agentDefaultModel, llm: ctx.llm, meter: ctx.get('tokenMeter'), logger: ctx.logger
-        }),
+        // 前台游玩模式不再回落到改写原生 session.surface 的 compactNativePlayIfNeeded
+        native: async () => (trigger === 'context-overflow' ? forcedChatCompact() : null),
+        forced: forcedChatCompact,
+        pressure: () => measureChatForegroundPressure({ agent: target, sessionId: target.session.id, signal, pendingMessages }),
         record: () => autoCompaction.recordForeground(target.session.id),
-        scheduled: () => autoCompaction.run(target.session.id, { agent: target, signal, openTurnCompact: forced, pendingMessages })
+        scheduled: () => autoCompaction.run(target.session.id, { agent: target, signal, pendingMessages })
       })
     }
     async function compactionRegionGuard(target) {
@@ -3837,47 +3515,24 @@ export async function apply(ctx) {
     return next()
   }, { prepend: true })
   ctx.on('agent/status', ({ agent, status }) => { if (status === 'idle') queueAutoCompaction(agent.session.id) })
-  async function nativeWorldBookTemplateContext(chat, card, options = {}) {
-    let worldBook
-    try {
-      worldBook = await playWorldBook(chat, card)
-    } catch (error) {
-      console.warn('dsh-tavern: 动态世界书读取失败，已跳过:', str(error && error.message || error))
-      return { context: '', refs: [], diagnostics: [{ kind: 'worldbook-template', code: 'worldbook-read-failed' }] }
-    }
-    if (!worldBook || !worldBook.view) return { context: '', refs: [], diagnostics: [] }
-    return projectVirtualWorldbookPrefix(worldBook, chat, options)
-  }
-  const candidateContextReader = createCandidateContextReader({headerForSession:chatHeaderForSession,readWindow:chatPersistence.readWindow,readChat})
-  candidateWorldbookPreparation=createCandidateWorldbookPreparation({
-    ready:sessionId=>fullTemplateRuntime.forSession(sessionId).connect(),
-    async version(sessionId){
-      const [chat,globals,settings]=await Promise.all([
-        chatHeaderForSession(sessionId,['id','sessionId','mode','requestMode','_storageRevision','settleStatus','regenInProgress',
-          'cardDefinitionSnapshot.name','openingWorldbookSnapshot.version']),
-        profileData.version('prompt-template-variables.json'),profileData.version('tavern-extension-settings.json')
-      ])
-      if(!chat || !['story','script'].includes(chat.mode) || chat.requestMode==='sillytavern' || chat.regenInProgress || ['pending','running'].includes(chat.settleStatus)
-        || !chat.cardDefinitionSnapshot || chat.openingWorldbookSnapshot?.version!==1)return null
-      // The prepared value is the bound book's request prefix plus its constant
-      // entries. Nothing in it reads the model, so the selected model stays out
-      // of the dependency key: switching models must not throw the work away.
-      return {revision:chat._storageRevision,resources:JSON.stringify([globals,settings])}
-    },
-    async prepare(sessionId){
-      const chat=await candidateContextReader.forSession(sessionId)
-      if(!chat)throw Error('当前会话没有绑定人物卡')
-      const result=await nativeWorldBookTemplateContext(chat,await readChatCard(chat))
-      // A transient template failure is not a prepared empty worldbook.
-      if(result.diagnostics?.some(item=>['worldbook-read-failed','projection-failed'].includes(item.code)))throw Error('候选世界书准备失败，请查看模板诊断')
-      return result
-    },
-    onError:error=>console.warn('dsh-tavern: 候选上下文提前准备失败:',str(error.message||error))
+  const candidateContextReader = createCandidateContextReader({ headerForSession: chatHeaderForSession, readWindow: chatPersistence.readWindow, readChat })
+  candidateWorldbookPreparation = createCandidateWorldbookPreparation({
+    readHeader: chatHeaderForSession, readCandidateChat: candidateContextReader.worldbookForSession, readCard: readChatCard,
+    resourceVersion: profileData.version, projectPrefix: playWorldbooks.projectPrefix,
+    onError: error => console.warn('dsh-tavern: 候选上下文提前准备失败:', str(error.message || error))
   })
-  ctx.effect(()=>()=>candidateWorldbookPreparation.dispose())
+  ctx.effect(() => () => candidateWorldbookPreparation.dispose())
+  const boundScriptActivation = createBoundScriptActivation({
+    readHeader: chatHeaderForSession, updateHeader: updateChatHeader, readScript, readCard: readChatCard,
+    readSettings: readTavernSettings, scripts: scriptContinuity,
+    isBusy: chat => chat.regenInProgress || chat.settleStatus === 'running'
+      || agentRegistry.get(chat.sessionId)?.phase?.kind === 'running'
+  })
   const candidateGenerator = createCandidateGenerator({
+    sessionFor: sessionId => sessionStore.get(sessionId) || agentRegistry.get(sessionId)?.session,
     requestAnchor: contextHost.requestAnchor,
-    backgroundTasks: async chat => normalizeBackgroundTasks((await backgroundConfigForSession(chat.sessionId))?.backgroundTasks),
+    expandedCandidates: readExpandedCandidates,
+    followScriptBinding: boundScriptActivation.followForCandidates,
     store: {
       chatForSession: candidateContextReader.forSession,
       stateForSession: sessionStateForSession,
@@ -3897,7 +3552,6 @@ export async function apply(ctx) {
     scripts: scriptContinuity,
     timeline: storyTimeline,
     tasks: backgroundTasks,
-    characterDesign: characterDesignDocuments,
     waitUntilSettled: async function (chat) {
       let current = chat
       if (current === undefined) return
@@ -3929,12 +3583,21 @@ export async function apply(ctx) {
   })
   // 自动生成候选项: fed by live turn ends only, submitting through candidateTasks like the button.
   const autoChoices = createAutoChoices({
-    enabled: async chat => !!chat && (await pluginApi.hostBehavior.forGame(chat.sessionId)).backgroundAgents && (await readTavernSettings()).candidateAutoGenerate === true,
+    canRun: async () => (await readTavernSettings()).candidateAutoGenerate === true,
+    enabled: async chat => {
+      if (!chat) return false
+      const settings = await readTavernSettings()
+      if (settings.candidateAutoGenerate !== true) return false
+      if (!(await pluginApi.hostBehavior.forGame(chat.sessionId)).backgroundAgents) return false
+      return checkBackgroundTaskMinChars(settings, latestAssistantReply(chat)).allowed
+    },
     async read(sessionId) {
       const chat = await chatForSession(sessionId)
-      const session = sessionStore.get(sessionId) || agentRegistry.get(sessionId)?.session
+      const agent = agentRegistry.get(sessionId)
+      const session = sessionStore.get(sessionId) || agent?.session
       const turn = chat?.messages?.findLast(message => message?.role === 'assistant')?.turn
-      return { chat, messageId: str(assistantResultForTurn(session, turn)?.event?.data?.message?.id) }
+      return { chat, running: agent?.phase?.kind === 'running',
+        messageId: str(assistantResultForTurn(session, turn)?.event?.data?.message?.id) }
     },
     activity: chat => backgroundTasks.activity(chat),
     submit: args => candidateTasks.submit(args)
@@ -3961,9 +3624,25 @@ export async function apply(ctx) {
     sessionSignals.publish(sessionId, { kind: 'tavern-state', version: 'player-name:' + Date.now() + ':' + Math.random().toString(36).slice(2) })
     return name
   }
+  async function setPlayerPersona(sessionId, id, userName) {
+    const persona = findPlayerPersona(playerPersonas(await readTavernSettings()), id)
+    const name = await conversationInitialization.setPlayerPersona(sessionId, persona, userName)
+    sessionSignals.publish(sessionId, { kind: 'tavern-state', version: 'player-persona:' + uid('change') })
+    return { playerName: name, playerPersona: persona }
+  }
+  async function syncBoundPlayerPersona(sessionId) {
+    if (!sessionId) return
+    const agent = agentRegistry.get(sessionId)
+    if (agent?.phase?.kind === 'running' || !(agent?.session || sessionStore.get(sessionId)) || !sessionPatch.replacementAllowed()) return
+    const readLibrary = () => playerPersonas(tavernSettings.snapshot())
+    const library = readLibrary()
+    if (!library.defaultId && !Object.keys(library.cardDefaults).length) return
+    const chat = await chatHeaderForSession(sessionId, ['cardPath', 'mode', 'requestMode', 'playerPersona', 'playerPersonaOverride', 'macroState.userName', 'regenInProgress'])
+    if (!boundPlayerPersonaChange(library, chat)) return
+    const name = await conversationInitialization.syncPlayerPersona(sessionId, readLibrary)
+    if (name !== undefined) sessionSignals.publish(sessionId, { kind: 'tavern-state', version: 'player-persona:' + uid('change') })
+  }
   // ---------- 后台结算 ----------
-  const { playWorldBook, worldBookScanDepth, mvuUpdateRules } = createPlayWorldBook({ worldBooks, readChatCard, pluginApi, runtime: promptTemplateRuntime, globalVariables: readPromptTemplateGlobalVariables })
-  const boundedHistory = createBoundedHistory({ links: readSessionMap, readWindow: chatPersistence.readWindow })
   // A story request reads the header, every floor its world book scans (plus the
   // current input or latest body), the latest reply and the latest variable floor.
   // Card mode, old saves and unknown depths keep the complete Chat.
@@ -3987,10 +3666,14 @@ export async function apply(ctx) {
       ? normalizeChat(selected.chat)
       : synced === undefined ? await wholeReads.allow('本进程首次同步', () => chatForSession(sessionId)) : await chatForSession(sessionId)
     if (chat?._storageRevision !== undefined) surfaceSyncedRevisions.set(str(sessionId), chat._storageRevision)
+    if (chat?.cardPath && groupOfMode(chat.mode) === 'play' && stageRuntime.status() !== 'ready') {
+      await stageRuntime.assets.cardStageMode(chat.cardPath)
+    }
     return chat
   }
   async function storyContext({ sessionId, chatId }) {
-    const need = { storyRows: async header => (await worldBookScanDepth(header)) + 1, lastAssistant: true, lastVariables: true }
+    const need = { storyRows: async header => (await playWorldbooks.scanDepth(header)) + 1, lastAssistant: true, lastVariables: true,
+      enough: hasWorldbookCooldownHistory, messageFields: storyContextMessageFields }
     const selected = chatId === undefined ? await boundedHistory.forSession(sessionId, need) : await boundedHistory.read(chatId, undefined, need)
     if (selected && ['story', 'script'].includes(selected.chat.mode || 'story') && selected.chat.requestMode !== 'sillytavern') return normalizeChat(selected.chat)
     return chatId === undefined ? chatForSession(sessionId) : readChat(chatId)
@@ -4000,30 +3683,47 @@ export async function apply(ctx) {
     credentials: () => ctx.get('credentials')
   })
   damperSettingsService = createDamperSettings({ readTavernSettings, updateTavernSettings, damper: narrativeDamper })
-  const mvuSettlementEngine = createMvuSettlementEngine({ mvuSettlement, mvuUpdateRules, backgroundModelSelection, postureItem, tavernScriptDispatch, settlementParticipants,
+  const storyGraphRuntime = createStoryGraphRuntime({
+    cardStoryGraphs,
+    callGateModel: ({ sessionId, system, user, signal }) => callModel({
+      sessionId, background: true, system, messages: [{ role: 'user', content: user }], temperature: 0, maxTokens: 512, signal
+    }),
+    updateChat,
+    updateChatHeader,
+    chatForSession,
+    listCardPaths: () => fileResources.list('card'),
+    readCardName: async cardPath => {
+      const doc = await readCard(cardPath).catch(() => undefined)
+      return str(doc?.data?.name || doc?.name || '')
+    },
+    logger: console
+  })
+  const mvuSettlementEngine = createMvuSettlementEngine({ mvuSettlement, mvuUpdateRules: playWorldbooks.mvuRules, backgroundModelSelection, tavernScriptDispatch, settlementParticipants,
+    extraVariableLimits: storyGraphEnabled ? storyGraphRuntime.extraVariableLimits : undefined,
     narrativeDamper, pluginApi, readPendingTurn: gameId => pluginTurns.readPendingTurn(gameId),
     // What the reply's mod tools settled for its variables (their settlement(results) in tools.js), over the given turns.
-    turnToolResults: async (chat, turns) => toolSettlementContext(await readSessionLog(chat.sessionId), modTools, turns),
+    // The rules' constraints on the card's variables (its tools' variables hook), for the settlement's write check and prompt.
+    variableConstraints: (card, chat) => cardVariableRules(card, chat).constraints,
+    turnToolResults: async (chat, turns) => toolSettlementContext(await readSessionLog(chat.sessionId), modTools, { ...turns, chat }),
     // The mod tools its background model may also use to backfill (their backfill in tools.js), for the card this game plays
     // with: each with this reply's results so far and run/settle over them.
     turnBackfillTools: async (chat, { variables, ...turns }) => {
       const card = await readChatCard(chat)
       const offered = modTools.filter(tool => tool.backfill?.offered(card))
       if (!offered.length) return []
-      const texts = toolResultTexts(await readSessionLog(chat.sessionId), offered.map(tool => tool.name), turns)
+      const texts = toolResultTexts(await readSessionLog(chat.sessionId), offered.map(tool => tool.name), { ...turns, chat })
       return offered.map(tool => ({ definition: tool.backfill.definition, owns: tool.backfill.owns(card), results: texts.get(tool.name) || [],
-        run: (args, results) => tool.backfill.run(args, { card, results, variables, turn: turns.upTo }), settle: results => settleToolResults(tool, results) }))
+        run: (args, results) => tool.backfill.run(args, { card, chat, results, variables, turn: turns.upTo }), settle: results => settleToolResults(tool, results) }))
     } })
-  const plainSettlementEngine = createPlainSettlementEngine({ requestAnchor: contextHost.requestAnchor, pluginApi, pluginSettlementProgress, settlementItems, backgroundModelSelection, postureItem, backgroundAgentRunner, agentRegistry, sessionStore })
   const settlementRun = createSettlementRun({
     backgroundAgentRunner,
-    backgroundTasks, chatPersistence, readChat, writeChat, readChatCard, taskStateReader, worldBookScanDepth,
-    mvuSettlementEngine, plainSettlementEngine, pluginApi, pluginSettlementProgress, agentRegistry, storyEvents, settlementParticipants
+    backgroundTasks, chatPersistence, readChat, writeChat, readChatCard, taskStateReader, worldBookScanDepth: playWorldbooks.scanDepth,
+    mvuSettlementEngine, pluginApi, pluginSettlementProgress, agentRegistry, storyEvents, settlementParticipants, readTavernSettings
   })
   const { startPluginTask } = settlementRun
-  function queueSettlement(chatId) {
-    void presentationObservers.settlementQueued(chatId)
-    return settlementJobs.start(chatId)
+  function queueSettlement(chatId, options) {
+    if (!options?.afterOnly) void presentationObservers.settlementQueued(chatId)
+    return settlementJobs.start(chatId, options)
   }
   function cancelSettlement(chatId, options) { return settlementJobs.cancel(chatId, options) }
   const mvuSettlementReconciler = createMvuSettlementResume({
@@ -4034,12 +3734,17 @@ export async function apply(ctx) {
     mvuSettlementReconciler.dispose()
     settlementJobs.dispose()
   }, 'dsh-tavern: reconcile deferred MVU settlement')
-  const { stopBackground, retrySettlement, pullBackgroundCycle } = createSettlementControls({
+  const { stopBackground, stopSettlementAgent, retrySettlement, pullBackgroundCycle } = createSettlementControls({
     chatForSession, readOpeningWindow, projectOpeningWindow, view, readChatCard, backgroundTasks, storyTimeline,
+    foregroundRunning: sessionId => agentRegistry.get(str(sessionId))?.phase?.kind === 'running',
     readSlice: chatPersistence.readSlice,
-    patchChat, writeChat, queueSettlement, cancelSettlement, mvuSettlementEngine, pluginApi, backgroundAgentRunner,
+    patchChat, writeChat, queueSettlement, cancelSettlement, cancelSettlementOperation: settlementJobs.cancelOperation,
+    readChat, mvuSettlementEngine, pluginApi, backgroundAgentRunner,
     // 停止后台 stops the game's director too, through the stage's presentation observer.
     stageDirector: { cancel: chat => { void presentationObservers.cancelled(chat.sessionId) } }
+  })
+  ctx.inject(['subagents'], scope => {
+    scope.effect(() => installSettlementSubagentStop(scope.get('subagents'), stopSettlementAgent), 'dsh-tavern: stop settlement from the native composer')
   })
   // ---------- 卡片工作台：剧本素材与新卡创建 ----------
   async function sourceWindowOf(chat) {
@@ -4095,9 +3800,6 @@ export async function apply(ctx) {
   }
   const foregroundFrameBuilder = createForegroundFrameBuilder()
   const foregroundFrameSessionAdapter = createForegroundFrameSessionAdapter({ id: randomUUID })
-  // Beside this turn's input: the plugins' sections, then (文风联想 on) a short reminder to make the
-  // style_reference_submit call first. The full instructions stay in the stable system prompt; the
-  // reminder is what the model reads last, so the call is not skipped.
   let damperSignalSeq = 0
   function publishLiveDamperState(sessionId, payload) {
     const id = str(sessionId)
@@ -4112,8 +3814,14 @@ export async function apply(ctx) {
   function clearLiveDamperState(sessionId) {
     publishLiveDamperState(sessionId, { active: false })
   }
+  const styleReferenceRecall = createStyleReferenceRecall({
+    readBindings: () => fileResources.styleReferenceBindings(),
+    cardPathOf: async sessionId => str((await chatHeaderForSession(str(sessionId), ['cardPath']))?.cardPath) || null,
+    readHistory: (sessionId, from, to) => pluginTurns.readHistory(sessionId, from, to),
+    searchSource: args => scriptLibrary.searchSource(args)
+  })
   async function projectPluginTurnContext(input) {
-    const header = await chatHeaderForSession(str(input.gameId), ['mode', 'backgroundTasks']).catch(() => null)
+    const header = await chatHeaderForSession(str(input.gameId), ['mode', 'backgroundTasks', 'disabledForegroundTools']).catch(() => null)
     const mode = header?.mode || 'story'
     const excludeAssistantIndex = Number.isInteger(input.excludeAssistantIndex) ? input.excludeAssistantIndex : -1
     let damperRan = false
@@ -4137,12 +3845,11 @@ export async function apply(ctx) {
             protocol: prep?.protocol || '',
             capabilities: prep?.capabilities || {},
             stateSnapshot,
-            posture: str(chat.posture)
           }) || []
         } catch { extraQuestions = [] }
       }
       damperEvaluated = chat ? await narrativeDamper.evaluateTurn({
-        chat,
+          chat: { ...chat, posture: '' },
         card,
         turn: input.turn,
         userText: input.input,
@@ -4154,7 +3861,16 @@ export async function apply(ctx) {
       clearLiveDamperState(input.gameId)
     }
     // 插件 turnSection 在这里才跑：它们可以零延迟读取合并后的附加题答案，并把真骰结果回灌配额
-    const sections = [...(await Promise.resolve(pluginApi.turnContext(input)).catch(() => []) || [])]
+    const [pluginSections, styleSection] = await Promise.all([
+      Promise.resolve(pluginApi.turnContext(input)).catch(() => []),
+      !input.target || input.target === 'story'
+        ? styleReferenceRecall.resolveTurnSection(input).catch(error => {
+            console.warn('dsh-tavern: 文风参考召回失败:', str(error?.message || error))
+            return null
+          })
+        : null
+    ])
+    const sections = [...(pluginSections || []), ...(styleSection ? [styleSection] : [])]
     if (mode !== 'story' && mode !== 'script') return sections
     if (damperRan) {
       // 取真骰联动修正后的最新裁定（可能已被插件 applyDamperDiceShift 改写）
@@ -4178,10 +3894,6 @@ export async function apply(ctx) {
       }
     }
     if (mode !== 'story') return sections
-    if (header?.backgroundTasks?.styleReference === true) {
-      sections.push({ owner: 'dsh-tavern', name: 'style-reference', position: 'after',
-        text: promptSection('style_reference_reminder', '写正文之前，先按 <foreground_style_reference> 的要求调用 style_reference_submit，记下一段贴合本轮场景的范文；调用成功后再写本轮正文。') })
-    }
     if (header?.backgroundTasks?.foregroundCandidates === true) {
       const candidateExtras = await Promise.resolve(pluginApi.candidate?.sections?.({ gameId: str(input.gameId), turn: input.turn })).catch(() => []) || []
       for (const extra of candidateExtras) {
@@ -4198,10 +3910,27 @@ export async function apply(ctx) {
     readHistoryLayoutOverrideFile(process.env.DSH_TAVERN_HISTORY_LAYOUT_FILE || historyLayoutFile())
     ?? ((await readTavernSettings()).storyToolHistoryMode || 'story')
 
+  const prepStage = (name, operation) => requestPerformance.stage(name, operation)
   const turnOrchestrator = createTurnOrchestrator({
+    recordSpeakerColors: (chat, text) => containStage('speaker-colors', async () => {
+      const speakers = parseBubbles(text).filter(row => row.kind === 'bubble' && row.alias && row.name)
+      if (!speakers.length || !chat.cardPath) return
+      const config = await dialogueBubbles.read(chat.cardPath)
+      if (!config.enabled) return
+      const colors = new Map(Object.entries(chat.temporarySpeakerColors || {}))
+      const used = [...config.characters.map(row => row.color), ...colors.values()]
+      for (const speaker of speakers) if (!colors.has(speaker.alias) && !bubbleCharacter(config, speaker)) {
+        const color = allocateFigureColor(used)
+        colors.set(speaker.alias, color)
+        used.push(color)
+        chat.temporarySpeakerColors = Object.fromEntries(colors)
+      }
+    }),
     // Either direction needs submit_story declared: output to submit this turn,
     // input because the replayed history calls name that tool.
-    prepareBodyGeneration: sessionId => pluginBodyGeneration.prepare(sessionId),
+    prepareBodyGeneration: sessionId => prepStage('prep.stagePre', () => pluginBodyGeneration.prepare(sessionId)),
+    evaluateStoryGraph: storyGraphEnabled ? (input => prepStage('prep.storyGraphGate', () => storyGraphRuntime.evaluateBeforeTurn(input))) : undefined,
+    extractForegroundChoices: extractConfiguredForegroundChoices,
     bodyGeneration: sessionId => pluginBodyGeneration.route(sessionId),
     activeDamperRuling: (chatId, turn) => narrativeDamper.activeRuling(chatId, turn),
     storyToolCall: async () => (await readTavernSettings()).storyOutputToolCall,
@@ -4218,18 +3947,18 @@ export async function apply(ctx) {
       readCard,
       readCardExtensions,
       readScript,
-      writeChat,
-      writeChatHeader,
-      updateChat,
+      writeChat: (...args) => prepStage('prep.save', () => writeChat(...args)),
+      writeChatHeader: (...args) => prepStage('prep.save', () => writeChatHeader(...args)),
+      updateChat: (...args) => prepStage('prep.save', () => updateChat(...args)),
       readChatSlice: chatSliceForSession,
       readChangedSlice: chatPersistence.readChangedSlice,
       readWindow: chatPersistence.readWindow,
       writersSince: chatPersistence.writersSince,
-      patchChat,
+      patchChat: (...args) => prepStage('prep.save', () => patchChat(...args)),
       updateCard,
       createCard: createWorkspaceCard
     },
-    planner: contextPlanner,
+    planner: { ...contextPlanner, plan: (...args) => prepStage('prep.promptPlan', () => contextPlanner.plan(...args)) },
     scripts: scriptContinuity,
     timeline: storyTimeline,
     frameBuilder: foregroundFrameBuilder,
@@ -4242,8 +3971,9 @@ export async function apply(ctx) {
     renderMacros: function (text, chat) {
       return renderCardText(text, { name: chat.cardName }, chat.macroState)
     },
-    pluginTurnContext: projectPluginTurnContext,
-    projectUserTemplate: async ({chat,text,preview}) => {
+    pluginTurnContext: (...args) => prepStage('prep.pluginContext', () => projectPluginTurnContext(...args)),
+    projectUserTemplate: input => prepStage('prep.userTemplate', async () => {
+      const { chat, text, preview } = input
       const global = await readPromptTemplateGlobalVariables()
       const result = await fullTemplateRuntime.forSession(chat.sessionId).renderInput(text, {userName:chat.macroState?.userName || '你',scopes:{global,local:chat.variables || {},initial:chat.promptTemplateInitialVariables || {},message:lastTavernHelperVariables(chat.messages) || {}}})
       const row = result.message
@@ -4251,33 +3981,53 @@ export async function apply(ctx) {
       // template globals advance only when the real turn is prepared.
       if (!preview) await tavernScriptHostAdapter.saveFullPromptTemplateGlobals(chat.sessionId, result.scopes.global, global)
       return {scopes:result.scopes,message:{role:'user',text:row.mes,sourceText:row.mes,swipeId:row.swipe_id,swipes:row.swipes,variables:row.variables,tavernPluginData:Object.fromEntries(['is_ejs_processed','variables_initialized','template_display'].filter(key=>row[key]!==undefined).map(key=>[key,row[key]]))}}
-    },
+    }),
     projectReply: projectRuntimeReply,
-    projectWorldBookTemplates: input => nativeWorldBookTemplateContext(input.chat, input.card),
-    projectForegroundWorldbook,
-    foregroundRosterAddendum: ({chat,userText}) => foregroundCapabilities.rosterAddendum(chat,{userText}),
-    recordWorldbookRecall: worldbookRecallLog.record,
+    projectWorldBookTemplates: input => prepStage('prep.worldbook', () => playWorldbooks.projectPrefix(input.chat, input.card)),
+    projectForegroundWorldbook: (...args) => prepStage('prep.worldbook', () => playWorldbooks.projectForeground(...args)),
+    foregroundCapabilityUpdate: ({chat,userText}) => prepStage('prep.stagePre', () => foregroundCapabilities.update(chat,{userText})),
+    recordWorldbookRecall: (...args) => prepStage('prep.worldbookRecall', () => worldbookRecallLog.record(...args)),
     resolvePresetRegexScripts: async chat => presetRegexScripts(chat),
     now: Date.now,
     shellToolName: process.platform === 'win32' ? 'pwsh' : 'bash'
   })
   const storyReconciliation = createStoryReconciliation({
-    agentRegistry, sessionStore, chatForSession, chatSliceForSession, updateChat, turns: turnOrchestrator,
-    ensurePrefix: ensureNativeSystemPrefix
+    agentRegistry, sessionStore, chatForSession, chatSliceForSession, readWindow: chatPersistence.readWindow, updateChat, turns: turnOrchestrator,
+    chatBackedPlay: true
   })
-  const { reconcileStory, reconcileWhenIdle, assertBlankStoryForkTarget, seedNativeStory } = storyReconciliation
+  const { reconcileStory, reconcileWhenIdle } = storyReconciliation
+  const conversationForks = createConversationForkRuntime({
+    chatForSession, readChat, readChatRevision, updateChatHeader, conversationRegistry,
+    foregroundSessionHost, storyReconciliation, saveMaintenance, sceneWorldbookArchive, pluginApi, uid, logger: ctx.logger,
+    getSessionController: () => ctx.get('sessionController'),
+    archiveSession: sessionId => ctx.get('workspaceRegistry')?.archiveSession(sessionId)
+  })
   // 任务表 (domain/background-tasks.js): every background task is declared there once; this
   // hands it the services its tasks run on.
   registerBackgroundTasks(workflow, { readTavernSettings, polishPrereview, announceCast,
     gameTitles, saveMaintenance, pluginApi, candidateWorldbookPreparation, backgroundTasks, queueSettlement, settlementJobs, settlementRun })
-  let abandonFailedRegeneration
+  async function shouldEmitReplyCommitted(sessionId) {
+    const settings = await readTavernSettings()
+    if (settings?.backgroundTaskMinCharsEnabled !== true) return true
+    const recent = await chatHeaderWithLatestFloors(sessionId, 4).catch(() => null)
+    const reply = latestAssistantReply(recent)
+    if (!reply) return true
+    return checkBackgroundTaskMinChars(settings, reply).allowed
+  }
   const foregroundHandoff = createForegroundHandoff({
     turns: turnOrchestrator,
     scriptDispatch: tavernScriptDispatch,
+    demandScriptRuntime: sessionId => { if (serverScripts && !pageInFront(sessionId)) serverScripts.demand(sessionId, { priority: 1 }) },
     store: { chatForSession, readChat, readState: taskStateReader.read, stateForSession: taskStateReader.forSession, openingStateForSession },
     tasks: backgroundTasks,
     queueBackground: queueSettlement,
-    replyCommitted: sessionId => { clearLiveDamperState(sessionId); storyEvents.emit('reply-committed', { sessionId }) },
+    hasAfterTasks: async sessionId => (await pluginApi.hasSettlementTasks(sessionId, 'after')
+      || await pluginApi.hasSettlementTasks(sessionId, 'parallel', { replyOnly: true }))
+      && (await pluginApi.hostBehavior.forGame(sessionId)).backgroundAgents,
+    replyCommitted: async sessionId => {
+      clearLiveDamperState(sessionId)
+      if (await shouldEmitReplyCommitted(sessionId)) storyEvents.emit('reply-committed', { sessionId })
+    },
     turnDiscarded: (sessionId, turn) => { clearLiveDamperState(sessionId); storyEvents.emit('turn-discarded', { sessionId, turn }) },
     cancelPresentation: sessionId => {void presentationObservers.cancelled(sessionId)},
     beforeNextTurn: chat => workflow.beforeNextTurn(chat),
@@ -4305,15 +4055,11 @@ export async function apply(ctx) {
       if (mode !== 'story' && mode !== 'script') return 0
       const state = await taskStateReader.forSession(sessionId)
       if (state?.regenInProgress === true) return 0
-      let abandoned = 0
-      if (state?.failedRegenerationTarget?.assistant && typeof abandonFailedRegeneration === 'function') {
-        abandoned = await abandonFailedRegeneration(sessionId)
-      }
       const session = sessionStore.get(sessionId) || agentRegistry.get(sessionId)?.session
       // A failed tail sits after the save's latest round, and the walk stops there: the
       // header and the latest floors (that round's input and reply) are all it reads.
-      const chat = session && await chatHeaderWithLatestFloors(sessionId, 8)
-      if (!chat) return abandoned
+      const chat = session && await chatHeaderWithLatestFloors(sessionId, 8, { includePosition: true })
+      if (!chat) return 0
       const availability = rollbackAvailability(chat, { events: sessionEvents(session), nodes: session.surface?.nodes || [] })
       let cleared = 0
       // A turn the server stopped in the middle never ended, so nothing cleaned it up.
@@ -4321,16 +4067,88 @@ export async function apply(ctx) {
       for (const turn of turns) cleared += clearFailedTurnSurface({ session, turn })
       if (cleared) await sessionStore.flush(session)
       const currentRequestId = str(turnInput?.requestId).trim()
+      const currentTurn = Math.max(0, Number(turnInput?.turn) || 0)
+      const hasStaleBodyOps = Object.values(chat.timeline?.operations || {}).some(op =>
+        op?.kind === 'body' && op.status === 'running' && (currentTurn === 0 || Number(op.turn) !== currentTurn))
+      const hasOrphanAssistantPlaceholders = (chat.messages || []).some(row =>
+        isUncommittedBodyPlaceholder(row) && (currentTurn === 0 || Number(row.turn) !== currentTurn))
       const staleInputs = supersededTailPlayerInputIndices(chat.messages, {
         events: sessionEvents(session),
         nodes: session.surface?.nodes || [],
         currentRequestId
       })
-      if (cleared || staleInputs.length > 0 || chat.foregroundError) {
+      if (cleared || staleInputs.length > 0 || chat.foregroundError || hasStaleBodyOps || hasOrphanAssistantPlaceholders) {
         const clearedTurns = [...turns]
-        await updateChat(chat.id, current => {
+        const baseOffset = Number.isSafeInteger(chat.messagesFrom) ? chat.messagesFrom : 0
+        const hasExactTail = Number.isSafeInteger(chat.messagesFrom) && Number.isSafeInteger(chat.messageCount)
+          && chat.messagesFrom + chat.messages.length === chat.messageCount
+        // If staleInputs reaches index 0 of a windowed slice, earlier floors before messagesFrom
+        // could also hold stale rows; only patch directly when the tail is bounded inside the slice.
+        const boundedStale = staleInputs.length > 0 && (baseOffset === 0 || (hasExactTail && staleInputs[0] > 0))
+        let patched = false
+        if (staleInputs.length === 0) {
+          const hasClearedEdits = Boolean(clearedTurns.length && chat.userInputEdits && typeof chat.userInputEdits === 'object'
+            && clearedTurns.some(turn => Object.hasOwn(chat.userInputEdits, String(turn))))
+          if (!chat.foregroundError && !hasClearedEdits) {
+            patched = true
+          } else {
+            await updateChatHeader(chat.id, ['foregroundError', 'userInputEdits'], current => {
+              let changed = false
+              if (current.foregroundError) {
+                current.foregroundError = null
+                changed = true
+              }
+              if (clearedTurns.length && current.userInputEdits && typeof current.userInputEdits === 'object') {
+                const next = { ...current.userInputEdits }
+                let editsChanged = false
+                for (const turn of clearedTurns) {
+                  if (!Object.hasOwn(next, String(turn))) continue
+                  delete next[String(turn)]
+                  editsChanged = true
+                }
+                if (editsChanged) {
+                  current.userInputEdits = next
+                  changed = true
+                }
+              }
+              return changed ? current : undefined
+            }, { source: 'failed-turn.cleanup' })
+            patched = true
+          }
+        } else if (Number.isSafeInteger(chat._storageRevision) && boundedStale) {
+          const changes = []
+          for (let i = staleInputs.length - 1; i >= 0; i--) {
+            changes.push({ op: 'splice', path: ['messages'], index: baseOffset + staleInputs[i], deleteCount: 1, items: [] })
+          }
+          if (chat.foregroundError) changes.push({ op: 'set', path: ['foregroundError'], value: null })
+          if (clearedTurns.length && chat.userInputEdits && typeof chat.userInputEdits === 'object') {
+            for (const turn of clearedTurns) {
+              if (Object.hasOwn(chat.userInputEdits, String(turn))) {
+                changes.push({ op: 'delete', path: ['userInputEdits', String(turn)] })
+              }
+            }
+          }
+          const saved = await patchChat(chat.id, chat._storageRevision, changes, {
+            source: 'failed-turn.cleanup',
+            returnProjection: ['id', '_storageRevision', 'updatedAt']
+          })
+          if (saved) patched = true
+        }
+        if (!patched) await updateChat(chat.id, current => {
           if (!current) return undefined
           let changed = false
+          const staleBodies = []
+          for (const op of Object.values(current.timeline?.operations || {})) {
+            if (op?.kind === 'body' && op.status === 'running' && (currentTurn === 0 || Number(op.turn) !== currentTurn)) {
+              if (closeBodyOperationAsTerminal(op, { fallbackStatus: 'cancelled', interruptError: '新一轮开始前已清理残留正文操作' })) {
+                staleBodies.push(op)
+                changed = true
+              }
+            }
+          }
+          if (staleBodies.length > 0 || (current.messages || []).some(row => isUncommittedBodyPlaceholder(row) && (currentTurn === 0 || Number(row.turn) !== currentTurn))) {
+            if (retireUncommittedBodyPlaceholders(current, staleBodies, { pruneOrphanAssistants: true })) changed = true
+          }
           if (pruneSupersededTailPlayerInputs(current, {
             events: sessionEvents(session),
             nodes: session.surface?.nodes || [],
@@ -4378,24 +4196,11 @@ export async function apply(ctx) {
     await resourceGraph.recover()
     return await readIndex()
   }
-  function recoverRuntimeHistory(recoveredIndex, startedBefore) {
-    return recoverHistory(recoveredIndex, {
-      recoverRegeneration:id=>requestPerformance.stage('recovery.regeneration', () => recoverRegeneration(id)),
-      readSlice:(...args)=>requestPerformance.stage('recovery.page-store', () => chatPersistence.readSlice(...args)),readChat,
-      restoreChat:chat=>presetLibrary.restoreChat(chat),writeChat,
-      syncSummary:async chat=>{
-        try { await requestPerformance.stage('recovery.registry-sync', () => conversationRegistry.sync(chat, { metadataOnly: true })) }
-        catch (error) { console.warn('dsh-tavern: 会话摘要索引同步失败，将在下次启动修复:',str(error?.message || error)) }
-      },
-      // Runs after the service is ready: work started since startup belongs to this process and is left alone.
-      recoverHandoff:ids=>requestPerformance.stage('recovery.handoff', () => foregroundHandoff.recover(ids, { startedBefore })),
-      recoverCandidates:ids=>requestPerformance.stage('recovery.candidates', () => candidateTasks.recover(ids, { startedBefore })),
-      scanSettlement:()=>mvuSettlementReconciler.scan()
-    })
-  }
   // ---------- 重新生成正文（生成即替换，无确认） ----------
-  const { regenerate: nativeRegenBody, regenerateWithProvider, recover: recoverRegeneration, rollback: rollbackTurn, rollbackTo: rollbackToTurn, interrupt: interruptTurn, undoRollback: undoRollbackTurn, abandonFailedRegeneration: abandonRegen } = createRoundHistory({
+  const { regenerate: nativeRegenBody, regenerateWithProvider, recover: recoverRegeneration, rollback: rollbackTurn, rollbackTo: rollbackToTurn, interrupt: interruptTurn, undoRollback: undoRollbackTurn } = createRoundHistory({
+    chatBackedPlay: true,
     diagnostics: mvuDiagnostics,
+    extractForegroundChoices: extractConfiguredForegroundChoices,
     chats: { read: readChat, readState: taskStateReader.read, stateForSession: taskStateReader.forSession, forSession: chatForSession, readCard: readChatCard,
       readRevision: readChatRevision, write: writeChat, update: updateChat, patch: patchChat,
       readRecent: async chatId => {
@@ -4417,10 +4222,10 @@ export async function apply(ctx) {
       dispatchEvent: function (event) { return tavernScriptHostAdapter.dispatchEvent(event) } },
     timeline: storyTimeline,
     queueSettlement,
-    replyCommitted: (sessionId, revision) => {
+    replyCommitted: async (sessionId, revision) => {
       // The native agent and the HTTP request can both finish before the new story is readable.
       sessionSignals.publish(sessionId, { kind: 'story-regenerated', version: String(revision) })
-      storyEvents.emit('reply-committed', { sessionId })
+      if (await shouldEmitReplyCommitted(sessionId)) storyEvents.emit('reply-committed', { sessionId })
     },
     cancelSettlement,
     readRegenerationMaterials: buildBodyRegenerationMaterials,
@@ -4432,10 +4237,10 @@ export async function apply(ctx) {
     // key and the preview rebuilds it.
     prepareRegenerationFrameCache: async ({ chat, card, turn, userText, target, targetAssistantIndex }) => {
       if (!chat || !card || !['story', 'script'].includes(chat.mode || 'story')) return null
+      if ((await pluginBodyGeneration.route(chat.sessionId)).mode.startsWith('plugin-')) return null
       const settings = await readTavernSettings()
-      if (str(configuredBodyGeneration(chat, settings).mode).startsWith('plugin-')) return null
       const preset = await resolveChatRuntimePreset({ ...chat }, { preview: true })
-      const worldBook = await playWorldBook(chat, card)
+      const worldBook = await playWorldbooks.read(chat, card)
       const targetRow = targetAssistantIndex >= 0 ? chat.messages?.[targetAssistantIndex] : null
       const targetStoryTurn = Number(targetRow?.turn) > 0 ? Number(targetRow.turn) : (Number(target) > 0 ? Number(target) : Number(turn) || null)
       const pluginSections = await projectPluginTurnContext({
@@ -4447,16 +4252,22 @@ export async function apply(ctx) {
         input: userText,
         excludeAssistantIndex: targetAssistantIndex
       })
+      const pluginGuides = (await resolveTurnGuides({
+        stage: 'regeneration-cache', chat, turn, storyTurn: targetStoryTurn,
+        includeManual: false, guideSections: pluginApi?.guideSections
+      })).plugin
       const globals = await readPromptTemplateGlobalVariables()
       const extensions = await readCardExtensions(chat.cardPath || chat.cardId, chat)
       const prompts = ['story', 'script-story'].map(name => runtimePrompt(name))
       const history = (Array.isArray(chat.messages) ? chat.messages : []).filter((_, index) => index !== targetAssistantIndex)
-      const key = regenerationFrameKey({ chat, card, preset, worldBook, pluginSections, globals, settings, extensions, prompts,
+      const key = regenerationFrameKey({ chat, card, preset, worldBook, pluginSections, pluginGuides, globals, settings, extensions, prompts,
         userText, target, turn, branchId: chat.timeline?.branchId, targetAssistantIndex })
-      if (key === null) return null
+      // Even without a reusable frame, pass the sections projected for the logical round.
+      // A fresh preview only sees the new native attempt number.
       const argumentsForPreview = {}
       if (preset !== undefined) argumentsForPreview.runtimePresetSnapshot = preset
       if (Array.isArray(pluginSections)) argumentsForPreview.pluginSections = pluginSections
+      if (Number.isSafeInteger(targetStoryTurn)) argumentsForPreview.storyTurn = targetStoryTurn
       if (extensions !== undefined) argumentsForPreview.cardExtensions = extensions
       return { key, arguments: argumentsForPreview }
     },
@@ -4467,7 +4278,6 @@ export async function apply(ctx) {
     trace: requestPerformance,
     sessionPatch,
   })
-  abandonFailedRegeneration = abandonRegen
 
   async function regenBody(chatId, guidance, sessionId, options = {}) {
     const id = sessionId || (await requestPerformance.stage('regen.resolve', () => readChat(chatId)))?.sessionId
@@ -4475,15 +4285,18 @@ export async function apply(ctx) {
     // revision of the body the player is looking at. The plugin provider builds its
     // prompt from guidance only (the old body is never in its materials), so the
     // flag only has to reach the native path.
-    const fresh = options?.fresh === true
-    const generated = await requestPerformance.stage('regen.plugin-generate', () => pluginBodyGeneration.regenerate(id, str(guidance)))
+    const { expectedReply } = options
+    const generated = await requestPerformance.stage('regen.plugin-generate', () => pluginBodyGeneration.regenerate(id, str(guidance), expectedReply))
     if (generated !== null) {
+      if (generated.aborted) return { aborted: true }
+      if (expectedReply) return { pluginRegeneration: { turn: generated.turn, textVersion: generated.textVersion } }
       return requestPerformance.stage('regen.plugin-present', async () => presentStory(await chatForSession(id)))
     }
-    try { return await nativeRegenBody(chatId, guidance, sessionId, { fresh }) }
+    try { return await nativeRegenBody(chatId, guidance, sessionId, options) }
     finally { clearLiveDamperState(id) }
   }
   const bodyEditor = createBodyEditor({
+    chatBackedPlay: true,
     // Story editing resolves an absolute row/UID and must not read a sparse
     // request-hook window that can omit the selected floor.
     chats: { forSession: chatForSession, update: updateChat, patch: patchChat },
@@ -4505,6 +4318,7 @@ export async function apply(ctx) {
   })
 
   const messageDeletion = createMessageDeletion({
+    chatBackedPlay: true,
     // Deletion resolves absolute story indices and may follow a persisted UID
     // across the whole history; request-hook bounded projections are not writable
     // Chat reads and can omit the selected row.
@@ -4515,18 +4329,110 @@ export async function apply(ctx) {
     sessionPatch,
   })
 
+  const messageVisibility = createMessageVisibility({
+    chats: {
+      forSession: chatForSession,
+      headerForSession: chatHeaderForSession,
+      readSlice: chatPersistence.readSlice,
+      patch: patchChat,
+      update: updateChat,
+    },
+    sessions: { get: id => ctx.get('agents')?.get(id) },
+    view: sessionView,
+  })
+
+  if (commands) ctx.effect(function* () {
+    for (const spec of [
+      {
+        name: 'hide',
+        hidden: true,
+        description: '隐藏指定编号或范围的消息（不发送给模型）',
+        hint: '<编号|起始-结束|all> [name=名称]'
+      },
+      {
+        name: 'unhide',
+        hidden: false,
+        description: '取消隐藏指定编号或范围的消息（留空则恢复全部）',
+        hint: '[编号|起始-结束|all] [name=名称]'
+      }
+    ]) {
+      yield commands.register({
+        name: spec.name,
+        description: spec.description,
+        input: { hint: spec.hint },
+        handler: async invocation => {
+          const sessionId = str(invocation?.agent?.session?.id)
+          if (!sessionId) return { kind: 'error', text: '缺少会话' }
+          autoChoices.cancel(sessionId)
+          try {
+            const result = await messageVisibility.setHiddenRange({
+              sessionId,
+              rawInput: str(invocation.rawInput),
+              hidden: spec.hidden
+            })
+            if (result.changedCount > 0) notifyPluginTimeline(sessionId, 'edit', { settled: true })
+            return { kind: 'success', text: result.text }
+          } catch (error) {
+            return { kind: 'error', text: str(error?.message || error) }
+          }
+        }
+      })
+    }
+  }, 'dsh-tavern: message visibility commands')
+
+  // 仅追踪前台会话句柄供换轨等显式退役场景调用 evictNow；不开启定时后台自动卸载，
+  // 避免 handle.dispose() 触发宿主 api-session/removed 把客户端打开/缓存中的会话锁成「会话不可用」。
+  const foregroundSessionReaper = createForegroundSessionReaper({
+    agents: agentRegistry,
+    sessions: sessionStore,
+    sweepIntervalMs: 0,
+    isOwnedForeground: id => !backgroundAgentRunner.owns(id),
+    isBusy: async id => {
+      const chat = await taskStateReader.forSession(id).catch(() => null)
+      // 只回收 Tavern 管理的对局，不干扰用户在同一进程中打开的其他原生 DSH 会话。
+      if (!chat) return true
+      if (chat.regenInProgress || ['pending', 'running', 'waiting-runtime'].includes(chat.settleStatus)) return true
+      if (backgroundTasks.activity(chat)?.busy) return true
+      if (autoCompaction?.blocked?.(chat)) return true
+      if (await bodyEditor.isBusy(id)) return true
+      return false
+    }
+  })
+  ctx.effect(() => foregroundSessionReaper.install())
+  ctx.on('session/event', session => { if (session?.id) foregroundSessionReaper.touch(session.id) })
+  ctx.on('agent/disposed', agent => { if (agent?.id) foregroundSessionReaper.forget(agent.id) })
+
+  const foregroundSessionRotation = createForegroundSessionRotation({
+    chats: { forSession: chatForSession, update: updateChat },
+    conversationRegistry,
+    sessions: sessionStore,
+    agents: agentRegistry,
+    getSessionController: () => ctx.get('sessionController'),
+    stablePrefixStorage,
+    foregroundSessionReaper,
+    backgroundAgentRunner,
+    backgroundRetirement,
+    activity: chat => backgroundTasks.activity(chat),
+    autoCompaction,
+    bodyEditor,
+    gameFootprint,
+    sessionSignals,
+    notifyPluginTimeline
+  })
+
   // 小组件变量、CG 图鉴、舞台计时器（stage-module.js）。
-  stageRuntime.services({profileData, sessionSignals, conversationRegistry, tavernScriptDispatch, tavernScriptHostAdapter, readSessionMap, chatForSession, readRoundView, chatPersistence, storyTimeline, patchChat, cardStorage, cardPageOpening:projectCardPageOpening})
+  stageRuntime.services({profileData, sessionSignals, conversationRegistry, tavernScriptDispatch, tavernScriptHostAdapter, readSessionMap, chatForSession, readRoundView, chatPersistence, storyTimeline, patchChat, cardStorage, presentationObservers, cardPageOpening:projectCardPageOpening})
 
   // ---------- HTTP RPC（客户端同源 fetch） ----------
   async function dispatch(method, args, authority) {
+    if (args?.sessionId) foregroundSessionReaper.touch(args.sessionId)
     performanceDiagnostics.browser(args?._performance)
     const started = performance.now()
     // A deleted game's card frames may still call in; do not recreate its diagnostics.
     try {
       return await sessionPatch.runForPage(args?._sessionPatchPage, () =>
         requestPerformance.run(method, args?._traceId || args?.sessionId, () =>
-          deletedSessionIds.has(args?.sessionId)
+          conversationDeletion.isSessionDeleted(args?.sessionId)
             ? dispatchMethod(method, args, authority, false)
             : apiDiagnostics.observe(method, args, () => dispatchMethod(method, args, authority, false))))
     }
@@ -4545,10 +4451,13 @@ export async function apply(ctx) {
     requiresBrowser: async chat => hasTavernScriptRuntime(chat, (await readCardExtensions(chat.cardPath, chat))?.helperScripts)
   })
 
-  const cardResponseTest = createCardResponseTest({ api: gameplayApi, store: profileData, chatForSession })
-  ctx.effect(() => () => cardResponseTest.dispose())
-
   const preparedSaveSessions = new Map((saveUpgradePreparation?.sessions || []).map(session => [session.id, session]))
+  function assertSaveIdle(chat, action) {
+    if (!chat || chat.mode === 'card') throw new Error('找不到当前游玩存档')
+    if (backgroundTasks.activity(chat).busy || chat.regenInProgress || agentRegistry.get(chat.sessionId)?.phase?.kind === 'running') {
+      throw new Error('请等待本轮游玩和后台结算完成后再' + action)
+    }
+  }
   const saveUpgrade = createSaveUpgrade({
     store: chatJournalStore,
     inspectSessions: async chat => {
@@ -4568,11 +4477,7 @@ export async function apply(ctx) {
         warning: '本局有 ' + refused.length + ' 个后台或回退快照会话的旧日志无法升级，迁移时会跳过它们：剧情正文和变量不受影响；后台代理会换新会话，从当前剧情继续；上一次回退将不能撤销。原档保留。' }
     },
     detachSessions: (chatId, ids) => updateChat(chatId, chat => detachSaveSessions(chat, ids), { source: 'save-upgrade.detach-sessions' }),
-    assertIdle: chat => {
-      if (chat.mode === 'card' || backgroundTasks.activity(chat).busy || chat.regenInProgress || agentRegistry.get(chat.sessionId)?.phase?.kind === 'running') {
-        throw new Error('请等待本轮游玩和后台结算完成后再升级')
-      }
-    },
+    assertIdle: chat => assertSaveIdle(chat, '升级'),
     notify: id => { void readSessionMap().then(map => {
       for (const [sessionId, chatId] of Object.entries(map)) if (chatId === id) sessionSignals.publish(sessionId, {kind:'tavern-state',version:'save-upgrade:'+Date.now()})
     }).catch(error => console.warn('dsh-tavern: 存档升级通知失败:', error.message)) }
@@ -4580,23 +4485,43 @@ export async function apply(ctx) {
   ctx.effect(() => () => saveUpgrade.dispose())
 
   const conversationBackgroundSettings = createConversationBackgroundSettings({
-    worldbookStrategies,
     readConfig: backgroundConfigForSession, readChat: chatForSession, updateChat,
+    expandedCandidates: readExpandedCandidates,
     modelCatalog: tavernModelCatalog, modelReasoning: selection => readBackgroundModelReasoning(llm, selection),
     isPlayMode: mode => groupOfMode(mode) === 'play',
+    hasNativeTool: (name, sessionId) => Boolean(ctx.tools?.get?.(name, agentRegistry.get(sessionId))),
+    bodyGenerationToolAvailable: pluginBodyGeneration.foregroundToolAvailable,
+    toolNetworkFor: name => pluginApi.toolNetworkFor(name),
     presentExtras: chat => ({ modModels: chat.modModels || {} }),
-    readExtras: async () => ({ modModelSlots: await slotDeclarations(), scoringCatalog: scoringCatalog() }),
-    validatePatch: async args => { if (args.modModelSelection) await checkSlotSelection(args.modModelSelection) },
+    readExtras: async chat => {
+      const header = await chatHeaderForSession(chat.sessionId, ['cardPath'])
+      const [modModelSlots, requestTools] = await Promise.all([
+        slotDeclarations({ sessionId: chat.sessionId, cardPath: header?.cardPath }),
+        modelRequestLog.latestToolsByTask(chat.id, chat.sessionId)
+      ])
+      return { modModelSlots, scoringCatalog: scoringCatalog(), requestTools }
+    },
+    validatePatch: async (args, chat) => {
+      if (args.modModelSelection) await checkSlotSelection(args.modModelSelection, { sessionId: chat.sessionId, cardPath: chat.cardPath })
+      if (Object.hasOwn(args, 'candidateTabs') && ((await sessionActivity(chat.sessionId))?.busy || agentRegistry.get(chat.sessionId)?.phase?.kind === 'running')) {
+        throw new Error('请等待当前生成完成后再修改候选项数量')
+      }
+    },
     extraTools: async sessionId => {
-      const cached = foregroundExtraTools.get(String(sessionId))
-      if (cached) return cached
-      // Before this game's first request (or after a restart) fall back to the
-      // host registry: plugin tools that opted into play, plus any other
-      // non-Tavern tool currently registered.
       try {
-        return (typeof ctx.tools?.schemas === 'function' ? ctx.tools.schemas() : [])
-          .filter(tool => tool && typeof tool.name === 'string' && !controlledToolNames.has(tool.name))
-          .filter(tool => { const modes = pluginApi.toolModesFor(tool.name); return !modes || modes.includes('play') })
+        const mode = await turnOrchestrator.modeFor(sessionId)
+        const agent = agentRegistry.get(sessionId)
+        const session = sessionStore.get(sessionId) || agent?.session
+        const declared = await pluginApi.playPluginToolNames(sessionId, mode, { agent, session })
+        if (!declared.size) return []
+        const tools = await resolveHostToolSchemas(ctx.tools, { agent, session, sessionId })
+        const catalog = await resolvePlayPluginCatalog({
+          tools,
+          declared,
+          controlled: controlledToolNames,
+          unlock: names => skillGatedTools(names, session)
+        })
+        return catalog
           .map(extraToolEntry)
           .sort((left, right) => left.name.localeCompare(right.name))
       } catch { return [] }
@@ -4607,144 +4532,195 @@ export async function apply(ctx) {
   const speechRecognition = await createSpeechRecognitionHost({store:profileData,credentials:() => ctx.get('credentials'),providers:() => pluginApi.speechProviders('recognize')})
   ctx.provide('asr', speechRecognition.service)
   ctx.effect(() => () => speechRecognition.service.dispose())
+  // Voiced lines still being synthesized and background work any game still holds keep a deployment waiting.
+  deploymentWork.push(() => ({voice: speech.pendingCount() + (voiceService()?.pendingCount() || 0), background: {busy: backgroundTasks.pendingCount() > 0}}))
 
   // Request handlers by area live in rpc/; bindings assigned later are read through getters.
   // paragraphSpeech: a paragraph's spoken line, the core's voice selection (the stage's clip export reads it).
-  const rpcDeps = { readCardAssetExtension, frameStorage, worldbookSkillProvider, sessionDebugEvidence, TAVERN_PACKAGE_VERSION, agentCompaction, agentRegistry, appendStoryRounds, paragraphSpeech,
-    applicationUpdater, autoChoices, attachPlayChatDebug, backgroundAgentRunner, backgroundCatalog, storyEvents, workflow,
-    backgroundConfigForSession, bindScript, bodyEditor, branchOrigin, callModel, candidateGenerator, candidateTasks, polishPrereview, polishRecords, polishReviewer, chatHeaderWithLatestFloors, cardUpdates, messageDeletion,
-    cardMemory, cardOrganization, cardPacksOf, cardPlugins, cardPluginUpdates, cardPluginUploads, cardPreparation, cardSummaries, cardTaskPrompts, castAssets,
-    castCardOf, castEdit, castStage, castView, chatForSession, chatHeaderForSession,
-    chatHistoryImporter, chatPersistence, commands, compactionAbort, compatibilityDiagnostics,
-    conversationBackgroundSettings, conversationGuides, ctx, dataRoot, deleteCard, deleteChat, deleteChats,
-    deletePreset, deleteResource, deleteScript, displayRuntimeCaptures, ensureNativeCardWorkspace,
-    ensureNativeOpening, exportConversation, exportGameSave, exportSettingsBundle, exportTavernLogs,
-    fileResources, forkChat, fullTemplateRuntime, generationStreamModes, getCardOpenings, groupOfMode, guideLibrary,
-    helperGenerationPreset, helperGenerationTasks, helperHistoryAccess, hostCompatibility, importCard, exportCardFile,
-    replaceCard, revertCardUpdate, importCardArchiveFile, previewCardArchiveFile, importChatHistoryText, importGameSave, importPluginCardFile, importPreset,
-    importScript, importSettingsBundle, importSource, ledgerEditor, listCards, listTavernResources,
-    listTavernSessions, liveCardUpdate, llm, manualCharacterDesign, manualLedger, mobileCardImport,
-    modelRequestLog, mvuDiagnostics, narrativeDamper, damperSettings: damperSettingsService, notifyPluginTimeline, openingPreparation, pagesInFront,
-    playCardSnapshots, pluginApi, pluginBodyGeneration, pluginDataStore, pluginGalleryItems, pluginMediaForTurn, pluginMediaTurns,
-    pluginSettlementProgress, prepareConversationFork, preparedSaveSessions, presentSystemPrompts, promptDocuments, transferExports,
-    presentUserPreferenceProfile, presetLibrary, previewPreset, profileData, projectOpeningWindow,
-    readBackgroundSuppression, readCard, readCardExtensions, readCardExtensionSources, readCardWorkspace, readChat, readChatCard,
-    readOpeningWindow, readRawTavernSettings, readScript, readSessionMap, readTavernSettings, reconcileStory, reconcileWhenIdle,
-    regenBody, regexLibrary, regexManager, removePluginGalleryItems, removePluginMediaVersion, removePluginPicture, renameResource,
-    requestPerformance, retrySettlement, retryStyleReference, rollbackTurn, rollbackToTurn,
-    runtimeGeneration, runtimePresets, runtimePrompt, saveUpgrade, scriptContinuity,
-    scriptNavigation, sessionActivity, sessionInventory, sessionOperation, sessionPatch, sessionSignals,
-    sessionStateForSession, sessionStore, sessionView, sessionViews, setCardPlugins, setPlayerName,
-    skillImportFiles, sleep, speakLine, speech, startChat, switchSessionOpening: conversationInitialization.switchOpening, startPluginTask, stopBackground, str,
-    tavernModelCatalog, tavernScriptHostAdapter, tavernSkills, templateHistoryFrom, turnOrchestrator, undoRollbackTurn,
-    updateCard, updateChat, updateTavernSettings, uploads, userPluginInstaller, userPreferenceProfile, view,
-    withCompactionSession, withForegroundTaskAgent, worldBooks, worldbookRecallLog,
-    get autoCompaction() { return autoCompaction },
-    get conversationRegistry() { return conversationRegistry },
-    get invalidateTavernSkills() { return invalidateTavernSkills },
-    get serverScripts() { return serverScripts } }
-  Object.defineProperties(rpcDeps, {
-    DEFAULT_BUBBLE_TEMPLATE: { get: () => DEFAULT_BUBBLE_TEMPLATE },
-    activeRoundBodies: { get: () => activeRoundBodies },
-    activeTurnOf: { get: () => activeTurnOf },
-    agentRegistry: { get: () => agentRegistry },
-    assetGeneration: { get: () => assetGeneration },
-    assetGenerationResult: { get: () => assetGenerationResult },
-    autoCompaction: { get: () => autoCompaction },
-    backgroundAgentRunner: { get: () => backgroundAgentRunner },
-    backgroundTasks: { get: () => backgroundTasks },
-    bodyEditor: { get: () => bodyEditor },
-    bubbleInjection: { get: () => bubbleInjection },
-    bubbleInstructionPreview: { get: () => bubbleInstructionPreview },
-    candidateTasks: { get: () => candidateTasks },
-    cardPreparation: { get: () => cardPreparation },
-    cardScripts: { get: () => cardScripts },
-    resolveCardId: { get: () => cardStorage.resolve },
-    cardZipTargets: { get: () => cardZipTargets },
-    chatForSession: { get: () => chatForSession },
-    chatPersistence: { get: () => chatPersistence },
-    checkSlotSelection: { get: () => checkSlotSelection },
-    compactionAbort: { get: () => compactionAbort },
-    configureAgentCompaction: { get: () => configureAgentCompaction },
-    deletedChatIds: { get: () => deletedChatIds },
-    deploymentActivity: { get: () => deploymentActivity },
-    deploymentWork: { get: () => deploymentWork },
-    dialogueBubblePresets: { get: () => dialogueBubblePresets },
-    dialogueBubbles: { get: () => dialogueBubbles },
-    duplicateCard: { get: () => duplicateCard },
-    fileResources: { get: () => fileResources },
-    foregroundCapabilities: { get: () => foregroundCapabilities },
-    autoChoices: { get: () => autoChoices },
-    hasCardAssetBindings: { get: () => hasCardAssetBindings },
-    importPreset: { get: () => importPreset },
-    interruptTurn: { get: () => interruptTurn },
-    listTavernSessions: { get: () => listTavernSessions },
-    modelSelection: { get: () => modelSelection },
-    normalizeBubbleConfig: { get: () => normalizeBubbleConfig },
-    normalizeResourcePath: { get: () => normalizeResourcePath },
-    notifyPluginTimeline: { get: () => notifyPluginTimeline },
-    path: { get: () => path },
-    pluginApi: { get: () => pluginApi },
-    pluginSettlementProgress: { get: () => pluginSettlementProgress },
-    rawUpdateChat: { get: () => rawUpdateChat },
-    readCardExtensions: { get: () => readCardExtensions },
-    readCardWorkspace: { get: () => readCardWorkspace },
-    readChatCard: { get: () => readChatCard },
-    readDialogueBubblePlacement: { get: () => readDialogueBubblePlacement },
-    readStageChat: { get: () => readStageChat },
-    readRoundView: { get: () => readRoundView },
-    readRoundOps: { get: () => readRoundOps },
-    readTavernSettings: { get: () => readTavernSettings },
-    reconcileStory: { get: () => reconcileStory },
-    regenBody: { get: () => regenBody },
-    replyDisplayForChat: { get: () => replyDisplayForChat },
-    requestPerformance: { get: () => requestPerformance },
-    retryStyleReference: { get: () => retryStyleReference },
-    rollbackTurn: { get: () => rollbackTurn },
-    slotDeclarations: { get: () => slotDeclarations },
-    scoringCatalog: { get: () => scoringCatalog },
-    modelSelectionChanged: { get: () => () => presentationObservers.modelChanged() },
-    speech: { get: () => speech },
-    speechRecognition: { get: () => speechRecognition },
-    str: { get: () => str },
-    taskStateReader: { get: () => taskStateReader },
-    tavernModelCatalog: { get: () => tavernModelCatalog },
-    updateCard: { get: () => updateCard },
-    updateTavernSettings: { get: () => updateTavernSettings },
-    view: { get: () => view },
-    withCompactionSession: { get: () => withCompactionSession },
-    withoutPlayerChoices: { get: () => withoutPlayerChoices },
-    worldBooks: { get: () => worldBooks }
+  const exportTavernLogs = createTavernLogExporter({
+    chatForSession, sessionStore, agentRegistry,
+    backgroundParentSessionId: sessionId => backgroundAgentRunner.requestContext(sessionId)?.parentSessionId,
+    getPersistence: () => ctx.get('sessionPersistence'),
+    getSessionQuery: () => ctx.get('sessionQuery'),
+    getAttachments: () => ctx.get('attachments'),
+    readChatCard, readCardExtensions, worldBooks, tavernRemoteAssets,
+    mvuDiagnostics, compatibilityDiagnostics, apiDiagnostics, displayRuntimeStore,
+    performanceDiagnostics, requestPerformance, sessionProjection, applicationUpdater, fullTemplateRuntime,
+    readRuntime: () => ({ hostCompatibility, sessionPatch: sessionPatch.view(), generation: runtimeGeneration })
   })
+  async function serverScriptSessionBusy(sessionId) {
+    if (tavernScriptDispatch.status(sessionId)?.busy === true) return true
+    // A reply still being written settles next: keep the runtime for it.
+    if (agentRegistry.get(sessionId)?.phase?.kind === 'running') return true
+    const state = await taskStateReader.forSession(sessionId).catch(() => null)
+    const activity = state ? backgroundTasks.activity(state) : null
+    return Boolean(activity && (activity.busy || activity.phase === 'pending' || activity.phase === 'running'))
+  }
   const rpcHandlers = Object.assign(Object.create(null),
-    createMaintenanceHandlers(rpcDeps),
-    createCardHandlers(rpcDeps),
-    createTemplateHandlers(rpcDeps),
-    createOpeningHandlers(rpcDeps),
-    createResourceHandlers(rpcDeps),
-    createWorldbookInspectorHandlers(rpcDeps),
-    createRegexHandlers(rpcDeps),
-    createMediaHandlers(rpcDeps),
-    createSettingsHandlers(rpcDeps),
-    createGenerationStreamModeHandlers(rpcDeps),
-    createPluginHandlers(rpcDeps),
-    createConversationHandlers(rpcDeps),
-    createPlayHandlers(rpcDeps),
-    createTransferHandlers(rpcDeps),
-    createImageCharacterHandlers(rpcDeps))
-  const stageSwitch = await createStageSwitch({runtime:stageRuntime,store:profileData,builtin:true})
+    createMaintenanceHandlers({
+      TAVERN_PACKAGE_VERSION, agentRegistry, applicationUpdater, attachPlayChatDebug, backgroundAgentRunner,
+      chatForSession, chatHeaderForSession, compatibilityDiagnostics, ctx, displayRuntimeCaptures, exportTavernLogs,
+      hostCompatibility, llm, modelRequestLog, modelSelection, mvuDiagnostics, pluginApi, preparedSaveSessions,
+      readChat, readChatCard, readSessionMap, readTavernSettings, saveUpgrade, sessionPatch, sessionStateForSession,
+      sessionStore, str, worldbookRecallLog, backgroundTasks, deploymentActivity, deploymentWork, autoChoices,
+      listTavernSessions, pluginSettlementProgress, taskStateReader, chatJournalStore, assertSaveIdle, transferExports,
+    }),
+    createCardHandlers({
+      agentRegistry, cardMemory, cardOrganization, cardPacksOf, cardPlugins, cardPreparation, cardTaskPrompts,
+      castAssets, chatForSession, deleteCard, ensureNativeCardWorkspace, fileResources, importCard,
+      importCardArchiveFile, importPackArchiveFile, importPluginCardFile, previewCardArchiveFile,
+      discardCardArchivePreview, replaceCard, revertCardUpdate, listCards, mobileCardImport, pluginApi,
+      readCardWorkspace, runtimePrompt, sessionStore, setCardPlugins, sleep, str, updateCard, uploads, worldBooks,
+      presentCardText, ctx, cardArchiveUploads, readCardExtensions, path, transferExports, listCardExportPacks,
+      listCardReleases, clearCardReleases, addCardReleaseFromFile, estimateCardUpdate, exportCardFile, cardPluginUploads,
+      cardPluginUpdates, cardZipTargets, normalizeResourcePath, duplicateCard, cardScripts,
+      resolveCardId: cardStorage.resolve,
+    }),
+    createTemplateHandlers({
+      agentRegistry, callModel, chatForSession, chatHeaderForSession, chatPersistence, commands, ctx,
+      fullTemplateRuntime, helperGenerationPreset, helperGenerationTasks, helperHistoryAccess, openingPreparation,
+      pagesInFront, pageInFront, projectOpeningWindow, readCardExtensions, readChatCard, readOpeningWindow, readPromptTemplateGlobalVariables, readSessionMap,
+      sessionViews, str, tavernScriptDispatch, tavernScriptHostAdapter, updateChat, worldBooks,
+      serverScriptsNeeded: serverScriptSessionBusy,
+      get serverScripts() { return serverScripts },
+    }),
+    createOpeningHandlers({
+      ensureNativeOpening, fullTemplateRuntime, getCardOpenings, openingPreparation, beginOpeningPreparation, requestPerformance,
+      runtimePresets, startChat, switchSessionOpening: conversationInitialization.switchOpening, str,
+    }),
+    createResourceHandlers({
+      agentRegistry, bindScript, boundScriptActivation, chatForSession, chatHeaderForSession, ctx, dataRoot, deletePreset, deleteResource,
+      deleteScript, exportSettingsBundle, fileResources, groupOfMode, guideLibrary, importPreset, importScript,
+      importSettingsBundle, importSource, listTavernResources, presetLibrary, previewPreset, readScript,
+      readTavernSettings, renameResource, resourceGraph, runtimePresets, scriptContinuity, scriptNavigation, scriptOrganization, sessionActivity,
+      skillImportFiles, str, tavernSkills, updateChat, updateTavernSettings, worldBooks,
+      get invalidateTavernSkills() { return invalidateTavernSkills }, frameStorage,
+    }),
+    createWorldbookInspectorHandlers({ agentRegistry, chatForSession: sessionStateForSession, worldbookSkillProvider: playWorldbooks.files, sessionDebugEvidence }),
+    createRegexHandlers({ regexManager, str }),
+    createMediaHandlers({
+      backgroundConfigForSession, castAssets, castEdit, castStage, chatHeaderForSession, getAssetLibrary: () => ctx.get('assetLibrary'),
+      pluginGalleryItems, pluginMediaForTurn, pluginMediaTurns, readSharedCardWorkspace, removePluginGalleryItems,
+      removePluginMediaVersion, speakLine, str, speechRecognition,
+    }),
+    createSettingsHandlers({
+      modelRequestLog, agentRegistry, autoChoices, chatForSession, chatHeaderForSession, conversationBackgroundSettings, groupOfMode,
+      llm, presentSystemPrompts, presentUserPreferenceProfile, readTavernSettings,
+      sessionActivity, str, syncBoundPlayerPersona, tavernModelCatalog, updateChat, updateTavernSettings, userPreferenceProfile,
+      damperSettings: damperSettingsService, narrativeDamper, scoringCatalog, slotDeclarations, pluginApi,
+      checkSlotSelection, modelSelectionChanged: () => presentationObservers.modelChanged(), modelSelection,
+      presetLibrary, runtimePresets,
+      get invalidateTavernSkills() { return invalidateTavernSkills },
+      resolveCredentialValue: async (ref) => { const entry = await ctx.get('credentials')?.resolve?.(ref); return typeof entry?.value === 'string' ? entry.value : '' },
+    }),
+    createGenerationStreamModeHandlers({ generationStreamModes }),
+    createPluginHandlers({
+      dataRoot, pluginApi, pluginDataStore, startPluginTask, str, uploads, userPluginInstaller,
+      // the game mode the chat's card starts at once (read live from the library card, like its pages)
+      cardGameModeOf: async sessionId => {
+        const cardPath = (await chatHeaderForSession(sessionId, ['cardPath']))?.cardPath
+        return cardPath ? cardGameMode((await readLatestCard(cardPath))?.extensions) : ''
+      },
+    }),
+    createConversationHandlers({
+      appendStoryRounds, chatForSession, chatHistoryImporter, conversationForks, deleteChat, deleteChats,
+      exportConversation, exportGameSave, importChatHistoryText, importGameSave, listTavernSessions,
+      readTavernSettings, sessionInventory, str, updateChat,
+      get conversationRegistry() { return conversationRegistry }, uploads, transferExports,
+    }),
+    createPlayHandlers({
+      agentCompaction, agentRegistry, autoChoices, backgroundAgentRunner, backgroundCatalog, storyEvents, workflow,
+      pluginApi, bodyEditor, branchOrigin, polishPrereview, polishRecords, polishReviewer, cardUpdates,
+      candidateGenerator, candidateTasks, chatForSession, compactionAbort, conversationBackgroundSettings,
+      conversationGuides, ctx, ledgerEditor, manualLedger, messageDeletion, messageVisibility,
+      notifyPluginTimeline, pluginSettlementProgress, readBackgroundSuppression, readTavernSettings, reconcileStory,
+      reconcileWhenIdle, regenBody, requestPerformance, retrySettlement, rollbackTurn,
+      rollbackToTurn, rotateForegroundSession: (sessionId, options) => foregroundSessionRotation.rotate(sessionId, options), runtimeGeneration, sessionActivity, sessionOperation, sessionSignals, sessionStateForSession,
+      sessionStore, sessionView, sessionViews, setPlayerName, setPlayerPersona, stopBackground, str, syncBoundPlayerPersona, templateHistoryFrom,
+      turnOrchestrator, undoRollbackTurn, updateChat, view, withCompactionSession, withForegroundTaskAgent,
+      get autoCompaction() { return autoCompaction }, pluginBodyGeneration, interruptTurn, backgroundTasks,
+      removeCharacterDesign: removeCharacterDesignEntry,
+    }),
+    createTransferHandlers({
+      ctx, dataRoot, uploads, fileResources, worldBooks, presetLibrary, promptDocuments, userPreferenceProfile,
+      regexManager, readTavernSettings, updateTavernSettings, importCard, importPreset, readCardWorkspace,
+      cardArchives,
+      cardPreparation, TAVERN_PACKAGE_VERSION, listTavernSessions, readChat, chatPersistence, exportGameSave,
+      importGameSave, importChatHistoryText, userPluginInstaller, pluginDataStore, tavernSkills, transferExports,
+      exportTavernLogs, deleteCard, deletePreset, deleteResource, readRawTavernSettings, updateChat, profileData,
+    }),
+    createImageCharacterHandlers({ ctx, pluginApi }))
+  const stageSwitch = createStageSwitch(stageRuntime)
+  // A card update the program stopped in the middle of (killed, power lost) is put back as it was before.
+  // Defer startup scan until after the HTTP listener is ready so it never competes with boot.
+  const cardRecoveryTimer = setTimeout(() => {
+    void cardPluginRuntime.commit(() => recoverCardUpdates(), async (restored, reloadPlugins) => {
+      for (const cardPath of restored) {
+        const {plugins = []} = await castAssets.read(cardPath)
+        await reloadPlugins(plugins.filter(plugin => plugin.enabled === true).map(plugin => plugin.name))
+      }
+      if (restored.length) console.warn('dsh-tavern: 恢复了中断的人物卡更新：' + restored.join('、'))
+      return restored
+    }).catch(error => console.warn('dsh-tavern: 恢复中断的人物卡更新失败', error?.message || error))
+  }, 1500)
+  cardRecoveryTimer.unref?.()
+  ctx.effect(() => () => clearTimeout(cardRecoveryTimer), 'dsh-tavern: deferred card update recovery')
   // The reading voice of tavernUi.playReading (story-reading.js): a library figure, or the one 旁白声音 points at when none is given.
+  rpcHandlers.listStoryGraphCards = async () => storyGraphEnabled ? { enabled: true, ...(await storyGraphRuntime.listGraphCards()) } : { enabled: false, cards: [] }
+  rpcHandlers.getCardStoryGraph = async args => storyGraphEnabled ? storyGraphRuntime.getCardGraph(normalizeResourcePath(args?.path, 'card')) : { storyGraph: null }
+  rpcHandlers.getStoryGraphState = async args => storyGraphEnabled ? storyGraphRuntime.getStatus(str(args?.sessionId)) : { storyGraph: null }
+  rpcHandlers.testStoryGraphGate = async args => storyGraphEnabled ? storyGraphRuntime.testGate(str(args?.sessionId), str(args?.userText)) : { ok: false, error: '剧情图功能未启用' }
+  rpcHandlers.switchStoryGraphNode = async args => storyGraphEnabled ? storyGraphRuntime.switchNode(str(args?.sessionId), str(args?.nodeId)) : { ok: false, error: '剧情图功能未启用' }
   rpcHandlers.openReadingVoice = async args => speech.openReading(args && Object.hasOwn(args, 'figure') ? args.figure : undefined)
   rpcHandlers.getStageRuntimeStatus = async () => stageSwitch.read()
-  rpcHandlers.setStageLoadOnStartup = async args => stageSwitch.setLoadOnStartup(args?.enabled)
-  rpcHandlers.setStageEnabled = async args => stageSwitch.setEnabled(args?.enabled)
+  rpcHandlers.prepareStageWorkbench = () => stageSwitch.ensure()
+  rpcHandlers.prepareCardStage = args => stageRuntime.assets.cardStageMode(args?.path)
+  rpcHandlers.setStageEnabled = async args => {
+    if (typeof args?.enabled !== 'boolean') throw new TypeError('舞台启用状态必须是布尔值')
+    if (args.enabled && !stageSwitch.read().installed) throw new Error('舞台插件未安装，无法启用')
+    await (args.enabled ? stageSwitch.enable() : stageSwitch.disable())
+    return stageSwitch.read()
+  }
   rpcHandlers.getCardScripts = rpcHandlers.setCardScriptMuted
   const extensionRequests = createExtensionRequests({reserved:Object.keys(rpcHandlers)})
-  stageRuntime.requests(rpcDeps, extensionRequests)
-  ctx.provide('tavernStageControl',Object.freeze({enable:stageRuntime.enable,disable:stageRuntime.disable,status:stageRuntime.status,install:stageSwitch.install,uninstall:stageSwitch.uninstall}))
+  const stageRequests = {
+    DEFAULT_BUBBLE_TEMPLATE, activeRoundBodies, activeTurnOf, agentRegistry, assetGeneration, assetGenerationResult,
+    backgroundTasks, bubbleInjection, bubbleInstructionPreview, callModel, chatForSession, chatPersistence, ctx,
+    dataRoot, deletedChatIds, dialogueBubblePresets, dialogueBubbles, fileResources, foregroundCapabilities,
+    hasCardAssetBindings, importPreset, normalizeBubbleConfig, paragraphSpeech, path, pluginApi, profileData,
+    rawUpdateChat, readCardAssetExtension, readCardWorkspace, readChat, readChatCard, readDialogueBubblePlacement,
+    readRoundOps, readRoundView, readSessionMap, readStageChat, removePluginPicture, replyDisplayForChat,
+    requestPerformance, speech, speechRecognition, str, view, worldBooks, worldbookRecallLog,
+    async readBubbleTitleChat(chat) {
+      const next = chat && migrateChatBubbleTitles(chat)
+      if (!next) return chat
+      const saved = await rawUpdateChat(chat.id, migrateLoadedBubbleTitles, bubbleTitleWrite)
+      return { ...chat, foregroundCapabilities: (saved || next).foregroundCapabilities }
+    },
+  }
+  stageRuntime.requests(stageRequests, extensionRequests)
+  ctx.provide('tavernStageControl',Object.freeze({
+    enable:stageSwitch.enable,disable:stageSwitch.disable,status:stageRuntime.status,install:stageSwitch.install,uninstall:stageSwitch.uninstall,
+    workbench: {
+      deps: {
+        chatForSession, readChat, readCardWorkspace, readScript, scriptContinuity, importScript, bindScript,
+        deleteScript, readCardExtensions, cardScripts, resolveCardId: cardStorage.resolve, scriptNavigation,
+      },
+      ensure: stageSwitch.ensure,
+      call: (method, args) => extensionRequests.call(method, args, workbenchAuthority)
+    }
+  }))
   ctx.effect(() => () => stageRuntime.dispose(), 'dsh-tavern: optional stage controller')
 
   async function dispatchMethod(method, args, authority, serverTemplate = false) {
+    // Read-aloud and card frames ask for speaker metadata even in a plain game.
+    if (method === 'getDialogueBubbles' && !extensionRequests.handles(method)) {
+      const chat = await chatHeaderForSession(args?.sessionId, ['cardPath','cardName','mode'])
+      if (chat?.cardPath && groupOfMode(chat.mode) === 'play') await stageRuntime.assets.cardStageMode(chat.cardPath)
+      if (!extensionRequests.handles(method)) {
+        return {cardPath: str(chat?.cardPath), cardName: str(chat?.cardName), config: await dialogueBubbles.read()}
+      }
+    }
     if (extensionRequests.handles(method)) return extensionRequests.call(method,args,authority,serverTemplate)
     if (method.startsWith('gameplay.')) return await gameplayApi.call(method.slice(9), args || {})
     const handler = rpcHandlers[method]
@@ -4773,7 +4749,7 @@ export async function apply(ctx) {
   ctx.provide('tavernSessionSignals', Object.freeze({
     async control(method, args, signal) {
       const multiplexedRead = extensionRequests.remoteRead(method, args)
-        || ['getStoryTranscript', 'syncSession', 'pluginTurnState', 'pluginState'].includes(method)
+        || ['getStoryTranscript', 'syncSession', 'pluginTurnState', 'pluginState', 'getDialogueBubbles'].includes(method)
       if (!multiplexedRead && !['claimTavernScriptWork', 'startTavernScriptWork', 'getTavernScriptWorkState',
         'heartbeatTavernScriptRuntime', 'completeTavernHelperEvent', 'releaseTavernHelperRuntime'].includes(method)) {
         throw new Error('不支持的运行时控制请求')
@@ -4807,7 +4783,12 @@ export async function apply(ctx) {
     castAssets,
     exportCardFile,
     assetPacks,
-    uploads: { receive: req => new URL(req.url, 'http://localhost').searchParams.get('purpose') === 'card-plugin-update' ? cardPluginUploads.receive(req) : uploads.receive(req) },
+    uploads: { receive(req) {
+      const params = new URL(req.url, 'http://localhost').searchParams
+      if (params.get('purpose') === 'card-plugin-update') return cardPluginUploads.receive(req)
+      if (params.get('purpose') === 'card-archive') return cardArchiveUploads.receive(req, params)
+      return uploads.receive(req)
+    } },
     transferExports,
     exposeHandler: handle => { tavernHttpHandle = handle },
     pluginAssets: createPluginAssets({ pluginsDir: userPluginPaths(dataRoot).plugins }),
@@ -4837,14 +4818,7 @@ export async function apply(ctx) {
     serverScripts = createServerScriptExecutor({
       handle: (req, res) => tavernHttpHandle(req, res),
       // Keep the runtime through a whole settlement, not just one dispatched event.
-      busy: async sessionId => {
-        if (tavernScriptDispatch.status(sessionId)?.busy === true) return true
-        // A reply still being written settles next: keep the runtime for it.
-        if (agentRegistry.get(sessionId)?.phase?.kind === 'running') return true
-        const state = await taskStateReader.forSession(sessionId).catch(() => null)
-        const activity = state ? backgroundTasks.activity(state) : null
-        return Boolean(activity && (activity.busy || activity.phase === 'pending' || activity.phase === 'running'))
-      },
+      busy: serverScriptSessionBusy,
       subscribeSignals: (sessionId, listener) => sessionSignals.subscribe(sessionId, [], listener)
     })
     ctx.effect(() => () => serverScripts?.dispose(), 'dsh-tavern: server script runtime')
@@ -4887,6 +4861,9 @@ export async function apply(ctx) {
     }, { start: result.index, end: result.index, sourceEventSeqs: [result.index] })
   }
 
+  // 缓存预设文件的 stat 指纹与内容哈希，避免每轮对话重复读盘与全文 SHA-256。
+  const presetRevisionCache = new Map()
+
   // A game keeps a snapshot of its preset, but edits to that preset apply from the
   // next request: a changed preset file rebuilds and stores the snapshot. A missing
   // or unreadable file keeps the saved snapshot, so the game never loses its preset.
@@ -4894,11 +4871,29 @@ export async function apply(ctx) {
     if (!chat || groupOfMode(chat.mode) !== 'play') return null
     const saved = chat.runtimePresetSnapshot && typeof chat.runtimePresetSnapshot === 'object' ? chat.runtimePresetSnapshot : null
     if (!saved?.presetPath || !chat.id) return saved
+    const normalizedPath = normalizeResourcePath(saved.presetPath, 'preset')
+    const expectedRevision = saved.presetRevision || saved.compatibilityPreset?.revision
+    let fileStat = null
+    try {
+      fileStat = await stat(fileResources.absolute(normalizedPath))
+      const cached = presetRevisionCache.get(normalizedPath)
+      if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+        if (cached.revision === expectedRevision) return saved
+      }
+    } catch {
+      presetRevisionCache.delete(normalizedPath)
+    }
     let text
-    try { text = await fileResources.readText(normalizeResourcePath(saved.presetPath, 'preset')) } catch { return saved }
+    try { text = await fileResources.readText(normalizedPath) } catch { return saved }
+    if (text === undefined) return saved
+    const revision = createHash('sha256').update(text).digest('hex')
+    if (fileStat) {
+      if (presetRevisionCache.size >= 64) presetRevisionCache.delete(presetRevisionCache.keys().next().value)
+      presetRevisionCache.set(normalizedPath, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, revision })
+    }
     // Snapshots keep only the preset text digest; older saves carry it inside the
     // compatibility document, which is no longer stored with the snapshot.
-    if (text === undefined || createHash('sha256').update(text).digest('hex') === (saved.presetRevision || saved.compatibilityPreset?.revision)) return saved
+    if (revision === expectedRevision) return saved
     let fresh
     try { fresh = await runtimePresets.fullSnapshot(saved.presetPath) } catch { return saved }
     if (!fresh) return saved
@@ -4938,22 +4933,44 @@ export async function apply(ctx) {
   }
 
   const skillGatedTools = createSkillGatedTools({ pluginSkills: name => pluginApi.toolSkillsFor(name) })
-  const controlledToolNames = new Set([...modTools.map(tool => tool.name), 'style_reference_submit', STORY_SUBMIT_TOOL_NAME, STORY_CONTEXT_TOOL_NAME, STORY_GENERATE_TOOL_NAME, 'tavern_read_variables', 'worldbook_list', 'worldbook_grep', ...CARD_MEMORY_TOOLS, 'bash', 'pwsh', ...dshFileToolNames, 'skill', 'tavern_read_skill_reference', 'web_search', 'web_fetch', 'tavern_save_skill', ...cordisToolNames, 'tavern_user_profile_read', 'tavern_user_profile_save', 'tavern_user_profile_confirm', 'tavern_read_card', 'tavern_read_card_raw', 'tavern_search_card', 'tavern_replace_card_text', 'tavern_mvu_overview', 'tavern_apply_mvu', 'tavern_read_play_chat', 'tavern_read_script', 'tavern_recall_history', 'worldbook_search', 'tavern_read_worldbook', 'tavern_update_worldbook', 'tavern_read_preset', 'tavern_update_preset', 'tavern_read_regex_library', 'tavern_copy_card', 'tavern_set_card_cover', 'tavern_export_card_png', 'tavern_update_card', 'tavern_restore_card', 'tavern_validate_card', 'tavern_test_response'])
+  const controlledToolNames = new Set([...modTools.map(tool => tool.name), STORY_SUBMIT_TOOL_NAME, STORY_CONTEXT_TOOL_NAME, STORY_GENERATE_TOOL_NAME, 'tavern_read_variables', QUERY_LOREBOOK_TOOL, ...WORLDBOOK_ACCESS_TOOLS, ...CARD_MEMORY_TOOLS, 'bash', 'pwsh', ...dshFileToolNames, USE_SKILL_TOOL, 'skill', 'tavern_read_skill_reference', 'tavern_read_skill', 'web_search', 'web_fetch', 'tavern_save_skill', ...cordisToolNames, 'tavern_read_card', 'tavern_read_card_raw', 'tavern_search_card', 'tavern_replace_card_text', 'tavern_mvu_overview', 'tavern_apply_mvu', 'tavern_read_play_chat', 'tavern_read_script', 'tavern_recall_history', 'worldbook_search', ...WORKBENCH_RUNTIME_TOOLS, WORKBENCH_READ_LOREBOOK_TOOL, WORKBENCH_UPDATE_LOREBOOK_TOOL, 'tavern_read_preset', 'tavern_update_preset', 'tavern_read_regex_library', 'tavern_copy_card', 'tavern_set_card_cover', 'tavern_export_card_png', 'tavern_audit_card', 'tavern_pack_dshcard', 'tavern_update_card', 'tavern_restore_card', 'tavern_validate_card'])
   const foregroundStrategies = createForegroundOrchestrationStrategies({
     nativePlay: {
+      keepTransientFramesOffSurface: true,
+      writingPreparation: pluginApi.writingPreparation,
       // Input side: replay past bodies as calls of the submission tool.
-      styleReferencePrompt: chat => foregroundStyleReferencePrompt(chat, runtimePrompt('style-reference-recall'), runtimePrompt('style-reference')),
-      foregroundCandidatePrompt: chat => foregroundCandidatePrompt(chat),
+      pluginToolInstructions: pluginApi.toolInstructionSections,
+      foregroundCandidatePrompt: async chat => chat?.backgroundTasks?.foregroundCandidates === true
+        ? foregroundCandidatePrompt(chat, await readExpandedCandidates(chat)) : '',
       bodyGeneration: sessionId => pluginBodyGeneration.route(sessionId),
       historyToolCall: async () => (await readTavernSettings()).storyInputToolCall,
       // Output side: whether a new body must be submitted through the tool.
       storyOutputToolCall: async () => (await readTavernSettings()).storyOutputToolCall,
       storyToolThinking: async () => (await readTavernSettings()).storyToolThinking === true,
+      cleanHistoryToolTraces: async () => (await readTavernSettings()).cleanHistoryToolTraces === true,
       // Experiment file overrides UI setting when present; otherwise use UI history mode.
       historyLayout: resolveActiveHistoryLayout,
       systemAppend: () => runtimePrompt('system-append'),
       stagedRequests: runtimePresetSnapshots,
       modeFor: async function (sessionId) { return await turnOrchestrator.modeFor(sessionId) },
+      readRequestHistoryChat: async function (sessionId, currentChat, _session, startIndex = 0) {
+        const chatId = currentChat?.id || (await readSessionMap())[str(sessionId)]
+        const total = Array.isArray(currentChat?.messages) ? currentChat.messages.length : 0
+        if (chatId && total > startIndex && typeof chatPersistence.readSlice === 'function') {
+          const indices = unloadedMessageIndices(currentChat.messages, startIndex, total)
+          if (indices.length > 0) {
+            const sliced = await chatPersistence.readSlice(chatId, indices, [])
+            if (sliced?.chat && Array.isArray(sliced.chat.messages) && sliced.chat.messages.length === indices.length) {
+              const merged = fillScopedMessages(
+                currentChat.messages,
+                indices.map((msgIndex, offset) => [msgIndex, sliced.chat.messages[offset]])
+              )
+              return { ...currentChat, messages: merged }
+            }
+          }
+        }
+        return await wholeReads.allow('构建权威请求历史', () => chatForSession(sessionId))
+      },
       filterMessages: appendWritingSkillState,
       resolvePreset: resolveChatRuntimePreset,
       prepareTurn: async function (input) { return await foregroundHandoff.prepare(input) },
@@ -4962,6 +4979,7 @@ export async function apply(ctx) {
         requestCoordinates.set(sessionId, Object.assign({}, requestCoordinates.get(sessionId), {
           frame: {
             frameId: frame.frameId,
+            operationId: frame.operationId,
             branchId: frame.branchId,
             basedOnRevision: frame.basedOnRevision,
             source: frame.source,
@@ -4976,34 +4994,32 @@ export async function apply(ctx) {
       pluginToolsUnlocked: function (sessionId, names) {
         return skillGatedTools(names, sessionStore.get(sessionId) || agentRegistry.get(sessionId)?.session)
       },
-      // Cache the plugin/extra tools that reached a play request. The settings
-      // panel reads this map; Tavern's own tools come from the static catalog.
-      recordTools: function (sessionId, tools) {
-        const extra = tools
-          .filter(tool => tool && typeof tool.name === 'string' && !controlledToolNames.has(tool.name))
-          .map(extraToolEntry)
-          .sort((left, right) => left.name.localeCompare(right.name))
-        foregroundExtraTools.set(String(sessionId), extra)
-        if (foregroundExtraTools.size > 300) foregroundExtraTools.delete(foregroundExtraTools.keys().next().value)
-      },
-      cardSystemPrompt: function () { return activeCardPersonaText(tavernSettingsDocument) },
+      cardPersonaText: function () { return activeCardPersonaText(tavernSettings.snapshot()) },
       cardReferencePrompt: function () { return runtimePrompt('card-reference') },
       workspaceContext: function (cwd, projection) { return resourceWorkspaceContext(cwd, projection, runtimePrompt('card-workspace')) },
       ensureSessionPrefix: async function (input) {
         return await ensureNativeSystemPrefix(input.payload.agent.session, input.chat)
       },
       controlledToolNames,
-      pluginToolModes: name => pluginApi.toolModesFor(name)
+      pluginToolModes: name => pluginApi.toolModesFor(name),
+      playPluginToolNames: pluginApi.playPluginToolNames
     }
   })
 
   registerRequestHooks({
     openingRequest: conversationInitialization.openingRequest,
     gameModes: pluginApi.gameModes,
-    projectWorldbookRecovery: async (chat, options) => nativeWorldBookTemplateContext(chat, await readChatCard(chat), options),
+    projectWorldbookRecovery: async (chat, options) => playWorldbooks.projectPrefix(chat, await readChatCard(chat), options),
     backgroundAgentRunner,
     cardMemory,
+    workbenchTaskForChat: pluginApi.workbenchTasks.forChat,
     chatForSession: hookChatForSession,
+    chatHeaderForSession,
+    chatOverflowCompaction: async (sessionId, { agent, signal }) => {
+      const result = await compactChatForeground(sessionId, { agent, signal, retainRoundsOverride: 0 })
+      if (result?.changed) await autoCompaction.recordForeground(sessionId).catch(() => {})
+      return result
+    },
     ctx,
     foregroundHandoff,
     foregroundStrategies,
@@ -5039,6 +5055,7 @@ export async function apply(ctx) {
     fullTemplateRuntime,
     modelRequestLog,
     modelSelection,
+    playSkillsFor,
     pluginCompactionNotes: pluginApi.compactionNotes,
     pluginSettlementProgress,
     requestCoordinates,
@@ -5053,9 +5070,14 @@ export async function apply(ctx) {
     replyStreamRewriters,
     requestRewriters: pluginApi.requestRewriters,
     storyRetention,
+    compactionModel: async () => (await readTavernSettings()).defaultCompactionModel,
   })
+  // After the request projections above, so a slot is taken only for the request
+  // actually sent and their own nested model calls never wait behind it.
+  ctx.on('llm/stream', createProviderConcurrency({ getLimit: provider => providerParallelism(tavernSettings.snapshot(), provider) }), { global: true })
   registerTurnLifecycleHooks({
     pluginBodyGeneration,
+    followScriptBinding: boundScriptActivation.follow,
     turnStarted: (sessionId, turn) => storyEvents.emit('turn-started', { sessionId, turn }),
     flushQueuedBodyEdits: sessionId => bodyEditor.flushQueued(sessionId),
     autoChoices,
@@ -5067,9 +5089,11 @@ export async function apply(ctx) {
     ensureNativeSystemPrefix,
     foregroundHandoff,
     foregroundStrategies,
-    nativeWorldBookTemplateContext,
+    // The story request's system prefix: its book with this turn's foreground capabilities (dialogue format, roster, mod rules).
+    nativeWorldBookTemplateContext: (chat, card, options) => playWorldbooks.projectPrefix(chat, card, { ...options, foreground: true }),
     persistClearedBodyEdits,
     pluginPromptSections: pluginApi.promptSections,
+    workbenchTaskForChat: pluginApi.workbenchTasks.forChat,
     publishResourceWorkspace,
     readChatCard,
     replaceAssistantReply,
@@ -5079,8 +5103,10 @@ export async function apply(ctx) {
     runtimePrompt,
     sessionStore,
     storyOutputToolCall: async () => (await readTavernSettings()).storyOutputToolCall,
+    writingPreparation: pluginApi.writingPreparation,
     turnOrchestrator,
     userMessageForTurn,
+    chatBackedPlay: true,
   })
 
   // ---------- 模型可选工具 ----------
@@ -5092,18 +5118,14 @@ export async function apply(ctx) {
       pluginGeneration: async sessionId => (await pluginBodyGeneration.route(sessionId)).mode?.startsWith('plugin-'),
       // Input-only requests still declare the tool for their replayed history;
       // accepting a real submission there is harmless.
-      enabled: async () => {
+      enabled: async sessionId => {
+        if (foregroundStrategies.pureWritingTurn(sessionId)) return true
         const settings = await readTavernSettings()
         return settings.storyInputToolCall === true || settings.storyOutputToolCall === true
       },
       isBackground: function (sessionId) { return backgroundAgentRunner.owns(sessionId) }
     })))
     tools.register(defineTool(createStoryContextTool()))
-    tools.register(defineTool(createForegroundStyleReferenceTool({
-      chatForSession,
-      isBackground: sessionId => backgroundAgentRunner.owns(sessionId),
-      save: (chat, reference, turn) => updateChatHeader(chat.id, ['styleReferences'], current => ({ ...current, styleReferences: rememberStyleReference(current.styleReferences, reference, turn) }), { source: 'foreground.style-reference' })
-    })))
     registerGameplayTools({
       modTools,
       authorizeMod: (modId,chat)=>ctx.get('tavernManagedModules')?.enabled({modId,cardPath:chat.cardPath}) ?? false,
@@ -5112,26 +5134,25 @@ export async function apply(ctx) {
       chatForSession,
       isBackground: sessionId => backgroundAgentRunner.owns(sessionId),
       readChatCard,
-      cardResponseTest,
       foregroundRecallScopes,
       recallHistoryForSession,
       tools,
     })
-    registerUserProfileTools({
-      chatForSession,
-      tools,
-      userPreferenceProfile,
-    })
-
     registerSkillTools({
       chatForSession,
+      async playSkillAvailable(agent) {
+        const sessionId = agent?.session?.id
+        if (!sessionId || backgroundAgentRunner.owns(sessionId)) return false
+        const chat = await chatHeaderForSession(sessionId, ['mode', 'disabledForegroundTools'])
+        return Boolean(chat && groupOfMode(chat.mode) === 'play' && !normalizeDisabledForegroundTools(chat.disabledForegroundTools).includes(USE_SKILL_TOOL))
+      },
       skillEnabledFor,
       skillRoleFor,
       tavernSkills,
       tools,
     })
 
-    registerVariableReadTool({tools,defineTool,chatForSession})
+    registerVariableReadTool({tools,defineTool,chatForSession:readOnlyChatForSession})
 
     const checkCard = createCardValidationCheck({ cardMemory, fileResources, cardChecks: modTools.filter(tool => tool.checkCard).map(tool => tool.checkCard) })
     registerCardReadingTools({
@@ -5148,6 +5169,7 @@ export async function apply(ctx) {
     })
 
     registerCardCoverTools({ chatForSession, exportCardPng, fileResources, presentCardText, str, tools })
+    registerCardMigrationTools({ chatForSession, fileResources, readCardWorkspace, str, tools })
 
     registerPlayChatTool({
       chatForSession,
@@ -5205,14 +5227,14 @@ export async function apply(ctx) {
 
   try {
     const startedAt = Date.now()
+    await conversationDeletion.resumePending(pendingChatDeletions)
     const recoveredIndex = await initializeRuntimeState()
     settleRuntimeReadiness({ ok: true })
-    setImmediate(function () {
-      requestPerformance.run('startup-history', '', () =>
-        withConversationReadLane('background', () => recoverRuntimeHistory(recoveredIndex, startedAt))).catch(function (error) {
-        console.error('dsh-tavern: 后台恢复历史对话失败', error && error.message || error)
-      })
+    const cancelHistoryRecovery = scheduleRuntimeHistoryRecovery(recoveredIndex, startedAt, {
+      requestPerformance, recoverRegeneration, chatPersistence, readChat, writeChat,
+      presetLibrary, conversationRegistry, foregroundHandoff, candidateTasks, autoCompaction, mvuSettlementReconciler,
     })
+    ctx.effect(() => cancelHistoryRecovery, 'dsh-tavern: deferred history recovery')
   } catch (error) {
     settleRuntimeReadiness({ ok: false, error })
     throw error

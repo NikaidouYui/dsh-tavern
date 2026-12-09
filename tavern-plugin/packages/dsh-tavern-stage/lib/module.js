@@ -1,6 +1,7 @@
+import {randomUUID} from 'node:crypto'
 import {createFigureRuntimes} from './figure-runtimes.js'
 import {spineRuntimeAvailable, spineRuntimeStatus, importSpineRuntime} from '../../../lib/domain/tavern-runtime-assets.js'
-import {createCardStage, watchFigureBubbleBooks, cardLorePieces} from './card-stage.js'
+import {watchFigureBubbleBooks, cardLorePieces} from './card-stage.js'
 import {modelSlotRows} from '../../../lib/domain/model-slots.js'
 import {createStageWorkflow} from './workflow.js'
 import {createVoiceBackfill} from './voice-backfill.js'
@@ -21,7 +22,7 @@ import {createStageDirector, createRoundProjections} from './domain/stage-direct
 import {finalizeStageItems, invalidateStageItems} from './domain/stage-items.js'
 import {normalizeResourcePath} from '../../../lib/domain/file-resources.js'
 import directorCommands from '../../dsh-presentation-protocol/src/director-commands.cjs'
-import {createAssetEngineSettings, createAutoCastSettings} from './asset-engine.js'
+import {createAutoCastSettings} from './asset-engine.js'
 import {createEngineJudge} from '../../../lib/domain/engine-judge.js'
 import {createJudgeRpc} from './engine-judge.js'
 import {createDirectorProbeStore, createDirectorProbeRpc} from '../../../lib/director-probe.js'
@@ -37,14 +38,15 @@ import {createSceneCg} from './scene-cg.js'
 import {readStageProjection, stageProjectionPage} from './domain/stage-projection.js'
 import {readWidgetWindowProjection} from './domain/widget-window-projection.js'
 import {frozenStageBackground} from '../../../lib/domain/stage-shared-context.js'
-import {effectiveCardStage, effectiveAutoCast, AUTO_CAST_DEFAULTS, validateAutoCastLayer} from '../../../lib/domain/card-stage-settings.js'
-import {readCardAssetExtension} from '../../../lib/domain/card-asset-bindings.js'
+import {effectiveCardStage, effectiveAutoCast, AUTO_CAST_DEFAULTS, AUTO_CAST_SECTION, validateAutoCastLayer} from '../../../lib/domain/card-stage-settings.js'
+import {readCardAssetExtension, cardAssetExtensionView} from '../../../lib/domain/card-asset-bindings.js'
 import {hasCardAssetBindings} from '../../../lib/card-asset-bindings.js'
 import {createStageClipExport} from './clip/clip-export-stage.js'
-import {registerStageWorkbench} from './workbench/index.js'
 import {createAutoCast} from './auto-cast.js'
 import {createAutoCastLibrary} from './auto-cast-library.js'
-import {runCastingAssistant} from './auto-cast-assistant.js'
+import {createAutomaticMusic} from './auto-music-library.js'
+import {createMusicSettlement} from './auto-music-settlement.js'
+import {runCastingAssistant, runLookLender, roundStory} from './auto-cast-assistant.js'
 
 // cardsActive(): false once the plugin is disposed; card writes are refused from then on.
 export async function createStageModule(core) {
@@ -75,10 +77,10 @@ export async function createStageModule(core) {
       await syncCardName(cardPath,cardPreparation.project(workspace).name)
     }}
   const readModStage=createModConfigStageReader({readChat:sessionId=>readStageChat.view(sessionId,{stateOnly:true}),readRevision:chatPersistence.readRevision})
-  const managedModManagement=createManagedModProduction({ctx,settingsOwner:core.settingsOwner,cardPlugins,...modCardStorage,
+  const managedModManagement=createManagedModProduction({ctx,settingsOwner:core.settingsOwner,cardPlugins,uploads:core.uploads,...modCardStorage,
     readSession:sessionId=>readStageChat.view(sessionId,{configOnly:true}),
     async readSkin(cardPath,{sessionId}={}) {
-      const base=(await cardStage.bubbles.read(cardPath)).stage.skin
+      const base=await cardStage.skin(cardPath)
       if(!sessionId)return base
       const chat=await readStageChat.view(sessionId,{configOnly:true}),state=await readModStage(sessionId,chat._storageRevision),ref=state?.skin?.ref
       if(!ref || JSON.stringify(ref)===JSON.stringify(base?.ref))return base
@@ -93,7 +95,7 @@ export async function createStageModule(core) {
   const coreModCommands=[...directorCommands.definitions.map(row=>({op:row.name})),
     ...new Set([...directorCommands.definitions.map(row=>row.name.split('.')[0]),'perform'])].map(row=>typeof row==='string'?{dsl:{verb:row}}:row)
   let modConfigHost
-  const workbenchAuthority=Object.freeze({})
+  const workbenchAuthority=core.workbenchAuthority
   modService=createBuiltinModService({workbenchAuthority,management:managedModManagement,readCard:readModCard,
     config:{values:(...args)=>modConfigHost.values(...args),
       managedRequest:async chat=>managedModManagement.request(chat,{sources:modConfigHost.sources,context:await modConfigHost.context({sessionId:chat.sessionId})}),
@@ -120,7 +122,12 @@ export async function createStageModule(core) {
       return cardsActive() && enabled
     }
   }))
-  ctx.effect(() => core.modelSlots.register('dsh-tavern-stage-mods',{rows:() => modService.modelSlots()}), 'dsh-tavern: mod model slots')
+  ctx.effect(() => core.modelSlots.register('dsh-tavern-stage-mods', { async rows(context) {
+    if (!context?.sessionId) return modService.modelSlots()
+    if (!context.cardPath) return []
+    const { manifests, resolution } = await managedModManagement.selection(context.cardPath, { sessionId: context.sessionId })
+    return modelSlotRows(manifests, resolution.enabled)
+  } }), 'dsh-tavern: mod model slots')
   const configCards=async()=>Promise.all((await fileResources.list('card')).map(async path=>({path,workspace:await readModCard(path)})))
   modConfigHost=createModConfigHost({library:core.hostLibrary,workbenchAuthority,store:({cardPacks})=>managedConfigStore({management:managedModManagement,readCard:readModCard,listCards:configCards,files:createModConfigFiles({root:dataRoot+'/mod-library/config',cardPacks})}),manifests:await modService.manifests(),managedManifests:(await managedModManagement.selection()).manifests,listCards:configCards,readCard:readModCard,
     getAssetLibrary:()=>ctx.get('assetLibrary'),getEngine:()=>({...assetEngineSettings.read(),assetRevision:assetRuntime.revision}),
@@ -129,7 +136,6 @@ export async function createStageModule(core) {
     readStage:createModConfigStageReader({readChat:sessionId=>readStageChat.view(sessionId,{stateOnly:true}),readRevision:chatPersistence.readRevision}),
     resolveOptionValues:(modId,card,chat,values)=>managedModManagement.optionValues(modId,card,chat,values),
     async projectOptions(value,args,authority) {
-      if(args.modId==='dsh.state')return value
       const answer=await managedModManagement.call('managedModOptions',{modId:args.modId,cardId:args.cardId,sessionId:args.sessionId},authority),mod=answer.mods[0]
       if(!mod)return value
       return {...value,skin:answer.skin?{name:answer.skin.document.label}:null,resolved:Object.fromEntries(Object.entries(value.resolved).map(([key,row])=>[key,{...row,...mod.options[key]}]))}
@@ -148,6 +154,13 @@ export async function createStageModule(core) {
     judge:engineJudge,mods:modService,
     itemsEnabled:chat=>core.cardStageSwitch(chat.cardPath,'items'),
     stateSource:(chat,raw)=>modConfigHost.stateSource(chat,raw),
+    // 借用形象: the 通用角色 立绘 自动素材 lent each new person until their own is drawn, by name, with the snapshots of the packs
+    // lent from (bound to the card or not)
+    standInLooks:async chat => {
+      const standInLooks = await autoCast?.standInLooks(chat.cardPath) || {}, library = ctx.get('assetLibrary')
+      const packIds = [...new Set(Object.values(standInLooks).map(look => look.packId))]
+      return {standInLooks, standInPacks:library && packIds.length ? (await Promise.all(packIds.map(packId => library.getPackSnapshot({packId})))).filter(Boolean) : []}
+    },
     log:event => console.info('dsh-tavern:',JSON.stringify(event)),
     publish:event => {
       sessionSignals.publish(event.sessionId,event)
@@ -224,13 +237,13 @@ export async function createStageModule(core) {
     closed:finalizeItems,
     retrying:message => {if (message.stageItems) invalidateStageItems(message)}
   }), 'dsh-tavern: stage settlement participant')
-  // The CG gallery (createStageServices) registers its own card-removal observer.
+  // The CG gallery (createStageServices) registers its own card-removal observer (presentationObservers.cardRemoved).
   const stageWorkflow = createStageWorkflow({workflow:core.workflow, chatHeaderForSession:core.chatHeaderForSession,
     dialogueBubbles:core.dialogueBubbles,chatForSession,chatPersistence,stageDirector})
   ctx.effect(() => () => stageWorkflow.dispose(), 'dsh-tavern: stage workflow')
   // 自动选角's global layer (asset-engine.js createAutoCastSettings); a card's layer is in its stage extension. Its runtime needs the image
   // plugin's channel, so it is built with the requests (below); a round counts once its automatic figures are written.
-  const autoCastSettings = createAutoCastSettings(ctx, core.settingsOwner, {defaults:AUTO_CAST_DEFAULTS, validateLayer:validateAutoCastLayer})
+  const autoCastSettings = createAutoCastSettings(ctx, core.settingsOwner, {section:AUTO_CAST_SECTION, defaults:AUTO_CAST_DEFAULTS, validateLayer:validateAutoCastLayer})
   let autoCast = null
   const roundBody = async (chat,turn) => (await roundProjection(chat, turn, true))?.body
   ctx.effect(() => registerAutoFigureObserver({storyEvents, chatHeaderForSession:core.chatHeaderForSession,
@@ -248,7 +261,9 @@ export async function createStageModule(core) {
   ctx.effect(() => core.presentationObservers.register('dsh-tavern-stage', createStageStoryObserver({
     settlementQueued:stageWorkflow.settlementQueued, modService, stageDirector, chatPersistence, readStageChat,
     chatHeaderForSession:core.chatHeaderForSession, dialogueBubbles:core.dialogueBubbles,
-    readReplyPrefix:core.readReplyPrefix, activeRoundBodies:core.activeRoundBodies
+    readReplyPrefix:core.readReplyPrefix, activeRoundBodies:core.activeRoundBodies,
+    readTavernSettings:core.readTavernSettings,
+    streamed:(chat, body, turn, isCurrent) => autoCast?.streamed(chat.cardPath, body, chat, turn, isCurrent)
   })), 'dsh-tavern: stage story observations')
   // Keep the opening hook independent of the shared story observer's commit/stream hooks.
   ctx.effect(() => core.presentationObservers.register('dsh-tavern-stage-opening', {
@@ -256,7 +271,7 @@ export async function createStageModule(core) {
       const latest = chat.messages?.findLast(message => message.role === 'assistant')
       if (!latest?.greeting || !['story','script'].includes(chat.mode)) return
       await stageDirector.get(chat, Number(latest.turn || 1), await core.dialogueBubbles.read(chat.cardPath))
-      // 自动选角 (积极 / 全部): the opening's speakers are cast and drawn at once, apart from the opening's director.
+      // 自动选角: the opening's speakers are cast and drawn at once (every level), apart from the opening's director.
       if (autoCast) void (async () => {
         const body = await roundBody(chat, Number(latest.turn || 1))
         if (body?.paragraphs) await autoCast.round(chat.cardPath, body, chat, {opening:true})
@@ -291,19 +306,54 @@ export async function createStageModule(core) {
         const raw = (await deps.readCardWorkspace(cardPath))?.raw, extension = raw && hasCardAssetBindings(raw) ? readCardAssetExtension(raw) : null
         return effectiveAutoCast(extension, autoCastSettings.read().values, effectiveCardStage(extension, core.assetEngineSettings.read().values).dialogue)
       }
-      const autoCastLibrary = createAutoCastLibrary({getLibrary:() => ctx.get('assetLibrary')})
+      const musicGeneration = () => ctx.get('musicGeneration')
+      // Report service readiness independently of the card's switches.
+      const autoCastServices = async () => {
+        const [image, voices, music] = await Promise.all([
+          deps.pluginApi.imageProviders()[0]?.status(), ctx.get('tts')?.listVoiceServices(), musicGeneration()?.available(),
+        ])
+        return {sprites:image?.ready === true, voices:!!voices?.services.some(row => row.kind !== 'browser' && row.state !== 'needs-key'), music:music === true}
+      }
+      const assetLibrary = () => ctx.get('assetLibrary')
+      ctx.effect(() => ctx.get('tavern').settlementTask(createMusicSettlement({
+        request:createAutomaticMusic({library:assetLibrary, generation:musicGeneration, store:deps.profileData,
+          warn:message => ctx.logger.warn('AUTO_MUSIC_FAILED %s', message)}),
+        async view(gameId) {
+          const library = assetLibrary()
+          if (!library) return null
+          const head = await core.chatHeaderForSession(gameId, ['mode', 'cardPath', 'contextCompaction.operation.status'])
+          if (!head?.cardPath || !['story','script'].includes(head.mode) || core.backgroundBlocked(head)) return null
+          const {cardPath} = head
+          const {music, level} = await castSettings(cardPath)
+          if (!music || !await musicGeneration()?.available()) return null
+          const chat = await readStageChat.view(gameId, {chainOnly:true})
+          if (!chat || chat.cardPath !== cardPath) return null
+          const stage = await stageDirector.musicView(chat)
+          if (!stage) return null
+          const automaticPack = await library.cardAutomaticPack({path:cardPath, create:false})
+          return {...stage, cardPath, level, automaticPackId:automaticPack?.packId}
+        },
+      })), 'dsh-tavern: automatic music after settlement')
+      const autoCastLibrary = createAutoCastLibrary({getLibrary:assetLibrary, getReading:() => ctx.get('tts')?.reading?.() ?? null})
       autoCast = createAutoCast({store:deps.profileData, settings:castSettings,
         library:autoCastLibrary,
 
         images:{prompt:input => deps.assetGeneration.autoPrompt(input), generate:input => deps.assetGeneration.image(input), check:(data, kind) => deps.assetGeneration.autoCheck(data, kind),
           status:async () => (await deps.pluginApi.imageProviders()[0]?.status()) || null},
         // 选角助理: the game's background model, its own short prompt and tools (auto-cast-assistant.js).
-        cast:async ({chat, speakers, cast}) => runCastingAssistant({runAgent:input => backgroundAgentRunner.run(input),
+        cast:async ({chat, body, speakers, cast, voices}) => runCastingAssistant({runAgent:input => backgroundAgentRunner.run(input), voices,
           selection:await modelSelection(chat.sessionId), sessionId:chat.sessionId, turn:Number(chat.messages.findLast(row => row.role === 'assistant')?.turn),
-          speakers, rows:cast.rows, voiceKeys:cast.voiceKeys, pieces:cardLorePieces(cast.raw, chat), search:query => autoCastLibrary.search(query), libraryVoices:() => autoCastLibrary.libraryVoices()}),
+          speakers, rows:cast.rows, voiceKeys:cast.voiceKeys, pieces:cardLorePieces(cast.raw, chat), story:roundStory(chat, body), search:query => autoCastLibrary.search(query), libraryVoices:language => autoCastLibrary.libraryVoices(language)}),
+        // 借用形象: one short call of the same model, the moment a new speaker's line is written
+        lend:async ({chat, body, speakers, turn}) => {
+          const figures = await autoCastLibrary.lendable()
+          return figures.length ? runLookLender({runAgent:input => backgroundAgentRunner.run(input), selection:await modelSelection(chat.sessionId), sessionId:chat.sessionId, turn, speakers, story:roundStory(chat, body), figures}) : {}
+        },
         onError:error => ctx.logger.warn('AUTO_CAST_FAILED %s', error.message)})
       ctx.effect(() => () => {autoCast?.dispose(); autoCast = null}, 'dsh-tavern: auto cast')
-      void autoCast.resume().catch(error => ctx.logger.warn('AUTO_CAST_FAILED %s', error.message))
+      // After a restart the queue continues once the asset library is there: at setup it may not be yet (it is its own plugin),
+      // and a queue started without it stops at once and waits for the next round.
+      ctx.inject(['assetLibrary'], child => child.effect(() => { void autoCast?.resume().catch(error => ctx.logger.warn('AUTO_CAST_FAILED %s', error.message)); return () => {} }, 'dsh-tavern: auto cast resume'))
       // 场景生图's gates (tavern.beforeImagePlan / beforeImageGenerate) wait for 自动素材: a settled turn's new people are
       // written before its pictures are planned, and a person's 人设图 is their record's 参考图 before a picture of them is drawn.
       const castCard = async gameId => autoCast && (await core.chatHeaderForSession(gameId, ['cardPath']))?.cardPath
@@ -311,17 +361,16 @@ export async function createStageModule(core) {
         async beforePlan({gameId, turn, signal}) { const cardPath = await castCard(gameId); if (cardPath) await autoCast.awaitCast(cardPath, gameId, turn, signal) },
         async awaitReferences({gameId, figures, signal}) { const cardPath = await castCard(gameId); return cardPath ? autoCast.awaitSettei(cardPath, figures, signal) : {unavailable:[]} },
         // Dress each picture at its anchor paragraph, using the recorded stage, running preview or carried baseline.
-        async wearing({gameId, turn, anchor}) {
+        async wearing({gameId, turn, anchor, para}) {
           const chat = await deps.chatForSession(gameId)
           if (!chat || chat.mode === 'card') return []
-          return stageImageOutfits(await stageDirector.get(chat, turn, null, {readOnly:true}), anchor)
+          return stageImageOutfits(await stageDirector.get(chat, turn, null, {readOnly:true}), anchor, para)
         }
       }), 'dsh-tavern: CG waits for 自动素材, dressed as the stage')
       const requests = createStageRequests(Object.create(deps, {sceneCg:{value:sceneCg}}), {managedModManagement,modConfigHost,modService,clipExport,autoCastSettings,
-        autoCastStatus:async path => path && autoCast ? autoCast.status(path) : null})
+        autoCastStatus:async path => ({...(path && autoCast ? await autoCast.status(path) : {}), services:await autoCastServices()})})
       ctx.effect(() => () => requests.dispose(), 'dsh-tavern: close stage requests')
       ctx.effect(() => registry.register('dsh-tavern-stage', requests), 'dsh-tavern: stage request routes')
-      ctx.effect(() => registerStageWorkbench({ctx, deps, call:(method, args) => requests.call(method, args, workbenchAuthority)}), 'dsh-tavern: stage workbench tools')
       return requests
     }
   }
@@ -335,7 +384,7 @@ export const STAGE_MODEL_MANIFESTS = [{id:'dsh.stage',name:'舞台',modelSlots:[
   {id:'judge',label:'智能判断',purpose:'判断素材与剧情的相关概率',fallback:'background',kind:'scoring'}]}]
 
 export function createStageAssets(core) {
-  const {ctx, resolveSlot, readCardWorkspace, coordinationEvents} = core
+  const {ctx, resolveSlot, readCardWorkspace, coordinationEvents, sessionSignals, assetEngineSettings} = core
   const figureRuntimes = createFigureRuntimes()
   ctx.effect(() => () => figureRuntimes.dispose())
   ctx.provide('figureRuntimes', figureRuntimes)
@@ -351,25 +400,20 @@ export function createStageAssets(core) {
   ctx.provide('stageExtensions', stageExtensions)
   // stage: the read helpers a mod's stage service folds and scopes its state with (core.stageReads plus the record fold).
   const stageModReads = Object.freeze({fold:foldAssetPackEntries,...core.stageReads})
-  const assetEngineSettings = createAssetEngineSettings(ctx, core.settingsOwner)
   const getTts = () => ctx.get('tts')
   // A card's stage switch in effect (effectiveCardStage: the card's own setting over the global stageToggles), for the
   // readers that have a chat or card path, not a stage snapshot.
   async function cardStageSwitch(cardPath, key) {
     const raw = (await readCardWorkspace(cardPath))?.raw
-    return effectiveCardStage(raw && hasCardAssetBindings(raw) ? readCardAssetExtension(raw) : null, assetEngineSettings.read().values)[key] === true
+    return effectiveCardStage(raw && hasCardAssetBindings(raw) ? cardAssetExtensionView(raw) : null, assetEngineSettings.read().values)[key] === true
   }
-  // The two switches the session view publishes (view.stage): the client loads and asks the stage only when one is on.
-  async function cardStageMode(cardPath) {
-    const raw = (await readCardWorkspace(cardPath))?.raw
-    const stage = effectiveCardStage(raw && hasCardAssetBindings(raw) ? readCardAssetExtension(raw) : null, assetEngineSettings.read().values)
-    return {dialogue:stage.dialogue === true, stage:stage.stage === true}
-  }
-  const cardStage = createCardStage({cardStorage:core.cardStorage,measure:core.measure,
-    getTts,getEngine:() => assetEngineSettings.read().values,
-    getAssetLibrary:() => ctx.get('assetLibrary'),getGlobalEnabledPackIds:() => ctx.get('assetPackSettings')?.read().values.globalEnabledPackIds || []})
+  // 对话气泡 and the card's skin: the core's (createCardStage), so bubbles work without the stage.
+  const {cardStage} = core
   ctx.effect(() => core.modelSlots.register('dsh-tavern-stage',{
-    rows:() => modelSlotRows(STAGE_MODEL_MANIFESTS,['dsh.stage']),scoring:() => assetEngineSettings.read().values.judge
+    async rows(context) {
+      if (context?.sessionId && (!context.cardPath || !await cardStageSwitch(context.cardPath, 'stage'))) return []
+      return modelSlotRows(STAGE_MODEL_MANIFESTS, ['dsh.stage'])
+    }, scoring:() => assetEngineSettings.read().values.judge
   }), 'dsh-tavern: stage model slots')
   const engineJudge = createEngineJudge({resolveConfig:input => resolveSlot('dsh.stage','judge',input?.sessionId),getConfig:() => assetEngineSettings.read().values.judge,credentials:() => ctx.get('credentials'),log:event => console.info('dsh-tavern:',JSON.stringify(event))})
   const judgeRpc = createJudgeRpc(assetEngineSettings,engineJudge)
@@ -385,10 +429,13 @@ export function createStageAssets(core) {
   ctx.inject(['assetLibrary','tts'], child => child.effect(() => child.get('tts').registerUsageSource({owner:'dsh-tavern-stage',
     inspect:serviceId => countServiceUsers({library:child.get('assetLibrary'),tts:child.get('tts'),serviceId})})))
   const assetRuntime = createAssetRuntime({ctx, readWorkspace:readCardWorkspace, engineSettings:assetEngineSettings,
-    onInvalidate:() => { void coordinationEvents?.publishAll() }})
+    onInvalidate:(_path, event) => {
+      if (event.reason === 'configuration') sessionSignals?.publish('plugin:dsh-tavern-stage', { kind:'stage-settings', version:randomUUID() })
+      void coordinationEvents?.publishAll()
+    }})
   ctx.effect(() => () => assetRuntime.dispose())
   ctx.effect(() => core.presentationObservers.register('dsh-tavern-stage-assets',{cardChanged:path => assetRuntime.invalidate(path)}), 'dsh-tavern: asset card invalidation')
-  return {figureRuntimes,stageExtensions,stageModReads,cardStage,dialogueBubbles:cardStage.bubbles,assetEngineSettings, cardStageSwitch, cardStageMode, engineJudge, judgeRpc, directorProbeRpc, figureVoiceAuthoring, assetRuntime, getTts}
+  return {figureRuntimes,stageExtensions,stageModReads,cardStage,dialogueBubbles:cardStage.bubbles,assetEngineSettings, cardStageSwitch, engineJudge, judgeRpc, directorProbeRpc, figureVoiceAuthoring, assetRuntime, getTts}
 }
 
 // 舞台上的小组件变量、CG 图鉴与舞台计时器：都只读导演的演出、经请求处理表被调用。
@@ -448,6 +495,8 @@ export function createStageServices(core) {
   const cgGallery = createCgGallery({profileData,cardStorage,resolveCard:cardStorage.resolve,chatForSession,assets:assetRuntime,
     readDirection:(chat,turn) => stageDirector.get(chat,Number(turn),null,{readOnly:true}),readSettings:() => assetEngineSettings.read()})
   ctx.inject(['assetLibrary'],child => child.effect(() => cgGallery.watch(child.get('assetLibrary'))))
+  // A deleted card takes its gallery record with it.
+  ctx.effect(() => core.presentationObservers.register('dsh-tavern-stage-cg',{cardRemoved:(_cardPath,cardId) => cardId && cgGallery.remove(cardId)}), 'dsh-tavern: CG gallery card removal')
 
   const extensions = core.stageExtensions.start({...core,widgetVariables,cgGallery,stage:core.stageModReads})
   return {widgetVariables, cardPages, cgGallery, ...extensions}

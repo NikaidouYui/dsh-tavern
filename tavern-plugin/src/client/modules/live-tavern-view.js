@@ -1,5 +1,5 @@
 function createLiveTavernViewModule(options) {
-	if (!options || typeof options.load !== "function") throw new Error("Live Tavern View 缺少 load adapter");
+	if (!options || typeof options.load !== "function") throw new Error((globalThis.__dshTavernT?.("liveTavernView.bbcd0ee6") ?? "Live Tavern View 缺少 load adapter"));
 	const records = new Map();
 	const shouldPoll = typeof options.shouldPoll === "function" ? options.shouldPoll : function (view) { return view && view.settleStatus === "running"; };
 	const isTerminalError = typeof options.isTerminalError === "function" ? options.isTerminalError : function () { return false; };
@@ -14,6 +14,24 @@ function createLiveTavernViewModule(options) {
 	const pollWhileBusy = options.pollWhileBusy !== false;
 	const cacheRetentionMs = Number(options.cacheRetentionMs) || 0;
 	const maxIdleRecords = Number.isSafeInteger(options.maxIdleRecords) && options.maxIdleRecords >= 0 ? options.maxIdleRecords : 8;
+	const doc = options.document || (typeof document !== "undefined" ? document : null);
+	let waitingForVisibility = options.deferUntilVisible === true
+		&& Boolean(doc && doc.visibilityState === "hidden" && typeof doc.addEventListener === "function");
+	let visibilityWakeListener = null;
+	function armVisibilityWake() {
+		if (!waitingForVisibility || visibilityWakeListener !== null || !doc) return;
+		visibilityWakeListener = function () {
+			if (doc.visibilityState === "hidden") return;
+			waitingForVisibility = false;
+			if (typeof doc.removeEventListener === "function") doc.removeEventListener("visibilitychange", visibilityWakeListener);
+			visibilityWakeListener = null;
+			for (const record of records.values()) {
+				if (record.listeners.size > 0) record.refresh.start();
+				if (record.listeners.size > record.passiveListeners) record.refresh.request();
+			}
+		};
+		doc.addEventListener("visibilitychange", visibilityWakeListener);
+	}
 	const IDLE_STATE = Object.freeze({ phase: "idle", view: null, error: "", updatedAt: 0 });
 	let idleSequence = 0;
 	function initialState() { return IDLE_STATE; }
@@ -124,10 +142,11 @@ function createLiveTavernViewModule(options) {
 		listeners.forEach(function (listener) { listener(state); });
 	}
 	function createRefresh(record) {
+		let failures = 0;
 		return createSessionRefreshController({
 			now: options.now, schedule: scheduleTimer, cancel: cancelTimer, loadTimeoutMs,
 			onStart: function () {
-				if (record.state.view === null) publish(record, Object.assign({}, record.state, { phase: "loading", error: "" }));
+				if (record.state.phase === "idle") publish(record, { ...record.state, phase: "loading" });
 			},
 			load: function (scope) {
 				// startChat already projected this exact new chat. Consume that view through
@@ -140,6 +159,7 @@ function createLiveTavernViewModule(options) {
 				return options.load(record.id, { signal: scope.signal });
 			},
 			onResult: async function (result, scope) {
+				failures = 0;
 				let view = result && result.view ? result.view : null;
 				// 还没有会话 id 的时候没有任何东西可读：不建记录、不排重试。
 				// 以前这条路径会每 1.5 秒发一次 getSession，服务端 200 回一个空视图。
@@ -182,7 +202,7 @@ function createLiveTavernViewModule(options) {
 						publish(record, { phase: "ready", view: view, error: "", updatedAt: Date.now() });
 					} catch (hydrateError) {
 						if (!scope.isCurrent()) return;
-						publish(record, { phase: "retrying", view: view, error: String(hydrateError && hydrateError.message || hydrateError || "补全历史变量失败"), updatedAt: Date.now() });
+						publish(record, { phase: "retrying", view: view, error: String(hydrateError && hydrateError.message || hydrateError || (globalThis.__dshTavernT?.("liveTavernView.e3979b65") ?? "补全历史变量失败")), updatedAt: Date.now() });
 						return { retry: 1500 };
 					}
 				}
@@ -190,18 +210,20 @@ function createLiveTavernViewModule(options) {
 				if (idlePollIntervalMs > 0) return { delay: idlePollIntervalMs };
 			},
 			onError: function (error, scope) {
-				if (!scope.timedOut && isTerminalError(error)) {
-					publish(record, { phase: "unavailable", view: null, error: String(error && error.message || error || ""), updatedAt: record.state.updatedAt });
-					return null;
+				const terminal = !scope.timedOut && isTerminalError(error);
+				const retry = TAVERN_PROJECTION_RETRY_DELAYS_MS[failures++];
+				if (!terminal && retry !== undefined && record.state.phase !== "unavailable") {
+					publish(record, { ...record.state, phase: "retrying", error: "" });
+					return { retry: scope.timedOut ? Math.max(retry, timeoutRetryDelayMs) : retry };
 				}
-				publish(record, { phase: "retrying", view: record.state.view, error: scope.timedOut ? "" : String(error && error.message || error || ""), updatedAt: record.state.updatedAt });
-				return { retry: scope.timedOut && timeoutRetryDelayMs > 0
-					? timeoutRetryDelayMs
-					: (pollWhileBusy && shouldPoll(record.state.view) ? 300 : (idlePollIntervalMs > 0 ? Math.min(1500, idlePollIntervalMs) : 1500)) };
+				failures = 0;
+				publish(record, { ...record.state, phase: "unavailable", view: terminal ? null : record.state.view, error: String(error && error.message || error || "") });
+				return null;
 			}
 		});
 	}
 	function invalidate(sessionId) {
+		if (waitingForVisibility) return;
 		const targets = sessionId === undefined || sessionId === null || sessionId === "" ? Array.from(records.values()) : [recordFor(sessionId)];
 		targets.forEach(function (record) {
 			// Passive plugin observers share the visible panel's record but never own a
@@ -298,8 +320,8 @@ function createLiveTavernViewModule(options) {
 			record.refresh.replace();
 			record.seededView = result;
 			publish(record, { phase: "ready", view: view, error: "", updatedAt: Date.now() }, result);
-			if (record.listeners.size) record.refresh.request();
-			else pruneIdleRecords(record.id);
+			if (record.listeners.size && !waitingForVisibility) record.refresh.request();
+			else if (!record.listeners.size) pruneIdleRecords(record.id);
 		},
 		setView: function (sessionId, view) {
 			const record = recordFor(sessionId);
@@ -338,11 +360,15 @@ function createLiveTavernViewModule(options) {
 			record.listeners.add(listener);
 			if (deferred) record.passiveListeners++;
 			listener(record.state);
-			if (firstSubscriber) record.refresh.start();
-			if (firstEagerSubscriber) record.refresh.request();
+			if (waitingForVisibility) {
+				armVisibilityWake();
+			} else {
+				if (firstSubscriber) record.refresh.start();
+				if (firstEagerSubscriber) record.refresh.request();
+			}
 			if (record.watchdog === null && (pollWhileBusy || idlePollIntervalMs > 0)) {
 				record.watchdog = startWatchdog(function () {
-					if (record.listeners.size > record.passiveListeners && ((pollWhileBusy && shouldPoll(record.state.view)) || idlePollIntervalMs > 0)) void record.refresh.refresh();
+					if (record.state.phase !== "unavailable" && record.listeners.size > record.passiveListeners && ((pollWhileBusy && shouldPoll(record.state.view)) || idlePollIntervalMs > 0)) void record.refresh.refresh();
 				}, watchdogIntervalMs);
 			}
 			return function () {

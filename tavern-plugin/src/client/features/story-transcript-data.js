@@ -14,6 +14,8 @@
 // floorOffset, messages:[{absoluteIndex, key, legacyTurn, nativeTurn, floorNo, messageUid, message}]}，
 // 由 lib/domain/story-transcript.js 的 projectStoryTranscript 产出。
 
+// @include-domain style-reference-protocol.cjs
+
 // 故事行正文：持久消息可能是 {text}（story 存档）、{message}（Helper 旁路）或
 // content 块数组（宿主修复行）。取不到文本时返回空串，不猜测。
 function tavernStoryTranscriptMessageText(message) {
@@ -59,8 +61,8 @@ const TAVERN_HIDDEN_PROTOCOL_TAGS = new Set([
 	'ta_hub', 'tw_hub'
 ])
 
-function tavernStripHiddenProtocolBlocks(value, allowUnclosed) {
-	const source = typeof value === 'string' ? value : ''
+function tavernStripHiddenProtocolBlocks(value) {
+	const source = typeof value === 'string' ? stripStyleReferenceMarkup(value) : ''
 	if (!source || source.indexOf('<') < 0) return source
 	let out = ''
 	let cursor = 0
@@ -123,7 +125,7 @@ function tavernStoryTranscriptRows(transcript) {
 		const legacyTurn = Number.isInteger(entry.legacyTurn) && entry.legacyTurn > 0 ? entry.legacyTurn : null
 		const rawText = tavernStoryTranscriptMessageText(message)
 		const streaming = role === 'assistant' && message.placeholder === true
-		const text = role === 'assistant' ? tavernStripHiddenProtocolBlocks(rawText, streaming) : rawText
+		const text = role === 'assistant' ? tavernStripHiddenProtocolBlocks(rawText) : rawText
 		const source = message.source && typeof message.source === 'object' ? message.source
 			: entry.source && typeof entry.source === 'object' ? entry.source : null
 		const requestId = source && typeof source.rpcId === 'string' && source.rpcId ? source.rpcId : null
@@ -143,6 +145,7 @@ function tavernStoryTranscriptRows(transcript) {
 			// 开场（greeting）也是 1 号楼层：projection 的 floorNo 已经按 assistant 实际顺序编号。
 			floorNo: floorNo,
 			greeting: message.greeting === true,
+			hidden: message.tavernHidden === true || message.is_hidden === true || message.hidden === true,
 			legacyTurn: legacyTurn,
 			nativeTurn: Number.isSafeInteger(entry.nativeTurn) && entry.nativeTurn > 0 ? entry.nativeTurn : null,
 			inputTurnKey: nextReplyTurn,
@@ -368,7 +371,7 @@ function tavernStoryTranscriptStreamRows(rows, partial, runningCalls, storyTurn,
 	const calls = Array.isArray(runningCalls) ? runningCalls : []
 	const latestCall = calls.length ? calls[calls.length - 1] : null
 	const rawStreamed = tavernStoryTranscriptStreamText(partial)
-	const streamed = rawStreamed !== '' ? tavernStripHiddenProtocolBlocks(rawStreamed, true) : ''
+	const streamed = rawStreamed !== '' ? tavernStripHiddenProtocolBlocks(rawStreamed) : ''
 	const streamedReasoning = reasoningOverride && typeof reasoningOverride === 'object'
 		? { text: typeof reasoningOverride.text === 'string' ? reasoningOverride.text : '', live: reasoningOverride.live === true }
 		: tavernStoryTranscriptReasoningState(partial && partial.blocks, Boolean(partial))
@@ -530,7 +533,7 @@ function useTavernStoryProjectionRefresh(store, sessionId, {
 			onResult(outcome) {
 				const read = snapshot()
 				if (!reached(read, outcome.targetRevision)) {
-					throw read.error || new Error('故事历史尚未读到已提交版本')
+					throw read.error || new Error((globalThis.__dshTavernT?.("storyTranscriptData.6fda7493") ?? "故事历史尚未读到已提交版本"))
 				}
 				acceptedRead = outcome.requested
 				if (requestedRead !== acceptedRead || !reached(read, wantedRevision)) {
@@ -642,13 +645,13 @@ function createTavernStoryTranscriptDataModule(deps) {
 	function request(method, args, sessionId, requestOptions) {
 		if (typeof options.rpc === 'function') return options.rpc(method, args, sessionId, requestOptions)
 		if (typeof rpc === 'function') return rpc(method, args, sessionId, requestOptions)
-		return Promise.reject(fail('故事历史缺少 RPC 通道', 'STORY_TRANSCRIPT_NO_RPC'))
+		return Promise.reject(fail((globalThis.__dshTavernT?.("storyTranscriptData.a811da21") ?? "故事历史缺少 RPC 通道"), 'STORY_TRANSCRIPT_NO_RPC'))
 	}
 
 	/** 一次故事历史读取：只调用 play.getStoryTranscript。 */
 	async function fetchStoryTranscript(sessionId, readOptions) {
 		const id = String(sessionId || '')
-		if (id === '') throw fail('故事历史缺少会话', 'STORY_TRANSCRIPT_NO_SESSION')
+		if (id === '') throw fail((globalThis.__dshTavernT?.("storyTranscriptData.20df781c") ?? "故事历史缺少会话"), 'STORY_TRANSCRIPT_NO_SESSION')
 		const historyFrom = tavernStoryTranscriptHistoryFrom(readOptions && readOptions.historyFrom)
 		const args = historyFrom === null ? { sessionId: id } : { sessionId: id, historyFrom: historyFrom }
 		if (readOptions?.includeToolCalls === true) args.includeToolCalls = true
@@ -675,7 +678,7 @@ function createTavernStoryTranscriptDataModule(deps) {
 		const settings = storeOptions || {}
 		const load = typeof settings.load === 'function' ? settings.load : fetchStoryTranscript
 		const preferences = options.displayPreferences || (typeof displayPreferences === 'undefined' ? null : displayPreferences)
-		const showPlayProcess = () => preferences?.snapshot()?.showPlayProcess === true
+		const showPlayProcess = () => preferences?.snapshot()?.debugViewEnabled === true
 		const showDamperStatus = () => preferences?.snapshot()?.showDamperStatus !== false
 		const subscribeProcess = preferences ? preferences.subscribe : TAVERN_STORY_TRANSCRIPT_NOOP_SUBSCRIBE
 		const listeners = new Set()
@@ -710,12 +713,12 @@ function createTavernStoryTranscriptDataModule(deps) {
 		function raceAbortSignal(promise, signal) {
 			if (!signal) return promise
 			if (signal.aborted) {
-				return Promise.reject(Object.assign(new Error('故事读取已取消'), { name: 'AbortError' }))
+				return Promise.reject(Object.assign(new Error((globalThis.__dshTavernT?.("storyTranscriptData.d35da5b1") ?? "故事读取已取消")), { name: 'AbortError' }))
 			}
 			if (typeof signal.addEventListener !== 'function') return promise
 			return new Promise(function (resolve, reject) {
 				const onAbort = function () {
-					reject(Object.assign(new Error('故事读取已取消'), { name: 'AbortError' }))
+					reject(Object.assign(new Error((globalThis.__dshTavernT?.("storyTranscriptData.d35da5b1") ?? "故事读取已取消")), { name: 'AbortError' }))
 				}
 				signal.addEventListener('abort', onAbort, { once: true })
 				Promise.resolve(promise).then(function (value) {
@@ -894,7 +897,7 @@ function createTavernStoryTranscriptDataModule(deps) {
 				if (current !== ticket) return state
 				signal?.throwIfAborted()
 				if (minimumRevision > 0 && !(result?.revision >= minimumRevision)) {
-					throw new Error('故事历史尚未读到已提交版本')
+					throw new Error((globalThis.__dshTavernT?.("storyTranscriptData.6fda7493") ?? "故事历史尚未读到已提交版本"))
 				}
 				if (result && result.unchanged === true && effectiveHit) {
 					// 屏幕上这份就是服务端当前这份：只把它放回 LRU 前排，不重新 publish，

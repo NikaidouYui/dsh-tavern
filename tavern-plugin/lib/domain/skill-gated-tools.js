@@ -8,12 +8,8 @@ import { cordisToolNames } from './turn-orchestration.js'
 const SKILL_TOOLS = Object.freeze({
   'advanced-capabilities': [...cordisToolNames, 'tavern_save_skill'],
   'tavern-plugin': [...cordisToolNames],
-  'create-skill': ['tavern_save_skill'],
-  'create-writing-skill': ['tavern_save_skill'],
-  'user-profile': ['tavern_user_profile_read', 'tavern_user_profile_save'],
-  'create-card': ['tavern_user_profile_read'],
-  'create-dsh-card': ['tavern_user_profile_read'],
-  'debug-card': ['tavern_read_play_chat', 'tavern_read_runtime_health']
+  'create-skill': ['tavern_read_skill', 'tavern_save_skill'],
+  'create-writing-skill': ['tavern_read_skill', 'tavern_save_skill'],
 })
 const BUILT_IN = new Map()
 for (const [skill, tools] of Object.entries(SKILL_TOOLS)) for (const tool of tools) BUILT_IN.set(tool, [...(BUILT_IN.get(tool) || []), skill])
@@ -21,18 +17,19 @@ const SKILL_CONTENT = /<skill_content name=\\?"([^"\\]+)/g
 
 /** Remembers which Skills each session has loaded, scanning only new events. */
 export function createSkillGatedTools({ pluginSkills = () => null } = {}) {
-  const seen = new Map()
+  const seen = new WeakMap()
   function loaded(session) {
-    if (!session) return new Set()
+    if (!session || typeof session !== 'object') return new Set()
     const events = sessionEvents(session)
-    let state = seen.get(session.id)
+    let state = seen.get(session)
     if (!state || state.count > events.length) state = { count: 0, names: new Set() }
-    for (const event of events.slice(state.count)) {
+    for (let i = state.count; i < events.length; i++) {
+      const event = events[i]
       if (event.type !== 'tool/result' && event.type !== 'user/message') continue
       for (const match of JSON.stringify(event.data ?? null).matchAll(SKILL_CONTENT)) state.names.add(match[1])
     }
     state.count = events.length
-    seen.set(session.id, state)
+    seen.set(session, state)
     return state.names
   }
   return function visible(names, session) {

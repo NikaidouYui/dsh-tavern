@@ -22,11 +22,19 @@ function apply(ctx) {
   if (!ui) return
   pcEnsureStyleInjected()
 
+  function openTrace(target) {
+    const workspace = ctx && typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : null
+    if (!workspace || typeof workspace.openSession !== 'function') {
+      throw new Error((globalThis.__dshTavernT?.("common.7770fe6e") ?? "当前界面无法打开子代理轨迹。"))
+    }
+    return workspace.openSession(target)
+  }
+
   // 1) 右侧栏「插件」卡片区 / 标签页：剧情罗盘完整工作台
   pcRegisterSafely(ctx, 'plot-compass: panel', () => ui.registerPanel({
     id: PC_PANEL_ID,
-    title: '剧情罗盘',
-    render: ({ gameId } = {}) => h(PlotCompassPanel, { ui, gameId })
+    title: (globalThis.__dshTavernT?.("common.e515e13e") ?? "剧情罗盘"),
+    render: ({ gameId, visible } = {}) => h(PlotCompassPanel, { ui, gameId, visible, openTrace })
   }))
 
   // 2) 输入框尾部工具区（与模型席、提交键同一行）：只放一个图标，不占停靠区的一行。
@@ -49,8 +57,10 @@ function apply(ctx) {
   if (typeof ui.registerStatusSection === 'function') {
     pcRegisterSafely(ctx, 'plot-compass: status section', () => ui.registerStatusSection({
       id: 'plot-compass-status',
-      title: '剧情罗盘',
-      render: ({ gameId } = {}) => h(PlotCompassStatusSection, { ui, gameId })
+      title: (globalThis.__dshTavernT?.("common.e515e13e") ?? "剧情罗盘"),
+      render: function RenderPlotCompassStatus({ gameId }) {
+        return PlotCompassStatusSection({ ui, gameId, openTrace })
+      }
     }))
   }
 }
@@ -60,18 +70,25 @@ exports.inject = ['tavernUi']
 exports.apply = apply
 exports.PlotCompassPanel = PlotCompassPanel
 exports.PlotCompassComposerDock = PlotCompassComposerDock
+exports.PlotCompassComposerTool = PlotCompassComposerTool
 exports.PlotCompassStatusSection = PlotCompassStatusSection
 exports.__test = {
   PC_PANEL_ID,
   PC_PLUGIN_ID,
+  PC_RESOURCES_TAB_ID,
   PC_PRESET_ARCHETYPES,
   PC_HORIZON_META,
   PC_GOAL_HORIZON_OPTIONS,
   PC_PACE_OPTIONS,
   PC_MODEL_OPTIONS,
+  PC_IDLE_TIMEOUT_PRESETS,
   PC_AUTO_UPDATE_PRESETS,
+  PC_NOVEL_MODES,
+  PC_NOVEL_WEIGHTS,
   pcEmptyCompass,
   pcActiveGoal,
   pcMidPhaseLabel,
-  pcActiveCompassSummary
+  pcActiveCompassSummary,
+  pcNormalizeBrainstormMarkdown,
+  PcMarkdownText
 }

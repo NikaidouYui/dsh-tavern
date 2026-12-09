@@ -1,20 +1,21 @@
 // Generated from dsh-presentation-protocol by build.mjs; do not edit.
 // shared, IO-free figure contract. Included in the client and imported by the host.
-const FIGURE_DISPLAY = Object.freeze({ version: 6, FILL: 1.24, HEAD_TOP: 0.13, REF_MIN_CM: 150, curve: "log-gap", gapCap: 0.035, gapSlope: 0.45, tailSlope: 0.65, transitionMs: 1200, headLimit: 0.97 });
+const FIGURE_DISPLAY = Object.freeze({ version: 6, FILL: 1.24, HEAD_TOP: 0.13, REF_MIN_CM: 150, DEFAULT_HEIGHT_CM: 168, curve: "bounded-log-gap", gapCap: 0.2, gapSlope: 1.4, transitionMs: 1200, headLimit: 0.97 });
 const FIGURE_ALGORITHM = 1;
 function figureRatio(r) {
     if (r <= 0) return 0;
     const c = FIGURE_DISPLAY, x = -Math.log(r);
-    // odd C1 extension lets taller late entrants exceed the locked ruler
-    // (and trigger headLimit), without exponential blow-up or clamping their order.
-    const gap = Math.sign(x) * c.gapCap * -Math.expm1(-c.gapSlope * Math.abs(x) / c.gapCap) + c.tailSlope * x;
-    return Math.exp(-gap);
+    // A bounded log gap: steep at human scale, with diminishing returns at either extreme.
+    return Math.exp(-c.gapSlope * x / (1 + c.gapSlope * Math.abs(x) / c.gapCap));
 }
 function figureDisplayCm(heightCm, hMax = heightCm, spread = 1) {
     // Small bodies use real centimetres, not the human readability curve (30 cm became 51 cm).
     // Blend only across 80..100 cm; metre-tall and taller figures retain the exact existing ruler.
     if (heightCm <= 80) return heightCm;
-    const hRef = Math.max(hMax, FIGURE_DISPLAY.REF_MIN_CM), ratio = figureRatio(heightCm / hRef);
+    const hRef = Math.max(hMax, FIGURE_DISPLAY.REF_MIN_CM);
+    // A giant still defines the head line, but never moves the sensitive part of the ruler away from ordinary people.
+    const anchor = Math.min(hRef, FIGURE_DISPLAY.DEFAULT_HEIGHT_CM);
+    const ratio = figureRatio(heightCm / anchor) / figureRatio(hRef / anchor);
     // a skin shows only this share of the curve's (log) gap to the
     // ruler, as its original draws heights closer together; small bodies above keep their real centimetres.
     const human = hRef * (spread === 1 ? ratio : Math.pow(ratio, spread));
@@ -248,8 +249,8 @@ function resolveFigureSizing(input = {}) {
     const legacy = reason => ({ mode: "legacy", reason, warnings: reason === "no-height" ? [] : [reason] });
     const { metrics: record, source, canvas, W, H } = input;
     // a pack figure without a height stands on the ruler like any other, at the height the
-    // director's ruler already gives it (stage-asset-pack-director.js: heightCm ?? 150) - the same head as everyone else.
-    const heightCm = input.heightCm ?? (input.pack ? FIGURE_DISPLAY.REF_MIN_CM : null);
+    // director's ruler gives it: an unknown adult height, independent of the ruler's minimum.
+    const heightCm = input.heightCm ?? (input.pack ? FIGURE_DISPLAY.DEFAULT_HEIGHT_CM : null);
     if (heightCm == null) return legacy("no-height");
     if (!figureNumber(heightCm, 1, 1000)) return legacy("invalid-height");
     if (input.version !== 1) return legacy("unknown-figure-version");
@@ -332,7 +333,18 @@ function measureFigureAlpha(data, width, height, original = [width, height]) {
     }
     components.sort((a, b) => b.count - a.count);
     if (!components.length || components[0].count < 16) return invalid("tiny-bounds");
-    const b = components[0].bounds, sx = original[0] / width, sy = original[1] / height;
+    // The body is the largest part plus every part stacked on top of it: a head drawn apart from the body (a floating
+    // mask or symbol head, a hat over a gap) sits within the body's width with its bottom at the body's top. Parts beside
+    // or below it (sparkles, a floor shadow) stay out.
+    const b = [...components[0].bounds], gap = Math.max(1, Math.round(height * 0.02));
+    for (let grown = true; grown;) {
+        grown = false;
+        for (const c of components) {
+            const [l, t, r, bt] = c.bounds;
+            if (t < b[1] && bt >= b[1] - gap && bt <= b[3] && r >= b[0] && l <= b[2]) { b[0] = Math.min(b[0], l); b[1] = t; b[2] = Math.max(b[2], r); grown = true; }
+        }
+    }
+    const sx = original[0] / width, sy = original[1] / height;
     const rect = a => [a[0] * sx, a[1] * sy, (a[2] - a[0] + 1) * sx, (a[3] - a[1] + 1) * sy];
     let edgeRows = 0;
     for (let y = Math.max(0, height - 4); y < height; y++) {

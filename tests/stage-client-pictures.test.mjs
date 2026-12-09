@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {createRequire} from 'node:module'
 import {chromium} from 'playwright'
-import {openSkinStage} from './helpers/skin-stage-page.mjs'
+import {browserReactScript} from './fixtures/browser-react.mjs'
+import {mountedStageShell} from './helpers/mounted-stage-shell.mjs'
+import {stageThemeCss} from './helpers/stage-theme-css.mjs'
 import {pluginAnchorInsertion} from '../tavern-plugin/lib/domain/plugin-text-segments.js'
 
 const require = createRequire(import.meta.url)
@@ -77,17 +79,39 @@ test('a leaving insert page fades out without exposing controls', () => {
 })
 
 // The mounted stage uses the same page input, AUTO timer and CSS as a chat. Only the CG source is supplied by the fixture.
-const classic = {id:'classic', theme:'classic', skin:{builtin:true}}
 const art = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450"><path fill="white" d="M0 0h800v450H0z"/></svg>')
 const pictureFixture = `window.stageShellOptions=host=>({controller:{...host.options().controller,pictures:{use:()=>({items:[${JSON.stringify({ ...ready('a', 1), url:art, caption:'天台上的约定' })}]})}}});`
+
+async function openPictureStage(browser, {width, height, mobile = false}, fixture = pictureFixture) {
+  const context = await browser.newContext({viewport:{width, height}, isMobile:mobile, hasTouch:mobile})
+  const page = await context.newPage(), errors = []
+  page.on('pageerror', error => errors.push(error.stack || error.message))
+  await page.route('**/*', route => route.request().isNavigationRequest()
+    ? route.fulfill({contentType:'text/html', body:'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'})
+    : route.abort())
+  await page.goto('https://stage.test/')
+  await page.addStyleTag({content:await stageThemeCss()
+    + '\nmain{position:fixed;inset:0}.fork-gal-stage{position:absolute;inset:0}.fork-gal-picture-art{animation:none!important}'})
+  await page.exposeFunction('hostDirection', () => ({phase:'off', revision:0, generation:0, token:null}))
+  await page.exposeFunction('hostProjection', () => { throw Error('Director is off') })
+  await page.exposeFunction('hostLease', () => { throw Error('No media') })
+  const settings = readFileSync(new URL('../tavern-plugin/src/client/settings-ui.js', import.meta.url), 'utf8')
+  const icons = settings.slice(settings.indexOf('const ICON_PATHS'), settings.indexOf('// Foldable settings sections'))
+  await page.addScriptTag({content:await browserReactScript()
+    + ';const React=modules.react,ReactDOM={...modules["react-dom"],...modules["react-dom/client"]};'
+    + icons + '\nwindow.stageHostIcon=Icon;'
+    + 'window.stageShellConfig={characters:[],voice:{enabled:false},stage:{face:"off",music:false,theme:"classic"}};'
+    + fixture + mountedStageShell()})
+  return {page, context, errors}
+}
 
 test('insert page: manual click and Space advance; AUTO can pause and resume without changing pages', {timeout:30000}, async () => {
   const browser = await chromium.launch({headless:true, args:['--mute-audio']})
   try {
     for (const viewport of [{width:1280,height:720}, {width:375,height:812,mobile:true}]) {
-      const {page,context,errors} = await openSkinStage(browser, classic, viewport, {extra:pictureFixture})
+      const {page,context,errors} = await openPictureStage(browser, viewport)
       try {
-        page.setDefaultTimeout(3000)
+        page.setDefaultTimeout(5000)
         const stage = page.locator('.fork-gal-stage'), picture = stage.locator('.fork-gal-picture-page:not(.is-leaving)')
         const caption = picture.locator('figcaption'), next = picture.getByText('点击继续'), pause = picture.getByRole('button', {name:'暂停自动播放'})
         const resume = picture.getByRole('button', {name:'恢复自动播放'})
@@ -146,6 +170,45 @@ test('insert page: manual click and Space advance; AUTO can pause and resume wit
   } finally { await browser.close() }
 })
 
+// Owner 11-29: a picture drawn after its page was read, opened from 「查看」 while the next reply was still being written,
+// took several clicks and seconds to close (go() returned on the wait before it reached the insert page).
+test('a late picture opened from 查看 while the next reply is written closes on the first click', {timeout:30000}, async () => {
+  const browser = await chromium.launch({headless:true, args:['--mute-audio']})
+  try {
+    const {page, context, errors} = await openPictureStage(browser, {width:1280, height:720}, `
+      window.pictureItems=[{id:'late',para:1,state:'pending',url:'',caption:'天台上的约定',progress:null}];
+      window.stageShellOptions=host=>({controller:{...host.options().controller,pictures:{use:()=>{
+        const [,bump]=React.useState(0);React.useEffect(()=>{window.bumpPictures=()=>bump(n=>n+1);},[]);
+        return {items:window.pictureItems};}}}});
+      // the session's running flag, as the core's choice props hand it to the stage
+      const sessionListeners=new Set();let session={running:false};
+      window.setRunning=running=>{session={running};sessionListeners.forEach(fn=>fn());};
+      window.stageShellStageProps={choiceProps:{useSession:select=>React.useSyncExternalStore(fn=>{sessionListeners.add(fn);return()=>sessionListeners.delete(fn);},()=>select(session))}};`)
+    try {
+      page.setDefaultTimeout(5000)
+      const stage = page.locator('.fork-gal-stage'), picture = stage.locator('.fork-gal-picture-page:not(.is-leaving)')
+      await page.locator('.fork-gal-stage[data-entry="ready"] .fork-gal-text .fork-gal-next:not(.is-waiting)').waitFor()
+      await page.keyboard.press('Space') // past paragraph 1: its picture is still being drawn, so no insert page
+      await page.getByText('Synthetic dusk.').waitFor()
+      // on the round's last line the reader answers: the session runs and the stage waits for the reply (no new step yet)
+      await page.evaluate(() => window.setRunning(true))
+      await stage.locator('.fork-gal-box.is-awaiting').waitFor()
+      await page.evaluate(art => { window.pictureItems = [{...window.pictureItems[0], state:'ready', url:art}]; window.bumpPictures(); }, art)
+      await stage.locator('[data-action="view-picture"]').click()
+      await picture.locator('.fork-gal-picture-art').waitFor()
+      const started = await page.evaluate(() => performance.now())
+      await page.mouse.click(640, 300)
+      await picture.waitFor({state:'detached', timeout:1000})
+      const closed = await page.evaluate(() => performance.now())
+      assert.ok(closed - started < 300, 'closed ' + Math.round(closed - started) + ' ms after the click')
+      // the stage behind it is the reply wait again, and the picture fades out within the leave time
+      await stage.locator('.fork-gal-picture-page').waitFor({state:'detached', timeout:1000})
+      assert.equal(await stage.locator('.fork-gal-box.is-awaiting').count(), 1)
+      assert.deepEqual(errors, [])
+    } finally { await context.close() }
+  } finally { await browser.close() }
+})
+
 test('the 正在生成 CG notice shows a number only once the plugin reports one', () => {
   assert.equal(pictures.working({items:[ready('a', 1)], planning:false}), null)
   assert.deepEqual(pictures.working({items:[], planning:true}), {progress:null})
@@ -173,6 +236,7 @@ test('a picture follows the first host paragraph holding its anchor sentence, el
   const units = [{para:1, text:'雨下得很大。\r\n她站在**天台**边上。'}, {para:2, text:'@小雪：「你来了。」'}, {para:3, text:'风把伞吹歪了。'}]
   assert.equal(stagePicturePara(units, '她站在天台边上。'), 1)
   assert.equal(stagePicturePara(units, '你来了'), 2)
+  assert.equal(stagePicturePara([...units, {para:4, text:'@小雪：「你来了。」'}], '你来了', 4), 4)
   assert.equal(stagePicturePara(units, '没有这句话'), 3)
   assert.equal(stagePicturePara([], '没有这句话'), 1)
 })

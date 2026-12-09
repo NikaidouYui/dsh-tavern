@@ -12,7 +12,7 @@ function useStageFold(key,fallback=false) {
   return [folded,set];
 }
 const STAGE_REQUIRES={dialogue:[],voice:['dialogue'],stage:['dialogue']};
-const STAGE_NAMES={dialogue:'对话气泡',voice:'配音',stage:'舞台模式'};
+const STAGE_NAMES={dialogue:(globalThis.__dshTavernT?.("assetPackWidgets.2d36381e") ?? "对话气泡"),voice:(globalThis.__dshTavernT?.("common.0f10bb37") ?? "配音"),stage:(globalThis.__dshTavernT?.("assetPackWidgets.f1da5eb3") ?? "舞台模式")};
 function stageMissing(key,active) { return [...STAGE_REQUIRES[key],key].filter(k=>!active[k]); }
 // Section with the 「需要… · 去开启」 shortcut; a blocked body stays visible but inert. `help` is a 「?」 beside the title.
 // `aside` (optional) is a node between the title and the action, for a section that lays its head out as a table (提示词).
@@ -32,9 +32,9 @@ function StageSection({title,meta,help,need,active,onEnable,children,className,a
         h('button',{type:'button',className:'ap-section-toggle','aria-expanded':!folded,'aria-controls':bodyId,ref:toggleRef,onClick:()=>{setFolded(!folded);onFold?.(!folded);}},
           h('span',{className:'ap-section-title'},title),meta!==undefined&&!blocked&&h('span',{className:'ap-section-meta'},meta),
           h('span',{className:'ap-section-chevron','aria-hidden':true},h(Glyph,{name:'chevDown'}))),
-        help&&h(Help,{text:help,label:title+' 说明'})),
+        help&&h(Help,{text:help,label:(globalThis.__dshTavernT ? globalThis.__dshTavernT("common.9f615526", { p0: title }) : (title+' 说明'))})),
       !blocked&&aside||null,
-      blocked?h('span',{className:'ap-need'},'需要'+STAGE_NAMES[need],' · ',h(Button,{className:'ap-inline-link',onClick:()=>onEnable(need)},'去开启')):action||null),
+      blocked?h('span',{className:'ap-need'},(globalThis.__dshTavernT ? globalThis.__dshTavernT("common.a538e7ae", { p0: STAGE_NAMES[need] }) : ('需要'+STAGE_NAMES[need])),' · ',h(Button,{className:'ap-inline-link',onClick:()=>onEnable(need)},(globalThis.__dshTavernT?.("common.13ec1708") ?? "去开启"))):action||null),
     // one section that fails to render shows its own ⚠ + 重试; the rest of the page keeps working.
     h('div',{className:'ap-section-body',id:bodyId,hidden:folded||undefined,inert:blocked||undefined},h(PanelBoundary,{name:foldKey||(typeof title==='string'?title:'section')},children)));
 }
@@ -47,7 +47,7 @@ function StageSection({title,meta,help,need,active,onEnable,children,className,a
 // route (Enter) and its focus ring is drawn around the row. A row without a page keeps the whole-row <label> toggle.
 // `tag` (基础设置): a four-state text switch (StageSwitchTag) in place of the on/off switch; the row is then never a <label>.
 function SwitchRow({label,ariaLabel,icon,help,checked,disabled,onChange,status,onOpen,tag}) {
-  const name=h('span',{className:'ap-switch-name'},icon&&h(Glyph,{name:icon}),h('span',null,label),help&&h(Help,{text:help,label:label+' 说明'}));
+  const name=h('span',{className:'ap-switch-name'},icon&&h(Glyph,{name:icon}),h('span',null,label),help&&h(Help,{text:help,label:(globalThis.__dshTavernT ? globalThis.__dshTavernT("common.9f615526", { p0: label }) : (label+' 说明'))}));
   if(tag)return h('div',{className:'ap-switch-row has-tag'+(onOpen?' is-openable':''),'data-disabled':disabled||undefined,onClick:onOpen?switchRowClick(onOpen):undefined},
     h('div',{className:'ap-switch-main'},name,status||null,tag));
   // The switch comes first in the DOM (CSS order puts it on the right) so the label's control is the switch, not the 「?」.
@@ -65,8 +65,10 @@ const switchRowClick=open=>e=>{const target=e.target;
 // A state that needs an action (not an explanation, panel-ui-design.md §一.5): a warning mark + one link chip, never a
 // grey note. Compact (on a switch row): the state is only the mark's tooltip / accessible name and the chip's
 // accessible name; standalone: the short state stays beside the mark in normal ink.
-function HintLine({text,action,onAction,compact}) {
+// `link`: the state itself is the way to fix it (one button ⚠ + the short state, no chip), e.g. 自动素材's 「未配置」 (主人 11-22).
+function HintLine({text,action,onAction,compact,link,label}) {
   const chip=action&&h(Button,{className:'ap-hint-chip',...(compact?{'aria-label':action+'（'+text+'）',title:text}:{}),onClick:onAction},action);
+  if(link)return h('button',{type:'button',className:'ap-hint-line is-link','aria-label':label||text,title:label||undefined,onClick:onAction},h('span',{className:'ap-hint-mark','aria-hidden':true},h(Glyph,{name:'warning'})),h('span',null,text));
   if(compact)return h('span',{className:'ap-hint-line is-compact'},h('span',{className:'ap-hint-mark',role:'img','aria-label':text,title:text},h(Glyph,{name:'warning'})),chip);
   return h('p',{className:'ap-hint-line'},h('span',{className:'ap-hint-mark','aria-hidden':true},h(Glyph,{name:'warning'})),h('span',null,text),chip);
 }
@@ -145,8 +147,9 @@ function cellMenuTrigger({open,toggle,onPrimary=null,onMenu=null}) {
 // outfit tile, the model preview, a voice row): its click (and a tap) keeps doing that; the menu opens on right click
 // anywhere on it, Shift+F10 / the menu key, or a long press on touch (the click that ends the press is swallowed and the
 // system's text selection does not start: [data-hold-menu] in theme.css). The browser's own menu is replaced there only.
-// useContextMenu({label, content(close), onMenu, hold, disabled}) → {target, trigger, layer}: spread `target` on that
-// element, `trigger` on its focusable button, render `layer` anywhere (it is portalled; events in it stay inside). The
+// useContextMenu({label, content(close), onMenu, hold, disabled}) → {target, trigger, layer, show}: spread `target` on that
+// element, `trigger` on its focusable button, render `layer` anywhere (it is portalled; events in it stay inside);
+// show(element) opens the same menu under that element (a ⋯ button beside the right click). The
 // menu opens at the pointer (keyboard: under the element's left edge), floats in the top layer, ↑↓ move between its items,
 // and it closes like every popup (useOverlay: outside press; Esc returns focus) or on a scroll outside it.
 // `hold:false`: the caller owns the long press — a reorderable row turns a hold that did not drag into a contextmenu event.
@@ -197,7 +200,7 @@ function useContextMenu({label,content,onMenu=null,hold=true,disabled=false,limi
   const layer=at&&!off&&h(TopLayer,null,h('div',{className:'ap-popover-anchor is-floating',onClick:stop,onPointerDown:stop,onContextMenu:event=>{event.preventDefault();stop(event);},onKeyDown:keys},
     h('div',{ref:menu,className:'ap-popover is-floating ap-context-menu',role:'menu','aria-label':label,'data-placement':place?.up?'top':'bottom',
       style:place?{top:place.top+'px',left:place.left+'px',maxHeight:Math.min(limit,place.maxHeight)+'px'}:{top:'0px',left:'0px',visibility:'hidden'}},content(close))));
-  return {target,trigger,layer};
+  return {target,trigger,layer,show:el=>{if(!off)open(el);}};
 }
 // Props of one element from several sources (a row's reorder and its menu): handlers of the same event run in turn.
 function mergeProps(...list) {
@@ -207,23 +210,22 @@ function mergeProps(...list) {
   return out;
 }
 function MenuItem({onClick,disabled,title,danger,children}) { return h('button',{type:'button',role:'menuitem',className:'ap-menu-item'+(danger?' is-danger':''),disabled,title,onClick},children); }
-// 删除 asks first, unless 「不再显示此提示」 was ticked once: one machine-wide UI preference (localStorage, like the voice preview's),
-// shared by every 删除 (one entry, the 多选 删除); the pack's ⋯ 「删除条目前确认」 turns it back on. askDelete shows `spec` (a ConfirmDialog's props) or runs at once.
-const DELETE_ASK_KEY='dsh-tavern:asset-delete-ask';
-const deleteAsk={
-  get(){try{return localStorage.getItem(DELETE_ASK_KEY)!=='off';}catch(_){return true;}},
-  set(on){try{if(on)localStorage.removeItem(DELETE_ASK_KEY);else localStorage.setItem(DELETE_ASK_KEY,'off');}catch(_){}}};
-const askDelete=(ask,spec,run)=>deleteAsk.get()?ask({...spec,quiet:true,onConfirm:run}):run();
-function ConfirmDialog({title,body,extra,confirmLabel,danger,quiet,onConfirm,onClose,children}) {
+// 删除 asks first unless 「以后不再显示」 was ticked for that kind of confirmation. Asset and host dialogs share hiddenConfirms.
+// askDelete shows `spec` (a ConfirmDialog's props) or runs at once; a failure then goes to `onError` (the dialog would have shown it).
+const askDelete=(ask,kind,spec,run,onError)=>hiddenConfirms.has(kind)?Promise.resolve().then(run).catch(e=>onError?onError(errorText(e)):Promise.reject(e)):ask({...spec,hide:kind,onConfirm:run});
+// 「以后不再显示」 — the first item of a confirmation's action row (bottom left); the caller stores it on confirm, never on tick.
+function HideCheck({checked,disabled,onToggle}) {
+  return h('button',{type:'button',role:'checkbox','aria-checked':checked,className:'ap-check-row ap-confirm-hide',disabled,onClick:onToggle},
+    h('span',{className:'ap-check-mark','aria-hidden':true},checked&&h(Glyph,{name:'check'})),h('span',null,(globalThis.__dshTavernT?.("common.11cfb160") ?? "以后不再显示")));
+}
+function ConfirmDialog({title,body,extra,confirmLabel,danger,hide,onConfirm,onClose,children}) {
   const [busy,setBusy]=React.useState(false),[muted,setMuted]=React.useState(false),[error,setError]=React.useState(''),[uncertain,setUncertain]=React.useState(false);
   async function run(){setBusy(true);setError('');let timer;
     // A pack write can outlive its response. Stop waiting, not the transaction; never offer a blind retry.
-    try{if(quiet&&muted)deleteAsk.set(false);await Promise.race([Promise.resolve().then(onConfirm),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(new Error('操作超时：素材包服务未及时返回，结果尚未确认；请关闭此提示并重新打开素材包检查，勿重复删除。'),{code:'CONFIRM_TIMEOUT'})),8000);})]);onClose();}
+    try{if(hide&&muted)hiddenConfirms.hide(hide);await Promise.race([Promise.resolve().then(onConfirm),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(new Error((globalThis.__dshTavernT?.("assetPackWidgets.8c1f9f35") ?? "操作超时：素材包服务未及时返回，结果尚未确认；请关闭此提示并重新打开素材包检查，勿重复删除。")),{code:'CONFIRM_TIMEOUT'})),8000);})]);onClose();}
     catch(e){setError(errorText(e));setUncertain(e?.code==='CONFIRM_TIMEOUT');setBusy(false);}finally{clearTimeout(timer);}}
   return h(Modal,{title,onClose,busy,closable:false,className:'ap-confirm'},
     h('p',null,body),extra&&h('p',{className:'ap-confirm-extra'},extra),children,
-    quiet&&h('button',{type:'button',role:'checkbox','aria-checked':muted,className:'ap-check-row ap-voice-quiet',disabled:busy,onClick:()=>setMuted(v=>!v)},
-      h('span',{className:'ap-check-mark','aria-hidden':true},muted&&h(Glyph,{name:'check'})),h('span',null,'不再显示此提示')),
     error&&h('p',{className:'ap-alert',role:'alert'},error),
-    h(Actions,null,busy&&h('span',{className:'ap-busy'},h(Spinner),'正在处理…'),h(Button,{disabled:busy,onClick:onClose},uncertain?'关闭并检查':'取消'),h(Button,{className:danger?'ap-danger-text':'',disabled:busy||uncertain,onClick:run},confirmLabel)));
+    h(Actions,null,hide&&h(HideCheck,{checked:muted,disabled:busy,onToggle:()=>setMuted(v=>!v)}),busy&&h('span',{className:'ap-busy'},h(Spinner),(globalThis.__dshTavernT?.("common.ce9fd54c") ?? "正在处理…")),h(Button,{disabled:busy,onClick:onClose},uncertain?(globalThis.__dshTavernT?.("assetPackWidgets.5abfc1f8") ?? "关闭并检查"):(globalThis.__dshTavernT?.("common.4d0b4688") ?? "取消")),h(Button,{className:danger?'ap-danger-text':'',disabled:busy||uncertain,onClick:run},confirmLabel)));
 }

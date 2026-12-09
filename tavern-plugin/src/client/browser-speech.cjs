@@ -42,7 +42,7 @@ function createBrowserSpeechClip(line, { synth, Utterance, level = () => 1, subs
         set currentTime(_value) {},
         load() {},
         play() {
-            if (!synth || typeof Utterance !== 'function') return Promise.reject(Object.assign(new Error('浏览器不支持朗读'), { code: 'BROWSER_SPEECH_UNAVAILABLE' }));
+            if (!synth || typeof Utterance !== 'function') return Promise.reject(Object.assign(new Error((globalThis.__dshTavernT?.("browserSpeech.6af04dde") ?? "浏览器不支持朗读")), { code: 'BROWSER_SPEECH_UNAVAILABLE' }));
             const previous = browserSpeechOwner;
             if (previous && previous !== clip) previous.interrupt();
             stop();
@@ -77,10 +77,11 @@ function createBrowserSpeechClip(line, { synth, Utterance, level = () => 1, subs
     }
     return clip;
 }
-// The app's clip: master × voice volume (a preview: master only), paused while the app is in the background.
-function browserSpeechClip(line, preview = false) {
+// The app's clip: master × voice volume (a preview: master only), paused while the app is in the background -
+// unless it is a background clip (reading the story aloud), which keeps speaking.
+function browserSpeechClip(line, preview = false, background = false) {
     return createBrowserSpeechClip(line, { synth: window.speechSynthesis, Utterance: window.SpeechSynthesisUtterance,
-        level: () => forkStageAudio.speechVolume(preview), subscribeAudio: typeof forkForeground === 'undefined' ? null : forkForeground.subscribeAudio });
+        level: () => forkStageAudio.speechVolume(preview), subscribeAudio: background || typeof forkForeground === 'undefined' ? null : forkForeground.subscribeAudio });
 }
 // A speaking browser clip has no samples to analyse; the mouth follows a gentle syllable rhythm while it speaks.
 function browserSpeechMouth(clip, now = Date.now) {

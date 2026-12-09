@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
+import { createCardStorage } from '../tavern-plugin/lib/card-storage.js'
+import { createCardDeletion } from '../tavern-plugin/lib/domain/card-deletion.js'
 import { createFileResourceStore, stripPngTextChunks } from '../tavern-plugin/lib/domain/file-resources.js'
+import { createProfileDataStore } from '../tavern-plugin/lib/profile-data-store.js'
 
 function pngCardBuffer(card) {
   const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -38,6 +41,47 @@ test('人物卡或世界书重命名与删除会同步绑定关系', async () =>
     await store.remove(renamedCard)
     assert.deepEqual(JSON.parse(await readFile(path.join(root, '.worldbook-bindings.json'), 'utf8')), {})
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+for (const interrupted of [false, true]) {
+  test(`new card publication ${interrupted ? 'recovers after interruption' : 'rolls back on write failure'}`, async t => {
+    const dataRoot = await mkdtemp(path.join(os.tmpdir(), 'dsh-tavern-card-publication-'))
+    t.after(() => rm(dataRoot, { recursive: true, force: true }))
+    const resources = createFileResourceStore({ dataRoot, mutationFault({ side, index }) {
+      if (side === 'after' && index === 1) throw Object.assign(new Error('write stopped'), { code: interrupted ? 'DSH_TAVERN_SIMULATED_CRASH' : 'ENOSPC' })
+    } })
+    const cardPath = 'cards/test.json', text = '{"name":"test"}', card = JSON.parse(text)
+    await assert.rejects(resources.importCard({ name: 'test.json', text }, card), /write stopped/)
+    assert.deepEqual(await resources.list('card'), [])
+    const restarted = createFileResourceStore({ dataRoot })
+    await restarted.ensure()
+    assert.deepEqual(await restarted.list('card'), interrupted ? [cardPath] : [])
+    assert.deepEqual(await restarted.readCard(cardPath), interrupted ? card : undefined)
+    assert.equal((await restarted.originalCardPayload(cardPath))?.text, interrupted ? text : undefined)
+  })
+}
+
+test('人物卡删除可重试，也支持缺少 ID 的旧卡', async t => {
+  const dataRoot = await mkdtemp(path.join(os.tmpdir(), 'dsh-tavern-card-deletion-'))
+  t.after(() => rm(dataRoot, { recursive: true, force: true }))
+  const resources = createFileResourceStore({ dataRoot })
+  const profileData = createProfileDataStore({ dataRoot })
+  const cardStorage = createCardStorage({ dataRoot, profileData })
+  const deletion = createCardDeletion({ resources, cardStorage })
+  const material = await resources.importText('source', { name: '剧本.txt', text: '剧本正文' })
+
+  for (const card of [{ name: '新版', meta: { id: 'new-card' } }, { name: '旧版' }]) {
+    const cardPath = await resources.importCard({ name: card.name + '.json' }, card)
+    await resources.bindMaterial(cardPath, material)
+
+    const deleted = { deleted: true, cardPath }
+    assert.deepEqual(await deletion.remove(cardPath), deleted)
+    assert.deepEqual(await deletion.remove(cardPath), deleted)
+    assert.equal(await resources.readCard(cardPath), undefined)
+    assert.equal(await profileData.readText('originals/' + cardPath), undefined)
+    assert.deepEqual(await resources.cardsForMaterial(material), [])
+    await assert.rejects(cardStorage.resolve(cardPath), /Card has no identity/)
+  }
 })
 
 test('标准酒馆预设从资料库迁移到预设库并同步对话引用', async () => {
@@ -193,4 +237,77 @@ test('同名剧本按内容导入，相同内容跨卡也保持独立绑定', as
     await assert.rejects(store.importBoundScript('cards/missing.json', { name: 'lost.txt', text: 'lost' }))
     assert.equal((await store.list('source')).some(path => path.includes('lost')), false)
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('直接放入 materials/ 和 scripts/ 的 GBK/UTF-16 文本自动探测编码、按 revision 缓存，坏文件拒绝且不阻断其他操作', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-tavern-text-encoding-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const store = createFileResourceStore({ dataRoot: root })
+  await store.ensure()
+
+  // Issue #1780 样本字节：无 BOM GBK/GB18030（「★☆★☆★☆轻小」+ 正文换行）
+  const gbkBytes = Buffer.from([
+    0xa1, 0xef, 0xa1, 0xee, 0xa1, 0xef, 0xa1, 0xee, 0xa1, 0xef, 0xa1, 0xee,
+    0xc7, 0xe1, 0xd0, 0xa1, 0x0d, 0x0a, 0xc9, 0xfa, 0xc3, 0xfc
+  ])
+  const subDir = path.join(root, 'resources', 'materials', '普通')
+  await mkdir(subDir, { recursive: true })
+  const gbkFile = path.join(subDir, '命运.txt')
+  await writeFile(gbkFile, gbkBytes)
+
+  // scripts/ 旧目录同样支持编码探测
+  const legacyScriptDir = path.join(root, 'resources', 'scripts', '角色')
+  await mkdir(legacyScriptDir, { recursive: true })
+  await writeFile(path.join(legacyScriptDir, '旧剧本.txt'), gbkBytes)
+
+  // 带 BOM 的 UTF-16LE 与 UTF-8 文件都能正确解码且剥离 BOM
+  await writeFile(
+    path.join(root, 'resources', 'materials', 'utf16.txt'),
+    Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('雨夜灯火', 'utf16le')])
+  )
+  await writeFile(
+    path.join(root, 'resources', 'materials', 'utf8-bom.txt'),
+    Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('第一章 启程', 'utf8')])
+  )
+
+  // 无法解码的二进制/含 NUL 文件应明确拒绝
+  await writeFile(path.join(root, 'resources', 'materials', '损坏.txt'), Buffer.from([0x41, 0x00, 0x42, 0x00]))
+
+  // 角色卡 JSON 中的 U+FFFD 装饰字符不受影响
+  await writeFile(path.join(root, 'resources', 'cards', 'glitch.json'), JSON.stringify({ name: '信号\uFFFD中断' }))
+
+  assert.equal(await store.readText('materials/普通/命运.txt'), '★☆★☆★☆轻小\r\n生命')
+  assert.equal(await store.readText('scripts/角色/旧剧本.txt'), '★☆★☆★☆轻小\r\n生命')
+  assert.equal(await store.readText('materials/utf16.txt'), '雨夜灯火')
+  assert.equal(await store.readText('materials/utf8-bom.txt'), '第一章 启程')
+  await assert.rejects(store.readText('materials/损坏.txt'), err => err?.code === 'DSH_TAVERN_TEXT_ENCODING' && /UTF-8/.test(err.message))
+  assert.deepEqual(await store.readCard('cards/glitch.json'), { name: '信号\uFFFD中断' })
+
+  // 命中同一 revision 的缓存后不再重复走 UTF-8 探测失败路径
+  const attemptedEncodings = []
+  const OriginalTextDecoder = globalThis.TextDecoder
+  globalThis.TextDecoder = class TrackingTextDecoder extends OriginalTextDecoder {
+    constructor(label, options) {
+      attemptedEncodings.push(String(label).toLowerCase())
+      super(label, options)
+    }
+  }
+  try {
+    assert.equal(await store.readText('materials/普通/命运.txt'), '★☆★☆★☆轻小\r\n生命')
+    assert.deepEqual(attemptedEncodings, ['gb18030'])
+
+    // 外部覆盖为 UTF-8 后 revision 变化，自动失效重判为 utf-8
+    attemptedEncodings.length = 0
+    await writeFile(gbkFile, Buffer.from('已另存为 UTF-8 的全新正文', 'utf8'))
+    assert.equal(await store.readText('materials/普通/命运.txt'), '已另存为 UTF-8 的全新正文')
+    assert.deepEqual(attemptedEncodings, ['utf-8'])
+  } finally {
+    globalThis.TextDecoder = OriginalTextDecoder
+  }
+
+  // 目录中存在同名无法解码文件时，importBoundScript 不崩溃，安全生成新编号文件
+  const card = await store.importCard({ name: 'hero.json', text: '{}' }, { name: 'hero' })
+  const bound = await store.importBoundScript(card, { name: '损坏.txt', text: '正常新剧本' })
+  assert.equal(bound, 'materials/损坏 (1).txt')
+  assert.equal(await store.readText(bound), '正常新剧本')
 })

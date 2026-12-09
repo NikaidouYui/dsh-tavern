@@ -1,7 +1,7 @@
 import { promptSection, promptSectionBody } from './prompt-section.js'
-import { sessionVariableDirectorySection } from './session-variable-directory.js'
+import { projectVariableDirectorySection, sessionVariableDirectorySection } from './session-variable-directory.js'
 import { replaceSessionSurface } from './session-surface-mutations.js'
-import { ensureSessionSystemHead, matchesEventType, sessionEvents, appendSessionEvent } from './session-events.js'
+import { ensureSessionSystemHead, matchesEventType, sessionEvents, sessionScanState, appendSessionEvent } from './session-events.js'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createDurableFilePromotion } from '../durable-file-promotion.js'
@@ -9,9 +9,11 @@ import { isProducerSource } from './message-source.js'
 
 // A frozen snapshot keeps the envelope it was written with: today's tag, the English tag of
 // chats opened between 11-03 and 11-12, or the original Chinese heading. Writers use the first tag.
+const USER_PREFERENCE_SECTION = 'tavern:user-preference'
 const STABLE_SECTIONS = Object.freeze([
-  { name: 'tavern:user-preference', tags: ['user_preferences'], heading: '【用户已确认的长期偏好】' },
+  { name: USER_PREFERENCE_SECTION, tags: ['user_preferences'], heading: '【用户已确认的长期偏好】' },
   { name: 'tavern:character-card', tags: ['character_card_name', 'character_card'], heading: '【故事设定 · 人物卡】' },
+  { name: 'tavern:player-persona', tags: ['player_persona'] },
   { name: 'tavern:card-system-prompt', tags: ['card_system'], heading: '【人物卡系统提示】' },
   { name: 'tavern:constant-worldbook', tags: ['lorebook_constant', 'constant_worldbook'], heading: '【常驻世界书】' }
 ])
@@ -21,7 +23,7 @@ export function stableSectionBody(name, text) {
   const section = STABLE_SECTIONS.find(item => item.name === name)
   const tag = section.tags.find(item => text.startsWith(`<${item}>\n`))
   if (tag) return promptSectionBody(tag, text)
-  return text.startsWith(section.heading + '\n') ? text.slice(section.heading.length + 1) : null
+  return section.heading && text.startsWith(section.heading + '\n') ? text.slice(section.heading.length + 1) : null
 }
 
 /** The card name of a frozen character card section in any of its envelopes. */
@@ -101,7 +103,7 @@ function sourceSections(text) {
     name: section.name,
     marker: section.tags.map(tag => `<${tag}>`).find(tag => text.includes(tag + '\n')) || section.heading
   }))
-  const starts = boundaries.map(function (boundary) {
+  const starts = boundaries.filter(boundary => boundary.marker).map(function (boundary) {
     return { ...boundary, index: text.indexOf(boundary.marker) }
   }).filter(function (boundary) { return boundary.index >= 0 }).sort(function (left, right) { return left.index - right.index })
   if (starts.length === 0) return [{ name: 'tavern:session-context', text }]
@@ -117,11 +119,21 @@ function sourceSections(text) {
   return sections
 }
 
+/** Project historical snapshots for generation without changing their stored contents. */
+export function withoutLongTermPreference(value) {
+  const text = str(value)
+  if (!text.includes('<user_preferences>') && !text.includes('【用户已确认的长期偏好】')) return text
+  const body = text.replace(/(?:^|\n)<user_preferences>[\s\S]*?<\/user_preferences>(?=\r?\n|$)/g, '').trim()
+  return body.includes('【用户已确认的长期偏好】') || body.includes('<user_preferences>')
+    ? sourceSections(body.replaceAll('\r\n', '\n')).filter(section => section.name !== USER_PREFERENCE_SECTION).map(section => section.text).join('\n\n')
+    : body
+}
+
 /** Read the immutable snapshot from original events, even after its Surface node was compacted. */
 export function readSessionStablePrefix(session) {
   if (!session) return null
   let legacy = null, fixed = null
-  for (const event of sessionEvents(session)) {
+  for (const event of sessionScanState(session).stablePrefixEvents) {
     const record = messageRecord(event)
     if (!record) continue
     if (hasReleasedSnapshot(record.message) || typeof record.message.source.fixedSystemText === 'string') {
@@ -157,13 +169,16 @@ function fixedContextMessage(session, text) {
 export async function ensureSessionStablePrefix(session, text, storage, revision = 0) {
   ensureSessionSystemHead(session)
   const existing = readSessionStablePrefix(session)
-  if (existing && revision > existing.revision && str(text).trim()) {
-    const message = fixedContextMessage(session, str(text).trim())
+  const trimmed = str(text).trim()
+  if (existing && revision > existing.revision && trimmed) {
+    // 前缀正文未变化时不追加重复的 revision 事件，避免向轨迹插入空消息打断 Prompt Cache。
+    if (trimmed === existing.text && hasReleasedSnapshot(existing.message)) return existing
+    const message = fixedContextMessage(session, trimmed)
     message.id += ':revision-' + revision
     return messageRecord(appendSessionEvent(session, 'user/message', message, { surfaceOp: 'append' }))
   }
   if (existing) {
-    const activeLegacy = sessionEvents(session).find(event => messageRecord(event)?.message.content.length && session.surface?.nodes.includes(event.seq))
+    const activeLegacy = sessionScanState(session).stablePrefixEvents.find(event => messageRecord(event)?.message.content.length && session.surface?.nodes.includes(event.seq))
     const needsSnapshot = !hasReleasedSnapshot(existing.message)
     if (needsSnapshot || activeLegacy) {
       // Old EJS prefixes used the saved play-card snapshot at the request boundary.
@@ -193,11 +208,17 @@ export async function ensureSessionStablePrefix(session, text, storage, revision
 }
 
 /** Native system assembly is the only model-visible owner of fixed background. */
-export function sessionStablePrefixSections(session, openingText = '') {
+export function sessionStablePrefixSections(session, openingText = '', chat = null) {
   const prefix = readSessionStablePrefix(session)
+  const stored = prefix?.message?.source
+  const text = Array.isArray(stored?.sections) && stored.sections.length && typeof stored.fixedSystemText !== 'string'
+    ? sectionText({ source: { sections: stored.sections.filter(section => section?.name !== USER_PREFERENCE_SECTION) } })
+    : prefix?.text ?? openingText
+  const active = withoutLongTermPreference(text)
   // Imports prepare their events before a native Session is published.
-  const sections = prefix ? sourceSections(prefix.text) : openingText ? sourceSections(openingText) : []
-  const directory = sessionVariableDirectorySection(session)
+  const sections = active ? sourceSections(active) : []
+  const rawDirectory = sessionVariableDirectorySection(session)
+  const directory = chat ? projectVariableDirectorySection(rawDirectory, chat) : rawDirectory
   return directory ? [...sections, directory] : sections
 }
 

@@ -17,6 +17,30 @@ export function figureImageReferenceMedia(extension) {
   return [extension?.referenceImage, ...(extension?.outfits || []).map(outfit => outfit?.characterOutfitImage)].map(image => image?.media).filter(Boolean)
 }
 
+const FIGURE_COLORS = ['#a3508d','#3e6daf','#a85b30','#267856','#8051b0','#aa4958','#26788a','#85702a','#806145','#47713e','#6066b0','#b04473']
+
+// Select the colour farthest from its closest neighbour (red-mean RGB distance).
+export function allocateFigureColor(used) {
+  const rgb = hex => [1,3,5].map(index => parseInt(hex.slice(index,index+2),16))
+  const distance = ([r,g,b], [x,y,z]) => {
+    const mean = (r+x)/2
+    return (2+mean/256)*(r-x)**2 + 4*(g-y)**2 + (2+(255-mean)/256)*(b-z)**2
+  }
+  const neighbours = [...used].filter(Boolean).map(rgb)
+  let best = FIGURE_COLORS[0], clearance = -1
+  const consider = color => {
+    const point = rgb(color)
+    const score = neighbours.reduce((nearest, other) => Math.min(nearest,distance(point,other)), Infinity)
+    if (score > clearance) {best = color; clearance = score}
+  }
+  for (const color of FIGURE_COLORS) consider(color)
+  // Large casts can exhaust the curated colours; keep looking for an unused shade.
+  if (!clearance) for (let r = 32; r <= 192; r += 16) for (let g = 48; g <= 128; g += 16) for (let b = 48; b <= 192; b += 16) {
+    if (Math.max(r,g,b)-Math.min(r,g,b) >= 40) consider('#'+[r,g,b].map(n => n.toString(16)).join(''))
+  }
+  return best
+}
+
 // no 优先级 — the lamp mode is the whole figure recall.
 export function validateFigureRecall(value, path = '$') {
   shape(value, ['mode'], ['mode'], path)
@@ -32,6 +56,27 @@ function avatarCrop(value, path) {
   shape(value, ['x', 'y', 'w', 'h'], ['x', 'y', 'w', 'h'], path)
   for (const key of ['x', 'y', 'w', 'h']) check(Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= 1, path + '.' + key)
   check(value.w > 0 && value.h > 0 && value.x + value.w <= 1 && value.y + value.h <= 1, path, 'Crop must fit within the sprite')
+}
+// 动态立绘: a direct image's looping video - a 视频 entry of the same pack whose frames carry their alpha on the right
+// (stageVideo alpha 'right'), drawn over rect [x, y, w, h] (still canvas px) in place of the still while it plays - and
+// optionally talk, a second such entry over the same rect that plays while the figure speaks (its mouth, jaw and blinks
+// are the video's own). Both start and end on the still's pose. The still stays the image: its size, anatomy, crops and
+// avatar are the still's. into: per other image of the outfit that also has its videos, the transition into it - one such
+// entry over its own rect (the outfit's stills share one canvas) that starts on this still's pose and ends on that one's,
+// played once when the figure changes from this image to that one.
+function spriteVideoRect(value, path) {
+  array(value, path, 4)
+  check(value.length === 4 && value.every(Number.isInteger) && value[0] >= 0 && value[1] >= 0 && value[2] > 0 && value[3] > 0 && value.every(n => n <= 16384), path, 'Expected [x, y, width, height] in still pixels')
+}
+function spriteVideo(value, path) {
+  shape(value, ['video', 'talk', 'rect', 'into'], ['video', 'rect'], path)
+  validateShortId(value.video, path + '.video')
+  if (value.talk !== undefined) validateShortId(value.talk, path + '.talk')
+  spriteVideoRect(value.rect, path + '.rect')
+  if (value.into !== undefined) record(value.into, path + '.into', (edge, q, image) => {
+    validateStateId(image, q); shape(edge, ['video', 'rect'], ['video', 'rect'], q)
+    validateShortId(edge.video, q + '.video'); spriteVideoRect(edge.rect, q + '.rect')
+  })
 }
 export function validateAnatomy(value, path = '$') {
   const coordinates = ['figureTop', 'headTop', 'chin', 'feet', 'visibleBottom', 'supportX']
@@ -126,7 +171,7 @@ export function validateFigure(value, path = '$', voiceLibrary) {
   unique(value.outfits.map(outfit => outfit.key), path + '.outfits')
   value.outfits.forEach((outfit, index) => {
     const p = path + '.outfits[' + index + ']'
-    validateShortId(outfit.key, p + '.key'); shape(outfit, ['key', 'label', 'enabled', 'defaultEmotion', 'fallbackEmotions', 'fallbackTo', 'genPrompts', 'genRecords', 'recall', 'guidance', 'remark', 'outfitAppearance', 'settei', 'setteiParentVersion', 'live2d', 'spine', 'sprite', 'avatars', 'avatarCrop', 'extensions'], ['key', 'label', 'enabled'], p)
+    validateShortId(outfit.key, p + '.key'); shape(outfit, ['key', 'label', 'enabled', 'defaultEmotion', 'fallbackEmotions', 'fallbackTo', 'genPrompts', 'genRecords', 'recall', 'guidance', 'remark', 'outfitAppearance', 'settei', 'setteiParts', 'setteiParentVersion', 'live2d', 'spine', 'sprite', 'avatars', 'avatarCrop', 'extensions'], ['key', 'label', 'enabled'], p)
     text(outfit.label, p + '.label'); bool(outfit.enabled, p + '.enabled')
     validateOutfitEmotions(value,outfit,p)
     // optional 使用情景 — when the director should switch to this outfit.
@@ -134,6 +179,11 @@ export function validateFigure(value, path = '$', voiceLibrary) {
     if (outfit.guidance !== undefined) text(outfit.guidance, p + '.guidance', 80, 0)
     if (outfit.outfitAppearance !== undefined) check(typeof outfit.outfitAppearance === 'string' && outfit.outfitAppearance.length <= 4000, p + '.outfitAppearance')
     if (outfit.settei !== undefined) validateHash(outfit.settei, p + '.settei')
+    // The settei is one or two sheets: settei the four views, setteiParts the eye and the pieces over the colour card.
+    if (outfit.setteiParts !== undefined) {
+      validateHash(outfit.setteiParts, p + '.setteiParts')
+      check(Boolean(outfit.settei), p + '.setteiParts', 'A parts sheet requires the four-view sheet')
+    }
     if (outfit.setteiParentVersion !== undefined) {
       text(outfit.setteiParentVersion, p + '.setteiParentVersion', 160)
       check(Boolean(outfit.settei), p + '.setteiParentVersion', 'Parent version requires an outfit board')
@@ -156,7 +206,8 @@ export function validateFigure(value, path = '$', voiceLibrary) {
     }
     if (outfit.sprite !== undefined) {
       const imageFields = value.schemaVersion === 2 ? ['imagePools'] : []
-      shape(outfit.sprite, ['manifestKey', 'assets', 'avatarCrop', 'avatarCropAuto', 'anatomy', ...imageFields], ['manifestKey', 'assets', ...imageFields], p + '.sprite'); validateShortId(outfit.sprite.manifestKey)
+      shape(outfit.sprite, ['manifestKey', 'assets', 'avatarCrop', 'avatarCropAuto', 'anatomy', 'videos', ...imageFields], ['manifestKey', 'assets', ...imageFields], p + '.sprite'); validateShortId(outfit.sprite.manifestKey)
+      if (outfit.sprite.videos !== undefined) record(outfit.sprite.videos, p + '.sprite.videos', (value, q, image) => { validateStateId(image, q); spriteVideo(value, q) })
       if (value.schemaVersion === 2) {
         validateStateImagePools(outfit.sprite.imagePools,{states:value.emotions || [],fallbackTo:outfit.fallbackTo},p + '.sprite.imagePools')
         check(imageContract.stateImagePool(outfit,outfit.defaultEmotion),p + '.defaultEmotion','Default must have an image pool','MISSING_DEPENDENCY')
@@ -172,7 +223,6 @@ export function validateFigure(value, path = '$', voiceLibrary) {
     })
   })
   validateHeadRelativeAnatomies(value, path + '.outfits')
-  if (!value.outfits.length) check(value.heightCm === undefined, path + '.heightCm', 'Voice-only figure has no height')
   return value
 }
 // Whole-pack structural closure. P1 additionally verifies actual bytes/decoded sizes/model3 paths.
@@ -195,11 +245,12 @@ export function validateFigureClosure(manifest, figures, sprites) {
     check(['audio/wav','audio/mpeg'].includes(manifest.blobs[ref.media]?.mime), '$.voiceLibrary', 'References require WAV or MP3 media', 'MISSING_DEPENDENCY')
   }
   for (const figure of Object.values(figures)) {
-    if (figure.identitySettei) blob(figure.identitySettei.board, 'image/')
+    if (figure.identitySettei) { blob(figure.identitySettei.board, 'image/'); if (figure.identitySettei.parts) blob(figure.identitySettei.parts, 'image/') }
     for (const outfit of figure.outfits) {
       if (outfit.live2d) check(manifest.bundles[outfit.live2d.bundleKey]?.kind === 'live2d', '$.outfits.live2d', 'Missing Live2D bundle', 'MISSING_DEPENDENCY')
       if (outfit.spine) check(manifest.bundles[outfit.spine.bundleKey]?.kind === 'spine', '$.outfits.spine', 'Missing Spine bundle', 'MISSING_DEPENDENCY')
       if (outfit.settei) blob(outfit.settei, 'image/')
+      if (outfit.setteiParts) blob(outfit.setteiParts, 'image/')
       for (const hash of Object.values(outfit.avatars || {})) blob(hash, 'image/')
       if (!outfit.sprite) continue
       const sprite = sprites[outfit.sprite.manifestKey]
@@ -212,12 +263,29 @@ export function validateFigureClosure(manifest, figures, sprites) {
       check(imageContract.spriteUsesImages(sprite) === (figure.schemaVersion === 2),'$.outfits.sprite','Figure and sprite image schemas must agree')
       if (figure.schemaVersion === 2) {
         for (const pool of Object.values(outfit.sprite.imagePools)) for (const id of pool.imageIds) check(Object.hasOwn(images,id),'$.outfits.sprite.imagePools','Pool member must name an image','MISSING_DEPENDENCY')
-        for (const id of Object.keys(outfit.avatars || {})) check(Object.hasOwn(images,id),'$.outfits.avatars.'+id,'Avatar must name an image','MISSING_DEPENDENCY')
+        // an avatar is the head of one image, or the head shot of a 差分 that has no picture in this outfit
+        const states = new Set((figure.emotions || []).map(row => row.id))
+        for (const id of Object.keys(outfit.avatars || {})) check(Object.hasOwn(images,id) || states.has(id) && !outfit.sprite.imagePools[id],'$.outfits.avatars.'+id,'Avatar must name an image or a 差分 without pictures','MISSING_DEPENDENCY')
       } else {
         const emotionIds = new Set((figure.emotions || []).map(row => row.id))
         for (const emotion of Object.keys(images)) check(emotionIds.has(emotion), '$.outfits.sprite.emotions.' + emotion, 'Sprite emotion is not registered on its figure', 'MISSING_DEPENDENCY')
       }
-      for (const key of ['avatarCrop', 'avatarCropAuto', 'anatomy']) for (const image of Object.keys(outfit.sprite[key] || {})) check(Object.hasOwn(images, image), '$.outfits.sprite.' + key, 'Measurements belong to a direct image', 'MISSING_DEPENDENCY')
+      for (const key of ['avatarCrop', 'avatarCropAuto', 'anatomy', 'videos']) for (const image of Object.keys(outfit.sprite[key] || {})) check(Object.hasOwn(images, image), '$.outfits.sprite.' + key, 'Measurements belong to a direct image', 'MISSING_DEPENDENCY')
+      for (const [image, {video, talk, rect, into}] of Object.entries(outfit.sprite.videos || {})) {
+        const p = '$.outfits.sprite.videos.' + image
+        const uses = [['video', video, rect], ['talk', talk, rect]]
+        for (const [target, edge] of Object.entries(into || {})) {
+          check(target !== image && Object.hasOwn(outfit.sprite.videos, target), p + '.into.' + target, 'A transition leads into another image of the outfit that has its own videos', 'MISSING_DEPENDENCY')
+          uses.push(['into.' + target + '.video', edge.video, edge.rect])
+        }
+        for (const [key, id, area] of uses) {
+          if (id === undefined) continue
+          const entry = manifest.assets.find(row => row.kind === 'videos' && row.id === id), q = p + '.' + key
+          check(entry, q, 'Missing video entry: ' + id, 'MISSING_DEPENDENCY')
+          check(entry.alpha === 'right', q, 'A figure video carries its alpha on the right half (alpha: right)')
+          check(Math.abs(area[2] / area[3] - entry.size[0] / entry.size[1]) <= 0.01 * entry.size[0] / entry.size[1], q, 'The rect and the video differ in aspect ratio')
+        }
+      }
     }
     for (const hash of figureImageReferenceMedia(figure.extensions?.[FIGURE_IMAGE_EXTENSION])) blob(hash, 'image/')
   }

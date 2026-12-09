@@ -1,4 +1,6 @@
 import { join } from 'node:path'
+import { credentialRef } from './providers/params.js'
+import { createMusicGeneration } from './music.js'
 import { installSettingsSection, settingsSectionProvider } from './shared/native-settings.js'
 import { installTtsSettingsMigration } from './settings-config.js'
 export { Config } from './settings-config.js'
@@ -21,7 +23,10 @@ export function apply(ctx, config = {}) {
   const cacheLimits = value => ({maxBytes:value.cacheMaxGB * 1024 ** 3, maxAgeDays:value.cacheMaxAgeDays})
   const cache = createCache({dataDir:config.dataDir,...cacheLimits(entry),onBoot:row => ctx.logger.info('TAVERN_BOOT %s',JSON.stringify(row))})
   const tts = createTts({ profileId:config.profileId, dataDir:config.dataDir,
-    cache, reading:() => readingOf(source()), globalReadings:() => readings.activeEntries() })
+    cache, reading:() => readingOf(source()), globalReadings:() => readings.activeEntries(),
+    // One line per spoken line in the host log (stdout, like [dsh-tavern.phone-directory]; ctx.logger info is not kept
+    // there): where its wait went, step by step (ms from the request to each step; see service.js synthesize).
+    onTiming:row => console.info('[dsh-tts.timing]',JSON.stringify(row)) })
   // 'readingChanged' fires once per real change, whether written through setReading or edited in the settings document.
   let lastReading = canonical(readingOf(source()))
   function syncReading() {
@@ -31,9 +36,12 @@ export function apply(ctx, config = {}) {
   const samples = config.dataDir ? createSampleCache({dataDir:config.dataDir}) : undefined
   // Pilot files and its cumulative budget follow the host's stable plugin data directory.
   const modelEndpoints = createModelEndpoints({credentials:() => ctx.get('credentials'), settings:() => ctx.get('settings')})
-  const services = createServiceSettings({ tts, samples, pilotBudgetRoot:config.dataDir, get:() => source(), changed:() => tts.servicesChanged(), credentials:() => ctx.get('credentials'), warn:message => ctx.logger.warn(message),
+  const services = createServiceSettings({ tts, samples, localModels:url => ctx.get('localSpeechModels')?.list(url), pilotBudgetRoot:config.dataDir, get:() => source(), changed:() => tts.servicesChanged(), credentials:() => ctx.get('credentials'), warn:message => ctx.logger.warn(message),
     replace: async value => { const settings = settingsSectionProvider(ctx, 'tts'); if (!settings) fail('SETTINGS_UNAVAILABLE'); await settings.replace('tts',validateSettings(value),settings.describe().find(row => row.ns === 'tts')?.revision) },
   })
+  // 音乐生成 (music.js): the saved music services, their keys from the host's credentials.
+  ctx.provide('musicGeneration', createMusicGeneration({providers:() => source().providers,
+    key:async p => (await ctx.get('credentials')?.resolve(credentialRef(p.id, 'key')))?.value}))
   // The one write of tts.reading (the 配音 page through ttsControl, the stage's one-time migration on the host).
   tts.setReading = async patch => {
     const next = patchReading(source().reading, patch)
@@ -141,15 +149,17 @@ export function apply(ctx, config = {}) {
       case 'setReading': return tts.setReading(args)
       case 'capabilities': return tts.capabilities()
       case 'settings': return { ...source(), providers:await services.list() }
-      case 'services': return { configured:await services.list(), running:await runningStatus(await tts.listServices()) }
+      case 'services': return { configured:await services.list(), running:runningStatus(await tts.listServices()) }
       case 'voiceServices': return services.voiceServices()
       case 'providerKinds': return services.kinds()
       case 'listRecommendedFishVoices': return services.listRecommendedFishVoices(args)
       case 'validateFishVoice': return services.validateFishVoice(args)
       case 'searchFishVoices': return services.searchFishVoices(args)
+      case 'searchPresetVoices': return services.searchPresetVoices(args)
       case 'fishSample': return services.fishSample(args)
       case 'voicePilot': return services.voicePilot(args)
       case 'voiceSynth': return services.voiceSynth(args)
+      case 'voiceSynthExport': return services.voiceSynthExport(args)
       case 'credentialNames': return services.credentialNames()
       case 'voiceModelStatus': return services.voiceModelStatus(args)
       case 'validateVoiceModel': return services.validateVoiceModel(args)
@@ -162,11 +172,12 @@ export function apply(ctx, config = {}) {
       case 'saveService': return services.save(args)
       case 'deleteService': return services.delete(args)
       case 'useEndpoint': return services.useEndpoint(args)
+      case 'addEndpoint': return services.addEndpoint(args)
       case 'renameEndpoint': return services.renameEndpoint(args)
       case 'forgetEndpoint': return services.forgetEndpoint(args)
       case 'clearEndpoints': return services.clearEndpoints(args)
-      // 设置 › 模型's 最近用过的网址 (model-endpoints.js): list · use · rename · forget · clear
-      case 'modelEndpoints': if (!['list','use','rename','forget','clear'].includes(args.op)) fail('INVALID_INPUT'); return modelEndpoints[args.op](args)
+      // 设置 › 模型's 最近用过的网址 (model-endpoints.js): list · use · forget · clear
+      case 'modelEndpoints': if (!['list','use','forget','clear'].includes(args.op)) fail('INVALID_INPUT'); return modelEndpoints[args.op](args)
       // how many figures speak with a service (the registered usage sources); asked before deleting one in use.
       case 'serviceUsage': return {count:(await tts.inspectUsage(id(args.id))).reduce((n,u) => n + u.count,0)}
       case 'testService': return services.test(args)

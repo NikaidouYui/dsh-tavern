@@ -1,10 +1,10 @@
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { createWriteStream, constants } from 'node:fs'
-import { mkdir, lstat, rename, rm, link, copyFile } from 'node:fs/promises'
+import { createReadStream, createWriteStream, constants } from 'node:fs'
+import { mkdir, lstat, open, rename, rm, link, copyFile } from 'node:fs/promises'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { check } from '../asset-packs/common.js'
+import { check, spoolFileStamp } from '../asset-packs/common.js'
 import { absent, checkedPath } from './storage-path.js'
 
 // Like pack storage, one process owns a profile. All handles share its publication gate.
@@ -38,32 +38,61 @@ export function createMediaStore({ root, linkFile = link, copyOnly = process.env
     try { await operation } finally { if (pending.get(ref.sha256) === operation) pending.delete(ref.sha256) }
   }
   // ref is host-only: a previously validated descriptor, never an untrusted declared hash.
-  // Byte inputs reuse it without hashing again; new streams derive their identity once.
+  // Byte inputs reuse it without hashing again; streams verify their identity while being written.
   async function put(source, { maxBytes = Infinity, ref } = {}) {
+    const byteInput = source instanceof Uint8Array
     if (ref) {
       validate(ref)
-      check(source instanceof Uint8Array && source.byteLength === ref.size, '$.ref', 'Media byte size mismatch', 'FILE_CLOSURE_MISMATCH')
+      check(!byteInput || source.byteLength === ref.size, '$.ref', 'Media byte size mismatch', 'FILE_CLOSURE_MISMATCH')
       check(ref.size <= maxBytes, '$.ref', 'Media exceeds budget', 'LIMIT_EXCEEDED')
-      if (await resolve(ref)) return { sha256: ref.sha256, size: ref.size }
+      if (byteInput && await resolve(ref)) return { sha256: ref.sha256, size: ref.size }
     }
     const temporary = await locate('tmp/' + randomUUID())
     await mkdir(path.dirname(temporary), { recursive: true })
-    const hash = ref ? null : createHash('sha256')
+    const hash = ref && byteInput ? null : createHash('sha256')
     let size = 0
     const meter = new Transform({ transform(chunk, _encoding, done) {
       size += chunk.length
       if (size > maxBytes) { done(Object.assign(new Error('Media exceeds budget'), { code: 'LIMIT_EXCEEDED' })); return }
+      if (ref && size > ref.size) { done(Object.assign(new Error('Media byte size mismatch'), { code: 'FILE_CLOSURE_MISMATCH' })); return }
       hash?.update(chunk); done(null, chunk)
     } })
     try {
-      await pipeline(source instanceof Uint8Array ? Readable.from([source]) : source, meter, createWriteStream(temporary, { flags: 'wx', flush: true }))
-      const stored = { sha256: ref?.sha256 || hash.digest('hex'), size }
+      await pipeline(byteInput ? Readable.from([source]) : source, meter, createWriteStream(temporary, { flags: 'wx', flush: true }))
+      const stored = { sha256: hash ? hash.digest('hex') : ref.sha256, size }
+      if (ref) {
+        check(size === ref.size, '$.ref', 'Media byte size mismatch', 'FILE_CLOSURE_MISMATCH')
+        check(stored.sha256 === ref.sha256, '$.ref', 'Media content hash mismatch', 'CONTENT_HASH_MISMATCH')
+      }
       await publish(temporary, stored)
       return stored
     } finally {
       // Never remove published objects: another pack may already reference them.
       await rm(temporary, { force: true })
     }
+  }
+  // The import spool is private and stays read-only until its preview releases it.
+  async function putSpooled(file, { ref, maxBytes = Infinity, stamp }) {
+    validate(ref)
+    check(ref.size <= maxBytes, '$.ref', 'Media exceeds budget', 'LIMIT_EXCEEDED')
+    if (await resolve(ref)) return { sha256: ref.sha256, size: ref.size }
+    const copy = () => put(createReadStream(file), { ref, maxBytes })
+    if (copyOnly || !stamp) return copy()
+    const source = await lstat(file, { bigint: true })
+    if (!source.isFile() || source.size !== BigInt(ref.size) || spoolFileStamp(source) !== stamp) return copy()
+    const temporary = await locate('tmp/' + randomUUID())
+    await mkdir(path.dirname(temporary), { recursive: true })
+    try { await linkFile(file, temporary) }
+    catch (error) { if (error.code === 'EEXIST') throw error; return copy() }
+    try {
+      const info = await lstat(temporary, { bigint: true })
+      // Creating a link can change ctime. The linked file must still be the same inode with the same bytes.
+      if (!info.isFile() || info.dev !== source.dev || info.ino !== source.ino || info.size !== source.size || info.mtimeNs !== source.mtimeNs) return copy()
+      const handle = await open(temporary, 'r+')
+      try { await handle.sync() } finally { await handle.close() }
+      await publish(temporary, ref)
+      return { sha256: ref.sha256, size: ref.size }
+    } finally { await rm(temporary, { force: true }) }
   }
   async function materialize(ref, target) {
     const source = await resolve(ref)
@@ -83,5 +112,5 @@ export function createMediaStore({ root, linkFile = link, copyOnly = process.env
     await copyFile(source.absolutePath, target, constants.COPYFILE_EXCL)
     return { mode: 'copy', savedBytes: 0 }
   }
-  return Object.freeze({ put, resolve, materialize })
+  return Object.freeze({ put, putSpooled, resolve, materialize })
 }

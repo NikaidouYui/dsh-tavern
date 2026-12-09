@@ -10,6 +10,7 @@ import {validateAudienceContent} from '../shared/audience.js'
 import {validateAssetVariants} from '../shared/asset-variants.js'
 import {ASSET_CONTENT_FIELDS,assetContents,assetContentMedia} from '../shared/asset-variant-content.js'
 import { validateAssetRef } from './common.js'
+import { validGenStyle, genStyleId, validateGenStyleValue, validateCarriedStyles } from './gen-style.js'
 import widgetContract from '../shared/widget-schema.cjs'
 import widgetTheme from '../shared/widget-theme.cjs'
 import audioCategories from '../shared/audio-categories.cjs'
@@ -74,13 +75,13 @@ const PENDING_MEDIA_KINDS = ['backgrounds', 'cg', 'props', 'music', 'sfx', 'ambi
 const contentFields = kind => PENDING_MEDIA_KINDS.includes(kind) && !ASSET_CONTENT_FIELDS[kind].includes('pendingMedia') ? [...ASSET_CONTENT_FIELDS[kind], 'pendingMedia'] : ASSET_CONTENT_FIELDS[kind]
 export function validateAsset(value, path = '$') {
   assertJson(value)
-  // a standalone skin entry is only an imported theme — no 启用 / 关闭 state.
+  // a standalone skin entry's 启用 / 关闭 (enabled) is optional: skins imported before it existed carry none and stay on.
   const common = value?.kind === 'skins' ? ['kind', 'id', 'name', 'recall', 'directorNote'] : ['kind', 'id', 'name', 'enabled', 'recall', 'directorNote']
   check(value && ASSET_KINDS.includes(value.kind), path + '.kind')
-  shape(value, [...common, ...(value.kind === 'skins' ? [] : ['skin']), 'remark', ...(value.kind === 'props' ? ['inventoryId'] : []), ...metadata.filter(field=>!value.variants || !ASSET_CONTENT_FIELDS[value.kind].includes(field)), ...(value.variants ? ['variants'] : contentFields(value.kind))], common, path)
+  shape(value, [...common, ...(value.kind === 'skins' ? ['enabled'] : ['skin']), 'remark', ...(value.kind === 'props' ? ['inventoryId'] : []), ...metadata.filter(field=>!value.variants || !ASSET_CONTENT_FIELDS[value.kind].includes(field)), ...(value.variants ? ['variants'] : contentFields(value.kind))], common, path)
   if (value.skin !== undefined) validateShortId(value.skin, path + '.skin')
   if (value.inventoryId !== undefined) text(value.inventoryId, path + '.inventoryId', 256)
-  validateShortId(value.id, path + '.id'); text(value.name, path + '.name'); if (value.kind !== 'skins') bool(value.enabled, path + '.enabled')
+  validateShortId(value.id, path + '.id'); text(value.name, path + '.name'); if (value.kind !== 'skins' || value.enabled !== undefined) bool(value.enabled, path + '.enabled')
   if (value.remark !== undefined) check(typeof value.remark === 'string', path + '.remark')
   validateCopiedFrom(value.extensions,value.kind,path + '.extensions')
   validateRecall(value.recall, path + '.recall', 2, {when: !UNRECALLED_KINDS.includes(value.kind)}); text(value.directorNote, path + '.directorNote', 300, 0); validateMetadata(value, path)
@@ -147,8 +148,10 @@ export function validateAssetContent(kind, content, path = '$') {
   // authored gain never relaxes playback true-peak protection.
   if (value.gainDb !== undefined) check(Number.isFinite(value.gainDb) && value.gainDb >= -18 && value.gainDb <= 8, path + '.gainDb')
   if (value.loudness !== undefined) {
-    shape(value.loudness, ['v', 'lufs', 'peak'], ['v', 'lufs', 'peak'], path + '.loudness')
+    shape(value.loudness, ['v', 'lufs', 'peak', 'lra', 'brightnessDb', 'durationMs'], ['v', 'lufs', 'peak'], path + '.loudness')
     check(value.loudness.v === 1, path + '.loudness.v')
+    for (const [key, max] of [['lra', 60], ['brightnessDb', 5], ['durationMs', Infinity]]) if (value.loudness[key] !== undefined)
+      check(Number.isFinite(value.loudness[key]) && value.loudness[key] >= 0 && value.loudness[key] <= max, path + '.loudness.' + key)
     for (const [key, max] of [['lufs', 10], ['peak', 20]]) check(Number.isFinite(value.loudness[key]) && value.loudness[key] >= -100 && value.loudness[key] <= max, path + '.loudness.' + key)
   }
   if (value.gainDb > 0) check(value.loudness !== undefined, path + '.loudness', 'Positive SFX gain requires a measured loudness and true peak')
@@ -171,21 +174,19 @@ export function validateAssetContent(kind, content, path = '$') {
   }
   return content
 }
-// the pack's default style for generated pictures: the id of a style preset of the image plugin (its text and name live
-// there). Packs written before that store one of the four former ids; they read as the plugin presets that replaced them.
-const LEGACY_GEN_STYLES = Object.freeze({clean:'galgame-clean', anime:'galgame-anime', polished:'galgame-polished', none:'no-style'})
+// The pack's 画风 (genStyle, styles) and its one resolution are gen-style.js's. The portable asset CLI names one style id
+// per request: packGenStyle reads it, former ids as their presets, none as 干净低细节.
 export const PACK_GEN_STYLE_DEFAULT = 'galgame-clean'
 export function packGenStyle(value) {
-  return value === undefined ? PACK_GEN_STYLE_DEFAULT : LEGACY_GEN_STYLES[value] ?? value
+  return value === undefined ? PACK_GEN_STYLE_DEFAULT : genStyleId(value)
 }
-export function validGenStyle(value) {
-  return typeof value === 'string' && /^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*$/.test(value) && value.length <= 80
-}
+export { validGenStyle }
 export function validatePackManifest(value, path = '$') {
   assertJson(value)
   const required = ['format', 'schemaVersion', 'id', 'name', 'contentHash', 'assets', 'figures', 'sprites', 'bundles', 'blobs', 'files']
-  shape(value, [...required, ...metadata, 'voiceLibrary', 'tagIcons', 'genStyle', 'backgroundStyle', 'stageSkin'], required, path)
-  if (value.genStyle !== undefined) check(validGenStyle(value.genStyle), path + '.genStyle', 'Unknown style id')
+  shape(value, [...required, ...metadata, 'voiceLibrary', 'tagIcons', 'genStyle', 'styles', 'backgroundStyle', 'stageSkin'], required, path)
+  if (value.genStyle !== undefined) validateGenStyleValue(value.genStyle, path + '.genStyle')
+  if (value.styles !== undefined) validateCarriedStyles(value.styles, path + '.styles')
   // `stageSkin` is the retired pack default skin: a card's skin is its own value, then the global default, then classic
   // (card-stage-settings.js cardStageSkin). An older pack keeps it as stored and it is still shape-checked, but nothing reads it.
   if (value.stageSkin !== undefined) validateShortId(value.stageSkin, path + '.stageSkin')
@@ -270,8 +271,12 @@ export function validatePackManifest(value, path = '$') {
       if (asset.kind === 'entrances' && content.bundleKey !== undefined)
         check(value.bundles[content.bundleKey]?.kind === 'entrance' && value.bundles[content.bundleKey].entry === entranceContract.stageEntranceFiles(content.entrance)[0],path+'.assets','Missing entrance bundle','MISSING_DEPENDENCY')
       // The video an entrance plays is a 视频 entry of the same pack.
-      if (asset.kind === 'entrances' && content.entrance.layers.video)
-        check(value.assets.some(row => row.kind === 'videos' && row.id === content.entrance.layers.video.asset),path+'.assets','Missing video entry: '+content.entrance.layers.video.asset,'MISSING_DEPENDENCY')
+      if (asset.kind === 'entrances' && content.entrance.layers.video) {
+        const video = value.assets.find(row => row.kind === 'videos' && row.id === content.entrance.layers.video.asset)
+        check(video,path+'.assets','Missing video entry: '+content.entrance.layers.video.asset,'MISSING_DEPENDENCY')
+        // The page player shows a video as it is: a figure video's matte half is for the stage's figures only.
+        check((video.alpha ?? 'none') === 'none',path+'.assets','An entrance plays an opaque video, not a figure video (alpha: right): '+video.id)
+      }
       // A video's bundle holds it (its entry) and its poster.
       if (asset.kind === 'videos')
         check(value.bundles[content.bundleKey]?.kind === 'video' && value.bundles[content.bundleKey].entry === content.entry,path+'.assets','Missing video bundle','MISSING_DEPENDENCY')

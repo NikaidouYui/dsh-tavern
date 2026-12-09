@@ -1,4 +1,4 @@
-import { markSurfaceEditTurn, openTurnStep, releaseOpeningTurn, sessionEvents } from './session-events.js'
+import { sessionEvents } from './session-events.js'
 import { createSessionSurfaceMutator } from './session-surface-mutations.js'
 import { createRoundAnchorResolver, roundAnchor, validAnchor } from './round-anchor.js'
 import { isCompactionCheckpoint } from './compaction-checkpoint.js'
@@ -25,19 +25,14 @@ function chatRounds(chat) {
       // Only the last adjacent user can pair with the next reply. Earlier users are
       // story messages in their own right, not lines to merge into that reply's input.
       if (pending) rounds.push({ ...pending, standalone: true })
-      pending = { messageIndex: index, turn: Number(message.turn) || 0, userText: String(message.text ?? '') }
+      pending = { messageIndex: index, userText: String(message.text ?? '') }
       continue
     }
     if (message?.role !== 'assistant') continue
-    const assistantTurn = Number(message.turn) || 0
-    if (pending && pending.turn > 0 && assistantTurn > 0 && pending.turn !== assistantTurn) {
-      rounds.push({ ...pending, standalone: true })
-      pending = null
-    }
     // The native reply holds the raw model output (sourceText) unless an edit wrote the
     // projected text; both are this round. Saved texts are trimmed, native ones may not be.
     const texts = new Set([message.text, message.sourceText, message.projectionText].filter(value => typeof value === 'string').map(value => value.trim()))
-    rounds.push({ messageIndex: index, turn: assistantTurn, greeting: message.greeting === true,
+    rounds.push({ messageIndex: index, turn: Number(message.turn) || 0, greeting: message.greeting === true,
       userText: pending?.userText ?? null, replyText: String(message.text ?? ''), texts, anchor: message.nativeAnchor })
     pending = null
   }
@@ -193,14 +188,10 @@ export function planNativeSurfaceRepair({ chat, events = [], nodes = [] }) {
 }
 
 /** Write a plan onto the surface: one replacement over the stale tail, then appends. */
-export function applyNativeSurfaceRepair(session, chat, plan, { repairId, perRound = false, seeded = false }) {
+export function applyNativeSurfaceRepair(session, chat, plan, { repairId }) {
   if (plan.status === 'intact') return { applied: false, anchors: [] }
   if (!/^[\w-]{1,100}$/.test(String(repairId || ''))) throw new Error('修复标识无效')
-  const events = sessionEvents(session)
-  const openingOpen = openTurnStep(events)
-  const reuseOpeningTurn = Boolean(perRound && seeded && openingOpen.turn === 1 && openingOpen.step === 1 && plan.rounds.length > 0)
-  if (perRound && openingOpen.turn !== null && !reuseOpeningTurn) throw new Error('按轮次修复原生表面前必须先闭合未结束回合')
-  let mutator = createSessionSurfaceMutator(session, events)
+  const mutator = createSessionSurfaceMutator(session, sessionEvents(session))
   const targets = (session.surface?.nodes || []).slice(plan.keep)
   let pending = targets.length > 0
   function write(type, data) {
@@ -213,95 +204,32 @@ export function applyNativeSurfaceRepair(session, chat, plan, { repairId, perRou
   const source = { kind: 'model', provider: 'dsh-tavern', model: 'native-repair' }
   const storySource = turn => Number.isSafeInteger(Number(turn)) && Number(turn) > 0 ? { ...source, tavernStoryTurn: Number(turn) } : source
   const anchors = []
-  let needSystemHead = session.header?.version >= 3 && plan.keep === 0 && (session.surface.nodes.length === 0 || targets.length > 0)
-  function writeSystemHead(turn, step) {
-    if (!needSystemHead) return
-    needSystemHead = false
-    write('system/message', { turn, step, message: {
-      id: 'tavern-system-head:' + session.id, role: 'system', content: [],
-      source: producerSource('@deepseek-ai/dsh-system-prompt', undefined, 'system'),
-    } })
-  }
-  function writeRound(index, round, stepTurn, step) {
-    const id = `tavern-native-repair:${repairId}:${index}`
-    const turn = round.turn
-    const roundTurn = Number(turn)
-    const repairMarker = seeded
-      ? {
-          id: repairId,
-          seeded: true,
-          ...(round.standalone ? { standalone: true } : {}),
-          ...(Number.isSafeInteger(roundTurn) && roundTurn > 0 ? { storyTurn: roundTurn } : {}),
-        }
-      : { id: repairId }
-    // 保留区之后若首轮仅含助手回复而待替换尾尚存：先写无副作用插件空占位替换旧尾，
-    // 确保随后每条真正可见的 assistant/message 均以 surfaceOp: 'append' 写入而不失真。
-    if (round.userText === null && pending) {
-      write('user/message', {
-        id: id + ':tombstone',
-        role: 'user',
-        content: [],
-        source: producerSource('dsh-tavern-context-window'),
-      })
+  // The repair runs between rounds, where no step is open: all its writes share one
+  // edit step. Each reply keeps its story turn in tavernStoryTurn (story alignment
+  // reads it), since its event carries the edit step's numbers.
+  mutator.editStep((turn, step) => {
+    if (session.header?.version >= 3 && session.surface.nodes.length === 0 && plan.rounds.length > 0) {
+      mutator.append('system/message', { turn, step, message: {
+        id: 'tavern-system-head:' + session.id, role: 'system', content: [],
+        source: producerSource('@deepseek-ai/dsh-system-prompt', undefined, 'system'),
+      } }, { surfaceOp: 'append' })
     }
-    const input = round.userText === null ? null : write('user/message', { id: id + ':input', role: 'user',
-      content: [{ type: 'text', text: round.userText }], source: { kind: 'user', repair: repairMarker } })
-    if (round.standalone) return
-    const reply = write('assistant/message', { turn: stepTurn, step, message: { id: round.greeting ? nativeOpeningMessageId(chat.id) : id + ':reply',
-      role: 'assistant', content: [{ type: 'text', text: round.replyText }], source: storySource(turn) } })
-    // The story turn belongs in the source marker; the anchor and display mapping
-    // locate the actual edit turn that the mutator assigned to this reply.
-    const replyTurn = Number(reply?.data?.turn) || stepTurn
-    anchors.push({ messageIndex: round.messageIndex, anchor: input ? roundAnchor(replyTurn, input, reply) : null, replyTurn })
-  }
-  function writeEmptyTail(turn, step) {
-    writeSystemHead(turn, step)
-    if (!pending) return
-    write('user/message', {
-      id: `tavern-native-repair:${repairId}:empty`,
-      role: 'user',
-      content: [],
-      source: producerSource('dsh-tavern-context-window'),
-    })
-  }
-  // 故事分叉初始化空白会话时按轮各自开启独立编辑回合，使轨迹视图按轮次逐轮显示历史。
-  // 已有对局的局部上下文修复仍保持单回合写入，避免推动既有轮号并维持行计划假设。
-  if (perRound && plan.rounds.length > 0) {
     for (const [index, round] of plan.rounds.entries()) {
-      if (index === 0 && reuseOpeningTurn) {
-        // 若 ensurePrefix 刚打开第 1 轮保留开场位且尚未闭合，直接把第 0 轮写入 turn 1 并闭合，避免原生轮号整体偏移 +1。
-        markSurfaceEditTurn(session, 1)
-        mutator.editStep((turn, step) => {
-          writeSystemHead(turn, step)
-          writeRound(index, round, turn, step)
-        })
-        releaseOpeningTurn(session)
-        if (plan.rounds.length > 1 || pending || needSystemHead) {
-          mutator = createSessionSurfaceMutator(session, sessionEvents(session))
-        }
-        continue
-      }
-      mutator.editStep((turn, step) => {
-        writeSystemHead(turn, step)
-        writeRound(index, round, turn, step)
-      })
+      const id = `tavern-native-repair:${repairId}:${index}`
+      const turn = round.turn
+      const input = round.userText === null ? null : write('user/message', { id: id + ':input', role: 'user',
+        content: [{ type: 'text', text: round.userText }], source: { kind: 'user', repair: { id: repairId } } })
+      if (round.standalone) continue
+      const reply = write('assistant/message', { turn, step: 1, message: { id: round.greeting ? nativeOpeningMessageId(chat.id) : id + ':reply',
+        role: 'assistant', content: [{ type: 'text', text: round.replyText }], source: storySource(turn) } })
+      // The story turn belongs in the source marker; the anchor and display mapping
+      // locate the actual edit turn that the mutator assigned to this reply.
+      const replyTurn = Number(reply?.data?.turn) || turn
+      anchors.push({ messageIndex: round.messageIndex, anchor: input ? roundAnchor(replyTurn, input, reply) : null, replyTurn })
     }
-    if (pending || needSystemHead) {
-      mutator.editStep((turn, step) => {
-        writeEmptyTail(turn, step)
-      })
-    }
-  } else {
-    // The repair runs between rounds, where no step is open: all its writes share one
-    // edit step. Each reply keeps its story turn in tavernStoryTurn (story alignment
-    // reads it), since its event carries the edit step's numbers.
-    mutator.editStep((turn, step) => {
-      writeSystemHead(turn, step)
-      for (const [index, round] of plan.rounds.entries()) writeRound(index, round, turn, step)
-      // A stale tail with nothing to write in its place: shadow it with an empty node.
-      if (pending) writeEmptyTail(turn, step)
-    })
-  }
+    // A stale tail with nothing to write in its place: shadow it with an empty node.
+    if (pending) write('assistant/message', { turn: 0, step: 1, message: { id: `tavern-native-repair:${repairId}:empty`, role: 'assistant', content: [], source } })
+  })
   return { applied: true, anchors }
 }
 
@@ -316,14 +244,13 @@ export function repairNativeSurface(session, chat, options) {
  * reconcile repairs again. Returns false when there is nothing to write. */
 export function recordNativeSurfaceRepair(current, repaired, anchors) {
   let changed = false
-  let appliedAny = false
+  if (current.nativeSync) { delete current.nativeSync; changed = true }
   for (const { messageIndex, anchor, replyTurn } of anchors) {
     const row = current.messages?.[messageIndex], read = repaired.messages?.[messageIndex]
     // Missing legacy turns are equal to themselves; NaN !== NaN must not make an
     // unchanged row keep an anchor into the source Session after a story fork.
     const sameTurn = Object.is(row?.turn, read?.turn) || Number(row?.turn) === Number(read?.turn)
     if (row?.role !== 'assistant' || row.text !== read?.text || !sameTurn) continue
-    appliedAny = true
     // A reply whose input was deleted has no valid pair anchor. Clear the stale
     // anchor instead of leaving it to resolve against an older reply (often the
     // opening) on every subsequent reconciliation.
@@ -335,7 +262,7 @@ export function recordNativeSurfaceRepair(current, repaired, anchors) {
     }
     const storyTurn = Number(read?.turn)
     const nativeTurn = Number(replyTurn) || Number(anchor?.turn)
-    if (!read?.greeting && Number.isSafeInteger(storyTurn) && storyTurn > 0 && Number.isSafeInteger(nativeTurn) && nativeTurn > 0) {
+    if (Number.isSafeInteger(storyTurn) && storyTurn > 0 && Number.isSafeInteger(nativeTurn) && nativeTurn > 0) {
       const key = String(storyTurn)
       const mappings = current.regeneratedDshTurns && typeof current.regeneratedDshTurns === 'object' && !Array.isArray(current.regeneratedDshTurns)
         ? current.regeneratedDshTurns : {}
@@ -353,7 +280,5 @@ export function recordNativeSurfaceRepair(current, repaired, anchors) {
     // The rewritten reply already carries the edit; replaying the marker would target a shadowed node.
     delete row.bodyEdit
   }
-  const emptyCompatible = anchors.length === 0 && (current.messages?.length || 0) === (repaired?.messages?.length || 0)
-  if (current.nativeSync && (appliedAny || emptyCompatible)) { delete current.nativeSync; changed = true }
   return changed
 }

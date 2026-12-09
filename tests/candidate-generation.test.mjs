@@ -3,10 +3,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { createCandidateGenerator, extractForegroundStoryChoices, foregroundCandidatePrompt } from '../tavern-plugin/lib/domain/candidate-generation.js'
+import { backgroundTaskPrompt } from '../tavern-plugin/lib/domain/background-task-prompt.js'
+import { createContextPlanner } from '../tavern-plugin/lib/domain/context-planner.js'
 import { createScriptContinuity } from '../tavern-plugin/lib/domain/script-continuity.js'
-import { createStoryTimeline, markCompactedParticipant } from '../tavern-plugin/lib/domain/story-timeline.js'
+import { createBoundScriptActivation } from '../tavern-plugin/lib/domain/bound-script-activation.js'
+import { createStoryTimeline } from '../tavern-plugin/lib/domain/story-timeline.js'
 import { createBackgroundTaskCoordinator } from '../tavern-plugin/lib/domain/background-task-coordinator.js'
-import { createBackgroundAgentRunner } from '../tavern-plugin/lib/background-agent-runner.js'
 import { prompt } from '../tavern-plugin/lib/prompt-catalog.js'
 
 const storyChoices = [
@@ -28,17 +30,18 @@ function script() {
   }
 }
 
-function harness({ mode = 'story', taskProjection = false, outputs, initialCandidates, initialCandidateAgent, initialSettleStatus, messages, initialScriptCursor = 0, initialScriptEnded = false, scriptData, cardData, macroState, waitUntilSettled, writeChatHook, modelSelection, planHook, worldBookContext }) {
+function harness({ mode = 'story', taskProjection = false, outputs, initialCandidates, initialCandidateAgent, initialSettleStatus, messages, initialScriptCursor = 0, scriptData, cardData, macroState, waitUntilSettled, writeChatHook, modelSelection, planHook, worldBookContext, expandedCandidates, guideSections, allowLateBinding = false }) {
   const continuity = createScriptContinuity()
   const activeScript = scriptData || script()
-  let scriptState = mode === 'script' ? continuity.start(activeScript, initialScriptCursor) : null
-  if (initialScriptEnded) scriptState = continuity.transition({ script: activeScript, state: scriptState, event: { kind: 'end' } }).state
+  let hasBinding = mode === 'script'
+  const scriptState = mode === 'script' ? continuity.start(activeScript, initialScriptCursor) : null
   let chat = {
-    id: 'chat-1', cardId: 'card-1', mode, messages: messages || [{ role: 'assistant', text: '雨水敲着窗。' }],
+    id: 'chat-1', sessionId: 'session-1', cardId: 'card-1', mode, messages: messages || [{ role: 'assistant', text: '雨水敲着窗。' }],
     scriptState,
     settleStatus: initialSettleStatus || 'idle',
     macroState: macroState || { userName: 'User', local: {}, global: {} }
   }
+  if (allowLateBinding) chat.cardPath = 'cards/test.json'
   if (initialCandidates !== undefined) chat.candidates = structuredClone(initialCandidates)
   if (initialCandidateAgent !== undefined) chat.candidateAgent = structuredClone(initialCandidateAgent)
   const card = cardData || { id: 'card-1', name: '阿芙拉', description: '银发佣兵', tags: [] }
@@ -53,7 +56,9 @@ function harness({ mode = 'story', taskProjection = false, outputs, initialCandi
       postHistoryText: options.postHistoryText,
       turnContext: options.turnContext,
       messages: structuredClone(options.messages),
+      requestText: backgroundTaskPrompt({ input: options }),
       tools: structuredClone(options.tools || []),
+      temperature: options.temperature,
       maxTokens: options.maxTokens,
       persistent: options.persistent,
       persistentSessionId: options.persistentSessionId,
@@ -84,7 +89,7 @@ function harness({ mode = 'story', taskProjection = false, outputs, initialCandi
     async chatForSession() { return structuredClone(chat) },
     async readChat() { return structuredClone(chat) },
     async readCard(_path, snapshot) { assert.equal(snapshot.id, chat.id, 'candidate preparation reuses the current chat resource snapshot'); return structuredClone(card) },
-    async readScript() { return mode === 'script' ? structuredClone(activeScript) : undefined },
+    async readScript() { return hasBinding ? structuredClone(activeScript) : undefined },
     async writeChat(next) {
       if (typeof writeChatHook === 'function') await writeChatHook(next, chat)
       chat = structuredClone(next)
@@ -104,11 +109,12 @@ function harness({ mode = 'story', taskProjection = false, outputs, initialCandi
   }
   const plannerCalls = []
   const warnings = []
+  const contextPlanner = createContextPlanner({ prompt, guideSections })
   const planner = {
     async plan(input) {
       plannerCalls.push(input)
       await planHook?.()
-      return { text: '候选项上下文', stableText: '稳定候选上下文', taskText: '候选格式规则', systemPromptText: '本轮系统提示', postHistoryText: '本轮历史后指令', dynamicText: '本轮游标、Guide 与姿势', audit: { included: [], omitted: [], warnings: [], totalChars: 7 } }
+      return contextPlanner.plan(input)
     }
   }
   const timeline = createStoryTimeline({ id: (prefix) => prefix + '-' + Math.random().toString(36).slice(2), now: () => 123456 })
@@ -117,9 +123,13 @@ function harness({ mode = 'story', taskProjection = false, outputs, initialCandi
     const task = await coordinator.begin(...args)
     return {...task,chat:{...task.chat,messages:[],macroState:{userName:'你'}}}
   }} : coordinator
+  const activation = allowLateBinding ? createBoundScriptActivation({ readHeader: store.chatForSession,
+    updateHeader: (id, _fields, mutate) => store.updateChat(id, mutate), readScript: store.readScript,
+    readCard: current => store.readCard(current.cardPath, current), readSettings: async () => ({}),
+    scripts: continuity, isBusy: () => false }) : null
   const candidates = createCandidateGenerator({
-    store, model, planner, prompt, scripts: continuity, worldBookContext, tasks,
-    characterDesign: { async execute() { return JSON.stringify({ ok: true }) } },
+    store, model, planner, prompt, scripts: continuity, worldBookContext, tasks, expandedCandidates,
+    followScriptBinding: activation?.followForCandidates,
     async stableWorldBookContext(currentChat, currentCard) {
       assert.equal(currentChat.id, chat.id)
       assert.equal(currentCard.name, card.name)
@@ -130,8 +140,10 @@ function harness({ mode = 'story', taskProjection = false, outputs, initialCandi
     logger: { error() {}, warn(message) { warnings.push(String(message)) } }
   })
   return {
-    candidates, continuity, plannerCalls, modelRequests, warnings, modelCalls: () => modelCalls,
+    candidates, tasks, continuity, plannerCalls, modelRequests, warnings, modelCalls: () => modelCalls,
     chat: () => structuredClone(chat),
+    bindScript() { hasBinding = true },
+    unbindScript() { hasBinding = false },
     setMessages(next) {
       chat.messages = structuredClone(next)
       if (chat.timeline) chat.timeline.revision++
@@ -140,11 +152,130 @@ function harness({ mode = 'story', taskProjection = false, outputs, initialCandi
   }
 }
 
-test('script candidate commits retain the continuity revision fence', async () => {
-  const run = harness({mode:'script', outputs:[JSON.stringify({choices:storyChoices})]})
+test('generating candidates after binding a script switches the same conversation to script mode', async () => {
+  const run = harness({ allowLateBinding: true, outputs: [JSON.stringify({ choices: storyChoices })] })
+  const target = { sessionId: 'session-1', messageId: 'reply-1' }
+  const before = run.chat().messages
+  const free = await run.candidates.generate({ ...target, requestId: 'before-binding' })
+  assert.equal(free.choices.length, 5)
+  assert.deepEqual(run.modelRequests[0].tools.map(tool => tool.name), ['candidate_submit_choices'])
+
+  run.bindScript()
+  const bound = await run.candidates.generate({ ...target, requestId: 'after-binding' })
+  assert.equal(bound.choices.length, 1)
+  assert.equal(run.plannerCalls[1].task, prompt('candidate-script'))
+  assert.match(run.modelRequests[1].requestText, /exactly 1 change that follows the script/)
+  assert.match(run.modelRequests[1].requestText, /follows naturally from the last passage and steers toward the script's next events/)
+  assert.match(run.plannerCalls[1].scriptWindow.chunks[0].text, /旅店相遇/)
+  assert.deepEqual(run.modelRequests[1].tools.map(tool => tool.name), ['tavern_read_script', 'tavern_point_script', 'candidate_submit_choices'])
+  assert.deepEqual(Object.keys(run.modelRequests[1].tools[0].parameters.properties), ['position'])
+  assert.match(run.modelRequests[1].requestText, /^<script_reference>\n共 \d+ 段\n第 1 段\n旅店相遇。[\s\S]*?\n<\/script_reference>/)
+  assert.doesNotMatch(run.modelRequests[1].requestText, /revision|latest story turn|<script_window>|chunk-00001|character-design/)
+  assert.equal(run.chat().mode, 'script')
+  assert.deepEqual(run.chat().messages, before)
+  assert.ok(run.chat().candidates.script)
+
+  const state = run.chat().scriptState
+  run.unbindScript()
+  const unbound = await run.candidates.generate({ ...target, requestId: 'after-unbinding' })
+  assert.equal(unbound.choices.length, 5)
+  assert.equal(run.chat().mode, 'story')
+  assert.deepEqual(run.chat().scriptState, state)
+})
+
+test('generating candidates keeps an explicit free story opening after binding', async () => {
+  const run = harness({ allowLateBinding: true, outputs: [JSON.stringify({ choices: storyChoices })] })
+  run.mutateChat(chat => { chat.scriptOptOut = true })
+  run.bindScript()
+  const result = await run.candidates.generate({ sessionId: 'session-1', messageId: 'reply-1', requestId: 'stay-story' })
+  assert.equal(result.choices.length, 5)
+  assert.equal(run.chat().mode, 'story')
+})
+
+test('剧本定位随有效候选一起生效，按段号查阅不会覆盖定位', async () => {
+  const run = harness({ mode: 'script', outputs: [async options => {
+    const read = args => options.onToolCall({ name: 'tavern_read_script', arguments: args })
+    const point = position => options.onToolCall({ name: 'tavern_point_script', arguments: { position } })
+    assert.equal(await read({ position: 1 }), '第 1 段\n旅店相遇。')
+    assert.equal(await read({ position: 3 }), '第 3 段\n钟楼对峙。')
+    assert.equal(await point(1), '请选择第 2 至 3 段。')
+    assert.equal(await point(3), '候选提交后从第 3 段续写。')
+    assert.equal(await point(4), '请选择第 2 至 3 段。')
+    assert.equal(await read({ position: 2 }), '第 2 段\n雨夜追踪。')
+    await assert.rejects(read({ query: '第 3 段' }), /请用 position/)
+    assert.equal(await read({ position: 4 }), '剧本到这里结束。')
+    assert.equal(run.chat().scriptState.cursor, 0)
+    return JSON.stringify({ choices: storyChoices })
+  }, JSON.stringify({ choices: storyChoices })] })
+  run.mutateChat(chat => { chat.scriptState.lastReference = { chunkId: 'chunk-00001', order: 0 } })
   let started
-  await run.candidates.generate({sessionId:'session-1', messageId:'script-choice', onStarted(value) {started = value}})
-  assert.equal(run.chat().timeline.revision,started.basedOn.revision + 1)
+  await run.candidates.generate({ sessionId: 'session-1', messageId: 'script-choice', onStarted(value) { started = value } })
+  assert.equal(run.chat().scriptState.cursor, 2)
+  assert.equal(run.chat().scriptState.sourceOffset, script().chunks.slice(0, 2).map(chunk => chunk.text).join('').length)
+  assert.deepEqual(run.chat().candidates.script, { cursor: 2, ended: false })
+  assert.equal(run.chat().timeline.revision, started.basedOn.revision + 1)
+
+  const located = run.chat()
+  await run.candidates.generate({ sessionId: 'session-1', messageId: 'script-choice' })
+  assert.deepEqual(run.chat().scriptState, located.scriptState)
+  assert.equal(run.chat().timeline.revision, located.timeline.revision)
+})
+
+test('无论是否查阅，只为本轮仍停在正文用过的位置补推一块', async () => {
+  for (const [initialScriptCursor, previous, readPosition, positionEvent, want] of [
+    [0, 0, undefined, null, 1], [0, 0, 1, null, 1], [0, 0, 3, null, 1], [1, 1, 1, null, 2],
+    [1, 0, undefined, null, 1], [1, 0, 1, null, 1], [1, 0, 3, null, 1],
+    [0, 0, 1, { kind: 'manual-focus', cursor: 1 }, 0],
+    [0, 0, 1, { kind: 'set-chunk-size', chunkSize: 600 }, 0], [2, 2, 3, null, 3]
+  ]) {
+    const run = harness({ mode: 'script', initialScriptCursor, outputs: [async options => {
+      if (readPosition !== undefined) await options.onToolCall({ name: 'tavern_read_script', arguments: { position: readPosition } })
+      return JSON.stringify({ choices: storyChoices })
+    }] })
+    run.mutateChat(chat => {
+      chat.scriptState.lastReference = { chunkId: script().chunks[previous].id, order: previous }
+      if (positionEvent) chat.scriptState = run.continuity.transition({ script: script(), state: chat.scriptState, event: positionEvent }).state
+    })
+    let started
+    await run.candidates.generate({ sessionId: 'session-1', messageId: 'script-choice', onStarted(value) { started = value } })
+    assert.equal(run.plannerCalls[0].scriptWindow.cursor, want)
+    assert.equal(run.chat().scriptState.cursor, want)
+    assert.deepEqual(run.chat().candidates.script, { cursor: want, ended: want === 3 })
+    assert.equal(run.chat().timeline.revision, started.basedOn.revision + Number(want !== initialScriptCursor))
+  }
+})
+
+test('候选生成期间游标变化时保留新位置并拒绝旧定位', async () => {
+  const run = harness({ mode: 'script', outputs: [async options => {
+    await options.onToolCall({ name: 'tavern_point_script', arguments: { position: 3 } })
+    run.mutateChat(chat => {
+      chat.scriptState = run.continuity.transition({ script: script(), state: chat.scriptState, event: { kind: 'manual-focus', cursor: 2 } }).state
+    })
+    return JSON.stringify({ choices: storyChoices })
+  }] })
+  await assert.rejects(run.candidates.generate({ sessionId: 'session-1', messageId: 'script-choice' }), /剧本游标已变化/)
+  assert.equal(run.chat().scriptState.cursor, 1)
+  assert.equal(run.chat().candidates ?? null, null)
+})
+
+test('切换剧情分支后拒绝上一分支的剧本候选', async () => {
+  const run = harness({ mode: 'script', outputs: [async () => {
+    run.mutateChat(chat => { chat.timeline.branchId = 'replacement-branch' })
+    return JSON.stringify({ choices: storyChoices })
+  }] })
+  await assert.rejects(run.candidates.generate({ sessionId: 'session-1', messageId: 'script-choice' }), /剧情状态已变化/)
+  assert.equal(run.chat().candidates ?? null, null)
+})
+
+test('正文替换期间，即使宿主仍使用原消息 ID，也不补回旧候选', async () => {
+  const run = harness({ initialCandidates: { messageId: 'old', choices: [{ type: 'action', text: '上一轮候选' }] } })
+  const request = { sessionId: 'session-1', messageId: 'old', latest: true }
+  assert.equal((await run.candidates.find(request)).messageId, 'old')
+  run.mutateChat(chat => { chat.regenInProgress = true })
+  assert.equal(await run.candidates.find(request), null)
+  assert.equal(await run.candidates.find({ ...request, messageId: '' }), null)
+  run.mutateChat(chat => { chat.regenInProgress = false; chat.candidates = null })
+  assert.equal(await run.candidates.find(request), null)
 })
 
 test('regenerating choices replaces only candidates, preserving body, MVU and stage bytes', async () => {
@@ -162,8 +293,40 @@ test('regenerating choices replaces only candidates, preserving body, MVU and st
   assert.equal(after.settleStatus, before.settleStatus)
   assert.equal(after.scriptState, before.scriptState)
   assert.equal(result.messageId, 'message-1')
-  assert.match(JSON.stringify(run.modelRequests[0].messages), /新的行动方向/)
+  assert.match(run.modelRequests[0].requestText, /<regeneration_guidance>\n新的行动方向\n<\/regeneration_guidance>/)
   assert.equal(run.modelCalls(), 1)
+})
+
+test('初次与重复候选请求使用当时生效的 Guide；重生成意见只用来引导这一组候选', async () => {
+  let directorGuide = '让访客在开门前先敲三次'
+  const run = harness({
+    outputs: [JSON.stringify({ choices: storyChoices })],
+    messages: [{ role: 'assistant', turn: 2, text: '午夜，旅人在钟楼里听见风声。' }],
+    guideSections: async sessionId => {
+      assert.equal(sessionId, 'session-1')
+      return directorGuide ? [{ text: directorGuide }] : []
+    }
+  })
+  run.mutateChat(chat => { chat.guides = [{ text: '对白克制，尽量留白' }]; chat.posture = '门仍关着' })
+  const target = { sessionId: 'session-1', messageId: 'current-prose' }
+  await run.candidates.generate({ ...target, requestId: 'first' })
+  directorGuide = '让访客先留下一封信'
+  run.mutateChat(chat => { chat.guides = [{ text: '缩短对白，加快节奏' }] })
+  await run.candidates.generate({ ...target, requestId: 'second', guidance: '弟弟已进来，把他安排成揭示线索的角色' })
+  directorGuide = ''
+  run.mutateChat(chat => { chat.guides = [] })
+  await run.candidates.generate({ ...target, requestId: 'third' })
+
+  const [initial, regenerated, cleared] = run.modelRequests.map(request => request.requestText)
+  assert.match(initial, /<candidate_directions>[\s\S]*对白克制，尽量留白[\s\S]*让访客在开门前先敲三次/)
+  assert.match(regenerated, /<candidate_directions>[\s\S]*缩短对白，加快节奏[\s\S]*让访客先留下一封信[\s\S]*<regeneration_guidance>\n弟弟已进来/)
+  assert.match(regenerated, /Offer requested future events as next steps from the current scene/)
+  assert.doesNotMatch(regenerated, /对白克制|先敲三次/)
+  assert.doesNotMatch(regenerated, /门仍关着/, '暂停姿势总结后，重生成候选应忽略存档中的旧姿势')
+  assert.match(regenerated, /<recent_task>\nTask type: choice generation\n\[Story\]\n午夜，旅人在钟楼里听见风声。\n<\/recent_task>/)
+  assert.match(cleared, /Use only this request's Guide and regeneration guidance/)
+  assert.doesNotMatch(cleared, /There is no active Guide|regeneration_guidance|弟弟已进来|让访客|缩短对白/)
+  assert.deepEqual(run.chat().messages, [{ role: 'assistant', turn: 2, text: '午夜，旅人在钟楼里听见风声。' }])
 })
 
 test('自由故事只保存完整的 4 action + 1 scene', async () => {
@@ -189,7 +352,11 @@ test('自由故事只保存完整的 4 action + 1 scene', async () => {
   assert.equal(run.modelRequests[0].persistent, true)
   assert.equal(run.modelRequests[0].maxTokens, undefined)
   assert.equal(run.plannerCalls[0].purpose, 'candidate')
-  assert.match(run.plannerCalls[0].task, /You generate plot choices/)
+  assert.match(run.plannerCalls[0].task, /exactly five/)
+  const schema = run.modelRequests[0].tools.find(tool => tool.name === 'candidate_submit_choices').parameters
+  assert.deepEqual(Object.keys(schema.properties), ['actions', 'scene'])
+  assert.equal(schema.properties.actions.minItems, 4)
+  assert.equal(schema.properties.actions.maxItems, 4)
 
   const saved = await run.candidates.find({ sessionId: 'session-1', messageId: 'message-1' })
   assert.deepEqual(saved, result)
@@ -200,11 +367,10 @@ test('自由故事只保存完整的 4 action + 1 scene', async () => {
 test('单次输出无效时不覆盖旧候选，也不改变剧本游标', async () => {
   const invalid = '{"choices":[{"type":"unknown","text":"有文本但类型无效"}]}'
   const oldCandidates = { messageId: 'old', choices: [{ type: 'action', text: '保留这一份旧的有效候选内容' }], generatedAt: 1 }
-  const stageThenFail = async function (options) {
-    await options.onToolCall({ name: 'tavern_read_script', arguments: { position: 2 } })
+  const run = harness({ mode: 'script', outputs: [async options => {
+    await options.onToolCall({ name: 'tavern_point_script', arguments: { position: 3 } })
     return invalid
-  }
-  const run = harness({ mode: 'script', outputs: [stageThenFail], initialCandidates: oldCandidates })
+  }], initialCandidates: oldCandidates })
 
   await assert.rejects(() => run.candidates.generate({ sessionId: 'session-1', messageId: 'message-3' }), /有效候选项/)
   assert.equal(run.modelCalls(), 1)
@@ -224,9 +390,10 @@ test('a synced background session still receives the latest story, renamed playe
   const bodies = request.messages.filter(message => message.role === 'assistant')
   assert.equal(bodies.length, 3)
   assert.equal(bodies.at(-1).content[0].text, messages.at(-1).text)
-  assert.match(request.messages.at(-1).content[0].text, /latest story turn 20/)
-  assert.match(request.messages.at(-1).content[0].text, /Player.s name in this session: 阿舟/)
-  const taskText = request.messages.at(-1).content[0].text
+  assert.match(request.requestText, /latest story turn 20/)
+  assert.match(request.requestText, /Player.s name in this session: 阿舟/)
+  assert.doesNotMatch(request.requestText, /Choice point: story revision|For this request, submit only/)
+  const taskText = request.requestText
   console.log('B3 candidate prompt bytes', JSON.stringify({before:{recentBodyBytes:2,taskBytes:Buffer.byteLength(taskText.split('\n\n【候选时间点】')[0])},after:{recentBodyBytes:Buffer.byteLength(JSON.stringify(bodies)),taskBytes:Buffer.byteLength(taskText)},toolSchemaBytes:Buffer.byteLength(JSON.stringify(request.tools))}))
 })
 
@@ -252,7 +419,7 @@ test('choices after unseen turns still carry the recent story and the player nam
   const request = run.modelRequests[1]
   assert.equal(request.persistentSessionId, 'candidate-trace-1', 'second request resumes the persistent background session')
   const bodies = request.messages.filter(message => message.role === 'assistant').map(message => message.content[0].text)
-  const task = request.messages.at(-1).content[0].text
+  const task = request.requestText
   assert.equal(bodies.length, 3, 'the three newest story turns reach the background agent')
   assert.ok(bodies.some(text => text.includes('钟楼')))
   assert.match(task, /latest story turn 20/)
@@ -270,14 +437,17 @@ test('a synced background session still receives the latest story, renamed playe
   const bodies = request.messages.filter(message => message.role === 'assistant')
   assert.equal(bodies.length, 3)
   assert.equal(bodies.at(-1).content[0].text, messages.at(-1).text)
-  assert.match(request.messages.at(-1).content[0].text, /latest story turn 20/)
-  assert.match(request.messages.at(-1).content[0].text, /Player.s name in this session: 阿舟/)
+  assert.match(request.requestText, /latest story turn 20/)
+  assert.match(request.requestText, /Player.s name in this session: 阿舟/)
 })
 
 test('前台生成候选项：提示词门控与正文尾部 <story_choices> 提取、宏替换与剥离', () => {
   assert.equal(foregroundCandidatePrompt({ mode: 'story', backgroundTasks: { foregroundCandidates: false } }), '')
   assert.equal(foregroundCandidatePrompt({ mode: 'script', backgroundTasks: { foregroundCandidates: true } }), '')
-  assert.match(foregroundCandidatePrompt({ mode: 'story', backgroundTasks: { foregroundCandidates: true } }), /<foreground_story_candidates>/)
+  const foreground = { mode: 'story', backgroundTasks: { foregroundCandidates: true } }
+  assert.match(foregroundCandidatePrompt(foreground), /"actions":\["\.\.\.","\.\.\.","\.\.\.","\.\.\."\],"scene"/)
+  assert.doesNotMatch(foregroundCandidatePrompt(foreground), /"actors"|"featured"/)
+  assert.match(foregroundCandidatePrompt(foreground, true), /"actors".*"featured"/)
 
   const raw = [
     '雨夜的钟声回荡在走廊尽头。',
@@ -375,6 +545,10 @@ test('前台生成候选项：提示词门控与正文尾部 <story_choices> 提
   assert.deepEqual(structured.choices[2], { type: 'action', actor: '陆沉', text: '陆沉不动声色挡在苏晚身前' })
   assert.deepEqual(structured.choices[7], { type: 'event', text: '钟楼方向突然传来急促的警钟声打破对峙' })
   assert.deepEqual(structured.choices[8], { type: 'scene', text: '深夜众人散去后转入地下密室议事' })
+  const compact = extractForegroundStoryChoices(structuredRaw, {
+    card: { name: '阿芙拉' }, chat: { macroState: { userName: '陆沉' } }, expanded: false
+  })
+  assert.deepEqual(compact.choices, [...structured.choices.slice(0, 4).map(({ type, text }) => ({ type, text })), structured.choices[8]])
 
   // 前台 <story_choices> 附带 AI 融合精选（featured）且总条数超过 16 时完整保留不截断（4 角色各 3 条 + event + scene + 4 featured = 18 条）
   const foregroundFeaturedRaw = [
@@ -432,6 +606,7 @@ test('前台生成候选项：提示词门控与正文尾部 <story_choices> 提
 test('自由故事支持按焦点角色优先的多主体分组 + 全局突发事件与场景切换 + AI 融合精选，并完整持久化', async () => {
   const errors = []
   const run = harness({
+    expandedCandidates: chat => chat.candidateTabs,
     outputs: [async function (options) {
       const bad = JSON.parse(await options.onToolCall({
         name: 'candidate_submit_choices',
@@ -469,8 +644,9 @@ test('自由故事支持按焦点角色优先的多主体分组 + 全局突发�
         }
       })
       return ''
-    }]
+    }, JSON.stringify({ choices: storyChoices })]
   })
+  run.mutateChat(chat => { chat.candidateTabs = true })
   const result = await run.candidates.generate({ sessionId: 'session-1', messageId: 'message-actors', guidance: '加强角色互动' })
   assert.equal(errors[0].ok, false)
   assert.equal(errors[0].retryable, true)
@@ -497,253 +673,112 @@ test('自由故事支持按焦点角色优先的多主体分组 + 全局突发�
 
   const saved = await run.candidates.find({ sessionId: 'session-1', messageId: 'message-actors' })
   assert.deepEqual(saved, result)
+  assert.match(run.plannerCalls[0].task, /`featured`/)
+  assert.ok(run.modelRequests[0].tools.find(tool => tool.name === 'candidate_submit_choices').parameters.properties.actors)
+
+  run.mutateChat(chat => { chat.candidateTabs = false })
+  const regenerated = await run.candidates.generate({ sessionId: 'session-1', messageId: 'message-actors', requestId: 'compact-request' })
+  assert.deepEqual(regenerated.choices, storyChoices)
+  assert.match(run.plannerCalls[1].task, /exactly five/)
 })
 
-function createSurfaceSession(id = 'bg-session-1') {
-  const session = {
-    id,
-    header: { version: 4 },
-    events: [],
-    surface: { nodes: [] },
-    append(type, data, intent) {
-      const seq = this.events.length
-      const event = { seq, type, data: structuredClone(data), ...(intent || {}) }
-      this.events.push(event)
-      if (intent?.surfaceOp === 'append') {
-        this.surface.nodes.push(seq)
-      } else if (intent?.surfaceOp && typeof intent.surfaceOp === 'object' && intent.surfaceOp.op === 'replace') {
-        const start = intent.surfaceOp.startSeq ?? intent.surfaceOp.start
-        const end = intent.surfaceOp.endSeq ?? intent.surfaceOp.end
-        const first = this.surface.nodes.findIndex(node => node >= start && node <= end)
-        const remaining = this.surface.nodes.filter(node => node < start || node > end)
-        if (first >= 0) remaining.splice(first, 0, seq)
-        else remaining.push(seq)
-        this.surface.nodes = remaining
-      }
-      return event
-    }
-  }
-  return session
-}
+test('自由故事候选带入近期玩家指令，同轮重生成自动附带避重提示并提升发散度，剧本模式不受影响', async () => {
+  const messages = [
+    { role: 'user', text: '第 1 轮很早之前的指令' },
+    { role: 'assistant', turn: 1, text: '第 1 轮正文。' },
+    { role: 'user', text: '约她去镇上的旧书店逛逛' },
+    { role: 'assistant', turn: 2, text: '你们走进弥漫纸墨味的书店。' },
+    { role: 'user', text: '帮她挑一本她一直想找的诗集' },
+    { role: 'assistant', turn: 3, text: '她接过诗集微微一怔，抬头看向你。' },
+    { role: 'user', text: '顺势提议去街角咖啡馆坐一会儿' },
+    { role: 'assistant', turn: 4, text: '窗外飘起细雨，屋檐下安静下来。' }
+  ]
+  const run = harness({ messages, outputs: [JSON.stringify({ choices: storyChoices })] })
 
-function visibleSurfaceMessages(session) {
-  const list = []
-  for (const seq of session.surface.nodes) {
-    const event = session.events[seq]
-    if (!event) continue
-    if (event.type === 'user/message') {
-      const id = String(event.data?.id || '')
-      if (id.startsWith('tavern-session-prefix:')) {
-        list.push({ role: 'prefix', id, seq })
-      } else {
-        const text = (event.data?.content || []).map(block => block?.text || '').join('')
-        if (text) list.push({ role: 'user', text, seq })
-      }
-    } else if (event.type === 'assistant/message') {
-      const content = event.data?.message?.content || []
-      if (content.length > 0) {
-        list.push({ role: 'assistant', text: content.map(block => block?.text || (block?.type === 'tool-call' ? `[tool:${block.name}]` : '')).join(''), seq })
-      }
-    }
-  }
-  return list
-}
+  // 首次生成：包含最近 3 轮正文及对应玩家指令（不含更早的第 1 轮），temperature 保持 0.8，不含避重提示
+  await run.candidates.generate({ sessionId: 'session-1', messageId: 'turn-4', requestId: 'first-turn-4' })
+  const first = run.modelRequests[0]
+  assert.equal(first.temperature, 0.8)
+  assert.deepEqual(first.messages.map(m => m.role), ['user', 'assistant', 'user', 'assistant', 'user', 'assistant'])
+  assert.match(first.requestText, /\[User\]\n约她去镇上的旧书店逛逛/)
+  assert.match(first.requestText, /\[User\]\n顺势提议去街角咖啡馆坐一会儿/)
+  assert.doesNotMatch(first.requestText, /第 1 轮很早之前的指令/)
+  assert.doesNotMatch(first.requestText, /earlier rejected directions/)
 
-test('候选项生成失败（未调用工具或异常）后重试，以及同选择点再次生成，均不叠加重复的上下文', async () => {
-  const timeline = createStoryTimeline({ id: prefix => prefix + '-' + Math.random().toString(36).slice(2), now: () => 123456 })
-  let chat = timeline.apply({
-    chat: {
-      id: 'chat-1', sessionId: 'parent-1', cardId: 'card-1', mode: 'story',
-      messages: [{ role: 'assistant', turn: 1, text: '第十一月第一个周六，陆婉清提前到了咖啡店。' }],
-      macroState: { userName: '你', local: {}, global: {} }
+  // 同轮重生成：附带上一批旧候选避重提示，temperature 提升到 0.95，且不污染 regeneration_guidance
+  await run.candidates.generate({ sessionId: 'session-1', messageId: 'turn-4', requestId: 'retry-turn-4' })
+  const retry = run.modelRequests[1]
+  assert.equal(retry.temperature, 0.95)
+  assert.match(retry.requestText, /earlier rejected directions/)
+  assert.match(retry.requestText, /走到窗边仔细观察街上的动静/)
+  assert.doesNotMatch(retry.requestText, /<regeneration_guidance>/)
+
+  // 进入新一轮（新 messageId）：不再带旧轮避重提示，temperature 恢复 0.8
+  await run.candidates.generate({ sessionId: 'session-1', messageId: 'turn-5', requestId: 'first-turn-5' })
+  const nextTurn = run.modelRequests[2]
+  assert.equal(nextTurn.temperature, 0.8)
+  assert.doesNotMatch(nextTurn.requestText, /earlier rejected directions/)
+
+  // 剧本模式：保持只带最近正文、不混入 user 指令、不提高 temperature
+  const scriptRun = harness({ mode: 'script', messages, outputs: [JSON.stringify({ choices: storyChoices })],
+    initialCandidates: { messageId: 'turn-4', choices: storyChoices } })
+  await scriptRun.candidates.generate({ sessionId: 'session-1', messageId: 'turn-4', requestId: 'script-turn-4' })
+  const scriptReq = scriptRun.modelRequests[0]
+  assert.equal(scriptReq.temperature, 0.8)
+  assert.ok(scriptReq.messages.every(m => m.role === 'assistant'))
+  assert.doesNotMatch(scriptReq.requestText, /earlier rejected directions/)
+
+  // 提示词保持题材中性、不强加冲突
+  assert.match(prompt('candidate-story'), /never force artificial conflict/i)
+  assert.match(prompt('candidate-story-compact'), /never force artificial conflict/i)
+  const fg = { mode: 'story', backgroundTasks: { foregroundCandidates: true } }
+  assert.match(foregroundCandidatePrompt(fg, false), /without forcing artificial conflict/i)
+  assert.match(foregroundCandidatePrompt(fg, true), /never force artificial conflict/i)
+})
+
+test('candidate waits for active plugin-task instead of failing fast, reads fresh state, and queues on late plugin-task', async () => {
+  let activePluginRun = null
+  let latePluginRun = null
+  let waitCalls = 0
+  let plannedPlayerName = ''
+  const run = harness({
+    outputs: [JSON.stringify({ choices: storyChoices })],
+    waitUntilSettled: async () => {
+      waitCalls++
+      // Simulate settlement pipeline after-stage plugin-task completing and updating chat state
+      if (activePluginRun) {
+        run.mutateChat(current => { current.macroState = { ...(current.macroState || {}), userName: '新名字644' } })
+        await activePluginRun.commit({ stateChanged: false })
+        activePluginRun = null
+      }
     },
-    intent: { kind: 'ensure' }
-  }).chat
-  const store = {
-    async chatForSession() { return structuredClone(chat) },
-    async readChat() { return structuredClone(chat) },
-    async readCard() { return { id: 'card-1', name: '陆婉清', description: '设定文本' } },
-    async readScript() { return undefined },
-    async writeChat(next) { chat = structuredClone(next) },
-    async updateChat(_id, update) {
-      const next = await update(structuredClone(chat))
-      if (next !== undefined) chat = structuredClone(next)
-      return structuredClone(chat)
-    }
-  }
-  const tasks = createBackgroundTaskCoordinator({ store, timeline })
-  const bgSession = createSurfaceSession('background-1')
-  const registered = new Map()
-  const requestSnapshots = []
-  let mode = 'no-tool' // 'no-tool' -> 'error' -> 'tool-ok' -> 'tool-ok-2'
-  let work = Promise.resolve()
-
-  const runner = createBackgroundAgentRunner({
-    id: () => bgSession.id,
-    resolveStablePrefix: () => 'CARD_FIXED_PREFIX',
-    resolveCurrentWorldbook: () => '',
-    backgroundTools: [{ name: 'posture_submit', parameters: { type: 'object' } }, { name: 'candidate_submit_choices', parameters: { type: 'object' } }],
-    agents: {
-      get: id => id === 'parent-1' ? { id: 'parent-1', session: { header: { cwd: '/tmp', delegationDepth: 0 } } } : undefined,
-      async resume(options) {
-        assert.equal(options.resumeSessionId, bgSession.id)
-        return this.create(options)
-      },
-      async create(options) {
-        registered.clear()
-        await options.setup({
-          systemPrompt: { section() {}, suppressRuntimeContext() {} },
-          on() {},
-          tools: { restrict() {}, register(tool) { registered.set(tool.name, tool); return () => registered.delete(tool.name) } }
-        })
-        return {
-          agent: {
-            session: bgSession,
-            phase: { kind: 'idle', lastTurn: 1 },
-            followup(message) {
-              work = (async () => {
-                const turn = (bgSession.events.filter(e => e.type === 'turn/start').at(-1)?.data?.turn || 1) + 1
-                bgSession.append('turn/start', { turn })
-                bgSession.append('step/start', { turn, step: 1 })
-                bgSession.append('user/message', message, { surfaceOp: 'append' })
-                requestSnapshots.push(visibleSurfaceMessages(bgSession))
-                if (mode === 'no-tool') {
-                  bgSession.append('assistant/message', {
-                    turn, step: 1,
-                    message: { id: 'a-notool', role: 'assistant', source: { kind: 'model', provider: 'test', model: 'no-tool' }, content: [{ type: 'text', text: '{"actors":[]}' }] }
-                  }, { surfaceOp: 'append' })
-                  bgSession.append('step/end', { turn, step: 1 })
-                  bgSession.append('turn/end', { turn, reason: { kind: 'completed' } })
-                } else if (mode === 'error') {
-                  bgSession.append('assistant/message', {
-                    turn, step: 1,
-                    message: { id: 'a-err', role: 'assistant', source: { kind: 'model', provider: 'test', model: 'err' }, content: [{ type: 'text', text: '半截失败输出' }] }
-                  }, { surfaceOp: 'append' })
-                  bgSession.append('step/end', { turn, step: 1 })
-                  bgSession.append('turn/end', { turn, reason: { kind: 'error', error: { message: 'upstream timeout' } } })
-                } else {
-                  const res = await registered.get('candidate_submit_choices').execute({
-                    actions: ['她端起拿铁抿了一口掩饰紧张', '她捏紧风衣腰带低头盯着鞋尖', '你推开咖啡店门走到靠窗桌前', '你俯身凑近低声调侃她的项圈'],
-                    scene: '两人匆匆离开咖啡店前往街角钟点房'
-                  }, { concludeTurn() {} })
-                  assert.equal(JSON.parse(res).ok, true)
-                  bgSession.append('assistant/message', {
-                    turn, step: 1,
-                    message: { id: 'a-tool-' + turn, role: 'assistant', source: { kind: 'model', provider: 'test', model: 'tool' }, content: [{ type: 'tool-call', name: 'candidate_submit_choices', id: 'c-' + turn, arguments: {} }] }
-                  }, { surfaceOp: 'append' })
-                  bgSession.append('step/end', { turn, step: 1 })
-                  bgSession.append('turn/end', { turn, reason: { kind: 'completed' } })
-                }
-              })()
-            },
-            async whenIdle() { await work }
-          },
-          async dispose() {}
-        }
-      }
+    planHook: async () => {
+      plannedPlayerName = run.plannerCalls.at(-1)?.chat?.macroState?.userName || ''
+      // Simulate another plugin-task starting right before tasks.begin(..., { queue: true })
+      latePluginRun = await run.tasks.begin(run.chat(), 'plugin-task', { queue: true })
+      setTimeout(() => { void latePluginRun.commit({ stateChanged: false }) }, 30)
     }
   })
 
-  const candidates = createCandidateGenerator({
-    store, timeline, tasks, prompt,
-    scripts: {},
-    planner: { async plan() { return { taskText: 'STORY_CANDIDATE_RULES', stableText: 'STABLE', dynamicText: '' } } },
-    model: { selection: () => ({ provider: 'test', model: 'mock' }), runCandidate: runner.run },
-    backgroundTasks: async () => ({ characterDesign: false }),
-    now: () => 123456,
-    logger: { error() {}, warn() {} }
-  })
+  // Start an after-stage plugin-task before candidate prepare runs
+  activePluginRun = await run.tasks.begin(run.chat(), 'plugin-task', { queue: true })
+  assert.equal(run.tasks.activity(run.chat()).role, 'plugin-task')
 
-  try {
-    // 第 1 次：模型不支持工具，未调用 candidate_submit_choices -> validating 失败
-    await assert.rejects(() => candidates.generate({ sessionId: 'parent-1', messageId: 'm-1' }), /candidate_submit_choices/)
-    const op1 = Object.values(chat.timeline.operations).at(-1)
-    assert.equal(op1.status, 'failed', '校验失败不能错误标记为 completed')
-    assert.equal(chat.timeline.participants.background.status, 'needs-rewind')
-    assert.equal(chat.timeline.participants.background.rewindTo, -1)
-
-    // 第 2 次：模型在 generating 阶段超时报错 -> 同样必须保持 needs-rewind 到 -1
-    mode = 'error'
-    await assert.rejects(() => candidates.generate({ sessionId: 'parent-1', messageId: 'm-1' }), /upstream timeout/)
-    assert.equal(requestSnapshots[1].filter(m => m.role === 'user').length, 1, '第 2 次请求不得看到第 1 次失败的上下文')
-    assert.equal(requestSnapshots[1].some(m => m.text?.includes('{"actors":[]}')), false, '第 1 次失败的纯文本回复必须已被回退隐藏')
-    assert.equal(requestSnapshots[1][0].role, 'prefix', '固定前缀必须保留')
-    assert.equal(chat.timeline.participants.background.status, 'needs-rewind')
-    assert.equal(chat.timeline.participants.background.rewindTo, -1)
-
-    // 第 3 次：换支持工具的模型重试成功
-    mode = 'tool-ok'
-    const ok1 = await candidates.generate({ sessionId: 'parent-1', messageId: 'm-1' })
-    assert.equal(ok1.choices.length, 5)
-    assert.equal(requestSnapshots[2].filter(m => m.role === 'user').length, 1, '第 3 次请求不得残留前两次失败的上下文')
-    assert.equal(requestSnapshots[2].some(m => m.text?.includes('半截失败输出')), false)
-    assert.equal(requestSnapshots[2][0].role, 'prefix')
-    assert.equal(chat.timeline.participants.background.status, 'current')
-    assert.equal(chat.timeline.participants.background.candidateBaseBoundary, -1)
-
-    // 第 4 次：同一选择点再次点击重新生成候选项 -> 上一次成功的候选项也不得无限叠加
-    mode = 'tool-ok-2'
-    const ok2 = await candidates.generate({ sessionId: 'parent-1', messageId: 'm-1', guidance: '换个视角' })
-    assert.equal(ok2.choices.length, 5)
-    assert.equal(requestSnapshots[3].filter(m => m.role === 'user').length, 1, '再次生成候选项时不得叠加上一次候选项的重复正文')
-    assert.equal(requestSnapshots[3].filter(m => m.role === 'assistant').length, 0)
-    assert.equal(requestSnapshots[3][0].role, 'prefix')
-  } finally {
-    await runner.dispose()
-  }
+  const result = await run.candidates.generate({ sessionId: 'session-1', messageId: 'reply-1', requestId: 'auto-choices-plugin-wait' })
+  assert.equal(waitCalls, 1, 'should reach waitUntilSettled instead of failing fast on plugin-task')
+  assert.equal(plannedPlayerName, '新名字644', 'planner should read chat state committed after plugin-task finished')
+  assert.equal(result.choices.length, 5)
 })
 
-test('前置结算边界在候选失败、重生成与后续结算时被精准保留，压缩后安全降级为 -1', async () => {
-  let seq = 0
-  const timeline = createStoryTimeline({ id: prefix => prefix + '-' + (++seq), now: () => 1000 + seq })
-  let chat = timeline.apply({
-    chat: { id: 'c', sessionId: 's', mode: 'story', messages: [{ role: 'assistant', turn: 1, text: '正文' }] },
-    intent: { kind: 'ensure' }
-  }).chat
-
-  // 1) 前置结算成功，确定安全基线 boundary = 12
-  const settle1 = timeline.apply({ chat, intent: { kind: 'agent.begin', role: 'settlement' } })
-  chat = timeline.apply({ chat: settle1.chat, intent: { kind: 'agent.bind', operationId: settle1.value.operationId, sessionId: 'bg-1' } }).chat
-  chat = timeline.complete({
-    chat, operationId: settle1.value.operationId, basedOn: settle1.value.basedOn,
-    outcome: { status: 'success', stateChanged: false, participant: { sessionId: 'bg-1', lifetime: 'chat', boundary: 12, formatVersion: 4 } }
-  }).chat
-  assert.equal(chat.timeline.participants.background.boundary, 12)
-
-  // 2) 候选项生成失败 -> 标记 needs-rewind 到前置结算边界 12（不误清前置结算）
-  const candFail = timeline.apply({ chat, intent: { kind: 'agent.begin', role: 'candidate' } })
-  chat = timeline.apply({ chat: candFail.chat, intent: { kind: 'agent.bind', operationId: candFail.value.operationId, sessionId: 'bg-1' } }).chat
-  chat = timeline.complete({
-    chat, operationId: candFail.value.operationId, basedOn: candFail.value.basedOn,
-    outcome: { status: 'failed', stateChanged: false, participant: { sessionId: 'bg-1', lifetime: 'chat', boundary: 18, formatVersion: 4 } }
-  }).chat
-  assert.equal(chat.timeline.participants.background.status, 'needs-rewind')
-  assert.equal(chat.timeline.participants.background.rewindTo, 12)
-
-  // 3) 候选项重试成功 -> 拿到 rewindTo=12，成功后保留 candidateBaseBoundary=12
-  const candOk = timeline.apply({ chat, intent: { kind: 'agent.begin', role: 'candidate' } })
-  assert.equal(candOk.value.participant.rewindTo, 12)
-  chat = timeline.apply({ chat: candOk.chat, intent: { kind: 'agent.bind', operationId: candOk.value.operationId, sessionId: 'bg-1' } }).chat
-  chat = timeline.complete({
-    chat, operationId: candOk.value.operationId, basedOn: candOk.value.basedOn,
-    outcome: { status: 'success', stateChanged: false, participant: { sessionId: 'bg-1', lifetime: 'chat', boundary: 20, formatVersion: 4 } }
-  }).chat
-  assert.equal(chat.timeline.participants.background.status, 'current')
-  assert.equal(chat.timeline.participants.background.boundary, 20)
-  assert.equal(chat.timeline.participants.background.candidateBaseBoundary, 12)
-
-  // 4) 紧接一轮新的结算或候选项都会拿到 rewindTo=12，从而只替换临时候选而不伤及 boundary=12
-  const candNext = timeline.apply({ chat, intent: { kind: 'agent.begin', role: 'candidate' } })
-  assert.equal(candNext.value.participant.rewindTo, 12)
-  // 若执行期间被中断恢复，也同样回到 12
-  chat = timeline.apply({ chat: candNext.chat, intent: { kind: 'agent.bind', operationId: candNext.value.operationId, sessionId: 'bg-1' } }).chat
-  chat = timeline.apply({ chat, intent: { kind: 'background.recover', operationId: candNext.value.operationId } }).chat
-  assert.equal(chat.timeline.participants.background.status, 'needs-rewind')
-  assert.equal(chat.timeline.participants.background.rewindTo, 12)
-
-  // 5) 压缩之后旧边界 12 不再可用，必须自动降级为 -1
-  markCompactedParticipant(chat.timeline.participants.background, 9999)
-  const afterCompact = timeline.apply({ chat, intent: { kind: 'agent.begin', role: 'candidate' } })
-  assert.equal(afterCompact.value.participant.rewindTo, -1)
-  assert.equal(afterCompact.value.participant.formatVersion, 4)
+test('concurrent candidate request with a different requestId still fails fast while a candidate is running', async () => {
+  const run = harness({ outputs: [JSON.stringify({ choices: storyChoices })] })
+  const running = await run.tasks.begin(run.chat(), 'candidate', { requestId: 'cand-1' })
+  try {
+    await assert.rejects(
+      () => run.candidates.prepare({ sessionId: 'session-1', messageId: 'reply-1', requestId: 'cand-2' }),
+      /后台 Agent 正在执行 candidate/
+    )
+  } finally {
+    await running.commit({ stateChanged: false })
+  }
 })

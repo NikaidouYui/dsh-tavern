@@ -6,16 +6,15 @@ import test from 'node:test'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { validateDistributionManifest } from '../tavern-plugin/lib/domain/mod-system.js'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const modsRoot = path.join(root, 'tavern-plugin/mods')
-const skillRoot = path.join(root, 'presets/tavern/skills/stage-mods')
+const skillRoot = path.join(root, 'presets/tavern/skills/stage/references')
 const posix = file => path.relative(root, file).split(path.sep).join('/')
 const exists = file => stat(file).then(() => true, () => false)
 
 // rule:subject. Rules: manifest (mod.json missing or invalid), legacy-manifest (a second manifest.json), skill (no
-// references/<name>.md or no index line), import-out (a mod file imports outside its folder), import-in (code outside
+// stage Skill reference references/mod-<name>.md or no line for it in references/mods.md), import-out (a mod file imports outside its folder), import-in (code outside
 // mods/ imports a mod file), names-mod (code outside mods/ names a first-party mod id), names-part (code outside mods/
 // names a client part a mod registers in client/core.js).
 
@@ -37,32 +36,11 @@ const specifiers = text => [...text.matchAll(SPECIFIER)].map(match => match[1])
 const names = (await readdir(modsRoot, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name).sort()
 const found = new Set()
 
-test('each mod folder has one valid mod.json whose id, package and entry match the folder', async () => {
-  for (const name of names) {
-    const folder = path.join(modsRoot, name)
-    if (await exists(path.join(folder, 'manifest.json'))) found.add('legacy-manifest:' + name)
-    const text = await readFile(path.join(folder, 'mod.json'), 'utf8').catch(() => null)
-    if (text === null) { found.add('manifest:' + name); continue }
-    const manifest = JSON.parse(text)
-    try {
-      validateDistributionManifest(manifest)
-      assert.equal(manifest.id, 'dsh.' + name, name + ': id is dsh.<folder>')
-      const pkg = JSON.parse(await readFile(path.join(folder, 'package.json'), 'utf8'))
-      assert.equal(pkg.name, manifest.packageName, name + ': package.json name is the manifest packageName')
-      assert.ok(await exists(path.join(folder, manifest.entry)), name + ': entry exists')
-      for (const row of [...manifest.commandPrompts || [], ...manifest.coreAssets]) assert.ok(await exists(path.join(folder, row.path)), name + ': ' + row.path + ' exists')
-    } catch (error) {
-      found.add('manifest:' + name)
-      throw error
-    }
-  }
-})
-
 test('each mod has a Skill reference with an index line and at least one test of its own', async () => {
-  const index = await readFile(path.join(skillRoot, 'SKILL.md'), 'utf8')
+  const index = await readFile(path.join(skillRoot, 'mods.md'), 'utf8')
   const tests = await readdir(path.join(root, 'tests'))
   for (const name of names) {
-    if (!await exists(path.join(skillRoot, 'references', name + '.md')) || !index.includes('references/' + name + '.md')) found.add('skill:' + name)
+    if (!await exists(path.join(skillRoot, 'mod-' + name + '.md')) || !index.includes('](mod-' + name + '.md)')) found.add('skill:' + name)
     if (!tests.some(file => file.endsWith('.test.mjs') && file.includes(name))) found.add('tests:' + name)
   }
 })

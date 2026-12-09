@@ -1,8 +1,8 @@
 // An external card without packs: its loose material becomes one library pack the card binds (本卡开启), its voice
 // fields the figure's voice; the card's export carries that pack. A .dshcard keeps its own packs.
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readFile, readdir, unlink, writeFile } from 'node:fs/promises'
+import { syntheticFixture } from './helpers/synthetic-link-fixture.mjs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createAssetPacks } from '../tavern-plugin/lib/domain/asset-packs.js'
@@ -12,6 +12,12 @@ import { createCardPreparation, projectCardSummary, rawData } from '../tavern-pl
 import { createCardSummaryCache } from '../tavern-plugin/lib/domain/card-summary-cache.js'
 import { createCastAssets } from '../tavern-plugin/lib/domain/cast-assets.js'
 import { createFileResourceStore } from '../tavern-plugin/lib/domain/file-resources.js'
+import { buildGameSave, readGameSave } from '../tavern-plugin/lib/domain/game-save.js'
+import { createGameSaveExporter } from '../tavern-plugin/lib/domain/game-save-export.js'
+import { createGameSaveResources } from '../tavern-plugin/lib/domain/game-save-resources.js'
+import { createTransferCatalog } from '../tavern-plugin/lib/domain/transfer-catalog.js'
+import { createTransferImport } from '../tavern-plugin/lib/domain/transfer-import.js'
+import { buildTransferManifest, packTransferBundle, readTransferBundle } from '../tavern-plugin/lib/domain/transfer-bundle.js'
 import { readZipEntries } from '../tavern-plugin/lib/domain/zip-entries.js'
 import { writeZipEntries } from '../tavern-plugin/lib/domain/zip-entries.js'
 import { createProfileDataStore } from '../tavern-plugin/lib/profile-data-store.js'
@@ -29,7 +35,9 @@ function wav(seed) {
 }
 
 async function setup(t, channels = []) {
-  const root = await mkdtemp(join(tmpdir(), 'card-pack-fallback-'))
+  let service
+  t.after(() => service?.dispose())
+  const root = syntheticFixture(t, 'card-pack-fallback-')
   const profileData = createProfileDataStore({ dataRoot: root })
   const store = createFileResourceStore({ dataRoot: root }), failWrites = { on: false }
   const fileResources = ({ ...store, importCard: (...args) => failWrites.on ? Promise.reject(new Error('disk full')) : store.importCard(...args) })
@@ -43,17 +51,17 @@ async function setup(t, channels = []) {
   // the card owner the library's card export reads through (the stage's card-bundle.js adapter); an export writes no card.
   const cards = createCardBundleAdapter({ cardPreparation, authorizeTarget: async path => ({ cardId: path }), readWorkspace: path => readCardWorkspace(path),
     writeWorkspace: async () => assert.fail('an export writes no card'), withCardLock: async (_, task) => task() })
-  const service = createAssetPackService({ assetRoot: join(root, 'library'), voiceChannels: async () => channels, cardTransactions: cards })
-  t.after(async () => { await service.dispose(); await rm(root, { recursive: true, force: true }) })
+  service = createAssetPackService({ assetRoot: join(root, 'library'), voiceChannels: async () => channels, cardTransactions: cards })
+  const castAssets = createCastAssets({ store: profileData })
   const files = createCardFiles({
-    cardPreparation, fileResources, castAssets: createCastAssets({ store: profileData }), readCardWorkspace,
+    exportRoot: join(root, 'exports'), cardPreparation, fileResources, castAssets, readCardWorkspace,
     assetPacks: createAssetPacks({ store: profileData, mediaStore: createMediaStore({ root: join(root, 'asset-packs') }) }),
     cardSummaries: createCardSummaryCache({ absolute: cardPath => fileResources.absolute(cardPath), read: async cardPath => projectCardSummary(await readCardWorkspace(cardPath)) }),
     worldBooks: { characterBookForCard: async () => undefined }, cardPlugins: createCardPlugins({ dataRoot: root, pluginsDir: join(root, 'plugins') }),
     presetLibrary: {}, importPreset: () => assert.fail('no start defaults'), pluginApi: () => assert.fail('not a plugin format'), assetLibrary: () => service
   })
   const bindings = async cardPath => rawData((await readCardWorkspace(cardPath)).raw).extensions.dsh_tavern
-  return { root, files, service, bindings, failWrites }
+  return { root, files, service, bindings, failWrites, castAssets, readCardWorkspace, fileResources, cardPreparation }
 }
 
 // The figure is 彩叶 (alias Iroha); the card is named by the alias. Expressions carry the card's own Chinese names.
@@ -63,7 +71,7 @@ function charx({ description = '日语声音的彩叶', characters } = {}) {
   const uri = name => 'embeded://assets/x/' + name
   const card = { spec: 'chara_card_v3', spec_version: '3.0', data: { name: 'Iroha', description,
     assets: [{ type: 'icon', name: 'main', ext: 'png', uri: uri('cover.png') }, ...(characters ? [] : [{ type: 'emotion', name: '微笑', ext: 'png', uri: uri('joy.png') },
-      { type: 'emotion', name: '哭泣', ext: 'png', uri: uri('sadness.png') }, { type: 'emotion', name: '默认', ext: 'png', uri: uri('neutral.png') }])],
+      { type: 'expression', name: '哭泣', ext: 'png', uri: uri('sadness.png') }, { type: 'emotion', name: '默认', ext: 'png', uri: uri('neutral.png') }])],
     extensions: { dsh_tavern: { cast: { version: 1, characters: characters || [{ name: '彩叶', aliases: ['Iroha'], avatar: uri('avatar.png'),
       sprites: { joy: uri('joy.png'), sadness: uri('sadness.png'), neutral: uri('neutral.png') }, voices: {},
       voiceReferences: clips.map((_, index) => ({ audio: uri('voice-' + index + '.wav'), text: '参考の台詞 ' + (index + 1) })),
@@ -113,53 +121,114 @@ test('a CHARX without packs becomes one bound library pack with its voice; the s
   const entries = readZipEntries(await readFile(exported.file))
   assert.deepEqual(JSON.parse(entries.get('dsh.json')).packs.map(row => row.id), [first.libraryPack.id])
   assert.equal(JSON.parse(entries.get('assets/' + first.libraryPack.id + '/manifest.json')).contentHash, pack.manifest.contentHash)
+  const migrated = readZipEntries(await files.cardArchives.packBytes(first.path, { purpose: 'migration' }))
+  assert.deepEqual(JSON.parse(migrated.get('dsh.json')).packs.map(row => row.id), [first.libraryPack.id])
   await files.importCardArchiveFile(exported.file, 'back.dshcard')
   assert.equal((await service.listPacks()).length, 1)
 })
-test('with a matching channel the source is the figure\'s and goes back out on export', async t => {
-  const { root, files, service } = await setup(t, ['fish-audio'])
-  const source = join(root, 'iroha.charx')
-  await writeFile(source, charx())
-  const first = await files.importCardArchiveFile(source, 'iroha.charx')
-  assert.equal(first.libraryNotices, undefined)
-  const [figure] = Object.values((await service.getPackSnapshot({ packId: first.libraryPack.id })).figures)
-  assert.deepEqual(figure.voice, { voice: 'cast-1' })
+
+test('a CHARX reimport restores illustrations past the old asset limit on the same card', async t => {
+  const { root, files, castAssets, readCardWorkspace } = await setup(t)
+  const source = join(root, 'illustrated.charx')
+  const art = Array.from({ length: 302 }, (_, index) => ({
+    path: 'assets/x_art/images/scene-' + index + '.png',
+    content: png([index % 256, Math.floor(index / 256), 90]),
+  }))
+  const filename = 'scene-301.png', legacy = '/user/images/%E5%9B%BE/' + filename
+  const uri = 'embeded://' + art.at(-1).path
+  const external = 'https://example.org' + legacy
+  const assets = art.map(({ path }, index) => ({ type: 'x_art', uri: 'embeded://' + path, name: 'scene-' + index, ext: 'png' }))
+  const extensions = { art: { legacy, uri, external, missing: '/user/images/图/unknown.png' } }
+  const card = { spec: 'chara_card_v3', data: { name: '图', assets, extensions } }
+  await writeFile(source, writeZipEntries([...art, { path: 'card.json', content: JSON.stringify(card) }]))
+  const first = await files.importCardArchiveFile(source, 'illustrated.charx')
+  const before = await readCardWorkspace(first.path)
+  const manifest = await castAssets.read(first.path)
+  assert.equal(manifest.extras.length, 302)
+  const image = manifest.extras.at(-1)
+
+  // Model an old import that recorded the card identity but kept only the first 300 entries.
+  await unlink(join(root, 'cast-assets', castAssets.keyOf(first.path), 'files', image.file))
+  await castAssets.replaceManifest(first.path, { ...manifest, extras: manifest.extras.slice(0, 300).map(({ uri, ...item }) => item) })
+  assert.equal((await files.importCardArchiveFile(source, 'illustrated.charx')).path, first.path)
+  assert.deepEqual(await readCardWorkspace(first.path), before)
+  assert.equal((await castAssets.read(first.path)).extras.length, 302)
+  const projectImages = await castAssets.cardImageProjection(first.path)
+  const view = projectImages(structuredClone(extensions))
+  assert.equal(view.art.legacy, view.art.uri)
+  assert.equal(view.art.external, external)
+  assert.equal(view.art.missing, extensions.art.missing)
+  const params = new URL(view.art.legacy, 'http://localhost').searchParams
+  assert.ok(castAssets.hasImageAccess(params.get('card'), params.get('file'), params.get('access')))
+  assert.deepEqual((await castAssets.readImage(params.get('card'), params.get('file'), { embedded: true })).bytes, art.at(-1).content)
+  assert.equal(castAssets.hasImageAccess(params.get('card'), manifest.extras[0].file, params.get('access')), false)
+
   const exported = await files.exportCardFile(first.path)
   t.after(() => exported.dispose())
-  const entries = readZipEntries(await readFile(exported.file))
-  const embedded = JSON.parse(entries.get('assets/' + first.libraryPack.id + '/manifest.json'))
-  assert.deepEqual(embedded.voiceLibrary, (await service.getPackSnapshot({ packId: first.libraryPack.id })).manifest.voiceLibrary, 'the voice and its source go along')
-})
-test('a cast with nothing usable makes no pack and the card still imports; a failed card write takes its new pack with it', async t => {
-  const { root, files, service, failWrites } = await setup(t)
-  for (const [index, voiceSource] of [{}, { provider: '' }, { provider: 'minimax' }].entries()) {
-    const source = join(root, 'empty-' + index + '.charx')
-    await writeFile(source, charx({ description: 'empty ' + index, characters: [{ name: '空壳', aliases: [], sprites: {}, voices: {}, voiceSource }] }))
-    const imported = await files.importCardArchiveFile(source, 'empty-' + index + '.charx')
-    assert.equal(imported.libraryPack, undefined)
-    assert.deepEqual(imported.libraryNotices, voiceSource.provider ? ['空壳的声音来源 minimax 没有对应渠道，已忽略'] : undefined)
-  }
-  assert.deepEqual(await service.listPacks(), [])
-
-  const source = join(root, 'iroha.charx')
-  await writeFile(source, charx())
-  failWrites.on = true
-  await assert.rejects(files.importCardArchiveFile(source, 'iroha.charx'), /disk full/)
-  assert.deepEqual(await service.listPacks(), [])
+  const clean = await setup(t)
+  const imported = await clean.files.importCardArchiveFile(exported.file, 'illustrated.dshcard')
+  const restored = await clean.castAssets.read(imported.path)
+  assert.equal(restored.extras.length, art.length)
+  const restoredImage = restored.extras.find(extra => extra.uri === uri)
+  assert.deepEqual(await clean.castAssets.readFile(imported.path, restoredImage.file), art.at(-1).content)
+  const portable = (await clean.castAssets.cardImageProjection(imported.path))(extensions)
+  assert.equal(portable.art.legacy, portable.art.uri)
 })
 
-test('a .dshcard with packs keeps them; its loose material makes no pack of its own', async t => {
-  const { root, files, service, bindings } = await setup(t)
-  const packId = '55555555-5555-4555-8555-555555555555'
-  const card = { spec: 'chara_card_v3', spec_version: '3.0', data: { name: 'Packed', description: 'own pack',
-    extensions: { dsh_tavern: { schemaVersion: 1, assetBindings: { boundPackIds: [packId] }, cast: { version: 1, characters: [{ name: '彩叶', avatar: 'embeded://avatar.png', sprites: {}, voices: {} }] } } } } }
-  const source = join(root, 'packed.dshcard')
-  await writeFile(source, writeZipEntries([{ path: 'card.json', content: JSON.stringify(card) }, { path: 'avatar.png', content: images.avatar },
-    { path: 'dsh.json', content: JSON.stringify({ format: 'dshcard', formatVersion: 1, packs: [{ id: packId, path: 'assets/' + packId + '/', format: 'dsh-asset-pack', contentHash: 'b'.repeat(64) }] }) },
-    { path: 'assets/' + packId + '/manifest.json', content: JSON.stringify({ format: 'dsh-asset-pack', schemaVersion: 1, id: packId, name: 'Own', contentHash: 'b'.repeat(64), figures: [], sprites: {}, bundles: {}, assets: [], blobs: {}, files: [] }) }]))
-  const imported = await files.importCardArchiveFile(source, 'packed.dshcard')
-  assert.equal(imported.libraryPack, undefined)
-  assert.ok(imported.assets, 'its loose material stays the card\'s character material')
-  assert.equal((await bindings(imported.path)).stage, undefined, 'its stage switch is the card\'s own')
-  assert.deepEqual((await service.listPacks()).filter(row => row.manifest?.id !== packId), [])
+test('transfer bundles migrate a CHARX card using the native card archive; individual saves omit cards while legacy saves still restore', async t => {
+  const source = await setup(t), target = await setup(t)
+  const path = 'assets/x_art/images/scene.png', art = png([21, 34, 55])
+  const card = { spec: 'chara_card_v3', data: { name: 'Illustrated', first_mes: 'An opening.',
+    assets: [{ type: 'x_art', name: 'scene', ext: 'png', uri: 'embeded://' + path }] } }
+  const input = join(source.root, 'illustrated.charx')
+  await writeFile(input, writeZipEntries([{ path: 'card.json', content: JSON.stringify(card) }, { path, content: art }]))
+  const { path: cardPath } = await source.files.importCardArchiveFile(input, 'illustrated.charx')
+  const catalog = createTransferCatalog({ fileResources: source.fileResources, cardPreparation: source.cardPreparation,
+    readCardWorkspace: source.readCardWorkspace, cardArchives: source.files.cardArchives })
+  const collected = await catalog.collect({ cards: [cardPath] })
+  const manifest = buildTransferManifest({ name: 'Migration', parts: collected.parts })
+  const bundle = readTransferBundle(packTransferBundle({ manifest, files: collected.files }))
+  const [item] = bundle.manifest.parts[0].items
+  assert.match(item.entry, /\.dshcard$/)
+  const transfer = createTransferImport({ fileResources: target.fileResources, cardArchives: target.files.cardArchives,
+    worldBooks: { catalog: async () => ({ standalone: [] }) }, presetLibrary: { catalog: async () => ({ presets: [] }) },
+    userPreferenceProfile: { read: async () => ({ profiles: [] }) }, regexManager: { read: async () => ({ global: [] }) },
+    readTavernSettings: async () => ({}) })
+  assert.equal((await transfer.preview(bundle.manifest, bundle.files)).canApply, true)
+  const request = { manifest: bundle.manifest, files: bundle.files }
+  const [applied] = (await transfer.apply(request)).results
+  assert.deepEqual(applied.failed, [])
+  const [{ path: targetPath }] = applied.created
+  const [again] = (await transfer.apply(request)).results
+  assert.equal(again.skipped, 1)
+  const [extra] = (await target.castAssets.read(targetPath)).extras
+  assert.equal(extra.uri, 'embeded://' + path)
+  assert.deepEqual(await target.castAssets.readFile(targetPath, extra.file), art)
+
+  const chat = { id: 'chat', sessionId: 'session', cardPath, messages: [] }
+  const session = { header: { id: 'session' }, events: [] }
+  const exportSave = createGameSaveExporter({ chatForSession: async () => chat,
+    gameSaveSnapshot: async (_chatId, _sessionId, task) => task({ chat, session }),
+    fileResources: source.fileResources,
+    exportPluginData: async () => null, tavernVersion: '3.5.0' })
+  const { base64 } = await exportSave('session', { images: false })
+  const save = readGameSave(Buffer.from(base64, 'base64'))
+  assert.equal(save.card, null, 'game saves must not embed character cards')
+  assert.equal(save.manifest.contents.card, false)
+  assert.deepEqual(await readdir(join(source.root, 'exports')), [])
+
+  const legacyArchive = await source.files.cardArchives.packBytes(cardPath, { purpose: 'migration' })
+  const legacySave = readGameSave(buildGameSave({ chat, revisions: [], session,
+    card: { path: cardPath, archive: legacyArchive }, tavernVersion: '3.5.0', exportedAt: 1 }))
+  assert.deepEqual(readZipEntries(legacySave.card.archive).get(path), art)
+
+  const clean = await setup(t)
+  const prepare = createGameSaveResources({ resources: clean.fileResources, cardPreparation: clean.cardPreparation,
+    cardArchives: clean.files.cardArchives })
+  const restored = await prepare(legacySave)
+  const [savedImage] = (await clean.castAssets.read(restored.cardPath)).extras
+  assert.equal(savedImage.uri, extra.uri)
+  assert.deepEqual(await clean.castAssets.readFile(restored.cardPath, savedImage.file), art)
+  await assert.rejects(clean.files.cardArchives.restore(await readFile(input), 'wrong.dshcard', { purpose: 'migration' }), /应为 \.dshcard/)
+  assert.deepEqual(await readdir(join(clean.root, 'exports')), [])
 })

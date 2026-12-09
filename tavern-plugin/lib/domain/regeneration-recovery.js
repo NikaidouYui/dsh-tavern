@@ -65,8 +65,9 @@ export function projectedReplacingTurns(chat) {
  * Whatever the native session does, recovery ends the marker and keeps the old
  * story row absent. A native step failure only marks the native tail stale.
  */
-export function createRegenerationRecovery({ chats, sessions, isActive }) {
+export function createRegenerationRecovery({ chats, sessions, isActive, chatBackedPlay = false }) {
   const recovering = new Set()
+  const isChatBackedPlay = chat => Boolean(chatBackedPlay && ['story', 'script'].includes(chat?.mode || 'story'))
 
   function attempt({ originalChat, session, sessionId, operationId, eventStart, replacingTurn, assistantIndex, inputIndex, provider = false }) {
     const chatId = originalChat.id
@@ -111,9 +112,13 @@ export function createRegenerationRecovery({ chats, sessions, isActive }) {
             placeholder: { ...structuredClone(discarded.placeholder), narrativeDamper: [structuredClone(damperOutcome)] }
           }
           : discarded
-        current.regenRecovery = { ...details, id: operationId, phase: 'prepared', detached: true,
+        const { rewoundScriptState, ...recoveryDetails } = details
+        current.regenRecovery = { ...recoveryDetails, id: operationId, phase: 'prepared', detached: true,
           beforeRevision: Number(current._storageRevision || 0), sessionId, eventStart,
           targetMessageUid, temporaryReplacingTurn: replacingTurn, ...(attemptDiscarded ? { discarded: attemptDiscarded } : {}) }
+        // 重新生成从上一轮末尾重新读剧本：先让存档也退到那里，提交成功后再随
+        // 新正文一起推进。生成失败时存档停在上轮末尾，避免进度虚增。
+        if (rewoundScriptState !== null && rewoundScriptState !== undefined) current.scriptState = structuredClone(rewoundScriptState)
         if (attemptDiscarded) installRegenerationDiscard(current, attemptDiscarded)
         else clearRegenerationFailure(current)
         current.regenInProgress = true
@@ -158,6 +163,7 @@ export function createRegenerationRecovery({ chats, sessions, isActive }) {
   }
 
   function staleNative(chat, reason) {
+    if (isChatBackedPlay(chat)) return
     chat.nativeSync = { status: 'stale', reason: '重新生成恢复：' + String(reason?.message || reason || ''), at: Date.now() }
   }
   function endMarker(chat) {
@@ -252,11 +258,13 @@ export function createRegenerationRecovery({ chats, sessions, isActive }) {
         return current
       }
       let abortedTurns = []
-      try {
-        abortedTurns = regenerationAttemptTurns({ events, eventStart })
-        clearRegenerationAttemptSurface({ session, eventStart })
-        if (typeof sessions.flush === 'function') await sessions.flush(session)
-      } catch (error) { nativeError = error }
+      if (!isChatBackedPlay(current)) {
+        try {
+          abortedTurns = regenerationAttemptTurns({ events, eventStart })
+          clearRegenerationAttemptSurface({ session, eventStart })
+          if (typeof sessions.flush === 'function') await sessions.flush(session)
+        } catch (error) { nativeError = error }
+      }
       // Only the temporary candidate suffix is request residue. The discarded
       // source prose stays discarded on every failure and recovery path.
       if (current.regenRecovery?.candidateFrame) discardCandidateResidue(current, originalChat)
@@ -281,6 +289,16 @@ export function createRegenerationRecovery({ chats, sessions, isActive }) {
     const saved = await chats.update(chatId, async current => {
       const saved = current?.regenRecovery
       if (!saved || saved.phase !== 'committed' || (operationId && saved.id !== operationId)) return
+      if (isChatBackedPlay(current) || saved.projection?.kind === 'chat-only') {
+        if (saved.projection?.native) {
+          const storyTurn = Number(saved.projection.storyTurn)
+          const row = current.messages?.find(message => message?.role === 'assistant' && Number(message.turn) === storyTurn)
+          if (row) row.nativeAnchor = saved.projection.native
+        }
+        endMarker(current)
+        clearRegenerationFailure(current)
+        return current
+      }
       try {
         if (saved.sessionId !== session.id) throw new Error('重新生成恢复会话不匹配')
         if (!saved.projection || saved.projection.unplaced) throw new Error(saved.projection?.unplaced || '重新生成缺少已提交正文的投影记录')

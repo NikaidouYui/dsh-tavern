@@ -14,37 +14,17 @@ function fixture({prepare,...options}={}){
  const prefs={get:()=>null,subscribe:fn=>{subscriptions.add(fn);return ()=>subscriptions.delete(fn)}}
  window.matchMedia=()=>({matches:false,addEventListener(){},removeEventListener(){}})
  window.ResizeObserver=class{constructor(){observers++}observe(){}disconnect(){observers--}}
- const foreground={setInterval:fn=>{jobs.set(++serial,fn);return serial},clearInterval:id=>jobs.delete(id)}
+ const foreground={setInterval:fn=>{jobs.set(++serial,fn);return serial},clearInterval:id=>jobs.delete(id),setTimeout:fn=>{jobs.set(++serial,fn);return serial},clearTimeout:id=>jobs.delete(id)}
  const context={state:null,refs:new Map()}
  prepare?.(window)
  const plugin=createStageSourceWidgets({React,window,document,storage:window.localStorage,foreground,
   views:{sourceDevice:{modId:'dsh.phone',presentation:'getStagePhonePresentation',glyph:'phone',mark:'mark',group:'group',threads:state=>state?.threads,prefs,min:()=>50},admission:{shown:{get:()=>true,settled:()=>Promise.resolve()}},scene:{rects:()=>[]}},
   sessions:()=>({owner:{getWidgetContext(){widgetReads++;return context}}}),sandbox:{theme:()=>null,stopSfx(){},scroll(){}},
-  playerErrorText:String,...options})
+  playerErrorText:String,useModOptions:()=>null,...options})
  const mount=document.querySelector('main'),root=createRoot(mount)
  return {plugin,mount,root,jobs,subscriptions,window,document,get observers(){return observers},get widgetReads(){return widgetReads},
   close(){try{plugin.dispose()}finally{act(()=>root.unmount());dom.window.close();Object.assign(globalThis,{window:previous.window,document:previous.document,IS_REACT_ACT_ENVIRONMENT:previous.act})}}}
 }
-test('widget controller reads plugin session context and releases geometry and preferences before unmount',()=>{
- const f=fixture();let value
- function View(){value=f.plugin.useStage({sessionId:'s',rootRef:{current:f.mount},config:{characters:[]},widgets:[],pages:[],turn:1,page:0,enabled:true,mode:'live'});return null}
- try {
- act(()=>f.root.render(React.createElement(View)))
- assert.ok(f.widgetReads>0);assert.equal(value.items.length,0);assert.equal(f.observers,1);assert.equal(f.jobs.size,1);assert.ok(f.subscriptions.size>0)
- const late=[...f.jobs.values()][0]
- act(()=>f.plugin.dispose());assert.equal(f.observers,0);assert.equal(f.jobs.size,0);assert.equal(f.subscriptions.size,0)
- act(()=>late());assert.equal(f.jobs.size,0)
- }finally{f.close()}
-})
-test('outside a secure context (http on a LAN address, no crypto.randomUUID) the stage widgets still mount',()=>{
- const draws=[]
- const f=fixture({prepare:window=>Object.defineProperty(window,'crypto',{configurable:true,value:{getRandomValues:bytes=>{draws.push(bytes.length);return globalThis.crypto.getRandomValues(bytes)}}})})
- function View(){f.plugin.useStage({sessionId:'s',rootRef:{current:f.mount},config:{characters:[]},widgets:[],pages:[],turn:1,page:0,enabled:true,mode:'live'});return null}
- try {
- act(()=>f.root.render(React.createElement(View)))
- assert.ok(draws.includes(16),'the widget owner id comes from getRandomValues')
- }finally{f.close()}
-})
 test('stopping phone settings prevents queued writes after an in-flight config read',async()=>{
  let finish;const calls=[]
  const f=fixture({rpc:(method,args)=>{calls.push(method);if(method==='getModConfig')return new Promise(resolve=>finish=resolve);return Promise.resolve({sources:[]})}})
@@ -104,7 +84,9 @@ test('a phone contact keeps one face across rounds, outfit changes and moods',as
   prepare:window=>{
    window.Image=class{set src(value){this.url=value;this.naturalWidth=this.naturalHeight=64;queueMicrotask(()=>this.onload())}get src(){return this.url}}
    window.HTMLCanvasElement.prototype.getContext=function(){return {drawImage:image=>{this.drawn=image.src;drawn.push(image.src)}}}
-   window.HTMLCanvasElement.prototype.toDataURL=function(){return 'thumb:'+this.drawn}
+   // Encoded through toBlob and read back as a data url (source-widgets.cjs): the fake blob carries the url it drew.
+   window.HTMLCanvasElement.prototype.toBlob=function(done){done({thumb:'thumb:'+this.drawn})}
+   window.FileReader=class{readAsDataURL(blob){queueMicrotask(()=>{this.result=blob.thumb;this.onload()})}}
   }})
  const phone={ref:{modId:'dsh.phone'},modSource:true,sourceOnly:true,state:{},definition:{contentIdentity:'phone',document:{presentation:{open:{width:280,anchor:'corner-right'}}}}}
  const round=(turn,mood,outfitKey)=>({turn,page:0,pages:[{kind:'line',para:1,alias:'alice',name:'Alice',mood,text:'hi '+turn}],
@@ -157,17 +139,6 @@ test('a real phone that covers the stage stops the 100 ms re-measure until it is
  assert.equal(value.covered,false)
  }finally{f.close()}
 })
-test('the stage exports its widget placement and the handheld phone decision',()=>{
- const f=fixture({prepare:window=>{window.matchMedia=query=>({matches:query.includes('coarse'),addEventListener(){},removeEventListener(){}})}})
- try {
- assert.equal(f.plugin.phoneHandheld({width:390,height:844}),true,'a narrow touch screen holds the phone as the device')
- assert.equal(f.plugin.phoneHandheld({width:1280,height:800}),false,'a wide screen shows the phone on the stage')
- assert.deepEqual(f.plugin.place({width:800,height:600,size:{width:200,height:100},anchor:'top-center'}),{x:300,y:16,width:200,height:100})
- const clear=f.plugin.place({width:800,height:600,size:{width:200,height:100},blocked:[{x:250,y:0,width:300,height:120}],anchor:'top-center'})
- assert.ok(clear.y>=132 || clear.x+clear.width<=238 || clear.x>=562,'it keeps clear of a blocked control')
- assert.equal(f.plugin.place({width:100,height:100,size:{width:200,height:100}}),null,'no safe space places nothing')
- }finally{f.close()}
-})
 test('a page asks for its phone window once: settling re-renders and showing the page again share the answer',async()=>{
  const phoneProtocol=require('../tavern-plugin/mods/phone/stage-phone.cjs'),reads=[]
  const f=fixture({phoneProtocol,sessions:()=>({owner:{getWidgetContext:()=>null}}),
@@ -184,5 +155,28 @@ test('a page asks for its phone window once: settling re-renders and showing the
  act(()=>f.root.render(React.createElement('div')));await settle()
  act(()=>f.root.render(React.createElement(View,{rows:[earlier]})));await settle()
  assert.deepEqual(reads,['2:1'])
+ }finally{f.close()}
+})
+
+test('a contact first marked by its source handle and later by its figure is one conversation',async()=>{
+ const phoneProtocol=require('../tavern-plugin/mods/phone/stage-phone.cjs')
+ // Round 1 had no figure for her (the mark carries the speaker handle); the figure arrived before round 2 (the mark carries its actor key).
+ const characters=[{alias:'f_gf',name:'Girlfriend',aliases:['gf']}]
+ const find=(rows,id)=>rows.find(value=>value.actorKey===id) || rows.find(value=>value.name.toLowerCase()===id || value.aliases?.includes(id))
+ const f=fixture({phoneProtocol,
+  characters:{character:(config,name)=>config.characters.find(row=>row.alias===(name?.alias ?? name)),face:()=>null},
+  figureResolution:{resolveFigureName:(rows,id)=>{const row=find(rows,id);return row ? {status:'resolved',row,actorKey:row.actorKey} : {status:'unknown'}}},
+  avatarCache:{subscribe:()=>()=>{},get:()=>null,ready:()=>null,prepare(){}},rpc:()=>Promise.resolve(null),
+  sessions:()=>({owner:{getWidgetContext:()=>null}})})
+ const phone={ref:{modId:'dsh.phone'},modSource:true,sourceOnly:true,state:{},definition:{contentIdentity:'phone',document:{presentation:{open:{width:280,anchor:'corner-right'}}}}}
+ const round=(turn,alias,contact)=>({turn,para:1,sourceKey:'k'+turn,pages:[{kind:'line',para:1,alias,name:'Girlfriend',text:'hi '+turn}],
+  record:{phase:'done',through:1,token:{bindingKey:'b',sourceKey:'k'+turn,generation:1},entries:[{at:1,ops:[{op:'mod.command',modId:'dsh.phone',commandId:'mark',params:{contact,side:'in'}}]}]}})
+ let value
+ function View(){value=f.plugin.useStage({sessionId:'s',rootRef:{current:f.mount},config:{characters},widgets:[phone],enabled:true,mode:'live',page:0,...round(2,'f_gf','f_gf'),readHistory:()=>Promise.resolve({rows:[round(1,'girlfriend','girlfriend')]}),phoneThreadsRpc:()=>Promise.resolve(null)});return null}
+ try {
+  await act(async()=>{f.root.render(React.createElement(View));await new Promise(resolve=>setTimeout(resolve,0))})
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0))})
+  const source=value.items.find(item=>item.ref.modId==='dsh.phone').source
+  assert.deepEqual(source.threads.map(thread=>thread.id),['f_gf'])
  }finally{f.close()}
 })

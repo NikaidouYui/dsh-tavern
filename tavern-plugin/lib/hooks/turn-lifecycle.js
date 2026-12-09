@@ -1,7 +1,7 @@
 import { createHostToolPolicy } from '../host/tools.js'
 import { randomUUID } from 'node:crypto'
 import { assistantResultForTurn } from '../domain/session-turn-result.js'
-import { inputEventForTurn } from '../domain/session-turn-input.js'
+import { inputEventForTurn, turnStartIndex } from '../domain/session-turn-input.js'
 import { roundAnchor } from '../domain/round-anchor.js'
 import { inputAttachments } from '../domain/player-input-content.js'
 import { prependSystemInstruction } from '../domain/system-append.js'
@@ -11,7 +11,7 @@ import { variableDirectoryOpen } from '../domain/session-variable-directory.js'
 import { synchronizeBodyEdits } from '../domain/body-editor.js'
 import { synchronizeTemplateHistory } from '../domain/template-history.js'
 import { turnRepliedByModel } from '../domain/story-alignment.js'
-import { isEditLifecycleSuppressed, isReservingStoryTurns, isSurfaceEditTurn, sessionEvents } from '../domain/session-events.js'
+import { isReservingStoryTurns, isSurfaceEditTurn, sessionEvents } from '../domain/session-events.js'
 import { agentForSession } from '../domain/agent-lookup.js'
 import { VIRTUAL_WORLDBOOK_SECTION, withVirtualWorldbook } from '../domain/worldbook-virtual-surface.js'
 import { appendStorySubmissionReminder, STORY_SUBMIT_TOOL_NAME } from '../domain/story-tool-submission.js'
@@ -36,7 +36,11 @@ export function recoveredSubmissionBody(session, turn) {
   const consider = text => {
     if (typeof text === 'string' && text.length > best.length) best = text
   }
-  for (const event of sessionEvents(session)) {
+  const events = sessionEvents(session)
+  const start = turnStartIndex(events, turn)
+  for (let i = start >= 0 ? start + 1 : 0; i < events.length; i++) {
+    const event = events[i]
+    if (start >= 0 && event?.type === 'turn/start' && Number(event.data?.turn) !== Number(turn)) break
     if (Number(event?.data?.turn) !== Number(turn)) continue
     if (event.type === 'assistant/message') {
       for (const block of event.data.message?.content || []) {
@@ -46,11 +50,17 @@ export function recoveredSubmissionBody(session, turn) {
       if (Array.isArray(event.data.stream)) consider(extractStreamedToolReplyContent(event.data.stream, STORY_SUBMIT_TOOL_NAME))
     } else if (event.type === 'assistant/attempt') {
       consider(extractStreamedToolReplyContent(event.data.stream, STORY_SUBMIT_TOOL_NAME))
+      let streamedText = ''
       for (const entry of event.data.stream || []) {
-        if (entry?.type === 'chunk' && entry.chunk?.type === 'block-end' && entry.chunk.block?.type === 'text') {
+        if (entry?.type === 'text-chunks' && Array.isArray(entry.texts)) {
+          streamedText += entry.texts.filter(part => typeof part === 'string').join('')
+        } else if (entry?.type === 'chunk' && entry.chunk?.type === 'text-delta' && typeof entry.chunk.text === 'string') {
+          streamedText += entry.chunk.text
+        } else if (entry?.type === 'chunk' && entry.chunk?.type === 'block-end' && entry.chunk.block?.type === 'text') {
           consider(entry.chunk.block.text)
         }
       }
+      consider(streamedText)
     }
   }
   return best.trim()
@@ -76,12 +86,14 @@ export function registerTurnLifecycleHooks({
   contentText,
   ctx,
   ensureNativeSystemPrefix,
+  followScriptBinding,
   foregroundHandoff,
   foregroundStrategies,
   flushQueuedBodyEdits,
   nativeWorldBookTemplateContext,
   persistClearedBodyEdits,
   pluginPromptSections,
+  workbenchTaskForChat,
   publishResourceWorkspace,
   readChatCard,
   replaceAssistantReply,
@@ -90,9 +102,11 @@ export function registerTurnLifecycleHooks({
   runtimePrompt,
   sessionStore,
   storyOutputToolCall,
+  writingPreparation,
   turnOrchestrator,
   turnStarted,
   userMessageForTurn,
+  chatBackedPlay = false,
 }) {
   const hostTools = createHostToolPolicy(ctx)
 
@@ -101,7 +115,9 @@ export function registerTurnLifecycleHooks({
   async function synchronizeTemplateHistoryWhenIdle(session) {
     await agentForSession(session)?.whenIdle()
     const chat = await hookChatForSession(session.id)
-    if (chat) await synchronizeTemplateHistory(session, chat, value => sessionStore.flush(value))
+    if (chat && !['story', 'script'].includes(chat.mode || 'story')) {
+      await synchronizeTemplateHistory(session, chat, value => sessionStore.flush(value))
+    }
   }
 
   ctx.on('agent/turn-stopping', async function (payload) {
@@ -171,10 +187,11 @@ export function registerTurnLifecycleHooks({
     const saved = requestPerformance ? await requestPerformance.run('generateCommit', sessionId, finalize) : await finalize()
     // A submit_story call and its receipt both carry the body; fold them into one
     // plain reply so context, regeneration and rollback see an ordinary round.
+    // 游玩模式（chatBackedPlay）下权威正文与投影文本已落盘 Chat，普通回复不再往原生 session.surface 双写一份替换正文。
     if (assistant.storyToolSubmission) {
       replaceAssistantReply(session, assistant, saved.reply ? saved.reply.sessionText : assistant.content, projectedMessageId)
       replyMessageId = projectedMessageId
-    } else if (saved.reply) {
+    } else if (saved.reply && !chatBackedPlay) {
       if (assistant.text !== saved.reply.sessionText) replyMessageId = projectedMessageId
       replaceAssistantReply(session, assistant, saved.reply.sessionText, projectedMessageId)
     }
@@ -192,32 +209,29 @@ export function registerTurnLifecycleHooks({
     // A new foreground request drops the previous reply's waiting automatic candidates.
     // A Tavern edit (精修 write-back, body edit) opens a turn of its own: not 玩家发送.
     const edit = isSurfaceEditTurn(session, event?.data?.turn)
-    const suppressed = isEditLifecycleSuppressed(session)
     if (event?.type === 'turn/start' && !backgroundAgentRunner.owns(session.id)) {
-      if (!suppressed) autoChoices.cancel(session.id)
-      if (!edit && !suppressed) turnStarted?.(session.id, event.data?.turn)
+      autoChoices.cancel(session.id)
+      if (!edit) turnStarted?.(session.id, event.data?.turn)
     }
     if (!event || event.type !== 'turn/end') return
     if (backgroundAgentRunner.owns(session.id)) return
     const reason = event.data && event.data.reason ? event.data.reason.kind : ''
-    if (!suppressed) {
-      foregroundHandoff.end({ sessionId: session.id, turn: event.data && event.data.turn, reason, error: event.data?.reason?.error, edit })
-      // Edits submitted while this turn ran are replayed now that the round cannot
-      // move any more; a target that changed in between drops its text instead.
-      if (typeof flushQueuedBodyEdits === 'function') void flushQueuedBodyEdits(session.id)
-    }
-    if (!edit && !suppressed) setTimeout(() => {
+    const committed = foregroundHandoff.end({ sessionId: session.id, turn: event.data && event.data.turn, reason, error: event.data?.reason?.error, edit })
+    // Edits submitted while this turn ran are replayed now that the round cannot
+    // move any more; a target that changed in between drops its text instead.
+    if (typeof flushQueuedBodyEdits === 'function') void flushQueuedBodyEdits(session.id)
+    if (!edit) setTimeout(() => {
       synchronizeTemplateHistoryWhenIdle(session).catch(error => console.warn('dsh-tavern: 模板改写同步失败', session.id, error?.message || error))
     }, 0)
-    if (!edit && !suppressed) {
-      const reply = assistantResultForTurn(session, event.data && event.data.turn)
+    const reply = assistantResultForTurn(session, event.data && event.data.turn)
+    if (committed && reply?.text) {
       void autoChoices.completed({ sessionId: session.id, turn: event.data && event.data.turn, messageId: String(reply?.event?.data?.message?.id || ''), reason })
     }
     // A turn whose record went missing (#196) is adopted before the player's next
     // message, once the agent has gone idle; reconcile never blocks this hook. Only after
     // a model's reply: Tavern's own turns (rollback, undo, edit, repair) end between their
     // native write and their save write, and reconciling there undoes them.
-    if (!edit && !suppressed && turnRepliedByModel(sessionEvents(session), event.data && event.data.turn)) setTimeout(() => { void reconcileWhenIdle?.(session.id) }, 0)
+    if (turnRepliedByModel(sessionEvents(session), event.data && event.data.turn)) setTimeout(() => { void reconcileWhenIdle?.(session.id) }, 0)
   })
 
   ctx.on('system-prompt/assemble', async function (_assembly, context, next) {
@@ -225,43 +239,81 @@ export function registerTurnLifecycleHooks({
     const agent = context && context.agent
     if (agent === undefined || agent.session === undefined) return assembly
     if (backgroundAgentRunner.owns(agent.session.id)) return assembly
+    const startedAt = Date.now()
+    const timings = {}
+    const timed = async (key, fn) => {
+      const t0 = Date.now()
+      try { return await fn() }
+      finally { timings[key] = Date.now() - t0 }
+    }
     // DSH assembles the system prompt before agent/pre-step. The first request freezes the
     // variable directory into it, so the opening's MVU variables must be saved before that.
-    if (variableDirectoryOpen(agent.session)) await foregroundHandoff.awaitOpening(agent.session.id)
-    // DSH 在 step=1 前就会在此处组装系统提示词、世界书与静态前缀，先放弃旧重生成失败目标并清尾。
-    await foregroundHandoff?.clearFailedTurns?.(agent.session.id)
-    const chat = await hookChatForSession(agent.session.id)
-    if (chat) await synchronizeTemplateHistory(agent.session, chat, session => sessionStore.flush(session))
-    if (chat) await synchronizeBodyEdits(agent.session, chat, session => sessionStore.flush(session), persistClearedBodyEdits)
-    if (chat && chat.requestMode !== 'sillytavern' && ['story', 'script', 'card'].includes(await turnOrchestrator.modeFor(agent.session.id))) {
-      await ensureNativeSystemPrefix(agent.session, chat)
+    if (variableDirectoryOpen(agent.session)) await timed('opening', () => foregroundHandoff.awaitOpening(agent.session.id))
+    let chat = await hookChatForSession(agent.session.id)
+    const playChat = Boolean(chat && ['story', 'script'].includes(chat.mode || 'story'))
+    await timed('sync', async () => {
+      if (chat && !playChat) await synchronizeTemplateHistory(agent.session, chat, session => sessionStore.flush(session))
+      if (chat && !playChat) await synchronizeBodyEdits(agent.session, chat, session => sessionStore.flush(session), persistClearedBodyEdits)
+    })
+    // Before the first request, so its tools, frame and settlement all use the same mode.
+    if (context.signal && agent.phase?.kind === 'running') {
+      const activated = await followScriptBinding?.(chat, Number(agent.phase.turn))
+      if (activated) chat = { ...chat, ...activated }
     }
-    let workspaceProjection = null
-    try { workspaceProjection = await publishResourceWorkspace(agent.session.id, chat) }
-    catch { console.error('dsh-tavern: 资源工作区投影刷新失败，继续使用现有资源文件') }
-    let fixedSystemSections = sessionStablePrefixSections(agent.session)
+    const mode = chat && chat.requestMode !== 'sillytavern' ? await turnOrchestrator.modeFor(agent.session.id) : ''
+    const workbenchTask = mode === 'card' ? await workbenchTaskForChat?.(chat) : null
+    if (chat && chat.requestMode !== 'sillytavern' && ['story', 'script', 'card'].includes(mode)) {
+      await timed('prefix', () => ensureNativeSystemPrefix(agent.session, chat))
+    }
+    const pureWriter = ['story', 'script'].includes(mode) ? await writingPreparation?.forGame(agent.session.id) : null
+    if (pureWriter) {
+      return hostTools.assemble(assembly, context, (value, tools) => foregroundStrategies.assembleSystemPrompt(value, {
+        sessionId: agent.session.id, toolDefinitions: tools, chat, pureWriter,
+        fixedSystemSections: sessionStablePrefixSections(agent.session, '', chat)
+      }))
+    }
+    const needWorldbook = Boolean(chat && ['story', 'script'].includes(chat.mode || 'story'))
+    const nativeWorldbook = needWorldbook && chat.requestMode !== 'sillytavern'
+    const needPlugins = Boolean(pluginPromptSections && chat && chat.requestMode !== 'sillytavern' && ['story', 'script'].includes(mode))
+    const pluginTimings = new Map()
+    const [workspaceProjection, projectedWorldbook, extraPluginSections] = await Promise.all([
+      timed('workspace', async () => {
+        try { return await publishResourceWorkspace(agent.session.id, chat) }
+        catch { console.error('dsh-tavern: 资源工作区投影刷新失败，继续使用现有资源文件'); return null }
+      }),
+      needWorldbook
+        ? timed('worldbook', async () => nativeWorldBookTemplateContext(chat, await readChatCard(chat), nativeWorldbook ? { restore: false } : undefined))
+        : Promise.resolve(null),
+      needPlugins
+        ? timed('plugins', () => pluginPromptSections({
+          gameId: agent.session.id,
+          onTiming: ({ owner, durationMs }) => {
+            const key = String(owner || 'unknown')
+            pluginTimings.set(key, Math.max(pluginTimings.get(key) || 0, durationMs))
+          }
+        }))
+        : Promise.resolve([])
+    ])
+    let fixedSystemSections = sessionStablePrefixSections(agent.session, '', chat)
     let deferWorldbook = false
-    if (chat && ['story', 'script'].includes(chat.mode || 'story')) {
-      const native = chat.worldbookStrategy === 'native-skills'
-      const projected = await nativeWorldBookTemplateContext(chat, await readChatCard(chat), native
-        ? { restore: false } : undefined)
-      deferWorldbook = native && !!context.signal && projected.visibilityPending === true
-      fixedSystemSections = native
-        ? withVirtualWorldbook(fixedSystemSections, projected.prefixContext ?? '', chat.disabledForegroundTools, { defer: deferWorldbook })
-        : withCurrentWorldbook(fixedSystemSections, projected.prefixContext ?? '', chat.disabledForegroundTools)
+    if (needWorldbook && projectedWorldbook) {
+      deferWorldbook = nativeWorldbook && !!context.signal && projectedWorldbook.visibilityPending === true
+      fixedSystemSections = nativeWorldbook
+        ? withVirtualWorldbook(fixedSystemSections, projectedWorldbook.prefixContext ?? '', chat.disabledForegroundTools, { defer: deferWorldbook })
+        : withCurrentWorldbook(fixedSystemSections, projectedWorldbook.prefixContext ?? '', chat.disabledForegroundTools)
     }
-    const assembled = await hostTools.assemble(assembly, context, (value, tools) => foregroundStrategies.assembleSystemPrompt(value, {
+    const assembled = await timed('assemble', () => hostTools.assemble(assembly, context, (value, tools) => foregroundStrategies.assembleSystemPrompt(value, {
       sessionId: agent.session.id,
       toolDefinitions: tools,
       chat,
+      workbenchTask,
       cwd: agent.session.header && agent.session.header.cwd,
       workspaceProjection,
       fixedSystemSections
-    }))
+    })))
     // Third-party plugin sections join the play prompt only, after Tavern's own.
-    if (pluginPromptSections && chat && chat.requestMode !== 'sillytavern' && ['story', 'script'].includes(await turnOrchestrator.modeFor(agent.session.id))) {
-      const extra = await pluginPromptSections({ gameId: agent.session.id })
-      if (extra.length) assembled.sections = [...(assembled.sections || []), ...extra]
+    if (extraPluginSections && extraPluginSections.length) {
+      assembled.sections = [...(assembled.sections || []), ...extraPluginSections]
     }
     // The final reminder goes after those sections, so their length cannot bury
     // the one contract that must be the last thing the model reads.
@@ -271,6 +323,14 @@ export function registerTurnLifecycleHooks({
     const outputToolCall = hasSubmission && typeof storyOutputToolCall === 'function' ? (await storyOutputToolCall()) === true : false
     const result = markTavernSectionsLiteral(prependSystemInstruction(appendStorySubmissionReminder(assembled, outputToolCall), chat ? runtimePrompt('system-append') : ''))
     if (deferWorldbook) foregroundStrategies.stageWorldbookSection(context, result.sections.find(section => section.name === VIRTUAL_WORLDBOOK_SECTION))
+    foregroundStrategies.recordSystemSections?.(agent.session.id, result.sections)
+    const totalMs = Date.now() - startedAt
+    if (totalMs >= 3000) {
+      const slowPlugins = [...pluginTimings.entries()].filter(([, ms]) => ms >= 100).sort((a, b) => b[1] - a[1]).slice(0, 3)
+      const pluginDetail = slowPlugins.length ? `[${slowPlugins.map(([owner, ms]) => `${owner}:${ms}ms`).join(',')}]` : ''
+      const breakdown = Object.entries(timings).filter(([, ms]) => ms >= 100).map(([k, ms]) => `${k}=${ms}ms${k === 'plugins' ? pluginDetail : ''}`).join(' ')
+      console.warn(`dsh-tavern: 本轮前置系统提示装配耗时 ${totalMs}ms (${breakdown || 'total'}) session=${agent.session.id}`)
+    }
     return result
   })
 }

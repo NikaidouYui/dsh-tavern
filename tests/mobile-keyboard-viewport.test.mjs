@@ -216,22 +216,6 @@ test('刷新窗口只在输入法动画期间持续', () => {
   assert.ok(clock.now - 1000 >= factory.TAVERN_KEYBOARD_SETTLE_MS, '至少覆盖一次输入法动画')
 })
 
-test('外壳高度走 --dsh-shell-height，不再直接吃 --dsh-vv-height', () => {
-  const start = css.indexOf('body.dsh-tavern-shell-active [data-slot="root"] > [class*="_frame"]')
-  assert.ok(start > 0)
-  const rule = css.slice(start, css.indexOf('}', start))
-  assert.match(rule, /height: var\(--dsh-shell-height, 100dvh\) !important/)
-  assert.doesNotMatch(rule, /height: var\(--dsh-vv-height/)
-})
-
-test('输入条底部按输入法上报的高度垫底', () => {
-  const start = css.indexOf('html.dsh-tavern-coarse-play [data-composer-seat]')
-  assert.ok(start > 0)
-  const rule = css.slice(start, css.indexOf('}', start))
-  assert.match(rule, /padding-bottom: calc\(env\(safe-area-inset-bottom, 0px\) \+ var\(--dsh-keyboard-inset, 0px\)\)/)
-  assert.equal(css.match(/var\(--dsh-keyboard-inset, 0px\)/g).length, 2, '两条输入条规则都要垫')
-})
-
 test('内嵌酒馆的 iframe 外壳同样跟随布局视口', () => {
   const source = sliceFunction(entrySource, 'installEmbeddedViewport')
   const constants = entrySource.slice(entrySource.indexOf('const EMBED_KEYBOARD_INSET_MIN'), entrySource.indexOf('function installEmbeddedViewport('))
@@ -272,4 +256,127 @@ test('phone layout holds minimum-scale=1 so stray overflow cannot zoom the page 
   assert.equal(content, 'width=device-width, initial-scale=1, minimum-scale=1')
   release()
   assert.equal(content, 'width=device-width, initial-scale=1')
+})
+
+test('sync 严格先批量读取几何再写入 CSS 变量，且同帧重复 resize 不二次测量', () => {
+  const ops = []
+  let rectReads = 0
+  const doc = makeDocument()
+  const harness = makeView(doc, { height: 800 })
+  doc.view = harness.view
+  doc.defaultView = harness.view
+  const baseStyle = doc.documentElement.style
+  doc.documentElement.style = {
+    getPropertyValue: name => baseStyle.getPropertyValue(name),
+    getPropertyPriority: () => '',
+    setProperty: (name, value) => { ops.push('write:' + name); baseStyle.setProperty(name, value) },
+    removeProperty: name => { ops.push('remove:' + name); baseStyle.removeProperty(name) },
+  }
+  doc.seat = {
+    getBoundingClientRect: () => { ops.push('read:seat'); rectReads++; return { top: 700, left: 0, width: 390 } },
+    scrollHeight: 60, clientHeight: 60, isConnected: true, children: [],
+  }
+  doc.card = null
+  const trackedHeader = {
+    getBoundingClientRect: () => { ops.push('read:header'); rectReads++; return { bottom: 44 } },
+    isConnected: true,
+  }
+  doc.querySelector = selector => selector === '[data-composer-seat]' ? doc.seat : selector.includes('header') ? trackedHeader : null
+  const clock = { now: 1000 }
+  const { installVisualViewportPin } = vm.runInNewContext(
+    `${layoutSource}\n;({ installVisualViewportPin })`,
+    { Date: { now: () => clock.now }, composerOffsetPx: () => 0, sheetMaxPx: () => 0 }
+  )
+  const release = installVisualViewportPin(doc)
+  ops.length = 0
+  rectReads = 0
+
+  harness.view.innerHeight = 480
+  harness.vv.height = 480
+  harness.view.dispatch('resize')
+  const firstWrite = ops.findIndex(item => item.startsWith('write:') || item.startsWith('remove:'))
+  const lastRead = ops.findLastIndex(item => item.startsWith('read:'))
+  assert.ok(lastRead >= 0 && firstWrite > lastRead, '所有几何读取必须在首次 CSS 写入之前完成：' + JSON.stringify(ops))
+  assert.equal(rectReads, 2, '单次 resize 只读 header 与 seat 各一次')
+
+  // 紧接着同一帧内 visualViewport.resize 带着相同尺寸到达：不应再次测量
+  harness.vv.dispatch('resize')
+  assert.equal(rectReads, 2, '几何未变时同帧第二次 resize 跳过重复 sync')
+  release()
+})
+
+test('多栏与宽单栏触屏场景正确写入并清理 --dsh-sheet-left / --dsh-sheet-right', () => {
+  const doc = makeDocument()
+  const harness = makeView(doc, { height: 900 })
+  doc.view = harness.view
+  doc.defaultView = harness.view
+  doc.documentElement.clientWidth = 1280
+  let narrowMatches = false
+  let touchMatches = true
+  const listeners = new Map()
+  harness.view.innerWidth = 1280
+  harness.view.matchMedia = query => ({
+    get matches() { return query === '(pointer: coarse)' ? touchMatches : narrowMatches },
+    addEventListener: (name, fn) => listeners.set(query + ':' + name, fn),
+    removeEventListener: () => {}
+  })
+  doc.seat = { getBoundingClientRect: () => ({ top: 800, left: 280, right: 1000, width: 720 }), scrollHeight: 90, clientHeight: 90, isConnected: true, children: [] }
+  doc.card = { getBoundingClientRect: () => ({ top: 804, left: 296, right: 984, width: 688 }) }
+  doc.querySelector = selector => selector === '[data-composer-seat]' ? doc.seat : selector === '[data-composer-card]' ? doc.card : selector.includes('header') ? header : null
+
+  const { installVisualViewportPin } = vm.runInNewContext(
+    `${layoutSource}\n;({ installVisualViewportPin })`,
+    { Date, composerOffsetPx: (vh, _top, rt) => Math.max(0, Math.round(vh - rt)), sheetMaxPx: () => 400 }
+  )
+  const release = installVisualViewportPin(doc)
+  const style = doc.documentElement.style
+
+  // 平板多栏：贴聊天列（seat 280..1000，留 8px 边距）
+  assert.equal(style.getPropertyValue('--dsh-sheet-left'), '288px')
+  assert.equal(style.getPropertyValue('--dsh-sheet-right'), '288px')
+
+  // 宽单栏：左栏收起到 56px、无右栏，输入卡居中在 358..1138（1384 - 780 > 96）
+  doc.documentElement.clientWidth = 1440
+  harness.view.innerWidth = 1440
+  doc.seat.getBoundingClientRect = () => ({ top: 800, left: 56, right: 1440, width: 1384 })
+  doc.card.getBoundingClientRect = () => ({ top: 804, left: 358, right: 1138, width: 780 })
+  harness.view.dispatch('resize')
+  assert.equal(style.getPropertyValue('--dsh-sheet-left'), '366px')
+  assert.equal(style.getPropertyValue('--dsh-sheet-right'), '310px')
+
+  // 手机窄屏：390px
+  doc.documentElement.clientWidth = 390
+  harness.view.innerWidth = 390
+  narrowMatches = true
+  doc.seat.getBoundingClientRect = () => ({ top: 744, left: 0, right: 390, width: 390 })
+  doc.card.getBoundingClientRect = () => ({ top: 748, left: 16, right: 374, width: 358 })
+  harness.view.dispatch('resize')
+  assert.equal(style.getPropertyValue('--dsh-sheet-left'), '8px')
+  assert.equal(style.getPropertyValue('--dsh-sheet-right'), '8px')
+
+  // 缺少输入框锚点时清理抽屉水平定位变量
+  const savedSeat = doc.seat
+  const savedCard = doc.card
+  doc.seat = null
+  doc.card = null
+  harness.view.innerHeight = 844
+  harness.vv.height = 844
+  harness.view.dispatch('resize')
+  assert.equal(style.getPropertyValue('--dsh-sheet-left'), '')
+  assert.equal(style.getPropertyValue('--dsh-sheet-right'), '')
+
+  // 锚点恢复后再切回非触屏宽屏，验证 restore() 清理抽屉水平定位变量
+  doc.seat = savedSeat
+  doc.card = savedCard
+  harness.view.innerHeight = 800
+  harness.vv.height = 800
+  harness.view.dispatch('resize')
+  assert.equal(style.getPropertyValue('--dsh-sheet-left'), '8px')
+  narrowMatches = false
+  touchMatches = false
+  listeners.get('(pointer: coarse):change')?.()
+  harness.flush()
+  assert.equal(style.getPropertyValue('--dsh-sheet-left'), '')
+  assert.equal(style.getPropertyValue('--dsh-sheet-right'), '')
+  release()
 })

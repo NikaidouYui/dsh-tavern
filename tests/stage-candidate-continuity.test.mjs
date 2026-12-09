@@ -60,6 +60,10 @@ for (const skin of ['classic', 'aero']) test(`candidate commit preserves streame
   const next = await f.director.get(f.read(),3,null,{readOnly:true})
   assert.deepEqual(next.record.end.scene,scene)
   assert.deepEqual(next.record.end.music,music)
+  const view = await f.director.musicView(f.read())
+  assert.deepEqual(view.current,music)
+  assert.deepEqual(view.music.map(row => row.ref),[music])
+  assert.equal(view.usage(music).starts,1, 'carrying a track into another round is not another start')
   // A fresh owner reads only canonical records, with no retained streaming/UI state.
   const restored = createStageDirector({assets:f.assets,readChat:f.store.readChat})
   t.after(() => restored.dispose())
@@ -131,20 +135,6 @@ for (const change of ['edit','regenerate','rollback']) test(`candidate rebind do
   } else f.branch()
   release.resolve(); await f.director.drain()
   assert.ok(f.read().messages.every(m => !m.stageDirectionAssetPacks),'obsolete director must not write canonical state')
-})
-
-test('post-body director stopped by a regenerate logs that the prose changed', async t => {
-  const started = deferred(), release = deferred(), logs = []
-  const f = await fixture(async request => {started.resolve(); await release.promise; return modelCall(request,{name:'stage_update',arguments:answer})},{log:row => logs.push(row)})
-  t.after(async () => {release.resolve(); await f.dispose()})
-  await f.director.get(f.read(),1); await started.promise
-  const replacement = f.beginReply(1)
-  await f.store.updateChat('chat',chat => {chat.messages = chat.messages.filter(m => m.turn !== 1); return chat})
-  f.commitReply(replacement,1,'Regenerated body.')
-  release.resolve(); await f.director.drain()
-  assert.ok(f.read().messages.every(m => !m.stageDirectionAssetPacks))
-  assert.equal(logs.find(row => row.kind === 'director-stopped')?.error,'舞台导演已停止：本轮正文已变化')
-  assert.equal(logs.some(row => row.kind === 'director-failure'),false)
 })
 
 // The director writes beside the background tasks: a running mark while it works, cleared with

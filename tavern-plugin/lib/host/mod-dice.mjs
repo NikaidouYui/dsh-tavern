@@ -24,6 +24,7 @@ var mod_default = {
   format: "dsh-tavern-mod",
   schemaVersion: 5,
   experimental: true,
+  activation: "card",
   id: "dsh.dice",
   name: "AI\u68C0\u5B9A",
   packageName: "dsh-tavern-mod-dice",
@@ -174,6 +175,24 @@ var mod_default = {
               type: "string",
               maxLength: 48,
               "x-skin-asset": true
+            },
+            card: {
+              type: "string",
+              enum: [
+                "line",
+                "ledger"
+              ]
+            },
+            tagColors: {
+              type: "object",
+              maxProperties: 16,
+              propertyNames: {
+                maxLength: 24
+              },
+              additionalProperties: {
+                type: "string",
+                pattern: "^#[0-9a-fA-F]{6}$"
+              }
             }
           },
           userAdjustable: false,
@@ -306,6 +325,32 @@ var mod_default = {
           },
           userAdjustable: false,
           title: "\u6F14\u51FA\u914D\u8272"
+        },
+        performances: {
+          type: "object",
+          maxProperties: 32,
+          propertyNames: {
+            minLength: 1,
+            maxLength: 24
+          },
+          additionalProperties: {
+            type: "string",
+            maxLength: 48,
+            "x-skin-asset": true
+          },
+          userAdjustable: false,
+          title: "\u88C1\u5B9A\u6F14\u51FA"
+        },
+        performanceAssets: {
+          type: "array",
+          maxItems: 64,
+          items: {
+            type: "string",
+            maxLength: 48,
+            "x-skin-asset": true
+          },
+          userAdjustable: false,
+          title: "\u6F14\u51FA\u7528\u5230\u7684\u76AE\u80A4\u7D20\u6750"
         }
       },
       additionalProperties: false,
@@ -322,7 +367,9 @@ var mod_default = {
       toneSounds: {},
       result: {},
       cues: [],
-      shows: {}
+      shows: {},
+      performances: {},
+      performanceAssets: []
     }
   },
   preferences: {

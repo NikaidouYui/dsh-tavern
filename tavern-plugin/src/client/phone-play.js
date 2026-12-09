@@ -23,7 +23,7 @@ function usePhonePlay(sessionId, sessions) {
     const play = isPlayMode(useTavernSessionMode(owner));
     const preferences = React.useSyncExternalStore(displayPreferences.subscribe, displayPreferences.snapshot, displayPreferences.snapshot);
     const phone = usePhoneWidth();
-    return play && phone && !(preferences && preferences.hideContextAndReasoning === false);
+    return play && phone && preferences?.debugViewEnabled !== true;
 }
 let phoneModPlayHolds = 0;
 function holdPhonePlayClass() {
@@ -68,74 +68,21 @@ function PhonePlayMoreItems(props) {
     const [view, setView] = React.useState("main");
     React.useEffect(function () { if (!props.open) setView("main"); }, [props.open]);
     if (view === "export") return h(React.Fragment, null,
-        h("button", { type: "button", role: "menuitem", className: "fork-phone-menu-back", "data-keep-open": "", onClick: function () { setView("main"); } }, phoneModIcon("back", 16), "导出"),
+        h("button", { type: "button", role: "menuitem", className: "fork-phone-menu-back", "data-keep-open": "", onClick: function () { setView("main"); } }, phoneModIcon("back", 16), (globalThis.__dshTavernT?.("common.18889679") ?? "导出")),
         props.exportItems);
     const full = phoneModFullscreenOn();
     return h(React.Fragment, null,
-        h("button", { type: "button", role: "menuitem", "data-fork-phone-item": "status", onClick: function () { props.openStatus(); } }, phoneModIcon("status"), "酒馆状态"),
+        h("button", { type: "button", role: "menuitem", "data-fork-phone-item": "status", onClick: function () { props.openStatus(); } }, phoneModIcon("status"), (globalThis.__dshTavernT?.("common.26b6ba8d") ?? "酒馆状态")),
         // The stage entries render their own header buttons (one implementation each); here they are menu rows.
-        stage ? tavernStageBoundary("舞台按钮", h(GalStageToggle, { key: "stage:" + props.sessionId, sessionId: props.sessionId })) : null,
+        stage ? tavernStageBoundary((globalThis.__dshTavernT?.("common.a0bb5df1") ?? "舞台按钮"), h(GalStageToggle, { key: "stage:" + props.sessionId, sessionId: props.sessionId })) : null,
         h(CardStageToggle, { sessionId: props.sessionId }),
-        stage ? tavernStageBoundary("背景音乐", h(BgmChat, { key: "bgm:" + props.sessionId, sessionId: props.sessionId, menu: true })) : null,
+        stage ? tavernStageBoundary((globalThis.__dshTavernT?.("common.d77bcb52") ?? "背景音乐"), h(BgmChat, { key: "bgm:" + props.sessionId, sessionId: props.sessionId, menu: true })) : null,
         h(TavernPluginHeaderTools, { sessionId: props.sessionId, menu: true }),
         h("button", { type: "button", role: "menuitem", "data-fork-phone-item": "fullscreen", onClick: function () { window.dispatchEvent(new CustomEvent("dsh-tavern-play-chrome", { detail: "toggle" })); } },
-            phoneModIcon(full ? "exitFullscreen" : "fullscreen"), full ? "退出全屏" : "全屏"),
-        h("button", { type: "button", role: "menuitem", "data-fork-phone-item": "export", "data-keep-open": "", "aria-haspopup": "menu", onClick: function () { setView("export"); } }, phoneModIcon("export"), "导出…"),
+            phoneModIcon(full ? "exitFullscreen" : "fullscreen"), full ? (globalThis.__dshTavernT?.("common.a170c537") ?? "退出全屏") : (globalThis.__dshTavernT?.("common.93c44f6b") ?? "全屏")),
+        h("button", { type: "button", role: "menuitem", "data-fork-phone-item": "export", "data-keep-open": "", "aria-haspopup": "menu", onClick: function () { setView("export"); } }, phoneModIcon("export"), (globalThis.__dshTavernT?.("common.aa093cf6") ?? "导出…")),
         props.extraItems,
         props.renderSlot ? h(React.Fragment, null,
             h("div", { className: "dsh-tavern-header-menu-sep", role: "separator" }),
             h("div", { className: "fork-phone-readout", "data-keep-open": "" }, props.renderSlot("tavern.play.readout", {}))) : null);
-}
-
-// ＋ in the phone play composer: the round actions and 附件 in one menu above it.
-function PhoneComposerPlus(props) {
-    const h = React.createElement;
-    const [open, setOpen] = React.useState(false);
-    const [place, setPlace] = React.useState(null);
-    const [editTarget, setEditTarget] = React.useState(null);
-    const root = React.useRef(null), trigger = React.useRef(null), menu = React.useRef(null);
-    React.useLayoutEffect(function () {
-        if (!open) { setPlace(null); setEditTarget(null); return undefined; }
-        // assistant-renderer renders 编辑这条输入 only on the latest editable player input of this session.
-        const edits = (root.current && root.current.closest("[data-dsh-fork-session]") || document).querySelectorAll(".dsh-tavern-user-edit:not(:disabled)");
-        setEditTarget(edits.length ? edits[edits.length - 1] : null);
-        // The composer seat scrolls; a fixed menu above the trigger is not clipped by it (TavernMoreActions does the same).
-        function layout() {
-            const rect = trigger.current && trigger.current.getBoundingClientRect();
-            if (rect) setPlace({ left: Math.max(8, rect.left) + "px", bottom: (window.innerHeight - rect.top + 8) + "px", maxHeight: Math.max(120, rect.top - 16) + "px" });
-        }
-        layout();
-        window.addEventListener("resize", layout);
-        if (window.visualViewport) window.visualViewport.addEventListener("resize", layout);
-        return function () { window.removeEventListener("resize", layout); if (window.visualViewport) window.visualViewport.removeEventListener("resize", layout); };
-    }, [open]);
-    // The round actions are the composer's own buttons, mounted while the menu is closed too (their busy state and the
-    // candidate projection keep running); in this menu they are its items.
-    React.useLayoutEffect(function () {
-        if (menu.current) menu.current.querySelectorAll("button").forEach(function (node) { node.setAttribute("role", "menuitem"); });
-    });
-    React.useLayoutEffect(function () {
-        if (!open || !menu.current) return;
-        const first = Array.from(menu.current.querySelectorAll("button:not(:disabled)")).find(function (node) { return node.offsetParent !== null; });
-        if (first) first.focus({ preventScroll: true });
-    });
-    React.useEffect(function () {
-        if (!open) return undefined;
-        function outside(event) { if (!root.current || !root.current.contains(event.target)) setOpen(false); }
-        function escape(event) { if (event.key === "Escape") { setOpen(false); trigger.current?.focus({ preventScroll: true }); } }
-        document.addEventListener("pointerdown", outside, true);
-        document.addEventListener("keydown", escape);
-        return function () { document.removeEventListener("pointerdown", outside, true); document.removeEventListener("keydown", escape); };
-    }, [open]);
-    function attach() {
-        const input = root.current && root.current.closest("[data-composer-card]")?.querySelector('input[type="file"]');
-        if (input && !input.disabled) input.click();
-    }
-    return h("span", { className: "fork-phone-plus", ref: root },
-        h("button", { type: "button", ref: trigger, className: "fork-phone-plus-trigger", "aria-label": "更多操作", title: "更多操作", "aria-haspopup": "menu", "aria-expanded": open, onClick: function () { setOpen(function (value) { return !value; }); } }, phoneModIcon("plus")),
-        h("div", { ref: menu, className: "dsh-tavern-more-menu fork-phone-plus-menu", role: "menu", "aria-label": "更多操作", hidden: !open, style: place || undefined, onKeyDown: phoneModMenuKeys,
-            onClick: function (event) { if (event.target.closest("button:not(:disabled)")) setOpen(false); } },
-            props.children,
-            h("button", { type: "button", role: "menuitem", "data-fork-phone-item": "attach", onClick: attach }, phoneModIcon("attach"), "附件"),
-            editTarget ? h("button", { type: "button", role: "menuitem", "data-fork-phone-item": "edit", onClick: function () { editTarget.click(); } }, phoneModIcon("edit"), "编辑上一条输入") : null));
 }

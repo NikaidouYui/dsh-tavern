@@ -241,7 +241,63 @@ export function createAutoCompaction(deps) {
     await save(chat.id, old => ({ ...old, sessionId, branch: chat.timeline?.branchId || '', policyKey, baseline: storyRoundKeys(chat),
       ...(old.operation?.status === 'completed' ? { operation: null, warning: '' } : {}) }))
   }
-  return { run, blocked, recordForeground }
+  // Reconcile durable compaction operations orphaned by a prior process crash/restart
+  // so they cannot leave auto-choices or compaction locks blocked under manual policy.
+  async function recoverOrphaned(chatIds, { startedBefore } = {}) {
+    const readMeta = deps.readMetadataById
+    if (typeof readMeta !== 'function') return 0
+    let recovered = 0
+    for (const chatId of chatIds || []) {
+      if (!chatId || jobs.has(chatId) || reserved.has(chatId)) continue
+      try {
+        const chat = await readMeta(chatId)
+        const op = chat?.contextCompaction?.operation
+        if (!op || op.status !== 'running') continue
+        if (Number(startedBefore) > 0 && Number(op.startedAt) >= Number(startedBefore)) continue
+        const nextOp = structuredClone(op)
+        const sides = ['foreground', ...TIMELINE_MEMBERS].filter(side => nextOp[side])
+        for (const side of sides) {
+          const target = nextOp[side + 'SessionId']
+          if (!target || ['succeeded', 'skipped', 'failed'].includes(nextOp[side].status)) continue
+          if (nextOp[side].status === 'dispatching' && typeof deps.recover === 'function') {
+            try {
+              const evidence = await deps.recover(target, nextOp[side].before)
+              if (evidence === 'succeeded') {
+                const after = typeof deps.checkpoint === 'function' ? await deps.checkpoint(target).catch(() => undefined) : undefined
+                nextOp[side] = { status: 'succeeded', ...(after !== undefined ? { after } : {}), message: '已从原生压缩记录恢复' }
+              } else {
+                nextOp[side] = { status: 'failed', message: '上次压缩结果未确认，请检查会话后手动重试' }
+              }
+            } catch (error) {
+              nextOp[side] = { status: 'failed', message: compactionFailureMessage(error) }
+            }
+          } else {
+            nextOp[side] = { status: 'failed', message: '宿主重启中断了本次上下文压缩' }
+          }
+        }
+        const success = side => ['succeeded', 'skipped'].includes(nextOp[side].status)
+        nextOp.status = sides.every(success) ? 'completed' : sides.some(side => nextOp[side].status === 'succeeded') ? 'partial' : 'failed'
+        nextOp.completedAt = Date.now()
+        const failures = sides.filter(side => nextOp[side].status === 'failed')
+          .map(side => `${side === 'foreground' ? '前台' : side === 'background' ? '后台' : '后台' + memberName(side)}：${nextOp[side].message}`).join('；')
+        const warning = nextOp.status === 'completed' ? '' : `上下文压缩未全部完成。${failures} 请根据具体原因处理。`
+        await save(chatId, old => {
+          if (old.operation?.id !== op.id || old.operation?.status !== 'running') return old
+          return {
+            ...old,
+            operation: structuredClone(nextOp),
+            ...(nextOp.foreground?.status === 'succeeded' && nextOp.rounds ? { baseline: nextOp.rounds } : {}),
+            warning
+          }
+        })
+        recovered++
+      } catch (error) {
+        console.warn('dsh-tavern: 恢复孤儿上下文压缩失败', chatId, error?.message || error)
+      }
+    }
+    return recovered
+  }
+  return { run, blocked, recordForeground, recoverOrphaned }
 }
 
 // Ephemeron storage lets a policy and its closures die with their engine even
@@ -257,21 +313,26 @@ function policyDisposer(reference, token) {
     if (engine.compactIfNeeded === policy.routed) engine.compactIfNeeded = policy.original
     if (policy.region && engine.compactRegion === policy.region) engine.compactRegion = policy.originalRegion
     if (policy.manual && engine.compactNow === policy.manual) engine.compactNow = policy.originalNow
+    if (policy.pressure && engine.compactPressure === policy.pressure) engine.compactPressure = policy.originalPressure
     policies.delete(token)
     if (!policies.size) installedPolicies.delete(engine)
   }
 }
 
 /** Scope native automatic policy to bound Tavern sessions; other agents keep their host policy. */
-export function installCompactionPolicy(engine, handler, { beforeRegion, selectRegion, compactNow } = {}) {
+export function installCompactionPolicy(engine, handler, { beforeRegion, selectRegion, compactNow, compactPressure } = {}) {
   if (!engine || typeof engine.compactIfNeeded !== 'function') throw new Error('当前 DSH 缺少自动压缩策略接口，请检查宿主版本')
-  const original = engine.compactIfNeeded, originalRegion = engine.compactRegion, originalNow = engine.compactNow
+  const original = engine.compactIfNeeded, originalRegion = engine.compactRegion, originalNow = engine.compactNow, originalPressure = engine.compactPressure
   // Cordis can return different proxies for one service; the installed function is shared.
   if (original[installedPolicy]) return
   const manual = compactNow && function (agent, signal, sourceCommandId) {
     return compactNow(originalNow, agent, signal, sourceCommandId)
   }
   if (manual) engine.compactNow = manual
+  const pressure = compactPressure && typeof originalPressure === 'function' && function (agent, proposedHeader, signal, modelSwitch) {
+    return compactPressure(originalPressure, agent, proposedHeader, signal, modelSwitch)
+  }
+  if (pressure) engine.compactPressure = pressure
   if ((beforeRegion || selectRegion) && typeof originalRegion !== 'function') throw new Error('当前 DSH 缺少压缩区间保护接口')
   const region = (beforeRegion || selectRegion) && async function (start, end, agent, signal) {
     const selected = selectRegion ? await selectRegion(agent, { start, end }, signal) : { start, end }
@@ -289,6 +350,6 @@ export function installCompactionPolicy(engine, handler, { beforeRegion, selectR
   let policies = installedPolicies.get(engine)
   if (!policies) installedPolicies.set(engine, policies = new Map())
   const token = Symbol('compaction-policy')
-  policies.set(token, { original, routed, originalRegion, region, originalNow, manual })
+  policies.set(token, { original, routed, originalRegion, region, originalNow, manual, originalPressure, pressure })
   return policyDisposer(new WeakRef(engine), token)
 }

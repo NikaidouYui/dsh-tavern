@@ -127,7 +127,8 @@ function packFigureRenderInputs(figure, {audio = null, speaking = false, skippin
     if (figure.form === 'spine') return {stage:figure.modelUrl ? {key, identity, kind:'spine', url:figure.modelUrl, ...packSpineInputs(figure.outfit.spine, figure.spineEmotion), audio:activeAudio, voiced:Boolean(activeAudio)} : null, face};
     if (figure.form === 'live2d') return {stage:figure.modelUrl ? {key, identity, kind:'live2d', url:figure.modelUrl, ...packLive2dMood(figure.live2dEmotion), ...(figure.live2dBlush === true ? {blush:true} : {}), moodLine:speaking ? voiceKey : null, audio:activeAudio, voiced:Boolean(activeAudio), voiceStarted:Boolean(activeAudio && !activeAudio.paused && !activeAudio.ended), talking:false} : null, face};
     const src = views.stage?.view.src || state?.src;
-    return {stage:src ? {key, identity, kind:'static', src, spriteBundle:views.stage, blinkBundle:packBlinkBundle(views.stage?.view.blink, views.stage?.view), spriteVoiceKey:voiceKey, audio:activeAudio} : null, face};
+    // video: the still's 动态立绘 as the host projected it (asset-pack-presentation packFigureVideo), drawn over the still.
+    return {stage:src ? {key, identity, kind:'static', src, spriteBundle:views.stage, blinkBundle:packBlinkBundle(views.stage?.view.blink, views.stage?.view), spriteVoiceKey:voiceKey, audio:activeAudio, video:figure.video || null} : null, face};
 }
 // what a tap reaction may borrow from the figure's own outfit for a
 // moment, per reaction emotion: the Live2D emotionMap expression/gesture, the Spine emotionMap animation, or a sprite
@@ -146,8 +147,10 @@ function packFigureReaction(figure, id) {
         const animation = outfit?.spine?.emotionMap?.[id]?.animation;
         return typeof animation === 'string' && animation ? {animation} : null;
     }
-    if (figure.form !== 'sprite' || outfit?.sprite?.imagePools || id === figure.state?.id || !figure.ref?.packId) return null;
-    const entry = figure.manifest?.emotions?.[id], name = entry ? (entry.stage ? entry.stage.src : entry.src) : null;
+    // an image-pool outfit shows the 差分's default image (its id names the picture, as the state's id does)
+    const imageId = outfit?.sprite?.imagePools ? outfit.sprite.imagePools[id]?.defaultImageId : id;
+    if (figure.form !== 'sprite' || !imageId || imageId === figure.state?.id || !figure.ref?.packId) return null;
+    const entry = (figure.manifest?.images || figure.manifest?.emotions)?.[imageId], name = entry ? (entry.stage ? entry.stage.src : entry.src) : null;
     const hash = typeof name === 'string' && outfit?.sprite?.assets && Object.hasOwn(outfit.sprite.assets, name) ? outfit.sprite.assets[name] : null;
     if (typeof hash !== 'string') return null;
     const ref = figure.ref;
@@ -285,7 +288,9 @@ function createPackVoicePlayer({ getClient, createAudio = url => new Audio(url),
         const index = queue.findIndex(job => job.key === key);
         if (index > 0) queue.unshift(queue.splice(index, 1)[0]);
     }
-    let bytes = 0, current = null, tail = null, client, unsubscribe, enabled = false, disposed = false, generation = 0;
+    let bytes = 0, current = null, ended = null, tail = null, client, unsubscribe, enabled = false, disposed = false, generation = 0;
+    const recordingSource = {};
+    const available = service => !disposed && (service === recordingSource || enabled && service?.available());
     // Streamed clips replaced by their complete line while they still play; disposed once they stop.
     const superseded = new Set();
     const keyOf = ({cacheKey, owner, id, text, mood = 'default'}) => cacheKey || JSON.stringify([owner, id, text, mood]);
@@ -321,7 +326,7 @@ function createPackVoicePlayer({ getClient, createAudio = url => new Audio(url),
     function cancelPending(keep = new Set()) {
         for (const [key, job] of pending) if (!keep.has(key)) { pending.delete(key); job.abort.abort(); }
     }
-    function stop() { retire(false); cancelPending(); emit(); }
+    function stop() { ended = null; retire(false); cancelPending(); emit(); }
     function invalidate() {
         generation++; failures.clear(); stop();
         for (const clip of clips.values()) { release(clip.audio); disposeAudio(clip.audio); clip.audio.src = ''; urls.revokeObjectURL(clip.url); }
@@ -345,22 +350,32 @@ function createPackVoicePlayer({ getClient, createAudio = url => new Audio(url),
         }
     }
     // Existing automatic demand drives retries; polling/remounts cannot bypass the per-line budget.
+    // A line that failed because the voice service is not running (SERVICE_OFFLINE) is not out of budget: the service may be
+    // started later (after the round was written), so it keeps coming back on a slow backoff (1 s doubling to 30 s) for as long
+    // as something still wants the line. Any other failure stops after three tries.
+    const retryable = failure => failure.code === 'SERVICE_OFFLINE' || failure.attempts < 3;
     function canRetry(input) {
         const failure = failures.get(keyOf(input));
-        return !failure || failure.attempts < 3 && now() >= failure.retryAt;
+        return !failure || retryable(failure) && now() >= failure.retryAt;
+    }
+    // Milliseconds until an automatic demand may ask for this line again, or null when none will (no failure, already asked or
+    // cached, out of budget): the stage's observer schedules its next look from it.
+    function retryIn(input) {
+        const key = keyOf(input), failure = failures.get(key);
+        return !failure || clips.has(key) || pending.has(key) || !retryable(failure) || failure.retryAt === Infinity ? null : Math.max(0, failure.retryAt - now());
     }
     function prepare(descriptor, input, service) {
         const key = keyOf(input);
         if (clips.has(key)) { const clip = clips.get(key); remember(key, clip); return Promise.resolve(clip); }
         if (pending.has(key)) return pending.get(key).promise;
         const abort = new AbortController(), epoch = generation, job = {abort,key};
-        const valid = () => { abort.signal.throwIfAborted(); if (epoch !== generation || !enabled || !service.available()) throw new Error('voice-unavailable'); };
+        const valid = () => { abort.signal.throwIfAborted(); if (epoch !== generation || !available(service)) throw new Error('voice-unavailable'); };
         // Prefetch failures belong to the line even when it never becomes the active player.
         const failed = error => {
             if (!abort.signal.aborted && epoch === generation && error.name !== 'AbortError') {
                 const attempts = (failures.get(key)?.attempts || 0) + 1;
                 const permanent = error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
-                failures.set(key, {code:packVoiceFailureCode(error), attempts, retryAt:permanent ? Infinity : now() + 1000 * 2 ** (attempts - 1)});
+                failures.set(key, {code:packVoiceFailureCode(error), attempts, retryAt:permanent ? Infinity : now() + Math.min(30000, 1000 * 2 ** (attempts - 1))});
                 emit();
             }
         };
@@ -377,8 +392,8 @@ function createPackVoicePlayer({ getClient, createAudio = url => new Audio(url),
             if (descriptor.browser) {
                 if (!createSpeech) throw new Error('voice-unavailable');
                 // a line over covered words (input.maskedText) is read without them: no mixer reaches the system's speech
-                const audio = createSpeech({...descriptor.browser, text:input.maskedText ?? input.text, language:descriptor.language});
-                prepareAudio(audio, null, {});
+                const audio = createSpeech({...descriptor.browser, text:input.maskedText ?? input.text, language:descriptor.language, background:input.background === true});
+                prepareAudio(audio, null, {}, input);
                 const clip = {url:'', audio, size:0, key:null};
                 remember(key, clip);
                 return clip;
@@ -386,7 +401,7 @@ function createPackVoicePlayer({ getClient, createAudio = url => new Audio(url),
             // A line the host already synthesized (台词朗读 speechForLine) arrives as its audio URL.
             if (descriptor.url) {
                 const audio = createAudio(descriptor.url);
-                audio.preload = 'auto'; prepareAudio(audio, null, {loudness:descriptor.loudness}); audio.load?.();
+                audio.preload = 'auto'; prepareAudio(audio, null, {loudness:descriptor.loudness}, input); audio.load?.();
                 const clip = {url:'', audio, size:0, key:null};
                 remember(key, clip);
                 return clip;
@@ -396,7 +411,7 @@ function createPackVoicePlayer({ getClient, createAudio = url => new Audio(url),
                 if (abort.signal.aborted || epoch !== generation) return;
                 const audio = createAudio(live.url);
                 // The voice's known loudness (if any) levels the first play; the complete line brings its own.
-                audio.preload = 'auto'; prepareAudio(audio, null, live); audio.load?.();
+                audio.preload = 'auto'; prepareAudio(audio, null, live, input); audio.load?.();
                 stream = {url:live.url, audio, size:0, key:null};
                 remember(key, stream); playable(stream);
             }});
@@ -407,7 +422,7 @@ function createPackVoicePlayer({ getClient, createAudio = url => new Audio(url),
             let clip;
             try {
                 const audio = createAudio(url);
-                audio.preload = 'auto'; prepareAudio(audio, blob, result); audio.load?.();
+                audio.preload = 'auto'; prepareAudio(audio, blob, result, input); audio.load?.();
                 clip = {url, audio, size:blob.size, key:result.key};
             } catch (e) { urls.revokeObjectURL(url); throw e; }
             remember(key, clip);
@@ -432,23 +447,35 @@ function createPackVoicePlayer({ getClient, createAudio = url => new Audio(url),
         }).finally(() => { if (pending.get(key) === job) pending.delete(key); });
         pending.set(key, job); queue.push(job); drain(); return job.promise;
     }
-    return {
+    const player = {
         subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
         get() { return current; },
         blocked() { return blocked; },
         getError(input) { return input ? failures.get(keyOf(input))?.code || null : null; }, stop, invalidate,
-        stopPlayback() { retire(false); emit(); },
+        hasEnded(input) { return ended !== null && ended.owner === input.owner && ended.id === input.id; },
+        stopPlayback(owner) {
+            const clear = ended && (owner === undefined || ended.owner === owner);
+            const stop = owner === undefined || current?.owner === owner;
+            if (clear) ended = null;
+            if (stop) retire(false);
+            if (clear || stop) emit();
+        },
         setEnabled(value) { enabled = value === true; if (!enabled) stop(); },
         setRate(rate) { for (const clip of clips.values()) { clip.audio.preservesPitch = true; clip.audio.playbackRate = rate; } },
+        retryIn,
         cancelPrefetch(items = []) { const keep = new Set(items.map(keyOf)); if (current) keep.add(current.requestKey); cancelPending(keep); },
         prioritize(items = []) { for (const item of [...items].reverse()) prioritize(keyOf(item)); },
         prefetch(descriptor, input) { const service = activeClient(), key = keyOf(input); return service && canRetry(input) && (pending.size < maxPrefetch || pending.has(key) || clips.has(key)) ? prepare(descriptor,input,service).then(() => true, () => false) : Promise.resolve(false); },
-        async play(descriptor, input) {
-            const service = activeClient();
-            if (!service) return false;
+        playRecording(url, input) {
+            return player.play({available:true,url}, input, recordingSource);
+        },
+        async play(descriptor, input, source) {
+            const service = source === recordingSource ? source : activeClient();
+            if (!available(service)) return false;
             const requestKey = keyOf(input), cached = clips.get(requestKey);
             if (input.automatic) { if (!canRetry(input)) return false; }
             else failures.delete(requestKey);
+            ended = null;
             retire(input.handoff === true && cached?.audio !== current?.audio);
             const entry = { loading: true, audio: null, owner:input.owner, id:input.id, requestKey };
             current = entry; emit();
@@ -459,20 +486,24 @@ function createPackVoicePlayer({ getClient, createAudio = url => new Audio(url),
                 const prepared = cached || await ready;
                 // A streamed clip may already be replaced by its complete line.
                 const clip = clips.get(requestKey) || prepared;
-                if (current !== entry || !enabled || !service.available()) return false;
+                if (current !== entry || !available(service)) return false;
                 entry.audio = clip.audio; entry.loading = false; entry.key = clip.key;
                 remember(requestKey, clip);
                 // input.volume / input.rate: a caller's own level and speed for this line (有声书's panel); the stage leaves both.
                 clip.audio.volume = input.volume ?? 1;
                 if (input.rate) { clip.audio.preservesPitch = true; clip.audio.playbackRate = input.rate; }
-                clip.audio.onended = () => { if (current === entry) { retire(false); emit(); } };
+                clip.audio.onended = () => {
+                    if (current !== entry) return;
+                    ended = {owner:entry.owner, id:entry.id};
+                    retire(false); emit();
+                };
                 clip.audio.onpause = clip.audio.onplay = emit;
                 // covered words (input.masks, a stage line's text marks): the covers still shut as it starts; a clip covered
                 // before and now played without them is heard as is again
                 if (input.masks || clip.covered) { clip.covered = Boolean(input.masks); maskAudio(clip.audio, input.masks?.() || null); }
                 await clip.audio.play();
                 setBlocked(false);
-                if (current !== entry || !enabled || !service.available()) return false;
+                if (current !== entry || !available(service)) return false;
                 emit(); return true;
             } catch (e) {
                 if (e.name === 'NotAllowedError') setBlocked(true);
@@ -482,6 +513,7 @@ function createPackVoicePlayer({ getClient, createAudio = url => new Audio(url),
         },
         dispose() { if (disposed) return; disposed = true; invalidate(); unsubscribe?.(); listeners.clear(); }
     };
+    return player;
 }
 // P6 mounts this only beside a new-path bubble/stage descriptor; settings ownership stays outside it.
 function PackVoiceButton({player, descriptor, text, mood, enabled}) {

@@ -1,16 +1,18 @@
 import directorCommands from '../../../dsh-presentation-protocol/src/director-commands.cjs'
 import {resolution} from '../../../../lib/domain/figure-catalogue.js'
+import {relocateStage} from './stage-relocate.js'
 import { effectiveBubbleMoods } from '../../../../lib/domain/dialogue-bubbles.js'
 import { matchBubbleMood } from '../../../../src/client/bubble-line.cjs'
 import { stageAssetRefs } from './stage-asset-pack-catalogue.js'
-import { cgPlaybackEnabled } from '../scene-cg.js'
-import { foldAssetPackEntries } from './stage-asset-pack-director.js'
+import { cgPlaybackAvailable } from '../scene-cg.js'
+import { foldAssetPackEntries, stageOutfitKey } from './stage-asset-pack-director.js'
 import {foldPerformanceAt, performanceWidgetDefaults} from './performance-projection.js'
 import { reuseStagePlayback, stagePlaybackKey, stagePlaybackRuler, stagePlaybackEmotions, stagePlaybackWriter } from './stage-playback.js'
 
 import {isImmutableJson} from '../../../../lib/domain/freeze-json.js'
 import {stageNarrationLayout} from '../../../../lib/domain/stage-narration.cjs'
 import {stagePageAtAnchor} from '../../../../src/client/stage-page-index.cjs'
+import {standInShown, standInFor} from './stage-stand-in.js'
 
 const same = (a,b) => JSON.stringify(a) === JSON.stringify(b)
 // Only completed sidecar checks are cached, never current media or authority.
@@ -133,7 +135,9 @@ async function readCurrentProjection({trace, expectedDirectionToken, readDirecti
     if (!direction.token) return {status:'pending', directionToken:null}
     if (!same(direction.token,expectedDirectionToken)) return {status:'stale', directionToken:direction.token}
     // readDirection is the validated host reader; fold does not revalidate the entries.
-    const checked = direction.record || direction.preview
+    // the record names where its items were; they are read where they are now (stage-relocate.js)
+    const locator = await consumer.presentation.locator()
+    const checked = relocateStage(direction.record || direction.preview, locator), predecessors = (direction.predecessor || []).map(record => relocateStage(record, locator))
     const coordinate = stageProjectionPage(direction,at,page)
     if (page && page.para !== at) throw Object.assign(new Error('Stage paragraph and page differ'), {code:'STAGE_PAGE_MISMATCH'})
     at = Math.min(Math.max(1,at),direction.through)
@@ -142,7 +146,7 @@ async function readCurrentProjection({trace, expectedDirectionToken, readDirecti
     const missing = [], unavailable = new Set()
     const refKey = ref => JSON.stringify([ref.packId,ref.figureId || ref.kind,ref.assetId])
     let ops = entry?.at === at ? entry.ops.map(op => directorCommands.recordOperation(op,checked.binding)).filter(Boolean) : []
-    const chain = [...(direction.predecessor || []),checked]
+    const chain = [...predecessors,checked]
     // Sidecar frames contain scene/audio/figures, not performance execution plans.
     const performanceRefs = snapshotOnly || !performanceEnabled ? [] : [...new Map(chain.flatMap(record => [record.baseline.performance?.ref,...record.entries.flatMap(entry => [entry.state.performance?.ref,entry.state.performance?.cutIn?.ref])]).filter(Boolean).map(ref => [JSON.stringify(ref),ref])).values()]
     let metadata = [], performanceFailure = null, performancePlan = null
@@ -163,7 +167,7 @@ async function readCurrentProjection({trace, expectedDirectionToken, readDirecti
     }
     try {
       if (!performanceFailure && performanceRefs.length && coordinate) performancePlan = foldPerformanceAt({checked,page:coordinate,turn:direction.target?.turn ?? checked.binding.target.turn,
-        predecessor:direction.predecessor || [],resolveDocument})
+        predecessor:predecessors,resolveDocument})
     } catch (error) { unavailablePerformance(error) }
     const referenced = [...stageAssetRefs(state).filter(ref => !['performances','skins'].includes(ref.kind)), ...Object.values(state.actors).map(actor => actor.figure).filter(Boolean),
       ...ops.filter(op => op.op === 'event' && op.value.op === 'sfx').map(op => op.value.value)]
@@ -178,6 +182,8 @@ async function readCurrentProjection({trace, expectedDirectionToken, readDirecti
     }
     const version = revision(), extension = presentation.extension
     const figureRows = await measure('projection.figureRows', () => presentation.figureRows(state.actors))
+    // a stand-in shows its person's own figure as soon as that has a 立绘 (it landed while the round is read)
+    for (const [alias,actor] of Object.entries(state.actors)) state.actors[alias] = standInShown(actor,figureRows,stageOutfitKey)
     await measure('projection.resolveFigures', () => presentation.prepareFigures([
       ...figureRows.filter(row => row.enabled).map(row => row.ref),
       ...referenced.filter(ref => ref.figureId && consumer.allowedPackIds.includes(ref.packId))
@@ -186,7 +192,7 @@ async function readCurrentProjection({trace, expectedDirectionToken, readDirecti
       const resolved = consumer.allowedPackIds.includes(ref.packId)
         ? await presentation[ref.figureId ? 'resolveFigure' : 'resolveAsset'](ref) : null
       const asset = resolved?.value
-      if (!(ref.kind === 'cg' ? cgPlaybackEnabled(asset) : asset?.enabled) || asset.pendingMedia) {missing.push(ref); unavailable.add(refKey(ref))}
+      if (!(ref.kind === 'cg' ? cgPlaybackAvailable(asset) : asset?.enabled && !asset.pendingMedia)) {missing.push(ref); unavailable.add(refKey(ref))}
     } })
     const available = ref => !ref || !unavailable.has(refKey(ref))
     // revocation removes only the affected projection element, not the
@@ -223,7 +229,7 @@ async function readCurrentProjection({trace, expectedDirectionToken, readDirecti
     // derive speaker -> actor without rewriting units, historical ops or playback keys.
     const emotions = {...direction.opening?.emotions, ...stagePlaybackEmotions(direction,at,segment => {
       const result = resolution.resolveFigureName(figureRows,segment,state.actors)
-      return result.status === 'resolved' ? result.actorKey : undefined
+      return result.status === 'resolved' && (state.actors[result.actorKey] || !standInFor(state.actors,segment.name)) ? result.actorKey : standInFor(state.actors,segment.name)
     })}
     const refs = new Map(figureRows.filter(row => row.enabled).map(row => [row.actorKey,row.ref]))
     for (const [alias,actor] of Object.entries(state.actors)) refs.set(alias,actor.figure)

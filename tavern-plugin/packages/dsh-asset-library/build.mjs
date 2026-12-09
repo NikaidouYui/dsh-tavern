@@ -23,12 +23,14 @@ function visit(dir, relative = '') {
 // copy (refreshed first; the protocol's src is private to it).
 // voice-schema.js is copied byte-identically (its own header names the canonical source).
 const vendorProtocol = (source, target) => emit(join(root, 'src', target), (source.endsWith('.json') || source === 'voice-schema.js' ? '' : '// Generated from dsh-presentation-protocol by build.mjs; do not edit.\n') + readFileSync(join(root, '../dsh-presentation-protocol/src', source), 'utf8').replaceAll("from './asset-packs.js'", "from './asset-pack-refs.js'"))
+vendorProtocol('stage-skin-read.cjs', 'shared/stage-skin-read.cjs')
 vendorProtocol('stage-skin.cjs', 'shared/stage-skin.cjs')
 const { STAGE_SKIN_SOURCE_KINDS } = (await import('./src/shared/stage-skin.cjs')).default
 const skinSchemaPath = join(root, '../dsh-presentation-protocol/schema/skin.schema.json')
 const skinSchemaText = readFileSync(skinSchemaPath, 'utf8')
 emit(skinSchemaPath, skinSchemaText.replace(/("derived":\s*\{\s*"type": "array",\s*"items": \{\s*"enum": )\[[^\]]*\]/,
   (_, prefix) => prefix + '[\n' + STAGE_SKIN_SOURCE_KINDS.map(kind => '       ' + JSON.stringify(kind)).join(',\n') + '\n      ]'))
+emit(join(root,'src/shared/ambience-brightness.cjs'), readFileSync(join(root,'../../shared/ambience-brightness.cjs'),'utf8'))
 // Vendor only the inert P0 contracts so the asset package remains standalone.
 // The protocol package is their sole maintained source; --check covers both copies.
 emit(join(root,'src/shared/figure-mouth.cjs'), '// Generated from Tavern shared/figure-mouth.cjs by build.mjs; do not edit.\n' + readFileSync(join(root,'../../shared/figure-mouth.cjs'),'utf8'))
@@ -46,6 +48,7 @@ for (const [source, target] of [
   ['asset-variants.js', 'shared/asset-variants.js'],
   ['asset-variant-content.js', 'shared/asset-variant-content.js'],
   ['stage-skin.cjs', 'shared/stage-skin.cjs'],
+  ['stage-skin-read.cjs', 'shared/stage-skin-read.cjs'],
   ['stage-entrance.cjs', 'shared/stage-entrance.cjs'],
   ['stage-video.cjs', 'shared/stage-video.cjs'],
   ['skin-overlay.cjs', 'shared/skin-overlay.cjs'],

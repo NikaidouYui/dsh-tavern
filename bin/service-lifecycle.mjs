@@ -6,14 +6,16 @@ import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, ope
 import net from 'node:net'
 import { isAsarPath } from './desktop-host-paths.mjs'
 import { discoverVertexProject, patchPiAiVertexStream, repairVertexRouteBaseUrl, resolveVertexProject, vertexApiKeyFrom } from './pi-ai-vertex-stream-patch.mjs'
-import { patchPiAiNonStream } from './pi-ai-nonstream-patch.mjs'
+import { patchPiAiGoogleStopReason, patchPiAiGoogleToolMode, patchPiAiNonStream, patchPiAiOpenAIStore } from './pi-ai-nonstream-patch.mjs'
 import { patchPiAiDeveloperRole } from './pi-ai-developer-role-patch.mjs'
 import { patchDeepSeekStreamTimeout, patchPiAiStreamTimeout } from './llm-stream-timeout-patch.mjs'
 import { patchChatAnswerStep } from './chat-answer-step-patch.mjs'
 import { patchChatReasoningFold } from './chat-reasoning-fold-patch.mjs'
 import { patchSettingsModelsEndpoints, SETTINGS_MODELS_PATCHED_VERSION } from './settings-models-endpoints-patch.mjs'
 import { patchChatToolReplyStream } from './chat-tool-reply-stream-patch.mjs'
+import { patchHideContinue } from './hide-continue-patch.mjs'
 import { resolveDesktopAsarCommand, resolveDshCliEntry, resolveHostDependencies } from './plugin-dependencies.mjs'
+import { compileCacheEnv, deduplicateRuntimePackages, patchAppBootResolutionCache } from './runtime-startup-optimization.mjs'
 import path from 'node:path'
 import { installBundledTavernPlugins } from './bundled-tavern-plugins.mjs'
 import { resolveTavernDataRoot } from '../tavern-plugin/lib/domain/tavern-data.js'
@@ -201,11 +203,11 @@ export function legacyBindHostMatches(command, bindHost) {
 
 function findLegacyService(port, bindHost) {
   if (process.platform === 'win32' || !commandExists('lsof')) return null
-  const listeners = spawnSync('lsof', ['-tiTCP:' + port, '-sTCP:LISTEN'], { encoding: 'utf8' })
+  const listeners = spawnSync('lsof', ['-tiTCP:' + port, '-sTCP:LISTEN'], { windowsHide: true, encoding: 'utf8' })
   if (listeners.status !== 0) return null
   const pids = listeners.stdout.split(/\s+/).map(Number).filter(Number.isInteger)
   for (const pid of pids) {
-    const processInfo = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' })
+    const processInfo = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { windowsHide: true, encoding: 'utf8' })
     // Same profile name is not enough: the CLI install (~/.dsh-tavern) and the desktop install (~/.dsh)
     // both serve `tavern`, from different data. Adopt only this install's own runtime.
     if (processInfo.status === 0 && processInfo.stdout.includes(`--profile ${PROFILE}`) && legacyServiceOwnedHere(processInfo.stdout) && legacyBindHostMatches(processInfo.stdout, bindHost)) {
@@ -374,11 +376,37 @@ function ensureVertexRoute(profileText, project) {
  * @param dsh - the resolved DSH command for this host.
  * @param host - the runtime host kind.
  */
+const RUNTIME_PATCHES_STAMP_VERSION = 1
+
+function runtimePatchesStampKey(cliEntry) {
+  const mtimeOf = file => { try { return statSync(file).mtimeMs } catch { return 0 } }
+  const resolvedEntry = (() => { try { return realpathSync(cliEntry) } catch { return cliEntry } })()
+  return JSON.stringify({
+    v: RUNTIME_PATCHES_STAMP_VERSION,
+    entry: resolvedEntry,
+    entryMtime: mtimeOf(resolvedEntry),
+    profileMtime: mtimeOf(path.join(PROFILE_DIR, 'cordis.patch.yml')),
+    credMtime: mtimeOf(path.join(DSH_ROOT, '.credentials.yaml')),
+  })
+}
+
 async function ensureRuntimePatches(dsh, host) {
+  let stampFile = ''
+  let stampKey = ''
   try {
     const cliEntry = resolveDshCliEntry({ dsh })
     if (cliEntry && !isAsarPath(cliEntry)) {
-      const sdkDirectory = path.resolve(path.dirname(realpathSync(cliEntry)), '..', '..', '..', '@earendil-works', 'pi-ai')
+      stampFile = path.join(DSH_ROOT, '.cache', 'runtime-patches-stamp-v1.json')
+      stampKey = runtimePatchesStampKey(cliEntry)
+      if (existsSync(stampFile)) {
+        try {
+          if (readFileSync(stampFile, 'utf8') === stampKey) return
+        } catch {}
+      }
+      const runtimeNodeModules = path.resolve(path.dirname(realpathSync(cliEntry)), '..', '..', '..')
+      deduplicateRuntimePackages({ runtimeNodeModules })
+      patchAppBootResolutionCache({ runtimeNodeModules })
+      const sdkDirectory = path.resolve(runtimeNodeModules, '@earendil-works', 'pi-ai')
       const adapterDirectory = path.resolve(path.dirname(sdkDirectory), '..', 'dsh-llm-pi-ai')
       if (existsSync(path.join(sdkDirectory, 'package.json'))) {
         // Vertex's global endpoint is a resource path, so the model catalog can only name
@@ -395,7 +423,10 @@ async function ensureRuntimePatches(dsh, host) {
           if (vertexProject !== null) console.log(`已从 Vertex API key 解析出 project ${vertexProject}。`)
         }
         if (vertexProject !== null) ensureVertexRoute(profileText, vertexProject)
-        if (patchPiAiVertexStream({ sdkDirectory, project: vertexProject })) {
+        const vertexPatched = patchPiAiVertexStream({ sdkDirectory, project: vertexProject })
+        if (vertexPatched === null) {
+          console.log('当前 DSH 的 pi-ai Vertex 适配器与流式工具调用补丁不符，已跳过。')
+        } else if (vertexPatched) {
           console.log(vertexProject === null
             ? '已为 pi-ai Vertex 渠道启用工具调用流式参数与最新 Gemini 模型目录。'
             : `已为 pi-ai Vertex 渠道启用工具调用流式参数与最新 Gemini 模型目录（global 端点，project ${vertexProject}）。`)
@@ -412,7 +443,24 @@ async function ensureRuntimePatches(dsh, host) {
         if (patchPiAiDeveloperRole({ sdkDirectory })) {
           console.log('已将 pi-ai 自定义 OpenAI 兼容端点的默认系统角色固定为 system。')
         }
+        if (patchPiAiOpenAIStore({ sdkDirectory })) {
+          console.log('已让 pi-ai 的 OpenAI 兼容渠道只在声明支持时发送 store 字段。')
+        }
+        if (patchPiAiGoogleStopReason({ sdkDirectory })) {
+          console.log('已让 pi-ai 把 Gemini 新增的结束原因当作普通报错。')
+        }
+        if (patchPiAiGoogleToolMode({ sdkDirectory })) {
+          console.log('已让 pi-ai 对 Gemini 3 以上的工具调用默认按定义约束生成。')
+        }
       }
+    }
+  } catch {}
+  // 「继续生成」补丁放在对话界面那段之前：上面那段的 return 会跳过它后面的补丁。
+  try {
+    const [conversation] = resolveHostDependencies({ dsh, host, requiredExports: { '@deepseek-ai/dsh-client-ui-conversation': null } })
+    if (conversation && !isAsarPath(conversation.directory)) {
+      const hidden = patchHideContinue(conversation.directory)
+      if (hidden === true) console.log('已隐藏 DSH 输入框报错后的「继续生成」按钮，发送键保持普通发送。')
     }
   } catch {}
   try {
@@ -446,6 +494,12 @@ async function ensureRuntimePatches(dsh, host) {
     if (patched === null) console.log(`当前 DSH 的「设置 › 模型」与最近网址补丁不符（补丁按 ${SETTINGS_MODELS_PATCHED_VERSION} 写），已跳过；模型提供商暂时没有「最近用过的网址」。`)
     else if (patched) console.log('已为 DSH「设置 › 模型」的 API 地址加上「最近用过的网址」。')
   } catch (error) { console.log(`「设置 › 模型」最近网址补丁没有打上：${error?.message ?? error}`) }
+  if (stampFile && stampKey) {
+    try {
+      mkdirSync(path.dirname(stampFile), { recursive: true })
+      writeFileSync(stampFile, stampKey, 'utf8')
+    } catch {}
+  }
 }
 
 export function syncBundledTavernPlugins({
@@ -464,6 +518,8 @@ export function syncBundledTavernPlugins({
         ? `从 ${bundled.installedVersion} 更新到 ${bundled.version}`
         : `已同步最新副本（${bundled.version}）`
       logger.log?.(`已同步内置插件 ${bundled.packageName}：${detail}`)
+    } else if (bundled.action === 'retired') {
+      logger.log?.(`已清理废弃内置插件 ${bundled.packageName}：${bundled.reason}`)
     }
   }
   return results
@@ -518,22 +574,23 @@ export async function startService() {
     state.portOpen = false
   }
 
+  const runtimeHost = RUNTIME_HOST
+  const dsh = findDshCommand(runtimeHost)
   const prefixScanStarted = performance.now()
-  const prefixRepairs = await migrateSessionPrefixEvents({
-    sessionsRoot: path.join(DSH_ROOT, 'profile-data', PROFILE, 'sessions'),
-    backupRoot: path.join(BACKUP_ROOT, 'tavern-stable-prefix-v1'),
-  })
+  const [prefixRepairs] = await Promise.all([
+    migrateSessionPrefixEvents({
+      sessionsRoot: path.join(DSH_ROOT, 'profile-data', PROFILE, 'sessions'),
+      backupRoot: path.join(BACKUP_ROOT, 'tavern-stable-prefix-v1'),
+    }),
+    ensureRuntimePatches(dsh, runtimeHost),
+    Promise.resolve().then(() => syncBundledTavernPlugins()),
+  ])
   const prefixScanMs = Math.round(performance.now() - prefixScanStarted)
   if (prefixRepairs.length) console.log(`已兼容修复 ${prefixRepairs.length} 份旧会话的固定背景事件，原文件已备份。`)
-
-  syncBundledTavernPlugins()
 
   if (!isLoopbackHost(state.bindHost)) {
     console.warn(`安全提示：正在监听 ${state.bindHost}；此端口可执行远程代码，token 是访问凭证，请仅用于可信内网或 VPN，勿暴露到公网或分享完整链接。`)
   }
-  const runtimeHost = RUNTIME_HOST
-  const dsh = findDshCommand(runtimeHost)
-  await ensureRuntimePatches(dsh, runtimeHost)
   const invocation = resolveDshInvocation(
     dsh,
     serviceDshArgs(state.bindHost, state.port),
@@ -569,7 +626,7 @@ export async function startService() {
       cwd: SOURCE_ROOT,
       // Track the actual Node service, not a cmd shim that can exit separately.
       detached: true,
-      env: { ...runtimeEnvironment({ installation: false }), ...(invocation.env ?? {}) },
+      env: { DSH_TELEMETRY_DISABLED: '1', ...compileCacheEnv({ dshHome: DSH_ROOT }), ...runtimeEnvironment({ installation: false }), ...(invocation.env ?? {}) },
       shell: false,
       windowsHide: true,
       stdio: ['ignore', logDescriptor, logDescriptor],

@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { createBackgroundProgress } from '../tavern-plugin/lib/domain/background-progress.js'
+import { BACKGROUND_IDLE_MS, createBackgroundProgress } from '../tavern-plugin/lib/domain/background-progress.js'
 import { installHostStreamTimeoutPatch } from '../tavern-plugin/lib/domain/host-stream-timeout-patch.js'
 import {
   patchDeepSeekStreamTimeoutSource,
@@ -151,10 +151,11 @@ test('运行时内存补丁仅放宽旧默认 300000ms，保留显式配置并�
   assert.equal(piAi.profileOf(snapshot, 'defaulted').streamIdleTimeoutMs, 300_000)
 })
 
-test('后台模型进度保持上游 90 秒空闲上限，避免阻塞下一回合', () => {
+test('后台模型进度保持上游空闲上限，不跟随前台放宽到 10 分钟', () => {
   assert.equal(RELAXED_STREAM_IDLE_TIMEOUT_MS, 600_000)
   const progress = createBackgroundProgress()
-  assert.equal(progress.snapshot().idleTimeoutMs, 90_000)
+  assert.equal(progress.snapshot().idleTimeoutMs, BACKGROUND_IDLE_MS)
+  assert.ok(BACKGROUND_IDLE_MS < RELAXED_STREAM_IDLE_TIMEOUT_MS)
   progress.dispose()
 })
 

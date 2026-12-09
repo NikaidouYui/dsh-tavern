@@ -99,8 +99,8 @@ test('browser stage entry owns deferred startup, unloading and reloading on real
     views.sessions.get = originalGet
     views.sessions.owner = originalOwner
   }
-  // the theme, the source widgets' CSS and the phone, redaction, textcard and timer mods' stage feature CSS (mods/*/client/stage.css)
-  assert.equal(styles.size,6)
+  // the theme, the source widgets' CSS and the dice, phone, redaction, textcard and timer mods' stage feature CSS (mods/*/client/stage.css)
+  assert.equal(styles.size,7)
   // Styles inserted after boot name their owner, or the module loader claims them for the next plugin it materializes.
   for (const style of styles) assert.equal(style.dataset.plugin, 'dsh-tavern-stage')
   assert.match([...styles][1].textContent, /fork-widget-source-controls/)
@@ -137,7 +137,7 @@ test('card pages: a card without pages adds no frames, keys or menu rows; an ope
   assert.match(controllerSource,/pageOpen \? h\(stageViews\.statusPanel\.Overlay/)
   // every pause the old status panel had reads pageOpen: the playback clock (auto / skip), the insert page's auto, read marks.
   assert.match(controllerSource,/usePlayback\(\{[^]*?overlay:backlog\|\|configOpen\|\|galleryOpen\|\|pageOpen\|\|menuOpen/)
-  assert.match(controllerSource,/if \(!auto \|\| pictureHold \|\| hidden \|\| backlog \|\| configOpen \|\| galleryOpen \|\| pageOpen \|\| menuOpen\) return;/)
+  assert.match(controllerSource,/if \(!auto \|\| picturePaused \|\| hidden \|\| backlog \|\| configOpen \|\| galleryOpen \|\| pageOpen \|\| menuOpen\) return;/)
   // the keyboard: with a page open neither A (auto) nor a held Ctrl (skip) reaches the reader; Esc closes the page.
   const handlers = new Map(), timers = [], sent = []
   const target = {addEventListener:(type,fn) => handlers.set(type,[...(handlers.get(type) || []),fn]),removeEventListener(){}}

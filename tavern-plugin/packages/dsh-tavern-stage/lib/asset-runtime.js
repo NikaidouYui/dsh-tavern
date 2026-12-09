@@ -1,6 +1,6 @@
 import { createAssetPackPresentation } from './domain/asset-pack-presentation.js'
 import { createAssetPackSpeech } from '../../../lib/domain/asset-pack-speech.js'
-import { readCardAssetExtension } from '../../../lib/domain/card-asset-bindings.js'
+import { readCardAssetExtension, cardAssetExtensionView } from '../../../lib/domain/card-asset-bindings.js'
 import { cardAssetWorkspaceRevision, hasCardAssetBindings } from '../../../lib/card-asset-bindings.js'
 import { cardEngineSettings, effectiveCardStage } from '../../../lib/domain/card-stage-settings.js'
 import { assetRefKey, resolveAssetSnapshot } from '../../dsh-presentation-protocol/src/asset-packs.js'
@@ -8,8 +8,16 @@ import { assetRefKey, resolveAssetSnapshot } from '../../dsh-presentation-protoc
 import { assetVoiceBinding } from '../../../lib/domain/figure-voice.js'
 import { migrateServiceSourceModels } from './service-model-migration.js'
 import { migrateReadingVoices } from './reading-voice-migration.js'
-import { cgPlaybackEnabled } from './scene-cg.js'
+import { cgPlaybackAvailable } from './scene-cg.js'
 export { assetVoiceBinding } from '../../../lib/domain/figure-voice.js'
+
+// A session's speech warms its cast again when the chat is used after this long without (the player is back).
+const CAST_REWARM_MS = 5 * 60 * 1000
+// The story text whose names order the cast's warms (likelyCastOrder): the latest messages, oldest first.
+const RECENT_MESSAGES = 20
+const messageText = message => typeof message.content === 'string' ? message.content
+  : Array.isArray(message.content) ? message.content.map(part => typeof part?.text === 'string' ? part.text : '').join('\n') : ''
+const recentStoryText = messages => messages.slice(-RECENT_MESSAGES).map(messageText).join('\n')
 
 // The authenticated Tavern carrier owns sessions; pack services own bytes and leases.
 export function createAssetRuntime({ctx, readWorkspace, engineSettings, onInvalidate = () => {},
@@ -28,12 +36,14 @@ export function createAssetRuntime({ctx, readWorkspace, engineSettings, onInvali
     for (const listener of listeners) listener(cardPath,event)
     onInvalidate(cardPath,event)
   }
-  // the Fish / MiniMax model moves once from 配音后端 to each figure's source (service-model-migration.js).
-  ctx.inject(['assetLibrary', 'tts'], child => { migrateServiceSourceModels({library:child.get('assetLibrary'), tts:child.get('tts')})
-    .then(done => done && ctx.logger.info('service model migration %s', JSON.stringify(done)), error => ctx.logger.warn('service model migration failed: %s', error?.code || error?.message))
-    // 通用声音 / 旁白 get their figures once: the retired reading voices move onto them, or a new library makes the default ones (reading-voice-migration.js).
-    migrateReadingVoices({library:child.get('assetLibrary'), tts:child.get('tts')})
-      .then(done => done && ctx.logger.info('reading voice migration %s', JSON.stringify(done)), error => ctx.logger.warn('reading voice migration failed: %s', error?.code || error?.message)) })
+  ctx.inject(['assetLibrary', 'tts'], child => {
+    const services = {library:child.get('assetLibrary'), tts:child.get('tts')}
+    // Both may write the system pack. Finish moving the old service models before setting up its default figures.
+    void migrateServiceSourceModels(services)
+      .then(done => done && ctx.logger.info('service model migration %s', JSON.stringify(done)), error => ctx.logger.warn('service model migration failed: %s', error?.code || error?.message))
+      .then(() => migrateReadingVoices(services))
+      .then(done => done && ctx.logger.info('reading voice migration %s', JSON.stringify(done)), error => ctx.logger.warn('reading voice migration failed: %s', error?.code || error?.message))
+  })
   for (const name of ['assetLibrary', 'assetPackSettings', 'tts']) ctx.inject([name], child => {
     const lifecycle = reason => {
       if (name === 'tts') for (const entry of consumers.values()) {entry.speech?.dispose(); entry.speech = null}
@@ -48,7 +58,7 @@ export function createAssetRuntime({ctx, readWorkspace, engineSettings, onInvali
       }
       // readingChanged: tts.reading changed (旁白配音's global layer, or the figure 通用声音 / 旁白 point at), so each card's
       // config.voice.general / config.narrator is projected again.
-      else if (['providerChanged','providerRemoved','disposed','cacheInvalidated','readingChanged'].includes(event.type)) {
+      else if (['providerChanged','providerRemoved','disposed','cacheInvalidated','readingChanged','voiceRoutingChanged'].includes(event.type)) {
         for (const entry of consumers.values()) {entry.speech?.dispose(); entry.speech = null}
         clear()
       }
@@ -76,8 +86,8 @@ export function createAssetRuntime({ctx, readWorkspace, engineSettings, onInvali
       }
       for (const pack of snapshots) for (const asset of pack.manifest.assets) {
         const row = resolveAssetSnapshot(pack,{packId:pack.manifest.id,kind:asset.kind,assetId:asset.id})
-        const enabled = row.ref.kind === 'cg' ? cgPlaybackEnabled(row.value) : !row.diagnostics.length
-        assetStatus[assetRefKey(row.ref)] = {available:!!row.value && (row.ref.kind === 'props' || row.value.pendingMedia !== true) && enabled}
+        const available = row.ref.kind === 'cg' ? cgPlaybackAvailable(row.value) : !!row.value && !row.diagnostics.length && (row.ref.kind === 'props' || row.value.pendingMedia !== true)
+        assetStatus[assetRefKey(row.ref)] = {available}
       }
 
     }
@@ -85,7 +95,7 @@ export function createAssetRuntime({ctx, readWorkspace, engineSettings, onInvali
     // write never fails the director that asked.
     if (epoch !== generation || owner !== service()) return snapshot(cardPath, {extraPackIds})
     const values = cardEngineSettings(settings.values, extension)
-    return {raw, cardRevision:cardAssetWorkspaceRevision(workspace), snapshots, globalEnabledPackIds, assetStatus,
+    return {raw, cardRevision:cardAssetWorkspaceRevision(workspace), snapshots, boundPackIds:extension.assetBindings.boundPackIds, globalEnabledPackIds, assetStatus,
       engine:{...values, widgetsEnabled:values.dimensions.widgets},
       current:() => !disposed && epoch === generation && owner === service() && settings.revision === engineSettings.read().revision}
   }
@@ -113,17 +123,23 @@ export function createAssetRuntime({ctx, readWorkspace, engineSettings, onInvali
         }
         onInvalidate(chat.cardPath,event)
       }})
-      const speech = createAssetPackSpeech({getLibrary:service,presentation, getEngine:() => engineSettings.read().values, getTts, getBinding, scope:'dsh-browser'})
+      const speech = createAssetPackSpeech({getLibrary:service,presentation, getEngine:() => engineSettings.read().values, getTts, getBinding, scope:'dsh-browser', recentText:() => entry?.recentText || ''})
       entry = {cardPath:chat.cardPath, revision, origin, presentation, speech}
       consumers.set(id, entry)
+    } else if (Date.now() - entry.seenAt >= CAST_REWARM_MS) {
+      // Back after a pause (the stage or chat opened again): the cast is warmed once more, in its new likely order, and a
+      // local worker takes it as the moment to recover its speed before the first line.
+      queueMicrotask(() => void entry.speech?.prewarmCast({again:true}))
     }
-    if (!entry.speech) entry.speech = createAssetPackSpeech({getLibrary:service,presentation:entry.presentation,getEngine:() => engineSettings.read().values,getTts,getBinding,scope:'dsh-browser'})
+    entry.seenAt = Date.now()
+    entry.recentText = recentStoryText(chat.messages)
+    if (!entry.speech) { const current = entry; entry.speech = createAssetPackSpeech({getLibrary:service,presentation:entry.presentation,getEngine:() => engineSettings.read().values,getTts,getBinding,scope:'dsh-browser',recentText:() => current.recentText || ''}) }
     entry.allowedPackIds = [...new Set([...entry.presentation.extension.assetBindings.boundPackIds,
       ...(ctx.get('assetPackSettings')?.read().values.globalEnabledPackIds || [])])]
     return entry
   }
   return {snapshot, consumer, invalidate:clear, get revision() {return generation},
-    async hasBindings(cardPath) {const raw = (await readWorkspace(cardPath))?.raw; return !!raw && hasCardAssetBindings(raw) && effectiveCardStage(readCardAssetExtension(raw), engineSettings.read().values).stage},
+    async hasBindings(cardPath) {const raw = (await readWorkspace(cardPath))?.raw; return !!raw && hasCardAssetBindings(raw) && effectiveCardStage(cardAssetExtensionView(raw), engineSettings.read().values).stage},
     subscribe(fn) {listeners.add(fn); return () => listeners.delete(fn)},
     dispose() {disposed = true; offEngine(); clear(undefined,{kind:'revoked',scope:{authority:true},reason:'disposed'}); listeners.clear()}}
 }

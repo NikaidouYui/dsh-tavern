@@ -1,14 +1,15 @@
 // Generated from dsh-presentation-protocol by build.mjs; do not edit.
 // The 语音服务 control-error messages: one authority, read by the plugin (copied into src/shared by build.mjs) and by the core route.
-// ttsErrorMessage(code): the player-facing sentence, or null for a code without one (callers then say a generic 配音失败).
-function ttsErrorMessage(code) {
+// ttsErrorMessage(code, {name}): the player-facing sentence, or null for a code without one (callers then say a generic 配音失败).
+// A sentence about one figure says her name where it has {name} (「这个人物」 when the caller has none).
+function ttsErrorMessage(code, {name} = {}) {
   const messages = {
     PROVIDER_AUTH_FAILED:'语音服务要求鉴权，请在语音后端填写或检查 API Key 与访问权限。',
     FISH_AUTH_FAILED:'Fish 服务要求鉴权，请在语音后端填写或检查 API Key 与访问权限。',
     VOLCENGINE_AUTH_FAILED:'火山引擎 API Key 无效或无权访问：豆包语音请填写新版控制台目标项目的 API Key 并确认已开通语音合成模型；方舟 Agent Plan 订阅请改用「自定义语音服务」的「火山方舟 Agent Plan」预设。',
     VOLCENGINE_RATE_LIMITED:'火山引擎并发已达上限，请等待当前合成结束后重试，或在控制台增购并发。',
     VOLCENGINE_TEXT_TOO_LONG:'火山引擎请求文本或请求体过长，请缩短单次合成文本后重试。',
-    VOLCENGINE_INVALID_SPEAKER:'火山引擎音色 ID 缺失或不存在，请从控制台音色库复制正确的音色 ID。',
+    VOLCENGINE_INVALID_SPEAKER:'火山引擎不认这个音色 ID：请从火山控制台复制完整的音色 ID，并确认这个音色已开通。',
     VOLCENGINE_NO_READABLE_TEXT:'火山引擎未找到可朗读文本，请检查文本与配音语言后重试。',
     VOLCENGINE_INVALID_REQUEST:'火山引擎请求参数无效，请检查音色和资源 ID；仍失败请反馈客户端版本及错误码。',
     VOLCENGINE_SERVER_ERROR:'火山引擎服务端合成失败，请稍后重试；持续失败请查看火山服务状态或联系其技术支持。',
@@ -28,6 +29,7 @@ function ttsErrorMessage(code) {
     MINIMAX_INVALID_AUDIO:'MiniMax 没有返回有效音频，请重试；再次失败请检查 MiniMax 服务状态。',
     MINIMAX_REQUEST_FAILED:'MiniMax 拒绝了合成请求，请检查音色、模型和账户状态后重试。',
     SERVICE_REQUIRED:'还没有可用的语音服务，请在语音后端设置所选声音对应的服务。',
+    VOICE_UNSET:'{name}还没选声音，去 素材包 › {name} › 声音 选一个。',
     CREDENTIALS_REQUIRED:'语音服务缺少 API Key，请在语音后端填写对应服务的 API Key。',
     MISSING_REFERENCE:'当前声音没有可用的参考音频，请在人物声音页补充当前发声方式的参考音频。',
     LANGUAGE_UNSUPPORTED:'当前声音不支持所选语言，请在人物声音页更换配音语言或声音。',
@@ -42,6 +44,11 @@ function ttsErrorMessage(code) {
     INVALID_READING_VOICE:'朗读声音设置无效：通用声音和旁白须指向素材库里的一个人物 {packId, figureId}，留空用浏览器默认声音。',
     TTS_DISABLED:'配音服务未启用，请在语音后端启用服务。',
     USAGE_UNKNOWN:'查不到有没有人物在用这个语音服务，删除前需要确认。',
+    SERVICE_CONFIG_INVALID:'没有保存：连接设置有一项不对，请按提示修改后再保存。',
+    API_KEY_INVALID:'没有保存：API Key 只能是一行，不超过 4096 个字符。',
+    CREDENTIALS_WRITE_FAILED:'没有保存：API Key 没能存进 DSH 的凭据存储。请重启 DSH 后再试；仍不行请把日志发给开发者。',
+    SETTINGS_WRITE_FAILED:'没有保存：语音后端的设置没能写入，刚填的 API Key 已撤回。请重启 DSH 后再试。',
+    ROLLBACK_FAILED:'没有保存：语音后端的设置没能写入，刚填的 API Key 也没能撤回。请重启 DSH 后到语音后端检查这个服务。',
     REVISION_CONFLICT:'声音配置已变化，请重新载入人物声音页后再试。',
     ABORTED:'试听已取消，请需要时重新试听。',
     SAMPLE_UNAVAILABLE:'暂时取不到这个声音的官方样例，请稍后再试。',
@@ -62,7 +69,7 @@ function ttsErrorMessage(code) {
     PLAY_BLOCKED:'浏览器拦截了自动播放，点任意处开启声音。',
     SAMPLE_TOO_LARGE:'这个声音的官方样例文件过大，没有下载。',
   }
-  return Object.hasOwn(messages, code) ? messages[code] : null
+  return Object.hasOwn(messages, code) ? messages[code].replaceAll('{name}', name || '这个人物') : null
 }
 function describeTtsError(code) {
   return ttsErrorMessage(code) || ('配音请求失败' + (/^[A-Z][A-Z_]{0,79}$/.test(code || '') ? '（' + code + '）' : '') + '，请检查语音后端中的服务状态后重试。')

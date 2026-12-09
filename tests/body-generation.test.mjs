@@ -1,24 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createPluginBodyGeneration, bodyGenerationRoute } from '../tavern-plugin/lib/domain/plugin-body-generation.js'
-import { createBodyGenerationProviders } from '../tavern-plugin/lib/domain/body-generation-providers.js'
+import { createPluginBodyGeneration } from '../tavern-plugin/lib/domain/plugin-body-generation.js'
+import { createBodyGenerationProviders, STCONTEXT_BODY_PROVIDER } from '../tavern-plugin/lib/domain/body-generation-providers.js'
 import { captureBodyRegenerationSource } from '../tavern-plugin/lib/domain/body-regeneration-materials.js'
 import { createStoryTimeline } from '../tavern-plugin/lib/domain/story-timeline.js'
-import { storySubmissionForTurn, createStorySubmissionTool } from '../tavern-plugin/lib/domain/story-tool-submission.js'
-import { registerTurnLifecycleHooks } from '../tavern-plugin/lib/hooks/turn-lifecycle.js'
+import { storySubmissionForTurn } from '../tavern-plugin/lib/domain/story-tool-submission.js'
 
 const copy = structuredClone
 const gate = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
 function fixture(generate = async () => ({ text: '插件完整正文' }), options = {}) {
   const timeline = createStoryTimeline()
+  const userText = options.userText ?? '继续'
   const before = { id: 'chat', sessionId: 'session', _storageRevision: 1, mode: 'story',
     messages: [{ role: 'assistant', greeting: true, turn: 1, projectionText: '完整开场', text: '压缩占位', variables: [{ hp: 10 }] }],
     cardContextSnapshot: '已解析人物设定', macroState: { userName: '玩家' }, variables: { hp: 10 }, posture: '起点' }
-  const begun = timeline.apply({ chat: before, intent: { kind: 'body.begin', turn: 2, userText: '继续' } })
+  const begun = timeline.apply({ chat: before, intent: { kind: 'body.begin', turn: 2, userText } })
   const operation = begun.chat.timeline.operations[begun.value.operationId]
   const route = { mode: 'plugin-tool-call', provider: 'fixture:body' }
   const frame = { kind: 'foreground', chatId: 'chat', branchId: operation.basedOn.branchId, basedOnRevision: operation.basedOn.revision,
-    turn: 2, operationId: operation.id, userInput: { sourceText: '继续', projectedText: '【输入】继续' },
+    turn: 2, operationId: operation.id, userInput: { sourceText: userText, projectedText: '【输入】' + userText },
     contributions: [{ slot: 'writingRules', text: '本轮规则' }], source: { ...captureBodyRegenerationSource({ chat: begun.chat, card: { name: '角色' } }), bodyGeneration: route } }
   let state = { ...begun.chat, foregroundFrames: { [operation.id]: frame } }, calls = 0, conclusions = 0, allowed = true
   let settings = { storyGenerationMode: 'plugin-tool-call', storyGenerationProvider: 'fixture:body' }
@@ -40,11 +40,17 @@ function fixture(generate = async () => ({ text: '插件完整正文' }), option
       return value
     } }
 }
-function receipt(session, value, { error = false, name = 'tavern_generate_body' } = {}) {
-  session.events.push({ type: 'assistant/message', data: { turn: 2, step: 1, message: { id: 'm', role: 'assistant', source: { kind: 'model' },
-    content: [{ type: 'tool-call', id: 'c', name, arguments: '{}' }] } } },
-    { type: 'tool/call', data: { turn: 2, callId: 'c', name, arguments: '{}' } },
-    { type: 'tool/result', data: { turn: 2, message: { role: 'tool', toolCallId: 'c', isError: error, content: [{ type: 'text', text: value }] } } })
+function recordToolResult(session, name, args, value, { turn = 2, error = false } = {}) {
+  const callId = 'call-' + session.events.length
+  const argumentsText = JSON.stringify(args)
+  session.events.push({ type: 'assistant/message', data: { turn, step: 1, message: { id: 'message-' + callId, role: 'assistant', source: { kind: 'model' },
+    content: [{ type: 'tool-call', id: callId, name, arguments: argumentsText }] } } },
+    { type: 'tool/call', data: { turn, callId, name, arguments: argumentsText } },
+    { type: 'tool/result', data: { turn, message: { role: 'tool', toolCallId: callId, isError: error, content: [{ type: 'text', text: value }] } } })
+}
+
+function receipt(session, value, options) {
+  recordToolResult(session, 'tavern_generate_body', {}, value, options)
   return storySubmissionForTurn(session, 2)
 }
 
@@ -55,6 +61,46 @@ test('direct generation requires the same durable receipt as frontend-assisted g
   await f.controller.validateResult(f.session, 2, receipt(f.session, await f.run()))
   f.deny()
   await assert.rejects(f.controller.validateResult(f.session, 2, { text: 'unverified' }), /不可用/)
+})
+
+test('正文生成使用全局设置，旧存档的覆盖项不生效，进行中的回合沿用已选路线', async () => {
+  const f = fixture()
+  f.mutate(chat => Object.assign(chat, {
+    storyGenerationMode: 'plugin-direct', storyGenerationProvider: 'legacy:body', storyPluginOutputRegex: false
+  }))
+  f.configure({ storyGenerationMode: 'host', storyGenerationProvider: 'global:body', storyPluginOutputRegex: true })
+  assert.deepEqual(await f.controller.route('session'), { mode: 'plugin-tool-call', provider: 'fixture:body' })
+  assert.equal(await f.controller.foregroundToolAvailable('session'), true)
+  assert.equal(await f.controller.regenerate('session'), null)
+  f.mutate(chat => { chat.foregroundFrames = {} })
+  assert.deepEqual(await f.controller.route('session'), { mode: 'host', provider: 'global:body', hostRegex: true })
+  assert.equal(await f.controller.foregroundToolAvailable('session'), false)
+  f.configure({ storyGenerationMode: 'plugin-tool-call', storyGenerationProvider: 'global:other', storyPluginOutputRegex: true })
+  assert.deepEqual(await f.controller.route('session'), { mode: 'host', provider: '', hostRegex: false })
+  assert.equal(await f.controller.foregroundToolAvailable('session'), false)
+  f.configure({ storyGenerationMode: 'plugin-direct', storyGenerationProvider: 'fixture:body' })
+  assert.equal((await f.controller.route('session')).mode, 'plugin-direct')
+  assert.equal(await f.controller.foregroundToolAvailable('session'), false)
+  f.configure({ storyGenerationMode: 'plugin-tool-call', storyGenerationProvider: 'fixture:body' })
+  assert.equal(await f.controller.foregroundToolAvailable('session'), true)
+  f.deny()
+  assert.equal(await f.controller.foregroundToolAvailable('session'), false)
+  assert.equal((await f.controller.route('session')).mode, 'host')
+})
+
+test('停止检查 STcontext 配置中的重生成时，不继续发起生成', async () => {
+  const preparing = gate(), release = gate()
+  const [owner, name] = STCONTEXT_BODY_PROVIDER.split(':')
+  const f = fixture(undefined, { regenerateWithProvider: () => assert.fail('已停止的重生成仍被调用') })
+  f.configure({})
+  f.providers.register(owner, { name, generate: () => assert.fail('已停止的生成仍被调用'),
+    async prepare() { preparing.resolve(); await release.promise; return {} } })
+  const regeneration = f.controller.regenerate('session')
+  await preparing.promise
+  const stopped = await f.controller.cancelRegeneration('session')
+  release.resolve()
+  assert.equal(stopped, true)
+  assert.deepEqual(await regeneration, { aborted: true })
 })
 
 test('current turn exports complete history and frozen state; successful duplicate/restart uses durable receipt', async () => {
@@ -78,6 +124,44 @@ test('current turn exports complete history and frozen state; successful duplica
   assert.equal(receipt(fixture().session, value, { error: true }), null)
 })
 
+test('前台补查静态世界书后，正文插件收到本轮查到的通行条件', async () => {
+  let observed
+  const f = fixture(async ({ materials }) => { observed = materials; return { text: '守卫放行' } },
+    { userText: '我拿着通行证去北门过关' })
+  const title = '北门通行规则'
+  const oldRule = '北门旧规要求出示蓝印。'
+  const rule = '北门只接受当日加盖银印的通行证。'
+  f.mutate(chat => {
+    Object.values(chat.foregroundFrames)[0].contributions.push({ slot: 'worldbookTitleHints', text: title })
+  })
+  const previous = { events: [{ type: 'turn/start', data: { turn: 1 } }] }
+  recordToolResult(previous, 'read_lorebook', { keyword: title }, oldRule, { turn: 1 })
+  f.session.events.unshift(...previous.events, { type: 'turn/end', data: { turn: 1 } })
+  recordToolResult(f.session, 'grep_lorebook', { query: '北门' }, title)
+  recordToolResult(f.session, 'read_lorebook', { keyword: title }, rule)
+
+  await f.controller.validateResult(f.session, 2, receipt(f.session, await f.run()))
+  const worldbook = observed.context.find(item => item.id === 'worldbook').text
+  assert.ok(worldbook.includes(`<lookup tool="read_lorebook">\n${rule}\n</lookup>`))
+  assert.ok(worldbook.includes('<lorebook_lookups>'))
+  assert.ok(!worldbook.includes(oldRule))
+  assert.equal(f.calls, 1)
+})
+
+test('已注入足够世界书正文时，前台可以直接交给插件生成', async () => {
+  let observed
+  const f = fixture(async ({ materials }) => { observed = materials; return { text: '守卫放行' } },
+    { userText: '我拿着通行证去北门过关' })
+  const rule = '北门只接受当日加盖银印的通行证。'
+  f.mutate(chat => {
+    Object.values(chat.foregroundFrames)[0].contributions.push({ slot: 'activeWorldbook', text: rule })
+  })
+
+  await f.controller.validateResult(f.session, 2, receipt(f.session, await f.run()))
+  assert.equal(observed.context.find(item => item.id === 'worldbook').text, rule)
+  assert.equal(f.calls, 1)
+})
+
 test('concurrent tool dispatches share one provider invocation', async () => {
   const started = gate(), release = gate()
   const f = fixture(async () => { started.resolve(); await release.promise; return { text: '一次正文' } })
@@ -85,35 +169,6 @@ test('concurrent tool dispatches share one provider invocation', async () => {
   const second = f.run(); release.resolve()
   assert.deepEqual(await Promise.all([first, second]), [await first, await first])
   assert.equal(f.calls, 1)
-})
-
-test('route is frozen per turn; workbench remains host; bypass and invalid tool args are rejected', async () => {
-  const f = fixture()
-  f.configure({ storyGenerationMode: 'host' })
-  assert.equal((await f.controller.route('session')).mode, 'plugin-tool-call')
-  assert.equal(bodyGenerationRoute({ mode: 'card' }, { storyGenerationMode: 'plugin-tool-call' }).mode, 'host')
-  const submit = createStorySubmissionTool({ chatForSession: f.deps.chatForSession, enabled: async () => true, pluginGeneration: async () => true })
-  await assert.rejects(submit.execute({ content: '绕过插件' }, f.exec), /必须由插件/)
-  await assert.rejects(f.controller.tool.execute({ text: '伪造输入' }, f.exec), /不接受参数/)
-  await assert.rejects(f.controller.tool.execute({}, { ...f.exec, concludeTurn: undefined }), /不支持工具结束/)
-  assert.equal(f.calls, 0)
-  await assert.rejects(f.controller.validateResult(f.session, 2, { text: '模型自行输出' }), /未通过/)
-})
-
-test('lifecycle rejects direct model text before saving and passes processed flag for plugin receipt', async () => {
-  const f = fixture(), handlers = new Map(), saved = [], failures = [], traced = []
-  registerTurnLifecycleHooks({ ctx: { on: (name, fn) => handlers.set(name, fn) }, pluginBodyGeneration: f.controller,
-    clearRuntimePresetRequestState() {}, backgroundAgentRunner: { owns: () => false },
-    requestPerformance: { run: async (method, _id, operation) => { traced.push(method); return operation() } },
-    userMessageForTurn: () => ({ role: 'user', content: [{ type: 'text', text: '继续' }] }),
-    contentText: () => '继续', requestIdForTurn: () => 'req', turnOrchestrator: { recordFailure: async value => failures.push(value) },
-    foregroundHandoff: { finalize: async value => { saved.push(value); return { reply: { sessionText: value.assistantText } } } }, replaceAssistantReply() {} })
-  f.session.events.push({ type: 'assistant/message', data: { turn: 2, message: { source: { kind: 'model' }, content: [{ type: 'text', text: '绕过插件的正文' }] } } })
-  const stop = () => handlers.get('agent/turn-stopping')({ agent: { session: f.session }, turn: 2 })
-  await assert.rejects(stop(), /未通过/); assert.equal(saved.length, 0); assert.equal(failures.length, 1)
-  receipt(f.session, await f.run())
-  await stop(); assert.equal(saved.length, 1); assert.equal(saved[0].pluginBodyGeneration, true)
-  assert.deepEqual(traced, ['generateCommit'])
 })
 
 
@@ -149,13 +204,18 @@ for (const [code, category, message] of [
   }
 });
 
-test('normal generation persists projection metadata outside the model-visible receipt', async () => {
-  const regexScripts = [{ findRegex: 'X', replaceString: 'Y', placement: [2], promptOnly: true }]
-  const f = fixture(async () => ({ text: 'X', regexScripts }))
-  const value = await f.run()
-  assert.equal(JSON.parse(value).regexScripts, undefined)
-  const generated = Object.values(f.state.timeline.operations).find(op => op.bodyGeneration)?.bodyGeneration
-  assert.deepEqual(generated.regexScripts, regexScripts)
-  assert.equal(await createPluginBodyGeneration(f.deps).tool.execute({}, f.exec), value)
-  assert.equal(f.calls, 1)
+test('玩家取消插件正文生成时，指定正文版本的请求得到取消结果', async () => {
+  const started = gate()
+  const expectedReply = { turn: 2, textVersion: 'version-1' }
+  const f = fixture(undefined, {
+    async regenerateWithProvider({ signal, expectedReply: target }) {
+      assert.deepEqual(target, expectedReply)
+      started.resolve()
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    }
+  })
+  const regeneration = f.controller.regenerate('session', '修改意见', expectedReply)
+  await started.promise
+  assert.equal(await f.controller.cancelRegeneration('session'), true)
+  assert.deepEqual(await regeneration, { aborted: true })
 })

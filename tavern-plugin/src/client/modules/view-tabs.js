@@ -6,11 +6,11 @@
 		const TAVERN_VIEW_TABS_DEFAULT = Object.freeze({ items: Object.freeze(["chat", "trajectory", "dsh-tavern:gallery", "dsh-tavern:polish"]) });
 		// 槽位就绪前设置页也能列出这些标签；就绪后用槽位里的实际名称覆盖。
 		const TAVERN_VIEW_TAB_KNOWN = Object.freeze([
-			Object.freeze({ id: "chat", label: "对话", locked: true }),
-			Object.freeze({ id: "trajectory", label: "轨迹" }),
-			Object.freeze({ id: "dsh-tavern:full-context", label: "完整上下文" }),
-			Object.freeze({ id: "dsh-tavern:gallery", label: "画廊" }),
-			Object.freeze({ id: "dsh-tavern:polish", label: "精修" })
+			Object.freeze({ id: "chat", label: (globalThis.__dshTavernT?.("viewTabs.00d4cbaf") ?? "对话"), locked: true }),
+			Object.freeze({ id: "trajectory", label: (globalThis.__dshTavernT?.("viewTabs.1c508a1c") ?? "轨迹") }),
+			Object.freeze({ id: "dsh-tavern:full-context", label: (globalThis.__dshTavernT?.("common.b05d4d87") ?? "完整上下文") }),
+			Object.freeze({ id: "dsh-tavern:gallery", label: (globalThis.__dshTavernT?.("common.7032f8c7") ?? "画廊") }),
+			Object.freeze({ id: "dsh-tavern:polish", label: (globalThis.__dshTavernT?.("common.9b35f7e7") ?? "精修") })
 		]);
 
 		// 读取统一的可见清单：「对话」缺失时补上，排在后面时挪回首位。
@@ -82,9 +82,10 @@
 			});
 		}
 
-		function applyTavernViewTabRow(row, entries, items) {
+		function applyTavernViewTabRow(row, entries, items, { polishEnabled } = {}) {
 			const buttons = Array.from(row.querySelectorAll('button[role="tab"]'));
-			const plan = tavernViewTabPlan(buttons, entries, items);
+			const available = items.filter(id => id !== "dsh-tavern:polish" || polishEnabled === true);
+			const plan = tavernViewTabPlan(buttons, entries, available);
 			if (!plan.length) return 0;
 			let visible = 0;
 			for (const item of plan) {
@@ -110,10 +111,6 @@
 			if (!Observer) return function () { };
 			const rows = new Map();
 			let frame = 0;
-			function items() {
-				const preferences = displayPreferences.snapshot();
-				return tavernViewTabItems(preferences && preferences.viewTabs);
-			}
 			function apply() {
 				frame = 0;
 				for (const [row, observer] of Array.from(rows)) {
@@ -122,8 +119,10 @@
 					rows.delete(row);
 				}
 				if (!rows.size) return;
-				const entries = tavernViewTabEntries(slots), current = items();
-				rows.forEach(function (_observer, row) { applyTavernViewTabRow(row, entries, current); });
+				const preferences = displayPreferences.snapshot();
+				const entries = tavernViewTabEntries(slots), current = tavernViewTabItems(preferences?.viewTabs);
+				const availability = { polishEnabled: preferences?.polishEnabled };
+				rows.forEach(function (_observer, row) { applyTavernViewTabRow(row, entries, current, availability); });
 			}
 			function schedule() {
 				if (frame) return;
@@ -167,6 +166,166 @@
 				}
 				frame = 0;
 			};
+		}
+
+		// DSH 0.2.2 的 ConversationSessionHeader 在检测到 conversation.session.header.views.actions
+		// 有注册时，会按固定 120px/个估算可见标签上限（Math.floor((clientWidth - 48) / 120)），
+		// 手机端宽度不足 408px 时只渲染前 2 个标签并把其余标签折叠进「⋯」，导致右侧大面积留白。
+		// 在插件侧包装 conversation.session.header：向宿主传入关闭截断的 useEntryActions，
+		// 由宿主完整渲染所有视图标签供 view-tabs 排序与移动端横向滚动，同时把原「⋯」更多菜单
+		// （conversation.session.header.views.actions）以 Portal 挂回同一标签行右侧。
+		const TAVERN_VIEW_TABS_EMPTY = Object.freeze([]);
+		function tavernDisableHostViewTruncation() { return false; }
+
+		function tavernResolveActiveViewTab(tabs, selectedId) {
+			if (!Array.isArray(tabs) || !tabs.length) return undefined;
+			if (selectedId) {
+				const hit = tabs.find(tab => tab && tab.id === selectedId);
+				if (hit) return hit;
+			}
+			return tabs.find(tab => tab && tab.id === TAVERN_VIEW_TAB_RESIDENT) || tabs[0];
+		}
+
+		function TavernHostViewsMoreMenu(props) {
+			const h = React.createElement;
+			const [open, setOpen] = React.useState(false);
+			const onDismiss = React.useCallback(function () { setOpen(false); }, []);
+			const onToggle = React.useCallback(function () { setOpen(value => !value); }, []);
+			const ui = props.ui;
+			const button = h(ui.Button, {
+				size: "sm",
+				className: "dsh-tavern_viewsMore" + (props.current ? " dsh-tavern_viewsMoreActive" : ""),
+				"aria-label": props.label,
+				"aria-haspopup": "menu",
+				"aria-expanded": open,
+				onClick: onToggle
+			}, ui.IconEllipsisOutlineRegular ? h(ui.IconEllipsisOutlineRegular, { size: 13 }) : "⋯");
+			const anchor = ui.Tooltip ? h(ui.Tooltip, { label: props.label, portal: true }, button) : button;
+			return h(ui.Menu, {
+				open: open,
+				onClose: onDismiss,
+				portal: true,
+				autoFocus: true,
+				className: "dsh-tavern_viewsMoreAnchor",
+				listClassName: "dsh-tavern_viewsMoreMenu",
+				anchor: anchor
+			}, props.renderSlot("conversation.session.header.views.actions", {
+				entries: props.entries,
+				onOpen: props.onOpen,
+				onPinnedChange: props.onPinnedChange,
+				onDismiss: onDismiss
+			}));
+		}
+
+		function installTavernHostSessionHeaderViewTabs(options) {
+			const slots = options && options.slots;
+			const ui = options && options.ui;
+			const reactDom = options && options.reactDom;
+			if (!slots || typeof slots.inject !== "function" || typeof slots.entries !== "function") return function () { };
+			if (!ui || !ui.Menu || !ui.Button || !reactDom || typeof reactDom.createPortal !== "function") return function () { };
+			const key = "conversation.session.header";
+			return slots.inject(key, function () {
+				let activeEntry = null, dispose = null, installing = false, stopped = false;
+				function detach() {
+					const current = dispose;
+					dispose = null;
+					activeEntry = null;
+					if (current) current();
+				}
+				function install() {
+					if (stopped || installing || (activeEntry && slots.entries(key).includes(activeEntry))) return;
+					installing = true;
+					try {
+						detach();
+						const entries = slots.entries(key).filter(entry => entry && entry.component);
+						const native = entries.find(entry => entry.children && entry.children["conversation.session.header.views.actions"]) || entries[0];
+						if (!native) return;
+						if (native.children !== undefined && !Object.getOwnPropertyDescriptor(native, "component")?.writable) return;
+						const original = native.component;
+						function TavernHostSessionHeader(props) {
+							const h = React.createElement;
+							if (!props || typeof props.useEntryActions !== "function" || typeof props.renderSlot !== "function") {
+								return h(original, props);
+							}
+							const hasEntryActions = Boolean(props.useEntryActions(registered => registered));
+							const tabs = typeof props.useConversationViews === "function" ? props.useConversationViews(value => value) : TAVERN_VIEW_TABS_EMPTY;
+							const selectedId = typeof props.useStore === "function" ? props.useStore(state => state && state.view) : undefined;
+							const unpinned = typeof props.useEntryPins === "function" ? props.useEntryPins(ids => ids) : TAVERN_VIEW_TABS_EMPTY;
+							const markerRef = React.useRef(null);
+							const [tabsRow, setTabsRow] = React.useState(null);
+							const tabList = Array.isArray(tabs) ? tabs : TAVERN_VIEW_TABS_EMPTY;
+							const unpinnedList = Array.isArray(unpinned) ? unpinned : TAVERN_VIEW_TABS_EMPTY;
+							const showTabs = !props.hideChrome && tabList.length > 1;
+							React.useLayoutEffect(function () {
+								if (!showTabs || !hasEntryActions) {
+									setTabsRow(prev => (prev === null ? prev : null));
+									return;
+								}
+								const marker = markerRef.current;
+								const parent = marker && marker.parentElement;
+								const tablistEl = parent ? parent.querySelector("[data-conversation-tabs]") : null;
+								const row = tablistEl && tablistEl.parentElement && tablistEl.parentElement !== parent ? tablistEl.parentElement : null;
+								setTabsRow(prev => (prev === row ? prev : row));
+							}, [showTabs, hasEntryActions, tabList.length, props.sessionId, props.hideChrome]);
+							const active = tavernResolveActiveViewTab(tabList, selectedId);
+							const moreTabs = React.useMemo(function () {
+								if (!tabList.length || !unpinnedList.length) return TAVERN_VIEW_TABS_EMPTY;
+								const unpinnedSet = new Set(unpinnedList);
+								return tabList.filter(tab => tab && tab.id !== TAVERN_VIEW_TAB_RESIDENT && unpinnedSet.has(tab.id));
+							}, [tabList, unpinnedList]);
+							const moreEntries = React.useMemo(function () {
+								return moreTabs.map(function (viewTab) {
+									return {
+										id: viewTab.id,
+										label: viewTab.label,
+										pinned: !unpinnedList.includes(viewTab.id),
+										active: Boolean(active && viewTab.id === active.id)
+									};
+								});
+							}, [moreTabs, unpinnedList, active && active.id]);
+							const currentInMore = Boolean(active && moreTabs.some(tab => tab.id === active.id));
+							const delegatedProps = Object.assign({}, props, { useEntryActions: tavernDisableHostViewTruncation });
+							const moreLabel = (typeof props.t === "function" ? props.t("session.moreViews") : "") || "";
+							const portal = showTabs && hasEntryActions && tabsRow && tabsRow.isConnected
+								? reactDom.createPortal(
+									h(TavernHostViewsMoreMenu, {
+										ui: ui,
+										label: moreLabel,
+										current: currentInMore,
+										entries: moreEntries,
+										onOpen: props.selectView,
+										onPinnedChange: props.setPinned,
+										renderSlot: props.renderSlot
+									}),
+									tabsRow
+								)
+								: null;
+							return h(React.Fragment, null,
+								h(original, delegatedProps),
+								h("span", { ref: markerRef, style: { display: "none" }, "aria-hidden": true }),
+								portal
+							);
+						}
+						if (native.children !== undefined) {
+							native.component = TavernHostSessionHeader;
+							dispose = function () { if (native.component === TavernHostSessionHeader) native.component = original; };
+						} else {
+							const registration = { name: key, priority: -1, registrant: "dsh-tavern" };
+							for (const field of ["inject", "store", "locale"]) if (native[field] !== undefined) registration[field] = native[field];
+							dispose = slots.register(registration, TavernHostSessionHeader);
+						}
+						activeEntry = native;
+					} finally { installing = false; }
+				}
+				const unsubscribe = typeof slots.subscribe === "function" ? slots.subscribe(key, install) : function () { };
+				function stop() {
+					if (stopped) return;
+					stopped = true;
+					try { unsubscribe(); } finally { detach(); }
+				}
+				try { install(); } catch (error) { stop(); throw error; }
+				return stop;
+			});
 		}
 
 		// 设置页用的标签目录：槽位注册什么就列什么。
@@ -213,8 +372,8 @@
 				setBusy(true); setNotice("");
 				try {
 					await displayPreferences.save({ viewTabs: { items: next } });
-					setNotice("已保存，对所有对话立即生效");
-				} catch (error) { setNotice("保存失败：" + String(error.message || error)); }
+					setNotice((globalThis.__dshTavernT?.("common.9aa2ecbd") ?? "已保存，对所有对话立即生效"));
+				} catch (error) { setNotice((globalThis.__dshTavernT ? globalThis.__dshTavernT("common.1a1cb2ff", { p0: String(error.message || error) }) : ("保存失败：" + String(error.message || error)))); }
 				finally { setBusy(false); }
 			}
 			function toggle(id) {
@@ -254,7 +413,7 @@
 					locked
 						? h("span", { className: "dsh-tavern-view-tab-grip is-locked", "aria-hidden": true }, "•")
 						: h("span", {
-							className: "dsh-tavern-view-tab-grip", title: "拖动排序", "aria-hidden": true, draggable: !busy,
+							className: "dsh-tavern-view-tab-grip", title: (globalThis.__dshTavernT?.("common.2980f293") ?? "拖动排序"), "aria-hidden": true, draggable: !busy,
 							onDragStart: function (event) {
 								dragRef.current = id; setDragging(id);
 								if (event.dataTransfer) { event.dataTransfer.effectAllowed = "move"; try { event.dataTransfer.setData("text/plain", id); } catch (_) { } }
@@ -263,30 +422,30 @@
 						}, "⋮⋮"),
 					h("span", { className: "dsh-tavern-view-tab-name" },
 						h("strong", null, entry.label),
-						locked ? h("small", null, "始终显示，不能移除") : null),
+						locked ? h("small", null, (globalThis.__dshTavernT?.("viewTabs.ec09026a") ?? "始终显示，不能移除")) : null),
 					locked
-						? h("span", { className: "dsh-tavern-view-tab-lock" }, "固定")
+						? h("span", { className: "dsh-tavern-view-tab-lock" }, (globalThis.__dshTavernT?.("common.f34fcf6d") ?? "固定"))
 						: h("span", { className: "dsh-tavern-view-tab-ops" },
-							h("button", { type: "button", className: "dsh-tavern-view-tab-op", "aria-label": "上移", title: "上移", disabled: busy || index <= 1, onClick: function () { void move(id, -1); } }, "↑"),
-							h("button", { type: "button", className: "dsh-tavern-view-tab-op", "aria-label": "下移", title: "下移", disabled: busy || index >= items.length - 1, onClick: function () { void move(id, 1); } }, "↓"),
-							h("button", { type: "button", className: "dsh-tavern-view-tab-op is-danger", "aria-label": "移除", title: "移除", disabled: busy, onClick: function () { void toggle(id); } }, "×")));
+							h("button", { type: "button", className: "dsh-tavern-view-tab-op", "aria-label": (globalThis.__dshTavernT?.("common.8a0c8397") ?? "上移"), title: (globalThis.__dshTavernT?.("common.8a0c8397") ?? "上移"), disabled: busy || index <= 1, onClick: function () { void move(id, -1); } }, "↑"),
+							h("button", { type: "button", className: "dsh-tavern-view-tab-op", "aria-label": (globalThis.__dshTavernT?.("common.05c46fa3") ?? "下移"), title: (globalThis.__dshTavernT?.("common.05c46fa3") ?? "下移"), disabled: busy || index >= items.length - 1, onClick: function () { void move(id, 1); } }, "↓"),
+							h("button", { type: "button", className: "dsh-tavern-view-tab-op is-danger", "aria-label": (globalThis.__dshTavernT?.("common.2f752c00") ?? "移除"), title: (globalThis.__dshTavernT?.("common.2f752c00") ?? "移除"), disabled: busy, onClick: function () { void toggle(id); } }, "×")));
 			}
 			const addable = known.filter(entry => !items.includes(entry.id));
-			return h("section", { className: "dsh-tavern-view-tabs", "aria-label": "顶部标签" },
+			return h("section", { className: "dsh-tavern-view-tabs", "aria-label": (globalThis.__dshTavernT?.("viewTabs.ccee2970") ?? "顶部标签") },
 				h("div", { className: "dsh-tavern-settings-copy" },
-					h("strong", { className: "dsh-tavern-settings-title" }, "顶部标签"),
-					h("p", { className: "dsh-tavern-settings-desc" }, "决定会话上方「对话 / 轨迹 / 完整上下文 / 画廊 / 精修」这排标签显示哪些、按什么顺序。「对话」始终显示并排在最前，不能移除。")),
+					h("strong", { className: "dsh-tavern-settings-title" }, (globalThis.__dshTavernT?.("viewTabs.ccee2970") ?? "顶部标签")),
+					h("p", { className: "dsh-tavern-settings-desc" }, (globalThis.__dshTavernT?.("viewTabs.808d7192") ?? "决定会话上方「对话 / 轨迹 / 完整上下文 / 画廊 / 精修」这排标签显示哪些、按什么顺序。「对话」始终显示并排在最前，不能移除。"))),
 				h("ul", { className: "dsh-tavern-view-tab-list" }, items.map(row)),
 				h("div", { className: "dsh-tavern-view-tab-catalog" },
-					h("strong", { className: "dsh-tavern-settings-title" }, "可添加的标签"),
-					h("p", { className: "dsh-tavern-settings-desc" }, "移除的标签会到这里，点一下加回末尾；默认显示对话、轨迹、画廊和精修；完整上下文可按需添加。手机端放不下时可左右滑动。"),
+					h("strong", { className: "dsh-tavern-settings-title" }, (globalThis.__dshTavernT?.("viewTabs.d5aed4f1") ?? "可添加的标签")),
+					h("p", { className: "dsh-tavern-settings-desc" }, (globalThis.__dshTavernT?.("viewTabs.eeb00912") ?? "点击将标签加回末尾。关闭配图后仍可在画廊查看已有图片。开启精修后会显示精修标签。手机端可左右滑动。")),
 					h("div", { className: "dsh-tavern-view-tab-chips" },
 						addable.length
 							? addable.map(entry => h("button", { key: entry.id, type: "button", className: "dsh-tavern-view-tab-chip", disabled: busy, onClick: function () { void toggle(entry.id); } },
 								h("span", { className: "dsh-tavern-view-tab-chip-plus", "aria-hidden": true }, "＋"), entry.label))
-							: h("span", { className: "dsh-tavern-settings-desc" }, "所有标签都已显示。"))),
+							: h("span", { className: "dsh-tavern-settings-desc" }, (globalThis.__dshTavernT?.("viewTabs.2445bed5") ?? "所有标签都已显示。")))),
 				h("div", { className: "dsh-tavern-view-tab-foot" },
-					h("p", { className: "dsh-tavern-settings-desc" }, "改动立即保存，对所有对话生效。"),
-					h("button", { type: "button", className: "dsh-tavern-btn", disabled: busy, onClick: function () { void save(TAVERN_VIEW_TABS_DEFAULT.items.slice()); } }, "恢复默认标签")),
+					h("p", { className: "dsh-tavern-settings-desc" }, (globalThis.__dshTavernT?.("viewTabs.d9684ebe") ?? "改动立即保存，对所有对话生效。")),
+					h("button", { type: "button", className: "dsh-tavern-btn", disabled: busy, onClick: function () { void save(TAVERN_VIEW_TABS_DEFAULT.items.slice()); } }, (globalThis.__dshTavernT?.("viewTabs.d17481e2") ?? "恢复默认标签"))),
 				notice ? h("p", { className: "dsh-tavern-settings-desc", role: "status" }, notice) : null);
 		}

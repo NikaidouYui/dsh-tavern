@@ -30,15 +30,14 @@ const stageFilm = (function () {
 // line at once); autoWait = the auto mode's pause after a line's voice ends. A silent page waits its reading
 // time (galAutoHold) shifted by the same amount. autoSpeed scales both waits;
 // the 1.3x default shortens idle dwell without speeding up or cutting off speech.
-// voiceRate: every dialogue voice clip plays this much faster, pitch preserved (Config → 声音).
 // textScale: { skinId: percent } (CONFIG 文字大小): the stage text at that percent of the skin's own size;
 // a skin without an entry is at 100%.
 // hudReveal: CONFIG 顶栏按钮 (PROPOSAL §二) - 'auto' | 'always' over the skin's hud.reveal; null = the skin's choice.
 // The auto waits and a silent page's reading time (galAutoHold) are stage-auto-timing.cjs, shared with clip exports.
 // @include stage-auto-timing.cjs
 // @include stage-performance-kinds.cjs
-const STAGE_READING_DEFAULTS = { textSpeed: 28, autoWait: STAGE_AUTO.wait, autoSpeed: STAGE_AUTO.speed, voiceRate: 1, frameCap: null, reducedMotion:false, photosensitive:true, skipTitlePage:false, textScale:{}, hudReveal:null };
-const STAGE_READING_LIMITS = { textSpeed: [0, 80, 2], autoWait: [0, 3000, 100], autoSpeed: [0.5, 3, 0.1], voiceRate: [0.8, 2, 0.1] }; // [min, max, step]
+const STAGE_READING_DEFAULTS = { textSpeed: 28, autoWait: STAGE_AUTO.wait, autoSpeed: STAGE_AUTO.speed, frameCap: null, reducedMotion:false, photosensitive:true, skipTitlePage:false, textScale:{}, hudReveal:null };
+const STAGE_READING_LIMITS = { textSpeed: [0, 80, 2], autoWait: [0, 3000, 100], autoSpeed: [0.5, 3, 0.1] }; // [min, max, step]
 const STAGE_TEXT_SCALE = [70, 130, 5]; // [min, max, step] percent of the skin's own size
 function stageTextScaleMap(map) {
     const [min, max, step] = STAGE_TEXT_SCALE, out = {};
@@ -76,24 +75,56 @@ function galAutoDelay(reading, voiced, text) {
     const wait = reading && Number.isFinite(reading.autoWait) ? reading.autoWait : STAGE_READING_DEFAULTS.autoWait;
     return stageAutoDelay(wait, stageReadingPrefs(reading).autoSpeed, voiced, text);
 }
+function syncDshMotionAttribute(reduced) {
+    if (typeof document === "undefined" || !document.documentElement) return;
+    if (reduced) document.documentElement.setAttribute("data-dsh-motion", "reduced");
+    else document.documentElement.removeAttribute("data-dsh-motion");
+}
 const stageReading = (function () {
     const KEY = "fork-stage-reading";
     const listeners = new Set();
     let cached = null;
+    function read() {
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (_) {}
+        return stageReadingPrefs(saved);
+    }
     function get() {
-        if (!cached) { let saved = null; try { saved = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (_) {} cached = stageReadingPrefs(saved); }
+        if (!cached) { cached = read(); syncDshMotionAttribute(cached.reducedMotion === true); }
         return cached;
     }
+    function set(patch) {
+        cached = stageReadingPrefs({ ...get(), ...patch, v: 2 });
+        try { localStorage.setItem(KEY, JSON.stringify({ ...cached, v: 2 })); } catch (_) {}
+        syncDshMotionAttribute(cached.reducedMotion === true);
+        listeners.forEach(fn => fn());
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("storage", event => {
+            if (event && event.key !== KEY) return;
+            cached = read();
+            syncDshMotionAttribute(cached.reducedMotion === true);
+            listeners.forEach(fn => fn());
+        });
+    }
+    if (typeof document !== "undefined" && document.documentElement) get();
     return {
         get,
-        set(patch) {
-            cached = stageReadingPrefs({ ...get(), ...patch, v: 2 });
-            try { localStorage.setItem(KEY, JSON.stringify({ ...cached, v: 2 })); } catch (_) {}
-            listeners.forEach(fn => fn());
-        },
+        set,
         subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }
     };
 })();
+function dshReducedMotion() {
+    if (typeof document !== "undefined" && document.documentElement && document.documentElement.getAttribute("data-dsh-motion") === "reduced") return true;
+    return stageReading.get().reducedMotion === true;
+}
+if (typeof window !== "undefined") {
+    window.__dshTavernMotion = Object.freeze({
+        isReduced: dshReducedMotion,
+        setReduced(value) { stageReading.set({ reducedMotion: Boolean(value) }); },
+        subscribe(fn) { return stageReading.subscribe(() => fn(dshReducedMotion())); }
+    });
+}
 function useStageReading() { return React.useSyncExternalStore(stageReading.subscribe, stageReading.get); }
 
 function GalHudLabels(props) {
@@ -123,11 +154,11 @@ function GalStageOpeningEntry(props) {
 function bindStageViews(createViews) {
     if (stageViews) throw new Error('Stage views already mounted');
     const views = createViews({React, ReactDOM, window, document, navigation:stageNavigation,
-        speech:{player:voicePlayer,available:stageVoicingAvailable,speechInput:segmentSpeechInput,character:bubbleCharacter,language:characterVoiceLanguage,open:(id,args)=>rpc('openAssetPackVoice',args,id)},
+        speech:{player:voicePlayer,available:stageVoicingAvailable,subscribe:subscribeStageVoicing,speechInput:segmentSpeechInput,character:bubbleCharacter,language:characterVoiceLanguage,open:(id,args)=>rpc('openAssetPackVoice',args,id)},
         transcriptOutfits:{rpc,signals:tavernSessionSignals},
         // what every stage feature (a mod's client/stage.cjs, features.cjs) may use: the host's RPC for its own requests
         features:{rpc},
-        sourceWidgets:{storage:(()=>{try{return localStorage;}catch{return null;}})(),foreground:forkForeground,rpc,signals:tavernSessionSignals,characters:{character:bubbleCharacter,mood:bubbleMood,moods:bubbleMoodList,actor:stageActorCharacter,face:bubbleCardFace},avatarCache,phoneProtocol:tavernModClients.slot('source')[0]?.value.protocol,figureResolution,playerErrorText,fetch,createImageBitmap,
+        sourceWidgets:{storage:(()=>{try{return localStorage;}catch{return null;}})(),foreground:forkForeground,rpc,signals:tavernSessionSignals,characters:{character:bubbleCharacter,mood:bubbleMood,moods:bubbleMoodList,actor:stageActorCharacter,face:bubbleCardFace},avatarCache,phoneProtocol:tavernModClients.slot('source')[0]?.value.protocol,figureResolution,playerErrorText,fetch,createImageBitmap,useModOptions,
             sandbox:{stopSfx:()=>stageWidgetMediaOwner?.stopSfx(),scroll:(id,...args)=>stageWidgetScrollTargets.get(id)?.wheel(...args),theme:root=>stageWidgetThemeOwners.get(root)}},
         modSurface:{timing:{validate:validateStagePerformanceTiming,overlaps:stagePerformanceRegionsOverlap},readItems:(id,turn)=>rpc('getStageItems',{turn},id)},
         performanceSurface:{fonts:tavernFonts,resolution:galResolution,subscribeResolution:galResolutionSubscribe,policy:{stageFlashAt,stageFlashDark,stageFlashGate,stageFlashSafe,stageSafety,stageEffectHex,stageEffectRgb}},
@@ -192,9 +223,11 @@ function bindStageViews(createViews) {
         backlogVoice:{player:voicePlayer, wake:()=>forkLipSync?.wake?.()},
         backlogRows:{registry:createStagePerformanceRegistry, core:STAGE_PERFORMANCE_CORE, pointer:stagePerformancePointer},
         configAppearance:{getComputedStyle, rpc, cards:bubbleStore, reading:stageReading, quality:stageQuality, sounds:forkUiSfx, FloatingPanel, Icon, Spinner, ResetButton},
-        configText:{reading:stageReading, limits:STAGE_READING_LIMITS, defaults:STAGE_READING_DEFAULTS, scale:STAGE_TEXT_SCALE, scaleOf:stageTextScaleOf, fonts:tavernFonts, FontPicker, clock:forkForeground, autoDelay:galAutoDelay},
-        configScreen:{matchMedia, rpc, sections:STAGE_CONFIG_SECTIONS, useSounds:useForkUiSfxControls, sounds:forkUiSfx, Icon, },
-        configFields:{HelpTip, Segmented, Slider, ResetButton, FontPicker, InlineField, sounds:forkUiSfx, classify:type=>type===GalConfigSwitch?"toggle":null},
+        configText:{reading:stageReading, limits:STAGE_READING_LIMITS, defaults:STAGE_READING_DEFAULTS, scale:STAGE_TEXT_SCALE, scaleOf:stageTextScaleOf, fonts:tavernFonts, clock:forkForeground, autoDelay:galAutoDelay},
+        fontPicker:{Icon, FloatingPanel, fonts:tavernFonts},
+        // pluginPages: the plugins' own 设置 pages of a game (registerStageSettings), PluginPage draws one in the plugin's boundary
+        configScreen:{matchMedia, rpc, sections:STAGE_CONFIG_SECTIONS, useSounds:useForkUiSfxControls, sounds:forkUiSfx, Icon, usePluginPages:useTavernStagePluginSettings, PluginPage:TavernStagePluginSettings},
+        configFields:{HelpTip, Segmented, Slider, ResetButton, InlineField, sounds:forkUiSfx, classify:type=>type===GalConfigSwitch?"toggle":null},
         phoneLayout:{storage:(() => {try {return localStorage;} catch (_) {return null;}})(), width:()=>innerWidth, ResetButton, sections:STAGE_CONFIG_SECTIONS},
         cg:{ResizeObserver, clock:forkForeground, consumer:createCgConsumer, paint:cgPaintFrame, policy:cgMotionPolicy, rpc},
         gallery:{ResizeObserver, IntersectionObserver, AbortController, clock:forkForeground, consumer:createCgConsumer, paint:cgPaintFrame, revision:usePackRevision, rpc, Spinner, EmptyState,
@@ -207,14 +240,19 @@ function bindStageViews(createViews) {
         // newGame(id, {fresh:true}) (a never-played chat) resolves true when the sidebar opened a 游戏准备 that replaces it,
         // false when there is nothing to prepare (no listener answers: false).
         statusPanel:{rpc, signals:{subscribe:(id,refresh)=>tavernSessionSignals.subscribe(id,'tavern-state',refresh,()=>{},refresh)}, themeTokens:stageWidgetThemeTokens, sounds:forkUiSfx,
+            // the card frames' document scheme (frame-document.js: the host's light or dark): the frame element takes the same, else the browser paints an opaque canvas behind a transparent page
+            colorScheme:()=>currentTavernHostTheme(window).colorScheme,
             confirm:askTavernConfirm, newGame:(sessionId,options)=>new Promise(resolve=>{const detail={sessionId,fresh:options?.fresh===true,respond:resolve};window.dispatchEvent(new CustomEvent('dsh-tavern-new-game',{detail}));if(!detail.handled)resolve(false);}),
             // startOpening(id, {openingId, values, withoutGreeting}): a card's opening page starts the game (the sidebar's
             // one start path, dsh-tavern-stage-opening); it settles once the game stands and the stage has entered it.
-            startOpening:(sessionId,choice)=>new Promise((resolve,reject)=>{const detail={sessionId,choice,respond:resolve,fail:reject};window.dispatchEvent(new CustomEvent('dsh-tavern-stage-opening',{detail}));if(!detail.handled)reject(new Error('开始游戏不可用'));}),
+            startOpening:(sessionId,choice)=>new Promise((resolve,reject)=>{const detail={sessionId,choice,respond:resolve,fail:reject};window.dispatchEvent(new CustomEvent('dsh-tavern-stage-opening',{detail}));if(!detail.handled)reject(new Error((globalThis.__dshTavernT?.("galStage.cfea20d7") ?? "开始游戏不可用")));}),
             useLiveView:useLiveTavernView, packService:()=>packTransport?.service,
+            findPluginPanel:findTavernStagePluginPanel, PluginPanel:TavernStagePluginPanel,
+            // the card plugins' round-end buttons (registerPanel roundAction), read when a round has been read
+            roundActions:sessionId=>tavernUiExtensions.stageRoundActions(sessionId),
             createCardFrame:props=>createTavernMessageFrameLifecycle(props,{executeSlash:stageCardPageSlash()})},
         device:{matchMedia},
-        mixer:{reading:stageReading, voiceRateLimits:STAGE_READING_LIMITS.voiceRate, Icon, Slider, audio:forkStageAudio, sounds:forkUiSfx, entries:stageEntries, report:useStageEntryState, icons:ICON_PATHS},
+        mixer:{Icon, Slider, audio:forkStageAudio, sounds:forkUiSfx, entries:stageEntries, report:useStageEntryState, icons:ICON_PATHS},
         sfx:{Audio, audio:forkStageAudio, foreground:forkForeground},
         music:{audio:forkStageAudio,foreground:forkForeground,fetch,AbortController},
         bgm:{

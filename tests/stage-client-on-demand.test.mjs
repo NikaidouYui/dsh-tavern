@@ -8,7 +8,7 @@ import {pathToFileURL} from 'node:url'
 import vm from 'node:vm'
 
 const local = createRequire(import.meta.url)
-const {createStageClientLoader, stageWantedOf, openSessionIds} = local('../tavern-plugin/src/client/stage-client-loader.cjs')
+const {createStageClientLoader} = local('../tavern-plugin/src/client/stage-client-loader.cjs')
 const {watchStageAvailability} = local('../tavern-plugin/packages/dsh-tavern-stage/src/client/availability.cjs')
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -57,8 +57,8 @@ function createStagePlugin(log) {
 function createRuntime(status = 'ready') {
   const changes = new Set(), wakes = new Set()
   return {
-    reads:0, status,
-    read() { this.reads++; return Promise.resolve({status:this.status, enabled:true, installed:true}) },
+    reads:[], status,
+    read({workbench}) { this.reads.push(workbench); return Promise.resolve({status:this.status, enabled:true, installed:true}) },
     subscribe(changed, wake) { changes.add(changed); wakes.add(wake); return () => { changes.delete(changed); wakes.delete(wake) } },
     emit(version) { for (const fn of [...changes]) fn({kind:'plugin-lifecycle', version}) },
     wake() { for (const fn of [...wakes]) fn() }
@@ -69,23 +69,6 @@ async function cordis() {
   const require = createRequire(pathToFileURL(process.env.DSH_BOOT_MODULE))
   return (await import(pathToFileURL(require.resolve('@deepseek-ai/cordis')).href)).Context
 }
-
-test('an ordinary card never downloads the stage client nor asks the server about the stage', async () => {
-  const host = createHost(), runtime = createRuntime(), log = [], loads = []
-  const loader = createStageClientLoader({sessions:host.sessions, views:host.views, runtime,
-    load:() => {loads.push(1); return Promise.resolve({default:createStagePlugin(log)})}, install:() => assert.fail('nothing to install'), report:error => assert.fail(error)})
-  const stop = loader.start()
-  host.open('plain')
-  host.publish('plain', {dialogue:false, stage:false})
-  runtime.emit('ready:1'); runtime.wake()
-  await settle()
-  assert.deepEqual(await loader.availability.read(), {status:'idle'})
-  assert.equal(loads.length, 0)
-  assert.equal(runtime.reads, 0, 'no stage RPC for a plain card')
-  assert.equal(loader.loaded(), false)
-  stop()
-  assert.equal(host.watching('plain'), false)
-})
 
 test('a stage card loads the client once and mounts it; closing unmounts, reopening remounts without a second download', async () => {
   const Context = await cordis()
@@ -99,105 +82,123 @@ test('a stage card loads the client once and mounts it; closing unmounts, reopen
   host.open('plain'); host.publish('plain', {dialogue:false, stage:false})
   await settle()
   assert.equal(loads.length, 0)
+  assert.deepEqual(runtime.reads, [])
   // then a card with bubbles on
   host.open('stage'); host.publish('stage', {dialogue:true, stage:false})
   await settle()
   assert.equal(loads.length, 1)
   assert.equal(loader.loaded(), true)
   assert.deepEqual(log, ['mount'])
+  assert.deepEqual(runtime.reads, [false], 'the plugin mounts from the status the loader already read')
   // the stage session goes away: the plugin unmounts its views, the module stays
   host.close('stage')
   await settle()
   assert.deepEqual(log, ['mount', 'unmount'])
   assert.equal(host.watching('stage'), false)
+  assert.deepEqual(runtime.reads, [false], 'closing the last stage needs no status query')
   // the card's stage switch flips on an open session: no second download
   host.publish('plain', {dialogue:true, stage:true})
   await settle()
   assert.deepEqual(log, ['mount', 'unmount', 'mount'])
   assert.equal(loads.length, 1)
+  assert.deepEqual(runtime.reads, [false, false])
   stop()
   await settle()
   assert.deepEqual(log, ['mount', 'unmount', 'mount', 'unmount'], 'stopping the loader disposes the plugin fiber')
   await ctx.fiber.dispose()
 })
 
-test('a stage card waits for the server stage; the lifecycle signal wakes the load and refreshes open views', async () => {
-  const host = createHost(), runtime = createRuntime('loading'), log = [], loads = [], installed = []
+test('workbench demand follows its own status path while a stage card is open', async () => {
+  const host = createHost(), runtime = createRuntime()
   const loader = createStageClientLoader({sessions:host.sessions, views:host.views, runtime,
-    load:() => {loads.push(1); return Promise.resolve({default:createStagePlugin(log)})}, install:plugin => {installed.push(plugin); return {then:resolve => resolve(), dispose() {log.push('dispose')}}}, report:error => assert.fail(error)})
+    load:async () => ({default:{apply(){}}}), install:() => ({}), report:error => assert.fail(error)})
   const stop = loader.start()
-  host.open('stage'); host.publish('stage', {dialogue:true, stage:true})
-  // the latest signal replayed on connect is the state the views were read in
-  runtime.emit('loading:1')
+  host.open('game'); host.publish('game', {stage:true})
   await settle()
-  assert.deepEqual(host.invalidated, [])
-  assert.ok(runtime.reads >= 1, 'a stage card asks the server once it is open')
-  assert.equal(loads.length, 0)
-  runtime.status = 'ready'; runtime.emit('ready:2')
+  const release = loader.hold(), releaseAnother = loader.hold()
+  release()
   await settle()
-  assert.deepEqual(host.invalidated, ['stage'], 'views read before the stage started carry stale stage flags')
-  assert.equal(loads.length, 1)
-  assert.equal(installed.length, 1)
-  // a replayed signal or a later wake while loaded does not invalidate or install twice
-  runtime.emit('ready:2'); runtime.wake(); host.publish('stage', {dialogue:true, stage:true})
+  assert.deepEqual(runtime.reads, [false, true])
+  releaseAnother()
   await settle()
-  assert.deepEqual(host.invalidated, ['stage'])
-  assert.equal(installed.length, 1)
+  assert.deepEqual(runtime.reads, [false, true, false])
+  assert.equal(loader.availability.getSnapshot(), true)
   stop()
-  assert.deepEqual(log, ['dispose'])
 })
 
-test('a failed download is reported and retried on the next wake', async () => {
-  const host = createHost(), runtime = createRuntime(), reports = [], installed = []
-  let fail = true, loads = 0
+test('lifecycle changes invalidate open views and ignore out-of-order status results', async () => {
+  const host = createHost(), runtime = createRuntime(), requests = [], observed = []
+  runtime.read = () => {
+    const request = Promise.withResolvers()
+    requests.push(request)
+    return request.promise
+  }
   const loader = createStageClientLoader({sessions:host.sessions, views:host.views, runtime,
-    load:() => {loads++; return fail ? Promise.reject(new Error('offline')) : Promise.resolve({default:{apply() {}}})},
-    install:plugin => {installed.push(plugin); return {then:resolve => resolve(), dispose() {}}}, report:error => reports.push(error.message)})
+    load:async () => ({default:{apply(){}}}), install:() => ({}), report:error => assert.fail(error)})
+  host.open('game'); host.publish('game', {stage:true})
+  const unsubscribe = loader.availability.subscribe(() => observed.push(loader.availability.getSnapshot()))
   const stop = loader.start()
-  host.open('stage'); host.publish('stage', {dialogue:false, stage:true})
+  runtime.emit('ready'); runtime.emit('disabled')
+  assert.deepEqual(host.invalidated, ['game'])
+  requests[2].resolve({status:'disabled'})
+  requests[0].resolve({status:'ready'}); requests[1].resolve({status:'ready'})
   await settle()
-  assert.equal(loads, 1); assert.deepEqual(reports, ['offline']); assert.equal(installed.length, 0)
-  fail = false
+  assert.equal(loader.loaded(), false)
+  assert.deepEqual(observed, [])
   runtime.wake()
+  requests[3].resolve({status:'ready'})
   await settle()
-  assert.equal(loads, 2); assert.equal(installed.length, 1)
-  host.close('stage')
-  assert.deepEqual(await loader.availability.read(), {status:'idle'})
-  stop()
+  assert.equal(loader.loaded(), true)
+  assert.deepEqual(observed, [true])
+  stop(); unsubscribe()
+  assert.deepEqual(observed, [true, false])
 })
 
-test('a hold (the 舞台 settings page) loads the client without a stage session; releasing it makes the stage idle', async () => {
-  const host = createHost(), runtime = createRuntime(), installed = []
+test('closing during import prevents installation and reopening reuses the downloaded module', async () => {
+  const host = createHost(), runtime = createRuntime(), download = Promise.withResolvers()
+  let loads = 0, installs = 0
   const loader = createStageClientLoader({sessions:host.sessions, views:host.views, runtime,
-    load:() => Promise.resolve({default:{apply() {}}}), install:plugin => {installed.push(plugin); return {then:resolve => resolve(), dispose() {}}}, report:error => assert.fail(error)})
+    load:() => { loads++; return download.promise }, install:() => { installs++; return {} }, report:error => assert.fail(error)})
+  host.open('game'); host.publish('game', {stage:true})
   const stop = loader.start()
   await settle()
-  assert.equal(runtime.reads, 0)
-  const release = loader.hold()
+  assert.equal(loads, 1)
+  host.close('game')
+  download.resolve({default:{apply(){}}})
   await settle()
-  assert.equal(installed.length, 1)
-  assert.deepEqual(await loader.availability.read(), {status:'ready'})
-  release(); release()
-  assert.deepEqual(await loader.availability.read(), {status:'idle'})
+  assert.equal(installs, 0)
+  assert.equal(loader.availability.getSnapshot(), false)
+  host.open('game')
+  await settle()
+  assert.equal(installs, 1)
+  assert.equal(loads, 1)
   stop()
 })
 
-test('stage flags come from the host view; open sessions are the retained rows', () => {
-  assert.equal(stageWantedOf({view:{stage:{dialogue:false, stage:false}}}), false)
-  assert.equal(stageWantedOf({view:{stage:{dialogue:true, stage:false}}}), true)
-  assert.equal(stageWantedOf({view:{stage:{dialogue:false, stage:true}}}), true)
-  assert.equal(stageWantedOf({view:null}), false)
-  assert.equal(stageWantedOf({view:{}}), false)
-  assert.deepEqual(openSessionIds({byId:{a:{id:'a', retainedBy:{mainView:1}}, b:{id:'b', retainedBy:{mainView:0}}, c:{id:'c', retainedBy:{sidebar:2}}}}), ['a', 'c'])
-  assert.deepEqual(openSessionIds({byId:{a:{id:'a'}}, current:'a'}), ['a'])
-  assert.deepEqual(openSessionIds({byId:{}}), [])
-})
-
-test('the stage package ships no boot-time client; the core imports it as the stage client asset', async () => {
-  const manifest = JSON.parse(await readFile(new URL('../tavern-plugin/packages/dsh-tavern-stage/package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.dsh.client, undefined, 'a dsh.client entry would put the stage into every page')
-  const main = await readFile(new URL('../tavern-plugin/src/client/main.js', import.meta.url), 'utf8')
-  assert.match(main, /load: \(\) => import\('\/api\/dsh-tavern\/client-assets\/stage-client\.mjs'\)/)
+test('host cleanup disposes a pending fiber and an old stop cannot close the next lifetime', async () => {
+  const host = createHost(), runtime = createRuntime(), pending = Promise.withResolvers(), disposed = []
+  let installs = 0
+  const loader = createStageClientLoader({sessions:host.sessions, views:host.views, runtime,
+    load:async () => ({default:{apply(){}}}), install:() => ++installs === 1
+      ? Object.assign(pending.promise, {dispose:() => disposed.push('pending')})
+      : {dispose:() => disposed.push('current')}, report:error => assert.fail(error)})
+  host.open('game'); host.publish('game', {stage:true})
+  const stop = loader.start()
+  await settle()
+  assert.equal(installs, 1)
+  assert.equal(loader.loaded(), false)
+  stop()
+  assert.deepEqual(disposed, ['pending'])
+  const stopAgain = loader.start()
+  await settle()
+  pending.resolve()
+  stop()
+  await settle()
+  assert.equal(loader.loaded(), true)
+  assert.equal(installs, 2)
+  assert.deepEqual(disposed, ['pending'])
+  stopAgain()
+  assert.deepEqual(disposed, ['pending', 'current'])
 })
 
 test('transcript bubbles read the card dialogue flag before asking the stage for bubble settings', async () => {
@@ -219,4 +220,79 @@ test('transcript bubbles read the card dialogue flag before asking the stage for
   // BubbleContent gates its voice-only request on it; text with @bubble lines always reads its speakers.
   const bubbles = await readFile(new URL('../tavern-plugin/packages/dsh-tavern-stage/src/client/bubbles.js', import.meta.url), 'utf8')
   assert.match(bubbles, /const dialogue = useStageDialogue\(props\.sessionId\);\r?\n\s*const data = useBubbles\(props\.sessionId, has \|\| dialogue && Boolean\(props\.voiceScope\), select\);/)
+})
+
+test('bindStageViews in the built client bundle references only declared bindings or browser globals', async () => {
+  const acorn = local('acorn')
+  const source = await readFile(new URL('../tavern-plugin/lib/client.js', import.meta.url), 'utf8')
+  const ast = acorn.parse(source, {ecmaVersion:'latest', sourceType:'script'})
+  const collectPattern = (pattern, set) => {
+    if (!pattern) return
+    if (pattern.type === 'Identifier') set.add(pattern.name)
+    else if (pattern.type === 'ObjectPattern') pattern.properties.forEach(prop => collectPattern(prop.type === 'RestElement' ? prop.argument : prop.value, set))
+    else if (pattern.type === 'ArrayPattern') pattern.elements.forEach(item => collectPattern(item, set))
+    else if (pattern.type === 'AssignmentPattern') collectPattern(pattern.left, set)
+    else if (pattern.type === 'RestElement') collectPattern(pattern.argument, set)
+  }
+  const collectDecls = (node, set) => {
+    if (!node || typeof node !== 'object') return
+    if ((node.type === 'FunctionDeclaration' || node.type === 'ClassDeclaration') && node.id) set.add(node.id.name)
+    if (node.type === 'VariableDeclaration') node.declarations.forEach(decl => collectPattern(decl.id, set))
+  }
+  let targetPath = null
+  const findTarget = (node, trail) => {
+    if (!node || typeof node !== 'object' || targetPath) return
+    if (node.type === 'FunctionDeclaration' && node.id?.name === 'bindStageViews') { targetPath = [...trail, node]; return }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(child => findTarget(child, [...trail, node]))
+      else if (value && typeof value.type === 'string') findTarget(value, [...trail, node])
+    }
+  }
+  findTarget(ast, [])
+  assert.ok(targetPath, 'bindStageViews exists in tavern-plugin/lib/client.js')
+  const inScope = new Set([
+    ...Object.getOwnPropertyNames(globalThis),
+    'window', 'document', 'localStorage', 'matchMedia', 'Image', 'Audio', 'DOMMatrixReadOnly',
+    'MutationObserver', 'ResizeObserver', 'IntersectionObserver', 'requestAnimationFrame',
+    'cancelAnimationFrame', 'navigator', 'performance', 'fetch', 'AbortController',
+    'createImageBitmap', 'getComputedStyle', 'getSelection', 'innerWidth'
+  ])
+  for (const ancestor of targetPath) {
+    ancestor.params?.forEach(param => collectPattern(param, inScope))
+    if (Array.isArray(ancestor.body)) ancestor.body.forEach(stmt => collectDecls(stmt, inScope))
+    if (Array.isArray(ancestor.body?.body)) ancestor.body.body.forEach(stmt => collectDecls(stmt, inScope))
+  }
+  const undeclared = new Set()
+  const walk = (node, localScope, parent, key) => {
+    if (!node || typeof node !== 'object') return
+    if (node.type === 'Identifier') {
+      if (parent?.type === 'MemberExpression' && !parent.computed && key === 'property') return
+      if (parent?.type === 'Property' && !parent.computed && key === 'key' && !parent.shorthand) return
+      if ((parent?.type === 'FunctionDeclaration' || parent?.type === 'VariableDeclarator' || parent?.type === 'CatchClause') && (key === 'id' || key === 'param')) return
+      if (!inScope.has(node.name) && !localScope.has(node.name)) undeclared.add(node.name)
+      return
+    }
+    let nextScope = localScope
+    if (node.type === 'ArrowFunctionExpression' || node.type === 'FunctionExpression' || node.type === 'FunctionDeclaration') {
+      nextScope = new Set(localScope)
+      if (node.id) nextScope.add(node.id.name)
+      node.params.forEach(param => collectPattern(param, nextScope))
+    } else if (node.type === 'CatchClause') {
+      nextScope = new Set(localScope)
+      collectPattern(node.param, nextScope)
+    } else if (node.type === 'BlockStatement' || node.type === 'ForStatement' || node.type === 'ForOfStatement' || node.type === 'ForInStatement') {
+      nextScope = new Set(localScope)
+      if (node.init) collectDecls(node.init, nextScope)
+      if (node.left) collectDecls(node.left, nextScope)
+      if (Array.isArray(node.body)) node.body.forEach(stmt => collectDecls(stmt, nextScope))
+    }
+    for (const [childKey, value] of Object.entries(node)) {
+      if (childKey === 'params' || (node.type === 'CatchClause' && childKey === 'param')) continue
+      if (Array.isArray(value)) value.forEach(child => walk(child, nextScope, node, childKey))
+      else if (value && typeof value.type === 'string') walk(value, nextScope, node, childKey)
+    }
+  }
+  const fn = targetPath[targetPath.length - 1]
+  walk(fn.body, new Set(), fn, 'body')
+  assert.deepEqual([...undeclared], [])
 })

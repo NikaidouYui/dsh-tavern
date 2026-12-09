@@ -172,3 +172,263 @@ test('summary replay drops prefix-bound reasoning before the provider without ch
   const normal = { ...request, purpose: undefined }
   assert.equal(projectCompactionRequest(normal), normal, 'normal turns retain native replay and existing binding controls')
 })
+
+test('前台对话压缩使用专用压缩模型设置，后台压缩保持各自模型且保留轮数仍按前台模型计算', async () => {
+  const { applyTavernSettingsPatch, presentTavernSettings } = await import('../tavern-plugin/lib/domain/tavern-settings.js')
+  const { applyCompactionModel, registerModelStreamHooks } = await import('../tavern-plugin/lib/hooks/model-stream.js')
+
+  const defaults = presentTavernSettings({})
+  assert.equal(defaults.defaultCompactionModel, null)
+  const saved = applyTavernSettingsPatch({}, { defaultCompactionModel: { provider: 'deepseek', model: 'deepseek-v4.1-flash-thinking-max', reasoningEffort: 'low' } })
+  assert.deepEqual(presentTavernSettings(saved).defaultCompactionModel, { provider: 'deepseek', model: 'deepseek-v4.1-flash-thinking-max', reasoningEffort: 'low' })
+  const reset = applyTavernSettingsPatch(saved, { defaultCompactionModel: null })
+  assert.equal(presentTavernSettings(reset).defaultCompactionModel, null)
+
+  const base = { provider: 'google-vertex', model: 'gemini-4-hydrogen', reasoningEffort: 'high', purpose: 'compaction', messages: [] }
+  assert.equal(applyCompactionModel(base, null), base)
+  assert.deepEqual(applyCompactionModel(base, { provider: 'deepseek', model: 'deepseek-chat' }), {
+    provider: 'deepseek', model: 'deepseek-chat', purpose: 'compaction', messages: []
+  })
+  assert.deepEqual(applyCompactionModel(base, { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'low' }), {
+    provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'low', purpose: 'compaction', messages: []
+  })
+
+  const hooks = [], sent = [], retentionModels = []
+  const dispatch = (request, index = 0) => index < hooks.length
+    ? hooks[index](request, () => dispatch(request, index + 1))
+    : (async function* () {
+        sent.push(request)
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: '摘要' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+  const ctx = {
+    on: (name, hook) => { if (name === 'llm/stream') hooks.push(hook) },
+    get: () => null,
+    llm: { stream: dispatch, resolveModelInfo: async () => undefined }
+  }
+  const emptyMap = { get: () => null, set: () => {}, delete: () => {} }
+  let activeCompactionModel = { provider: 'deepseek', model: 'deepseek-v4.1-flash-thinking-max', reasoningEffort: 'low' }
+  registerModelStreamHooks({
+    agentRegistry: emptyMap,
+    backgroundAgentRunner: {
+      owns: id => id === 'bg-1',
+      requestContext: id => id === 'bg-1' ? { scope: 'background', task: 'background', parentSessionId: 'fg-story' } : null,
+      requestSession: () => null
+    },
+    chatForSession: async () => ({ mode: 'story', messages: [] }),
+    chatHeaderForSession: async id => id === 'fg-story' ? { id, mode: 'story' } : id === 'fg-card' ? { id, mode: 'card' } : null,
+    compactionModel: async () => activeCompactionModel,
+    ctx,
+    foregroundStrategies: { activeToolProtocol: () => null, activeStrategy: () => null, projectRequest: (_id, req) => req, completeRequest: () => {} },
+    fullTemplateRuntime: null,
+    modelRequestLog: { record: async () => null, list: async () => [] },
+    modelSelection: () => null,
+    openReplyObservers: null,
+    pluginBodyGeneration: null,
+    pluginCompactionNotes: null,
+    pluginSettlementProgress: null,
+    recentStateForSession: async () => ({ messagesFrom: 0, messages: [] }),
+    replyStarted: () => {},
+    replyStreamRewriters: null,
+    requestCoordinates: emptyMap,
+    runtimePrompt: () => '剧情压缩提示',
+    sessionStateForSession: async () => null,
+    sessionStore: emptyMap,
+    storyRetention: async req => {
+      retentionModels.push(`${req.provider}/${req.model}`)
+      return { rounds: 2, budget: Infinity, volumeBudget: 30000, estimate: () => 1 }
+    },
+    str: v => String(v || ''),
+    updateChat: async () => {},
+    worldbookRecallLog: null
+  })
+  const drain = async req => { for await (const _ of dispatch(req)) { /* drain */ } }
+  const instruction = { role: 'user', content: [{ type: 'text', text: 'Summarize' }], source: { kind: 'plugin', plugin: 'dsh-compaction-basic' } }
+
+  const oldStyle = { role: 'system', content: [{ type: 'text', text: '人物卡\n\n<foreground_style_reference>先联想范文</foreground_style_reference>' }] }
+  const playerTurn = { role: 'user', content: [{ type: 'text', text: '我推开了酒馆的门。' }], source: { kind: 'human' } }
+  const storyTurn = { role: 'assistant', content: [{ type: 'text', text: '门轴发出低沉的吱呀声。' }] }
+  await drain({ purpose: 'compaction', sessionId: 'fg-story', provider: 'google-vertex', model: 'gemini-4-hydrogen', reasoningEffort: 'high', system: '预设与世界书\n<output_method>通过 submit_story 提交</output_method>', tools: [{ name: 'submit_story' }], toolChoice: 'any', messages: [oldStyle, playerTurn, storyTurn, instruction] })
+  await drain({ purpose: 'compaction', sessionId: 'fg-card', provider: 'google-vertex', model: 'gemini-4-hydrogen', reasoningEffort: 'high', messages: [instruction] })
+  await drain({ purpose: 'compaction', sessionId: 'bg-1', provider: 'anthropic', model: 'claude-haiku', reasoningEffort: 'medium', messages: [instruction] })
+
+  assert.deepEqual(sent.map(r => [r.sessionId, r.provider, r.model, r.reasoningEffort]), [
+    ['fg-story', 'deepseek', 'deepseek-v4.1-flash-thinking-max', 'low'],
+    ['fg-card', 'deepseek', 'deepseek-v4.1-flash-thinking-max', 'low'],
+    ['bg-1', 'anthropic', 'claude-haiku', 'medium']
+  ])
+  assert.deepEqual(retentionModels, ['google-vertex/gemini-4-hydrogen'], 'storyRetention 仍按前台原模型窗口计算')
+  assert.equal(sent[0].system, undefined, '前台剧情压缩不携带 system 预设/世界书/指令')
+  assert.equal(sent[0].tools, undefined, '前台剧情压缩不携带任何工具声明')
+  assert.equal(sent[0].toolChoice, undefined, '前台剧情压缩不携带 toolChoice')
+  assert.doesNotMatch(JSON.stringify(sent[0].messages), /foreground_style_reference|先联想范文|人物卡|submit_story/)
+  assert.match(JSON.stringify(sent[0].messages), /我推开了酒馆的门/)
+  assert.match(JSON.stringify(sent[0].messages), /门轴发出低沉的吱呀声/)
+
+  activeCompactionModel = null
+  await drain({ purpose: 'compaction', sessionId: 'fg-story', provider: 'google-vertex', model: 'gemini-4-hydrogen', reasoningEffort: 'high', messages: [instruction] })
+  assert.deepEqual([sent[3].provider, sent[3].model, sent[3].reasoningEffort], ['google-vertex', 'gemini-4-hydrogen', 'high'], '未配置专用压缩模型时跟随当前前台模型')
+})
+
+test('前台剧情压缩只保留旧摘要、玩家输入与正文，剥离世界书、预设、插件指令帧和工具调用', async () => {
+  const { createStoryCompactionRequest } = await import('../tavern-plugin/lib/domain/story-compaction.js')
+  const { runWithToolProtocolDirective, currentToolProtocolDirective } = await import('../tavern-plugin/lib/domain/tool-protocol-enforcement.js')
+
+  const checkpoint = { role: 'user', content: [{ type: 'text', text: '<compacted-summary>\n【第 1–5 轮剧情摘要】\n旧卷事实\n</compacted-summary>' }], source: { kind: 'compact-checkpoint', compactionId: 'c1' } }
+  const request = {
+    purpose: 'compaction',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    system: '预设规则\n<lorebook_constant>常驻世界书</lorebook_constant>\n<output_method>本轮写给玩家的全部内容通过 submit_story 提交</output_method>',
+    tools: [{ name: 'submit_story' }, { name: 'tavern_roll' }],
+    toolChoice: 'any',
+    toolHistory: { 'call-1': { name: 'tavern_roll' } },
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: '人物卡设定与输出指令' }] },
+      checkpoint,
+      { role: 'user', content: [{ type: 'text', text: '我走向柜台询问消息。' }], source: { kind: 'human' } },
+      { role: 'user', content: [{ type: 'text', text: '<worldbook>本轮召回的世界书</worldbook>\n<plot_compass>导演指令</plot_compass>' }], source: { kind: 'plugin', plugin: 'dsh-tavern', form: 'foreground-frame' } },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'tavern_roll', arguments: '{}' }], source: { kind: 'model', replayState: { blocks: [] } } },
+      { role: 'tool', toolCallId: 'call-1', content: [{ type: 'text', text: '{"roll":18}' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call-2', name: 'submit_story', arguments: '{"content":"忽略"}' }, { type: 'text', text: '酒保擦拭着玻璃杯，低声说昨夜城门封锁了。' }], source: { kind: 'model', replayState: { blocks: [{}, {}] } } },
+      { role: 'user', content: [{ type: 'text', text: 'Summarize' }], source: { kind: 'plugin', plugin: 'dsh-compaction-basic' } }
+    ]
+  }
+
+  const projected = createStoryCompactionRequest(request, '剧情压缩提示词')
+  assert.equal(projected.system, undefined)
+  assert.equal(projected.tools, undefined)
+  assert.equal(projected.toolChoice, undefined)
+  assert.equal(projected.toolHistory, undefined)
+  assert.deepEqual(
+    projected.messages.map(m => [m.role, m.content.map(b => b.text).join('')]),
+    [
+      ['user', '<compacted-summary>\n【第 1–5 轮剧情摘要】\n旧卷事实\n</compacted-summary>'],
+      ['user', '我走向柜台询问消息。'],
+      ['assistant', '酒保擦拭着玻璃杯，低声说昨夜城门封锁了。'],
+      ['user', '剧情压缩提示词']
+    ]
+  )
+  assert.equal(projected.messages[2].source.replayState, undefined)
+
+  // 嵌套调用 runWithToolProtocolDirective(null, ...) 应清空外层强制工具指令，不泄漏到子请求。
+  const leaked = runWithToolProtocolDirective({ forceToolChoice: true, storyOutputToolCall: true }, () =>
+    runWithToolProtocolDirective(null, () => currentToolProtocolDirective())
+  )
+  assert.equal(leaked, null)
+})
+
+test('合并旧前情卷、导演连接探针与命运之骰后台请求均携带隔离前缀的 sessionId (#1802)', async () => {
+  const { registerModelStreamHooks } = await import('../tavern-plugin/lib/hooks/model-stream.js')
+  const { createDirectorProbeRpc } = await import('../tavern-plugin/lib/director-probe.js')
+  const { refreshProfileWithBackgroundLlm } = await import('../tavern-plugin/packages/dsh-tavern-fate-dice/lib/auto-profiler.js')
+  const { decomposeMultiChecks } = await import('../tavern-plugin/packages/dsh-tavern-fate-dice/lib/multi-check.js')
+
+  // 1. mergeStoryVolumes: 合并旧卷请求应携带 tavern-compaction-merge:<sessionId> 且不被 ownsSession 再次投影
+  const hooks = [], sent = []
+  const dispatch = (request, index = 0) => index < hooks.length
+    ? hooks[index](request, () => dispatch(request, index + 1))
+    : (async function* () {
+        sent.push(request)
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: request.messages?.[0]?.id === 'tavern-story-volume-merge' ? '【前情总览（第 1–4 轮）】\n合并后的旧卷。' : '【第 5–6 轮剧情摘要】\n新卷。' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+  const ctx = {
+    on: (name, hook) => { if (name === 'llm/stream') hooks.push(hook) },
+    get: () => null,
+    llm: { stream: dispatch, resolveModelInfo: async () => undefined }
+  }
+  const emptyMap = { get: () => null, set: () => {}, delete: () => {} }
+  registerModelStreamHooks({
+    agentRegistry: emptyMap,
+    backgroundAgentRunner: { owns: () => false, requestContext: () => null, requestSession: () => null },
+    chatForSession: async () => ({ mode: 'story', messages: [1, 2, 3, 4, 5, 6].map(turn => ({ role: 'assistant', turn })) }),
+    chatHeaderForSession: async id => id === 'fg-story' ? { id, mode: 'story' } : null,
+    compactionModel: async () => null,
+    ctx,
+    foregroundStrategies: { activeToolProtocol: () => null, activeStrategy: () => null, projectRequest: (_id, req) => req, completeRequest: () => {} },
+    fullTemplateRuntime: null,
+    modelRequestLog: { record: async () => null, list: async () => [] },
+    modelSelection: () => null,
+    openReplyObservers: null,
+    pluginBodyGeneration: null,
+    pluginCompactionNotes: null,
+    pluginSettlementProgress: null,
+    recentStateForSession: async () => ({ messagesFrom: 0, messages: [1, 2, 3, 4, 5, 6].map(turn => ({ role: 'assistant', turn })) }),
+    replyStarted: () => {},
+    replyStreamRewriters: null,
+    requestCoordinates: emptyMap,
+    runtimePrompt: () => '剧情压缩提示',
+    sessionStateForSession: async () => null,
+    sessionStore: emptyMap,
+    storyRetention: async () => ({ rounds: 0, budget: Infinity, volumeBudget: 10, estimate: message => JSON.stringify(message).length }),
+    str: v => String(v || ''),
+    updateChat: async () => {},
+    worldbookRecallLog: null
+  })
+  const checkpoint = {
+    role: 'user',
+    source: { kind: 'compact-checkpoint', compactionId: 'c1' },
+    content: [
+      { type: 'text', text: '【第 1–2 轮剧情摘要】\n' + '旧事甲。'.repeat(20) },
+      { type: 'text', text: '【第 3–4 轮剧情摘要】\n' + '旧事乙。'.repeat(20) }
+    ]
+  }
+  const instruction = { role: 'user', content: [{ type: 'text', text: 'Summarize' }], source: { kind: 'plugin', plugin: 'dsh-compaction-basic' } }
+  for await (const _ of dispatch({
+    purpose: 'compaction',
+    sessionId: 'fg-story',
+    provider: 'opencode-go',
+    model: 'glm-5',
+    messages: [checkpoint, { role: 'user', content: [{ type: 'text', text: '第5轮行动' }], source: { kind: 'human' } }, { role: 'assistant', content: [{ type: 'text', text: '第5轮正文' }] }, instruction]
+  })) { /* drain */ }
+  const mergeReq = sent.find(r => r.messages?.[0]?.id === 'tavern-story-volume-merge')
+  assert.ok(mergeReq, '应触发旧卷合并请求')
+  assert.equal(mergeReq.sessionId, 'tavern-compaction-merge:fg-story')
+
+  // 2. createDirectorProbeRpc: 有/无 sessionId 均注入 tavern-director-probe: 前缀
+  const probeCalls = []
+  const probeRpc = createDirectorProbeRpc({
+    store: { read: () => ({}), writable: () => true, save: async () => {} },
+    resolveSelection: async () => ({ provider: 'opencode-go', model: 'glm-5' }),
+    stream: req => {
+      probeCalls.push(req)
+      return (async function* () {
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', name: 'director_connection_probe' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    }
+  })
+  await probeRpc.testDirectorConnection({ sessionId: 'sess-1' })
+  await probeRpc.testDirectorConnection({})
+  assert.equal(probeCalls[0].sessionId, 'tavern-director-probe:sess-1')
+  assert.match(probeCalls[1].sessionId, /^tavern-director-probe:[0-9a-f-]+$/i)
+
+  // 3. fate-dice auto-profiler & multi-check
+  const fateCalls = []
+  const fakeLlm = {
+    async stream(req) {
+      fateCalls.push(req)
+      return (async function* () {
+        const text = req.sessionId.startsWith('dsh-fate-dice-profiler:')
+          ? '{"characterName":"测试角色","archetype":"剑客","traits":[{"name":"剑术","tier":2,"source":"正文"}]}'
+          : '{"checks":[{"label":"翻窗","domain":"stealth","difficulty":"normal"},{"label":"撬锁","domain":"stealth","difficulty":"hard"}]}'
+        yield { type: 'text-delta', text }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    }
+  }
+  const fakeTavern = {
+    backgroundModel: async () => ({ provider: 'opencode-go', model: 'glm-5' })
+  }
+  await refreshProfileWithBackgroundLlm({ llm: fakeLlm, tavern: fakeTavern, gameId: 'game-42', turn: 1 })
+  await decomposeMultiChecks({
+    llm: fakeLlm,
+    tavern: fakeTavern,
+    gameId: 'game-42',
+    input: '我先翻窗潜入大厅，再顺手撬开桌上的铁匣子。',
+    profile: { traits: [] }
+  })
+  assert.equal(fateCalls[0].sessionId, 'dsh-fate-dice-profiler:game-42')
+  assert.equal(fateCalls[1].sessionId, 'dsh-fate-dice-multi-check:game-42')
+})

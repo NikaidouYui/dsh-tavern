@@ -8,13 +8,16 @@ export interface PackExportSnapshot { manifest: PackManifest; files: Map<string,
 export interface PackZipEntry {path: string; size: number; crc: number; method: number; start: number; end: number}
 export declare function packZipPath(value: string): string
 export declare function openPackZip(filename: string): Promise<{entries: PackZipEntry[]; totalSize: number; read(entry: PackZipEntry): Promise<Buffer>; consume(entry: PackZipEntry, destination: import('node:stream').Writable): Promise<void>}>
-/** Stream host-owned buffers or files into an archive. */
-export declare function writePackZip(filename: string, entries: Array<{path: string; data?: Uint8Array; file?: string}>): Promise<{size: number; entries: number; uncompressedSize: number}>
+/** Stream host-owned buffers, files or readable streams into an archive. */
+export declare function writePackZip(filename: string, entries: Array<{path: string; data?: Uint8Array; file?: string; stream?: () => import('node:stream').Readable | Promise<import('node:stream').Readable>}>): Promise<{size: number; entries: number; uncompressedSize: number}>
 /** Detached export projection; no storage writes. */
 export declare function projectPackFigures<T extends PackExportSnapshot>(packs: T[], excludeFigures: string[]): Promise<{packs: T[]; figures: Array<Figure & {ref: FigureRef}>}>
+export declare const EXPORT_AUDIO_KBPS: Readonly<{music: number; ambience: number}>
+export interface ExportCompressSummary { beforeBytes: number; afterBytes: number; images: number; audio: number; ffmpeg: boolean }
+export declare function compressExportPacks<T extends PackExportSnapshot>(packs: T[], options: {directory: string; onProgress?: (progress: {done: number; total: number; pack: string}) => void}): Promise<{packs: T[]; rewrite: <V>(value: V) => V; summary: ExportCompressSummary}>
 type ReadonlyPackValue<T> = T extends object ? {readonly [K in keyof T]: ReadonlyPackValue<T[K]>} : T;
 /** Shared immutable host view. Copy only the fields needed for authoring. */
-export type PackSnapshot = ReadonlyPackValue<{ automatic?: true; privateConfig?: true; manifest: PackManifest; figures: Record<string, Figure>; sprites: Record<string, SpriteManifest>; widgets: Record<string,WidgetDocument>; variantDocuments?: Record<string,Record<string,Record<string,unknown>>>; diagnostics?: Array<{ref: AssetRef<'widgets'>; name: string; code: 'WIDGET_UNAVAILABLE'; message: string}>; skins?: Record<string, Record<string, unknown>>; performances?: Record<string, Record<string, unknown>>; revision: string; installedAt: number; updatedAt: number; distribution?: Distribution }>;
+export type PackSnapshot = ReadonlyPackValue<{ automatic?: true; /** The card an automatic pack belongs to (its autoWrite). */ automaticCardId?: string; privateConfig?: true; manifest: PackManifest; figures: Record<string, Figure>; sprites: Record<string, SpriteManifest>; widgets: Record<string,WidgetDocument>; variantDocuments?: Record<string,Record<string,Record<string,unknown>>>; diagnostics?: Array<{ref: AssetRef<'widgets'>; name: string; code: 'WIDGET_UNAVAILABLE'; message: string}>; skins?: Record<string, Record<string, unknown>>; performances?: Record<string, Record<string, unknown>>; revision: string; installedAt: number; updatedAt: number; distribution?: Distribution }>;
 export interface PackListError { packId: string; error: {code: string; message: string} }
 export interface ScriptRisk { packId: string; packName: string; path: string; widgetId?: string; widgetName?: string; variables?: {reads: Array<{id: string; source: string; path: string; includesChildren: boolean}>; writes: Array<{id: string; source: string; path: string; ops: string[]; scope?: string; includesChildren: boolean}>} }
 export interface PackChange { packId: string; revision: string | null; kinds: string[]; figures: string[] }
@@ -37,7 +40,7 @@ export interface AutomaticFigureExtras {
   sprites?: Array<{emotion: string; image: string; outfit?: string}>;
 }
 export type AutomaticCreate = {op: 'create'; kind: 'figures'; value: AutomaticFigureTexts & {name: string; aliases: string[]}} & AutomaticFigureExtras
-export type AutomaticCopy = {op: 'copy'; kind: 'figures'; source: FigureRef; patch?: AutomaticFigureTexts} & AutomaticFigureExtras
+export type AutomaticCopy = {op: 'copy'; kind: 'figures'; source: FigureRef; patch?: AutomaticFigureTexts; copyVoice?: boolean} & AutomaticFigureExtras
 export type AutomaticPatch = {op: 'patch'; kind: 'figures'; ref: FigureRef & {kind: 'figures'}; patch?: AutomaticFigureTexts} & AutomaticFigureExtras
 export type AutomaticChange = AutomaticCreate | AutomaticCopy | AutomaticPatch
 export interface AutomaticWriteInput {
@@ -56,8 +59,8 @@ export interface AutomaticWriteEntry {
 export interface LibrarySearchResult {
   query: string; identity: {status: 'resolved'; ref: FigureRef} | {status: 'ambiguous' | 'unknown'};
   figures: Array<{packId: string; packName: string; revision: string; ref: FigureRef; name: string; aliases: string[]; description?: string; guidance?: string;
-    outfits: number; emotions: number; stage: boolean; voice: {voiceId: string; name: string; guidance?: string} | null; copyable: boolean; match: 'exact' | 'name' | 'text'}>;
-  voices: Array<{packId: string; packName: string; revision: string; voiceId: string; name: string; language: string; sound: string; guidance?: string; figures: string[]}>;
+    outfits: number; emotions: number; stage: boolean; voice: {voiceId: string; name: string; guidance?: string} | null; match: 'exact' | 'name' | 'text'}>;
+  voices: Array<{packId: string; packName: string; revision: string; voiceId: string; name: string; language: string; sound: string; fallback?: true; guidance?: string; figures: string[]}>;
   more: {figures: number; voices: number};
 }
 export interface AutomaticWriteResult {
@@ -69,7 +72,7 @@ export type AutomaticWriteAuthority = object;
 export interface VoiceTemplate {templateId:string; revision:string; name:string; voiceSpec:VoiceSpec; binding:Voice}
 /** 通用声音 (`general`), 旁白 (`narrator`) or a card's own 旁白 (`narrator:<cardId>`): a pack-voice-shaped voice with its binding (voice 'voice'). */
 export type VoiceCatalogueRef = {packId:string; voiceId:string} | {templateId:string};
-export interface VoiceCatalogueEntry {ref:VoiceCatalogueRef; name:string; packName?:string; revision:string; voiceSpec:VoiceSpec; binding:Voice; users?:Array<{id:string; name:string; imageColor?:string}>; previewFigureId?:string}
+export interface VoiceCatalogueEntry {ref:VoiceCatalogueRef; name:string; packName?:string; revision:string; voiceSpec:VoiceSpec; binding:Voice; users?:Array<{id:string; name:string; imageColor?:string}>; previewFigureId?:string; sound?:string|null; automatic?:true}
 export interface PackRemoval { status: 'removed'; packId: string }
 export interface PackMutation { status: 'installed' | 'updated' | 'noop'; snapshot: PackSnapshot }
 export interface FigureDelivery {
@@ -105,15 +108,19 @@ export interface CardBundleAdapter {
   snapshot(input: {path: string}): Promise<{path: string; cardId: string; revision: string | null; raw: unknown; cover?: Uint8Array}>;
   inspectRaw(raw: unknown): {raw: unknown; boundPackIds: string[]; modConfigPackId?: string; name?: string};
   unbindPack(input: {packId: string}): Promise<void>;
-  requireUnboundPack?(input: {packId: string}): Promise<void>;
+  requireUnboundPack?(input: {packId: string; exceptPath?: string}): Promise<void>;
   withExistingBoundPack?<T>(input: {path: string; expectedRevision: string; packId: string}, publish: (card: {cardId: string; revision: string}) => Promise<T>): Promise<T>;
-  withBoundPack?(input: {path: string; expectedRevision: string; packId: string}, publish: (card: {record: unknown; commit(): Promise<void>; status(): Promise<'before' | 'after' | 'unknown'>}) => Promise<void>): Promise<void>;
+  withBoundPack?(input: {path: string; expectedRevision: string; packId: string; replacePackIds?: string[]}, publish: (card: {record: unknown; commit(): Promise<void>; status(): Promise<'before' | 'after' | 'unknown'>}) => Promise<void>): Promise<void>;
   withConfigPack?(input: {path: string; expectedRevision: string; packId: string}, publish: (card: {record: unknown; commit(): Promise<void>; status(): Promise<'before' | 'after' | 'unknown'>}) => Promise<void>): Promise<void>;
   remapRaw(raw: unknown, mappings: Array<PackMapping & {from: string}>): unknown;
   /** the same raw with these packs appended to the card's bound packs (card export of global packs). */
   bindRaw(raw: unknown, packIds: string[]): unknown;
+  /** Keep only the selected bindings and the card's config pack binding in the export. */
+  retainRaw(raw: unknown, packIds: string[]): unknown;
   /** The card as an export carries it (its stage declaration only, card-stage-export.js). */
   exportRaw(raw: unknown): unknown;
+  /** Keep only the selected pack bindings in an exported card. */
+  retainRaw(raw: unknown, packIds: string[]): unknown;
   withPrepared(input: {path: string; expectedRevision: string | null; raw: unknown; cover?: Uint8Array; packSnapshots?: Array<Omit<PackSnapshot, 'revision' | 'installedAt' | 'updatedAt'>>; disableWidgets?: boolean}, publish: (card: {record: unknown; commit(): Promise<void>; status(): Promise<'before' | 'after' | 'unknown'>}) => Promise<void>): Promise<void>;
   recover(record: unknown): Promise<'before' | 'after' | 'unknown'>;
 }
@@ -123,6 +130,8 @@ export interface CardBundleInspection {
   packs: Array<Pick<PackInspection, 'packId' | 'expectedRevision' | 'choices' | 'incoming' | 'diff' | 'mapping' | 'scriptRisk' | 'removed'> & {current: {manifest: PackManifest; figures: Record<string, Figure>} | null; affectedCards: {available: false; count: null}}>;
 }
 export type PackArchive = {file: string; size: number; expiresAt: number; dispose(): Promise<void>} & {filename: string};
+/** Export progress callback; total is the sum of the archive's entry sizes. */
+export interface ExportProgress { onProgress?(progress: {done: number; total: number}): void }
 export interface PackServiceOptions {
   /** Explicit absolute profile-owned root; never inferred from legacyDataRoot. One process owns this directory. */
   assetRoot: string;
@@ -171,7 +180,7 @@ export interface AssetPackService extends CatalogueService {
     /** 全库搜索 over every installed pack; read only. */
     searchLibrary(input: {query: string; limit?: number}): Promise<LibrarySearchResult>;
     /** Eligible installed voices, one row per distinct voice and language. */
-    listLibraryVoices(input?: {limit?: number}): Promise<{voices: LibrarySearchResult['voices']; more: number}>;
+    listLibraryVoices(input?: {limit?: number; systemPacks?: string[]; language?: string}): Promise<{voices: LibrarySearchResult['voices']; more: number}>;
     /** Context is ephemeral host evidence (e.g. canonical body), never receipt data. */
     authorize(input: AutomaticWriteInput, source: AutomaticSource, context?: Context): AutomaticWriteAuthority;
     dispose(): void;
@@ -182,6 +191,7 @@ export interface AssetPackService extends CatalogueService {
   listAutomaticWrites(input: {packId: string; cursor?: number; limit?: number}): Promise<{revision: string; entries: AutomaticWriteEntry[]; nextCursor: number | null}>;
   reviewAutomaticWrite(input: PackWrite & {writeId: string}): Promise<{status: AutomaticWriteEntry['status']; revision: string}>;
   undoAutomaticWrite(input: PackWrite & {writeId: string}): Promise<{status: 'undone'; revision: string; refs: Array<FigureRef & {kind: 'figures'}>}>;
+  adoptAutomaticPack(input: PackWrite & {path: string}): Promise<{packId: string; cardId: string; previousCardId?: string; revision: string; adopted: boolean}>;
   readonly apiVersion: 2;
   readonly capabilities: readonly string[];
   /** Host-only config namespace; not exposed by the asset editor control RPC. */
@@ -234,7 +244,9 @@ export interface AssetPackService extends CatalogueService {
   /** Items of any kind (figures: kind 'figures', id = figure UUID) plus their same-pack closure, copied in one publication. Refs into the source pack are rewritten to the copies; ids are fresh only on collision. Internal copies inherit item availability and do not need import consent. */
   getStageSetupStatus(input: {path: string; autoOpened?: boolean}): Promise<StageSetupStatus>;
   mergeStageSetupPack(input: {path: string; expectedCardRevision: string; expectedLibraryRevision: string; selections: Array<{packId: string; itemRefs: Array<{kind: string; id: string}>}>; name?: string; figure?: Omit<Figure, 'id'>}): Promise<StageSetupStatus & {figureId?: string; copied: Array<{sourcePackId: string; kind: string; fromId: string; toId: string}>}>;
+  moveItems(input: {sourcePackId: string; sourceExpectedRevision: string; itemRefs: Array<{kind: string; id: string}>; target: PackWrite}): Promise<{packId: string; revision: string; sourceRevision: string; moved: Array<{kind: string; id: string}>}>;
   copyItems(input: {sourcePackId: string; itemRefs: Array<{kind: string; id: string}>; target: PackWrite | {newPackName: string}}): Promise<{packId: string; revision: string; copied: Array<{kind: string; fromId: string; toId: string}>}>;
+  publishSkins(input: PackWrite & {sources: Array<PackWrite & {skinIds: string[]; replace?: string[]}>; dryRun?: boolean}): Promise<{status: 'noop' | 'updated' | 'dry-run'; snapshot: PackSnapshot; published: Array<{id: string; contentHash: string; source: {packId: string; kind: 'skins'; assetId: string}}>; replacedFiles: string[]}>;
   /** Manual avatar crop for a static outfit, in the pack the figure lives in (outfit scope clears per-state manual crops; null resets). */
   setFigureAvatarCrop(input: PackWrite & {figureId: string; outfitKey: string; scope: 'outfit' | 'state'; stateId?: string; crop: {x: number; y: number; w: number; h: number} | null}): Promise<PackMutation>;
   createSimpleSprite(input: PackWrite & {spriteKey: string; name?: string; images: Record<string, {hash: string; width: number; height: number}>}): Promise<PackMutation & {sprite: {manifestKey: string; assets: Record<string, string>}}>;
@@ -245,8 +257,8 @@ export interface AssetPackService extends CatalogueService {
   createFigure(input: PackWrite & {figure: Omit<Figure, 'id'>}): Promise<PackMutation & {figureId: string}>;
   /** host-only figure + card publication through the existing journal; not a browser pack control method. */
   createFigureWithCard(input: {target: PackWrite | {packId: string; expectedRevision: null; newPackName: string}; figure: Figure; card: {path: string; expectedRevision: string; raw: unknown}}, authorize?: () => Promise<void>): Promise<{status: 'committed'; snapshot: PackSnapshot; figureId: string}>;
-  editFigureIdentities<T>(changes: {packId: string; figureId: string; name?: string; addAliases: string[]; removeAliases: string[]}[],
-    receipt: {file: string; id: string}, save: (identities: {packId: string; figureId: string; name: string; aliases: string[]}[]) => Promise<T>): Promise<T>;
+  /** host-only: the figures take the identity their records gave them into their own documents, in the same save as the records'. */
+  releaseFigureIdentities<T>(releases: {packId: string; figureId: string}[], receipt: {file: string; id: string}, save: () => Promise<T>): Promise<T>;
   patchFigure(input: PackWrite & {figureId: string; patch: {[K in keyof Omit<Figure, 'id'>]?: Figure[K] | (undefined extends Figure[K] ? null : never)}}): Promise<PackMutation>;
   removeFigure(input: PackWrite & {figureId: string}): Promise<PackMutation | PackRemoval>;
   migrateCharacterEmotions(input: PackWrite): Promise<PackMutation>;
@@ -255,13 +267,18 @@ export interface AssetPackService extends CatalogueService {
   resolveAssets(input: {refs: AssetRef[]}): Promise<Array<{ref: AssetRef; value: PackManifest['assets'][number] | null; revision: string | null; contentHash: string | null; diagnostics: string[]}>>;
   /** Resolved clone references expand textFile to verified UTF-8 text (64 KiB / 16384 code points maximum), from the returned revision. Authored documents are unchanged. */
   resolveFigures(input: {refs: FigureRef[]}): Promise<Array<{ref: FigureRef; value: Figure | null; voiceSpec: VoiceSpec | null; revision: string | null; contentHash: string | null; diagnostics: string[]}>>;
+  figureProfiles(input: {refs: FigureRef[]}): Promise<Array<{name: string; work: string; description?: string; guidance?: string} | null>>;
   /** Host-only disk input; never exposed by browser transport. */
   inspectImportFile(input: {file: string; copy?: boolean}): Promise<PackInspection | PackSetInspection>;
+  /** Host-only entry streams from a card archive. */
+  inspectImportEntries(input: {entries: {path: string; size: number; stream(): AsyncIterable<Uint8Array> | Promise<AsyncIterable<Uint8Array>>}[]; uploadHash: string; strictSkins?: boolean}): Promise<PackInspection & {sourceMedia: Record<string, {sha256: string; size: number}>; skippedSkins?: {id: string; name: string}[]}>;
   inspectCardBundleFile(input: {file: string; path: string}): Promise<CardBundleInspection>;
   inspectImport(input: {bytes: Uint8Array; copy?: boolean}): Promise<PackInspection | PackSetInspection>;
-  applyImport(input: {inspectionId: string; expectedRevision: string | null; decision: ImportDecision; acceptScriptRisk?: boolean; adoptLooks?: string[]}): Promise<(PackMutation & {mapping?: PackMapping}) | PackRemoval | {status: 'cancelled'}>;
-  exportPack(input: PackWrite): Promise<PackArchive & {contentHash: string; revision: string; warnings: WidgetDefaultExportWarning[]}>;
-  exportPacks(input: {packs: PackWrite[]}): Promise<(PackArchive | {archives: PackArchive[]}) & {packs: Array<{packId: string; contentHash: string; revision: string}>; warnings: WidgetDefaultExportWarning[]}>;
+  /** restore (host only, not in the transport): with 'update', the archive is this pack's backup from before a card update being undone; the identities it had are no longer retired. */
+  applyImport(input: {inspectionId: string; expectedRevision: string | null; decision: ImportDecision; acceptScriptRisk?: boolean; adoptLooks?: string[]; restore?: true}): Promise<(PackMutation & {mapping?: PackMapping}) | PackRemoval | {status: 'cancelled'}>;
+  /** Host-local option (never RPC input): input bytes written so far while the archive is built. */
+  exportPack(input: PackWrite, progress?: ExportProgress): Promise<PackArchive & {contentHash: string; revision: string; warnings: WidgetDefaultExportWarning[]}>;
+  exportPacks(input: {packs: PackWrite[]}, progress?: ExportProgress): Promise<(PackArchive | {archives: PackArchive[]}) & {packs: Array<{packId: string; contentHash: string; revision: string}>; warnings: WidgetDefaultExportWarning[]}>;
   /** Host-only export callback; absent from the remote method table. */
   /** packIds: the packs to embed (default: every bound pack). The exported card stays bound to every pack it binds;
    * bound packs not embedded are dependencies (contentHash null when this library lacks the pack). */

@@ -126,9 +126,9 @@ export interface Tts {
   listServiceVoices(): Promise<ServiceVoice[]>
   /** The configured voice services catalog; subscribe for {type:'servicesChanged'}. */
   listVoiceServices(): Promise<VoiceServiceCatalog>
-  /** Synchronous choice among already-listed services, with the same rule as resolveVoiceService (no network, no binding):
-   *  the source's own installed serviceId, else the sole service of its provider, else undefined. */
-  chooseService(source: {kind: string; provider: string; serviceId?: string}, services: ServiceVoice[]): ServiceVoice | undefined
+  /** Synchronous choice among already-listed services, with the same rule as resolveVoiceService (no network, no binding).
+   *  For Fish, capabilities reflect the source's explicit model or the chosen service's default. */
+  chooseService(source: {kind: string; provider: string; serviceId?: string; model?: string}, services: ServiceVoice[]): ServiceVoice | undefined
   exportVoicePresets(ids: string[]): Promise<VoicePreset[]>
   /** A saved or builtin online preset as portable synthesis data (no provider configuration). */
   exportPortableVoice(input: {voiceId: string}): Promise<{voice: PortableVoice}>
@@ -142,7 +142,8 @@ export interface Tts {
   /** Holds the voice's provider resident (an open call); resolves to the release, a no-op when it has nothing to hold. */
   hold(input: {voice: VoiceRef; language: string}, options: {grant: ConsumerGrant; scope: string}): Promise<() => void>
   /** Prepares a reference-list voice on an opted-in server; no audio is played or cached. */
-  prewarm(input: {voice: VoiceRef; language: string}, options: {grant: ConsumerGrant; scope: string}): Promise<{prewarmed: boolean}>
+  // prepareOnly: read the voice's references now (kept for the warm and its lines) without warming yet.
+  prewarm(input: {voice: VoiceRef; language: string}, options: {grant: ConsumerGrant; scope: string; prepareOnly?: boolean}): Promise<{prewarmed: boolean; prepared?: boolean}>
   readAudio(input: {key: string; grant: ConsumerGrant}): Promise<Uint8Array>
   createAudioTicket(input: {key: string; grant: ConsumerGrant; ttlMs?: number}): Promise<string>
   /** The same-origin browser address that redeems an audio ticket. */

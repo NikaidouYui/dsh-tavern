@@ -1,7 +1,7 @@
 import { upgradeReferences, SESSION_UPGRADE_EVENT } from './session-upgrade-references.js'
 import { createSessionSurfaceMutator } from './session-surface-mutations.js'
 import { randomUUID } from 'node:crypto'
-import { sessionEvents } from './session-events.js'
+import { createDetachedSessionPreview, sessionEvents } from './session-events.js'
 
 export function restoredSurfaceSeqs(events) {
   return new Set(events.flatMap(event => Array.isArray(event.data?.tavernRestoredSurfaceSeqs) ? event.data.tavernRestoredSurfaceSeqs : []))
@@ -53,8 +53,8 @@ export function restoreSurface(session, targetNodes, formatVersion = 4) {
 }
 
 export function preflightSurfaceRestore(session, nodes, formatVersion = 4) {
-  if (typeof session.constructor?.fromRestore !== 'function') return
-  const preview = session.constructor.fromRestore(session.id, structuredClone(sessionEvents(session)), structuredClone(session.header), session.inheritedEventCount, 'detached')
+  const preview = createDetachedSessionPreview(session)
+  if (!preview) return
   restoreSurface(preview, nodes, formatVersion)
 }
 
@@ -66,14 +66,19 @@ export function unchangedSinceRollback(session, afterCount, formatVersion = 4) {
     && events.slice(afterCount).every(event => (event.type === 'session/end-seed' || event.type === SESSION_UPGRADE_EVENT) && event.surfaceOp === undefined)
 }
 
+export function canUndoRollbackForChat(chat) {
+  const saved = chat?.rollbackUndo
+  return Boolean(saved?.version === 1 && saved.ready === true
+    && saved.branchId === chat.timeline?.branchId && saved.revision === chat.timeline?.revision
+    && saved.lifecycleRevision === Number(chat.tavernHelperLifecycleRevision || 0))
+}
+
 export function canUndoRollback(chat, session) {
   const saved = chat?.rollbackUndo
   // The storage counter is not part of the undo contract: settlements, display
   // captures and worldbook syncs bump it on their own schedule without touching
   // the story, and requiring it to match froze the undo button for good. Branch,
   // timeline revision, lifecycle and the native surface carry the real state.
-  return Boolean(saved?.version === 1 && saved.ready === true && session
-    && saved.branchId === chat.timeline?.branchId && saved.revision === chat.timeline?.revision
-    && saved.lifecycleRevision === Number(chat.tavernHelperLifecycleRevision || 0)
+  return Boolean(canUndoRollbackForChat(chat) && session
     && unchangedSinceRollback(session, saved.foreground.afterCount, saved.foreground.formatVersion || 3))
 }

@@ -21,8 +21,8 @@ const browserSpeechService = (function () {
     });
 })();
 const voicePlayer = createPackVoicePlayer({now: forkForeground.now, schedule: forkForeground.setInterval, cancel: forkForeground.clearInterval, getClient:pageTtsClient,
-    createSpeech:line => browserSpeechClip(line),
-    prepareAudio:(audio,blob,result) => {if(audio.browserSpeech){audio.playbackRate=stageReading.get().voiceRate;return;}forkForeground.media(audio);forkStageAudio.prepareVoice(audio,blob,result.loudness);audio.preservesPitch=true;audio.playbackRate=stageReading.get().voiceRate;},
+    createSpeech:line => browserSpeechClip(line, false, line.background),
+    prepareAudio:(audio,blob,result,input) => {if(audio.browserSpeech)return;forkForeground.media(audio,false,{background:input.background===true});forkStageAudio.prepareVoice(audio,blob,result.loudness);audio.preservesPitch=true;},
     maskAudio:(audio,cover) => { if (!audio.browserSpeech) forkStageAudio.mask(audio,cover); },
     disposeAudio:audio => { if (!audio.browserSpeech) forkStageAudio.release(audio); },
     onAudio:audio => forkStageAudio.voice(Boolean(audio))});
@@ -43,8 +43,8 @@ const voiceChannel = (function () {
             return function release() {
                 if (!holders.delete(token) || holders.size) return;
                 voicePlayer.stop();
-                // clips read at the holder's own speed go back to the stage's 语音速度
-                voicePlayer.setRate(stageReading.get().voiceRate);
+                // clips read at the holder's own speed go back to the voice's own (a service's tuning is part of the audio)
+                voicePlayer.setRate(1);
                 notify();
             };
         },
@@ -53,6 +53,10 @@ const voiceChannel = (function () {
 })();
 // Whether the stage (and the bubbles) may voice now: the voice service is on and nobody holds the channel.
 const stageVoicingAvailable = () => ttsClientAvailable() && !voiceChannel.held();
+function subscribeStageVoicing(listener) {
+    const stopPacks = subscribePackChanges(listener), stopChannel = voiceChannel.subscribe(listener);
+    return () => { stopPacks(); stopChannel(); };
+}
 function voiceObservedTurn(_session,_turn,running) { return running; }
 // @include voice-speech.cjs
 function useVoiceBubbles(props,segments,_cardPath,config) {
@@ -111,9 +115,9 @@ function VoiceSpeaker() {
 function VoiceButton({voice, glyph}) {
     const current=voice.player?.owner===voice.owner&&voice.player?.id===voice.id?voice.player:null;
     const failure = current?.error || voice.error;
-    const error = {QWEN_INVALID_TEXT:'这句没有可朗读内容或被 Qwen 拒绝，请修改台词后重播',VOICE_NOT_FOUND:'声音绑定未解析，请重新选择该人物的声音','voice-unbound':'声音绑定未解析，请重新选择该人物的声音',QWEN_MODEL_NOT_FOUND:'Qwen 当前服务无法访问此配音模型（404），请在百炼控制台检查模型开通状态与区域',QWEN_RESOURCE_NOT_FOUND:'Qwen 语音服务资源不存在（404），请检查区域、模型与音色',QWEN_AUDIO_NOT_FOUND:'Qwen 合成音频下载失败（404），请重试',QWEN_REQUEST_FAILED:'Qwen 语音服务请求失败'}[failure] || failure;
+    const error = {QWEN_INVALID_TEXT:(globalThis.__dshTavernT?.("voice.914504ed") ?? "这句没有可朗读内容或被 Qwen 拒绝，请修改台词后重播"),VOICE_NOT_FOUND:(globalThis.__dshTavernT?.("voice.dc65ee10") ?? "声音绑定未解析，请重新选择该人物的声音"),'voice-unbound':(globalThis.__dshTavernT?.("voice.dc65ee10") ?? "声音绑定未解析，请重新选择该人物的声音"),QWEN_MODEL_NOT_FOUND:(globalThis.__dshTavernT?.("voice.514d0c6d") ?? "Qwen 当前服务无法访问此配音模型（404），请在百炼控制台检查模型开通状态与区域"),QWEN_RESOURCE_NOT_FOUND:(globalThis.__dshTavernT?.("voice.ed406e6c") ?? "Qwen 语音服务资源不存在（404），请检查区域、模型与音色"),QWEN_AUDIO_NOT_FOUND:(globalThis.__dshTavernT?.("voice.b45b5ce9") ?? "Qwen 合成音频下载失败（404），请重试"),QWEN_REQUEST_FAILED:(globalThis.__dshTavernT?.("voice.364cac67") ?? "Qwen 语音服务请求失败")}[failure] || failure;
     const state = error ? 'error' : current?.loading ? 'loading' : current?.audio ? (current.audio.paused ? 'paused' : 'playing') : 'idle';
-    const label = {idle:'合成并播放',loading:'正在准备语音',playing:'暂停播放',paused:'继续播放',error:'重试语音'}[state];
+    const label = {idle:voice.recorded ? (globalThis.__dshTavernT?.("voice.5f178498") ?? "重播配音") : (globalThis.__dshTavernT?.("voice.fcd3193c") ?? "合成并播放"),loading:(globalThis.__dshTavernT?.("voice.bf23aa5b") ?? "正在准备语音"),playing:(globalThis.__dshTavernT?.("voice.00673eae") ?? "暂停播放"),paused:(globalThis.__dshTavernT?.("voice.ed41aa6c") ?? "继续播放"),error:(globalThis.__dshTavernT?.("voice.5ffa31db") ?? "重试语音")}[state];
     const h = React.createElement;
     const path = state === 'playing' ? 'M6 4h4v16H6zm8 0h4v16h-4z' : state === 'error' ? 'M11 4h2v10h-2zm0 13h2v3h-2z' : 'M7 4v16l14-8z';
     const click = current?.audio && !current.error ? event => {

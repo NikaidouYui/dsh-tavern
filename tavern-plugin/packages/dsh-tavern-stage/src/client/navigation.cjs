@@ -12,9 +12,30 @@ function createStageNavigation({window, document, navigator, playCue, checkSetup
 const GAL_COVER_BOX = ['width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'flex'];
 let releaseCover = null;
 function galUncover() { releaseCover?.(); }
-function galCoverChat() {
+// wholeApp (a phone or tablet, device.cjs galDevicePortable): the rest of the host app is covered too - every region beside
+// the session on its way up to the app's root (sidebar, side panels, ...). The host's own :has() rules restyle every rendered
+// element of the document whenever the stage inserts or removes one (a typed page, a measuring clone), so those regions are
+// what a phone pays for on every page. Each region is its own cover: a host read inside one (a panel's polled visibility)
+// restyles only that region, never the whole app. A desktop keeps them: its title strip's window drag region is in the app
+// and works through the stage (drag regions go by position).
+// iOS pans the page up to show the keyboard for a text field on the stage (a card page's login box, the stage's input) and,
+// once the keyboard is gone, can leave the document scrolled: the stage's screen then sits shifted with an empty strip at
+// the bottom. Nothing behind the stage is meant to scroll while it stands, so whenever the visual viewport is back to the
+// full window (no keyboard up) and the document is still scrolled, it goes back to the top.
+function galSettleViewport() {
+    const viewport = window.visualViewport;
+    if (viewport && viewport.height < window.innerHeight - 1) return;
+    if (window.scrollX || window.scrollY || viewport?.offsetTop) window.scrollTo(0, 0);
+}
+function galCoverPieces(node) {
+    return window.getComputedStyle(node).display === 'contents' ? [...node.children].flatMap(galCoverPieces) : [node];
+}
+function galCoverChat({wholeApp = false} = {}) {
     if (releaseCover) return;
+    const session = document.querySelector('[data-dsh-fork-session="play"]');
     const roots = [...document.querySelectorAll('[data-dsh-fork-session="play"] > *')];
+    if (wholeApp && session) for (let node = session; node.parentElement && node.parentElement !== document.body; node = node.parentElement)
+        for (const region of node.parentElement.children) if (region !== node) roots.push(...galCoverPieces(region));
     // One layout read for all roots before any write.
     const boxes = roots.map(node => node.getBoundingClientRect());
     const saved = roots.map((node, i) => {
@@ -25,7 +46,13 @@ function galCoverChat() {
         return [node, inline];
     });
     document.documentElement.setAttribute('data-fork-gal-stage', '');
+    const viewport = window.visualViewport;
+    viewport?.addEventListener('resize', galSettleViewport);
+    window.addEventListener('scroll', galSettleViewport);
+    galSettleViewport();
     releaseCover = () => {
+        viewport?.removeEventListener('resize', galSettleViewport);
+        window.removeEventListener('scroll', galSettleViewport);
         document.documentElement.removeAttribute('data-fork-gal-stage');
         saved.forEach(([node, inline]) => {
             node.removeAttribute('data-fork-gal-covered');
@@ -112,7 +139,8 @@ function galOpen(sessionId, target) {
     galEntry = target && Number.isInteger(target.turn) ? { sessionId, turn: target.turn, para: Math.max(1, Number(target.para) || 1), token: Date.now() } : null;
     // target.page: this entry opens that card page in place of the one stageEnterPage picks ('' : none; a new game's
     // opening page, or the first act right after it)
-    galEntryPage = target && typeof target.page === 'string' ? { sessionId, page: target.page, visit: galVisit } : null;
+    galEntryPage = target && typeof target.page === 'string'
+        ? {sessionId, page:target.page, visit:galVisit, ...(target.reader ? {reader:target.reader} : {})} : null;
     galActive.set(sessionId);
     // Called from the click itself, so the browser grants full screen.
     const root = document.documentElement;

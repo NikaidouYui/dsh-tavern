@@ -53,9 +53,11 @@ const pinScenario = process.argv.includes('--pin-panel')
 const displayScenario = pinScenario || process.argv.includes('--display-regression')
 const recoveryScenario = process.argv.includes('--surface-recovery')
 const helperApiScenario = process.argv.includes('--helper-api')
+const startupSmokeScenario = process.argv.includes('--startup-smoke')
 // Story body submitted through the submit_story tool (global input/output switches, off by default).
 const storyToolScenario = process.argv.includes('--story-tool')
 const storyWriteScenario = process.argv.includes('--story-write-ops')
+const workbenchForkScenario = process.argv.includes('--workbench-fork')
 const inlineOpeningScenario = process.argv.includes('--inline-opening')
 const batchImportScenario = process.argv.includes('--batch-import')
 const routeMenu = '默认路线。\n\n' + [
@@ -96,11 +98,13 @@ const root = process.env.TAVERN_E2E_HOME
   : await mkdtemp(join(tmpdir(), 'tavern-e2e-'))
 const restoredSave = process.env.TAVERN_E2E_RESTORE_DATA || ''
 const profile = join(root, 'profiles/tavern'), data = join(root, 'profile-data/tavern/data')
+const directoryLink = process.platform === 'win32' ? 'junction' : 'dir'
 const timeout = Number(process.env.TAVERN_E2E_TIMEOUT_MS) || 30000
 const report = { status: 'running', scope: 'real isolated DSH + Tavern + Chromium; fixed model only', steps: [] }
 const started = Date.now(), errors = []
 let log = '', browser, context, child, page, restartServer, cpuProfiler
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+const serverExited = () => child.exitCode !== null || child.signalCode !== null
 async function step(name, action) {
   const start = Date.now()
   report.currentStep = name
@@ -146,7 +150,7 @@ function inspectSaved(chat) {
   const variables = Array.isArray(reply.variables) ? reply.variables[reply.swipeId || 0] : reply.variables
   assert.equal(variables.stat_data.gold, 10, '落盘金币必须为 10')
   assert.equal(reply.mvu.receipt.status, 'updated')
-  assert.equal(chat.posture, '站在柜台前，收下奖励。')
+  assert.equal(chat.posture || '', '')
   return { chatId: chat.id, sessionId: chat.sessionId, userMessages: 1, replies: 1,
     gold: variables.stat_data.gold, receipt: reply.mvu.receipt.status, posture: chat.posture }
 }
@@ -210,22 +214,23 @@ try {
       'dsh-tavern-stage': join(applicationSource, 'tavern-plugin/packages/dsh-tavern-stage'),
       'dsh-tavern-remote': join(applicationSource, 'tavern-plugin/packages/dsh-tavern-remote'),
       'dsh-web-mobile': join(source, 'node_modules/dsh-web-mobile')
-    })) if (!(stageIsolation === 'absent' && name === 'dsh-tavern-stage')) await symlink(target, join(profile, 'node_modules', name))
-    // This package resolves DSH imports relative to its directory, so give it
-    // the isolated profile's runtime scope rather than the development scope.
+    })) if (!(stageIsolation === 'absent' && name === 'dsh-tavern-stage')) await symlink(target, join(profile, 'node_modules', name), directoryLink)
     const sidebar = process.env.TAVERN_E2E_SIDEBAR || join(source, 'node_modules/dsh-better-sidebar')
     const sidebarVersion = JSON.parse(await readFile(join(sidebar, 'package.json'), 'utf8')).version
     const expectedSidebar = JSON.parse(await readFile(join(applicationSource, 'package.json'), 'utf8')).devDependencies['dsh-better-sidebar']
     if (!process.env.TAVERN_E2E_SIDEBAR) assert.equal(sidebarVersion, expectedSidebar, '侧栏依赖与仓库锁定版本不一致；安装锁定依赖或用 TAVERN_E2E_SIDEBAR 指向独立测试包')
     report.sidebarVersion = sidebarVersion
-    await cp(sidebar, join(profile, 'node_modules/dsh-better-sidebar'), { recursive: true, dereference: true })
-    await symlink(join(modules, '@deepseek-ai'), join(profile, 'node_modules/@deepseek-ai'))
+    const profileSidebar = join(profile, 'node_modules/dsh-better-sidebar')
+    // A sidebar installed alongside DSH already resolves against the isolated host.
+    if (resolve(sidebar) === join(modules, 'dsh-better-sidebar')) await symlink(sidebar, profileSidebar, directoryLink)
+    else await cp(sidebar, profileSidebar, { recursive: true, dereference: true })
+    await symlink(join(modules, '@deepseek-ai'), join(profile, 'node_modules/@deepseek-ai'), directoryLink)
     const applicationPackage=JSON.parse(await readFile(join(applicationSource,'package.json'),'utf8'))
     for (const name of await readdir(join(source, 'node_modules'))) {
       if (name.startsWith('.') || ['@deepseek-ai', 'dsh-tavern-plugin', 'dsh-tavern-stage', 'dsh-tavern-remote', 'dsh-web-mobile', 'dsh-better-sidebar'].includes(name)) continue
       const local=applicationPackage.devDependencies?.[name]
       const target=typeof local==='string'&&local.startsWith('link:') ? resolve(applicationSource,local.slice(5)) : join(source,'node_modules',name)
-      await symlink(target, join(profile, 'node_modules', name))
+      await symlink(target, join(profile, 'node_modules', name), directoryLink)
     }
     if(applicationSource!==source) {
       report.packagedBundles={}
@@ -264,16 +269,20 @@ try {
       ...(inlineOpeningScenario ? { alternate_greetings: ['{{user}}，第二条路线。\n<initvar>{"gold":30}</initvar>\n\n<StatusPlaceHolderImpl/>', '第三条路线。'] } : {}),
       mes_example: '', scenario: '', personality: '',
       character_book: { name: '验收初始变量', entries: [{ id: 1, keys: [], comment: '[initvar]初始值', content: process.argv.includes('--settlement-performance') || process.argv.includes('--storage-audit') ? JSON.stringify(settlementPerformanceInitialVariables()) : 'gold: 0', enabled: true, constant: true, insertion_order: 1 }, ...(auditBook ? auditBook.entries.filter(entry => !/initvar/i.test(String(entry.comment || '') + String(entry.content || '').slice(0, 200))).map((entry, index) => ({ ...entry, id: 1000 + index })) : []), ...(helperApiScenario ? [{ id: 2, keys: ['金币规则'], comment: '金币规则', content: '每次领取十枚金币。', enabled: true, insertion_order: 2 }] : [])] },
-      extensions: { mvu: {}, ...(helperApiScenario ? { TavernHelper_scripts: [{ type: 'script', value: { id: 'e2e-helper-api', name: 'E2E 助手接口', enabled: true, content: helperApiScript } }] } : {}), regex_scripts: [{ id: 'e2e-status', scriptName: '金币状态', findRegex: '<StatusPlaceHolderImpl/>',
+      extensions: { mvu: {}, ...(stageUserSwitch ? { dsh_tavern: { schemaVersion: 1, assetBindings: { boundPackIds: [] }, stage: { enabled: true } } } : {}),
+        ...(helperApiScenario ? { TavernHelper_scripts: [{ type: 'script', value: { id: 'e2e-helper-api', name: 'E2E 助手接口', enabled: true, content: helperApiScript } }] } : {}), regex_scripts: [{ id: 'e2e-status', scriptName: '金币状态', findRegex: '<StatusPlaceHolderImpl/>',
         replaceString: '```html\n' + status + '\n```', placement: [2], markdownOnly: true, disabled: false }, ...(displayScenario ? displayRegressionRules() : []),
         // A permanent player-input rule: the saved input differs from what was typed.
         ...(process.argv.includes('--regen-template') ? [{ id: 'e2e-input-rule', scriptName: '整理输入', findRegex: '/ZZ(\\d)/g', replaceString: '〔$1〕', placement: [1], disabled: false }] : [])] }
     } }))
+    if (stageUserSwitch) await writeFile(join(data, 'resources/cards/e2e-traditional.json'), JSON.stringify({
+      spec: 'chara_card_v2', spec_version: '2.0', data: { name: 'E2E 传统人物卡', first_mes: '你好。', extensions: {} }
+    }))
   })
   if (process.argv.includes('--real-gameplay')) { const config = await setupRealGameplay({root,profile,data,runtimeHome:join(homedir(),'.dsh-tavern')}); report.scope='real isolated DSH + Chromium + configured live model'; report.model=config.model; report.card=config.card }
   if(process.argv.includes('--real-variables')) {report.scope='real isolated DSH + Chromium + configured live model';report.model=await setupRealVariables({root,profile,data,runtimeHome:join(homedir(),'.dsh-tavern')})}
   if(process.argv.includes('--real-card-edit')) {report.scope='real isolated DSH + Chromium + configured live model';report.model=await setupRealCardEdit({root,profile,data,runtimeHome:join(homedir(),'.dsh-tavern')})}
-  if(process.argv.includes('--real-character-design')) {report.scope='real isolated DSH + Chromium + configured live model';report.model=await setupRealCharacterDesign({root,profile,data,runtimeHome:join(homedir(),'.dsh-tavern')})}
+  if(process.argv.includes('--real-character-design')) {report.scope='real isolated DSH + Chromium + configured live model';report.model=await setupRealCharacterDesign({root,profile,data,sourceRoot:applicationSource,runtimeHome:join(homedir(),'.dsh-tavern')})}
   if (restoredSave) await step('放入保存的存档快照', async () => {
     await rm(join(root, 'profile-data'), { recursive: true, force: true })
     const { execFileSync } = await import('node:child_process')
@@ -301,10 +310,11 @@ try {
           TAVERN_E2E_BACKGROUND_DUMP: process.argv.includes('--edit-candidates') ? join(output, 'background-requests.jsonl') : '',
           TAVERN_E2E_CAST: castScenario ? '1' : '',
           TAVERN_E2E_MEMORY_AUDIT: process.argv.includes('--card-memory') ? join(output, 'memory-requests.jsonl') : '',
-          TAVERN_E2E_CONTEXT_AUDIT: inlineOpeningScenario || process.argv.includes('--native-repair') || process.argv.includes('--failure-resilience') ? join(output, 'context-requests.jsonl') : '',
+          TAVERN_E2E_CONTEXT_AUDIT: workbenchForkScenario || inlineOpeningScenario || process.argv.includes('--native-repair') || process.argv.includes('--failure-resilience') ? join(output, 'context-requests.jsonl') : '',
           TAVERN_E2E_LLM_MODULE: join(modules, '@deepseek-ai/dsh-llm/lib/index.js'),
           // Server card scripts are the default; ordinary scenarios keep exercising the page path.
           DSH_TAVERN_SERVER_SCRIPTS: process.argv.includes('--server-scripts') ? '1' : '0',
+          ...(process.argv.includes('--server-scripts') ? { DSH_TAVERN_SCRIPT_LINGER_MS: '30000' } : {}),
           TAVERN_E2E_WRONG_GOLD: process.env.TAVERN_E2E_WRONG_GOLD || '' }, stdio: ['ignore', 'pipe', 'pipe']
       })
       let spawnError
@@ -316,7 +326,7 @@ try {
         if (spawnError) throw spawnError
         url = log.slice(logOffset).match(/https?:\/\/(?:127\.0\.0\.1|localhost):\d+[^\s\u001b]*/)?.[0]
         if (url) break
-        if (child.exitCode !== null) throw Error('DSH exited ' + child.exitCode)
+        if (serverExited()) throw Error('DSH exited ' + (child.exitCode ?? child.signalCode))
         await pause(100)
       }
       assert.ok(url, 'DSH startup timeout')
@@ -328,9 +338,10 @@ try {
       // A cold restart closes the old page before shutting down its server;
       // otherwise background polling races shutdown and reports spurious fetch errors.
       await page.goto('about:blank')
+      const exit = new Promise(resolve => child.once('exit', resolve))
       child.kill('SIGTERM')
-      await Promise.race([new Promise(resolve => child.once('exit', resolve)), pause(5000)])
-      assert.notEqual(child.exitCode, null, '旧服务必须退出后再重启')
+      await Promise.race([exit, pause(5000)])
+      assert.ok(serverExited(), '旧服务必须退出后再重启')
       await whileStopped?.()
       const bootStarted = Date.now()
       const next = new URL(await launchServer())
@@ -343,7 +354,9 @@ try {
       const sidebarToggle = page.getByRole('button', { name: /^(Open|Expand) sidebar$/ })
       await history.filter({visible:true}).or(sidebarToggle.filter({visible:true})).first().waitFor()
       if (!await history.isVisible()) await sidebarToggle.click()
-      await history.click()
+      await history.evaluate(button => {
+        if (button.getAttribute('aria-expanded') === 'false') button.click()
+      })
       const openSessionStarted=Date.now()
       await page.locator('.dsh-tavern-side-row-name').first().click()
       await openStatus()
@@ -392,14 +405,86 @@ try {
     await page.goto(url, { waitUntil: 'domcontentloaded' })
     await page.getByRole('button', { name: 'Continue', exact: true }).click()
   })
+  if (startupSmokeScenario) {
+    await step('在真实 DSH 中打开发布包的酒馆界面', async () => {
+      assert.notEqual(applicationSource, source, '启动验收必须使用解压后的发布包')
+      const rpc = async method => {
+        const response = await page.request.post(new URL('/api/dsh-tavern/' + method, page.url()).href, { data: {} })
+        assert.ok(response.ok(), `${method} 返回 HTTP ${response.status()}`)
+        return response.json()
+      }
+      assert.deepEqual((await rpc('listSessions')).sessions, [])
+      await page.getByRole('button', { name: /选择人物卡.*新开游玩|Select Character Card.*New Playthrough/ }).click()
+      const picker = page.getByRole('dialog', { name: /^(?:选择人物卡开始游玩|Select a Character Card to start playing)$/ })
+      await picker.getByText('E2E 奖励验收', { exact: true }).waitFor()
+      const stage = await rpc('prepareStageWorkbench')
+      assert.equal(stage.status, 'ready', stage.error || '发布包舞台未就绪')
+    })
+    assert.deepEqual(errors, [])
+    report.status = 'passed'
+    delete report.currentStep
+    break scenario
+  }
+  if (workbenchForkScenario) {
+    await step('从工作台的历史回复分支，两边分别继续', async () => {
+      await page.getByRole('button', { name: '卡片', exact: true }).click()
+      await page.getByRole('button', { name: /空白开始/ }).click()
+      const chat = page.locator('[data-conversation-content][data-conversation-session]:visible')
+      const branch = chat.getByRole('button', { name: '在新对话中分支', exact: true })
+      const activeTitle = page.locator('.dsh-tavern-side-row.active .dsh-tavern-side-row-title')
+      const sourceId = await chat.getAttribute('data-conversation-session')
+      async function send(text, turn) {
+        const composer = chat.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
+        await composer.fill(text)
+        await composer.press('Enter')
+        await branch.nth(turn - 1).waitFor()
+      }
+      await send('工作台分支验收：共同设定', 1)
+      await send('工作台分支验收：原线后续', 2)
+      const sourceTitle = await activeTitle.innerText()
+      const firstTail = chat.locator('[data-dsh-tavern-workbench-actions]').first()
+      await firstTail.getByRole('button', { name: /^(Copy|复制)$/ }).waitFor()
+      await firstTail.getByRole('button', { name: 'Good response' }).waitFor()
+      assert.equal(await firstTail.getByRole('button', { name: /Branch into a new conversation|在新对话中分支/ }).count(), 1)
+      await branch.first().click()
+      await page.waitForFunction(id => {
+        const current = document.querySelector('[data-conversation-content]')?.dataset.conversationSession
+        return current && current !== id
+      }, sourceId)
+      await branch.first().waitFor()
+      assert.equal(await branch.count(), 1)
+      assert.equal(await chat.getByText('工作台分支验收：原线后续', { exact: true }).count(), 0)
+      await send('工作台分支验收：分支继续', 2)
+      const forkTitle = await activeTitle.innerText()
+      const historyTitle = title => page.locator('.dsh-tavern-side-row-title').and(page.getByText(title, { exact: true }))
+      await historyTitle(sourceTitle).click()
+      await chat.getByText('工作台分支验收：原线后续', { exact: true }).waitFor()
+      await send('工作台分支验收：原线继续', 3)
+      await historyTitle(forkTitle).click()
+      await chat.getByText('工作台分支验收：分支继续', { exact: true }).waitFor()
+
+      const requests = (await readFile(join(output, 'context-requests.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line).messages)
+      for (const [current, inherited, excluded] of [['分支继续', '共同设定', '原线后续'], ['原线继续', '原线后续', '分支继续']]) {
+        const prompt = requests.find(messages => messages.some(row => row.role === 'user' && row.text === '工作台分支验收：' + current))
+        const inputs = prompt?.filter(row => row.role === 'user').map(row => row.text)
+        assert.ok(inputs?.includes('工作台分支验收：' + inherited), current)
+        assert.ok(!inputs.includes('工作台分支验收：' + excluded), current)
+        assert.ok(prompt.some(row => row.role === 'assistant' && row.text.includes('你获得了十枚金币。')), current)
+      }
+    })
+    assert.deepEqual(errors, [])
+    report.status = 'passed'
+    delete report.currentStep
+    break scenario
+  }
   if (batchImportScenario) {
-    await step('普通入口和批量管理都能多选，单份失败不影响后续导入', async () => {
+    await step('普通入口和多选栏都能多选文件，单份失败不影响后续导入', async () => {
       const cardFile = name => ({ name: name + '.json', mimeType: 'application/json',
         buffer: Buffer.from(JSON.stringify({ spec: 'chara_card_v2', spec_version: '2.0',
           data: { name, description: '批量导入验收', first_mes: '你好。' } })) })
       const first = cardFile('批量验收甲'), second = cardFile('批量验收乙'), third = cardFile('批量验收丙')
-      await page.getByRole('button', { name: /选择人物卡.*新开游玩/ }).click()
-      const picker = page.getByRole('dialog', { name: '选择人物卡开始游玩' })
+      await page.getByRole('button', { name: /选择人物卡.*新开游玩|Select Character Card.*New Playthrough/ }).click()
+      const picker = page.getByRole('dialog', { name: /^(?:选择人物卡开始游玩|Select a Character Card to start playing)$/ })
       async function choose(label, files) {
         const [chooser] = await Promise.all([
           page.waitForEvent('filechooser'),
@@ -413,7 +498,7 @@ try {
       await summary.filter({ hasText: '失败文件：损坏.json' }).waitFor()
       await picker.getByText('批量验收甲', { exact: true }).waitFor()
       await picker.getByText('批量验收乙', { exact: true }).waitFor()
-      await picker.getByRole('button', { name: '批量管理', exact: true }).click()
+      await picker.getByRole('button', { name: '多选', exact: true }).click()
       await choose('批量导入', [second, third])
       await picker.getByRole('status').filter({ hasText: '已导入 1 张，1 个文件失败' })
         .filter({ hasText: '失败文件：批量验收乙.json' }).waitFor()
@@ -425,17 +510,58 @@ try {
     delete report.currentStep
     break scenario
   }
+  if (stageUserSwitch) {
+    const stageRpc = (method, args = {}) => page.evaluate(async ({method, args}) => (await fetch('/api/dsh-tavern/' + method, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args)
+    })).json(), {method, args})
+    const stageButton = page.locator('.fork-gal-toggle').getByText('舞台', {exact:true})
+    async function openCard(name) {
+      await page.getByRole('button', { name: /选择人物卡.*新开游玩/ }).click()
+      await page.getByRole('dialog', { name: '选择人物卡开始游玩' }).getByText(name, { exact: true }).click()
+    }
+    await step('启动时舞台关闭，传统卡默认保持普通聊天', async () => {
+      assert.equal((await stageRpc('getStageRuntimeStatus')).status, 'disabled')
+      await openCard('E2E 传统人物卡')
+      await page.getByRole('tab', {name:'本局设置'}).click()
+      await page.getByText('未开启', {exact:true}).waitFor()
+      assert.equal((await stageRpc('getStageRuntimeStatus')).status, 'disabled')
+    })
+    await step('舞台卡开局时自动加载舞台', async () => {
+      await openCard('E2E 奖励验收')
+      await stageButton.waitFor()
+      assert.equal((await stageRpc('getStageRuntimeStatus')).status, 'ready')
+    })
+    await step('本次停用后，重启并打开舞台卡再次开启', async () => {
+      assert.equal((await stageRpc('setStageEnabled', {enabled:false})).status, 'disabled')
+      await stageButton.waitFor({state:'hidden'})
+      await restartServer()
+      await stageButton.waitFor()
+      assert.equal((await stageRpc('getStageRuntimeStatus')).status, 'ready')
+    })
+    await step('传统卡可从本局设置手动开启舞台', async () => {
+      await openCard('E2E 传统人物卡')
+      await page.getByRole('tab', {name:'本局设置'}).click()
+      await page.getByText('未开启', {exact:true}).waitFor()
+      await page.getByRole('button', {name:'打开舞台设置'}).click()
+      await page.getByRole('button', {name:'启用舞台（对话气泡）'}).click()
+      await stageButton.waitFor()
+    })
+    assert.deepEqual(errors, [])
+    report.status = 'passed'
+    delete report.currentStep
+    break scenario
+  }
   if (restoredSave) await step('打开存档中的这局游戏', async () => {
     const history = page.locator('.dsh-tavern-history-group-toggle').filter({ hasText: report.card || 'E2E 奖励验收' })
     await history.filter({ visible: true }).first().waitFor()
     if (!await page.locator('.dsh-tavern-side-row-name').first().isVisible().catch(() => false)) await history.first().click()
     await page.locator('.dsh-tavern-side-row-name').first().click()
-    await page.getByRole('textbox', { name: /发消息|Message/ }).waitFor()
+    await page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ }).waitFor()
   })
   else await step('通过界面选择角色卡并新开一局', async () => {
     await page.getByRole('button', { name: /选择人物卡.*新开游玩/ }).click()
     await page.getByText(report.card || 'E2E 奖励验收', { exact: true }).first().click()
-    await page.getByRole('textbox', { name: /发消息|Message/ }).waitFor()
+    await page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ }).waitFor()
     await page.getByRole('dialog', { name: '选择人物卡开始游玩' }).waitFor({ state: 'hidden' })
     if (inlineOpeningScenario) return
     if (process.argv.includes('--real-gameplay')) return
@@ -461,6 +587,9 @@ try {
       await previous.click()
       await nav.getByText('2 / 3').waitFor()
       await waitForVisibleStoryText('第二条路线。')
+      await openStatus()
+      await page.frameLocator('.dsh-tavern-status-runtime iframe:not([aria-hidden="true"])')
+        .locator('#e2e-gold').filter({ hasText: /^金币：30$/ }).waitFor()
       assert.equal((await savedChat()).id, original.id)
     })
     await step('本局设置改名后立即刷新开场，重载和模型请求继续使用新称呼', async () => {
@@ -475,7 +604,7 @@ try {
       await openStatus()
       await page.frameLocator('.dsh-tavern-status-runtime iframe:not([aria-hidden="true"])')
         .locator('#e2e-gold').filter({ hasText: /^金币：30$/ }).waitFor()
-      const composer = page.getByRole('textbox', { name: /发消息|Message/ })
+      const composer = page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
       await composer.fill('领取任务奖励')
       await composer.press('Enter')
       await waitForVisibleStoryText('你获得了十枚金币。')
@@ -521,7 +650,7 @@ try {
       assert.deepEqual((await savedChat()).messages,original,'换强调色只改变展示，不改写存档')
     })
   } else if (process.argv.includes('--truncation')) {
-    const composer = () => page.getByRole('textbox', { name: /发消息|Message/ })
+    const composer = () => page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
     const probe = async name => {
       await page.screenshot({ path: join(output, name + '.png'), fullPage: true })
       const chat = await savedChat()
@@ -551,7 +680,7 @@ try {
     }
   } else if (process.argv.includes('--filter-midstream')) {
     // Moderation stops repeat for the same request: the failed tail must offer a way out besides replaying.
-    const composer = () => page.getByRole('textbox', { name: /发消息|Message/ })
+    const composer = () => page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
     const tail = () => page.locator('.dsh-tavern-error-controls').filter({ visible: true }).last()
     const settled = () => page.getByText('后台结算已完成').last().waitFor({ timeout: 60000 }).catch(() => {})
     const replies = async () => (await savedChat()).messages.filter(m => m.role === 'assistant').length
@@ -611,7 +740,7 @@ try {
   } else if (process.argv.includes('--send-during-settlement')) {
     // A reload followed by an immediate send must not fail while the previous round still settles.
     await step('结算未完成时刷新并立即发送下一条消息', async () => {
-      const composer = () => page.getByRole('textbox', { name: /发消息|Message/ })
+      const composer = () => page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
       await composer().fill('领取任务奖励'); await composer().press('Enter')
       await page.getByText('你获得了十枚金币。').first().waitFor()
       await page.reload()
@@ -626,7 +755,7 @@ try {
     })
   } else if (process.argv.includes('--refusal')) {
     await step('模型回复拒绝语时，正文下方说明不是酒馆故障', async () => {
-      const composer = page.getByRole('textbox', { name: /发消息|Message/ })
+      const composer = page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
       await composer.fill('E2E_REFUSE_TEXT 继续'); await composer.press('Enter')
       const notice = page.locator('.dsh-tavern-refusal-notice').filter({ hasText: '模型拒绝继续这段剧情' })
       await notice.waitFor()
@@ -639,7 +768,7 @@ try {
       await page.getByText('后台结算已完成').first().waitFor({ timeout: 60000 }).catch(() => {})
     })
     await step('服务商内容审核拦截时，报错旁说明不是酒馆故障', async () => {
-      const composer = page.getByRole('textbox', { name: /发消息|Message/ })
+      const composer = page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
       await composer.fill('E2E_CONTENT_FILTER 继续'); await composer.press('Enter')
       const label = page.locator('.dsh-tavern-error-controls').filter({ hasText: '内容审核拦截了这一轮回复' })
       await label.waitFor()
@@ -706,6 +835,10 @@ try {
   // 舞台设置 › 基础设置 does.
   const setCardStage = async stage => page.evaluate(async ({stage,packId}) => {
     const rpc = async (method, args) => (await fetch('/api/dsh-tavern/' + method, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args) })).json()
+    if ((await rpc('getStageRuntimeStatus', {})).status !== 'ready') {
+      const workbench = await rpc('prepareStageWorkbench', {})
+      if (workbench.status !== 'ready') throw new Error(workbench.error || '舞台配置未就绪')
+    }
     const card = await rpc('getCardAssetBindings', { path: 'cards/e2e.json' })
     const extension = card.extension || { assetBindings: { boundPackIds: [] } }
     const saved = await rpc('saveCardAssetBindings', { path: 'cards/e2e.json', expectedRevision: card.revision,
@@ -717,16 +850,16 @@ try {
     await setTavernSettings({ storyInputToolCall: true, storyOutputToolCall: true })
     await setCardStage({ enabled: true })
     await page.goto(chatUrl)
-    await page.getByRole('textbox', { name: /发消息|Message/ }).waitFor()
+    await page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ }).waitFor()
   })
   if (castScenario && stageIsolation !== 'absent') await step('开启对话头像', async () => {
     const chatUrl = page.url()
     await setCardStage((stageAudioLifecycle||stageDirectorFault)?{enabled:true}:{dialogue:true})
     await page.goto(chatUrl)
-    await page.getByRole('textbox', { name: /发消息|Message/ }).waitFor()
+    await page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ }).waitFor()
   })
-  await step('玩一轮，确认正文、金币与人物姿势', async () => {
-    const composer = page.getByRole('textbox', { name: /发消息|Message/ })
+  await step('玩一轮，确认正文与金币结算状态', async () => {
+    const composer = page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
     await composer.fill('领取任务奖励')
     await composer.press('Enter')
     await inspectScreen()
@@ -846,7 +979,7 @@ try {
         await page.locator('.fork-gal-stage').waitFor({state:'detached'})
         assert.equal(await page.locator('[data-plugin-css^="dsh-tavern-stage/"], .fork-gal-mount').count(),0)
         assert.equal(await page.getByRole('button',{name:'舞台',exact:true}).count(),0)
-        const input=page.getByRole('textbox',{name:/发消息|Message/})
+        const input=page.getByRole('textbox',{name:/下一步行动|Next action|发消息|Message/})
         await input.fill('热停用期间保留的草稿')
         if(stageServerLifecycle) {
           const readKinds=()=>page.evaluate(async()=> (await fetch('/api/dsh-tavern/getStagePerformanceKinds',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json())
@@ -897,7 +1030,7 @@ try {
         assert.deepEqual((await savedChat()).messages.map(({role,text,turn,variables})=>({role,text,turn,variables})),preserved,'舞台故障不能修改剧情和变量')
         await page.getByRole('button',{name:/选择人物卡.*新开游玩/}).click()
         await page.locator('.dsh-tavern-picker-overlay').getByText('E2E 奖励验收',{exact:true}).click()
-        await page.getByRole('textbox',{name:/发消息|Message/}).waitFor()
+        await page.getByRole('textbox',{name:/下一步行动|Next action|发消息|Message/}).waitFor()
         await page.waitForFunction(()=>document.querySelectorAll('.dsh-tavern-side-row').length===2)
         assert.equal(await page.locator('[data-stage-failure]').count(),0)
         await openStatus()
@@ -913,25 +1046,11 @@ try {
       }
       await page.locator('.fork-gal-stage').waitFor({ state: 'hidden' })
       }
-      if(stageUserSwitch) {
-        await page.getByRole('button',{name:'设置',exact:true}).click()
-        await page.getByText('Settings',{exact:true}).click()
-        await page.getByRole('button',{name:'舞台',exact:true}).last().click()
-        await page.getByRole('button',{name:'停用舞台',exact:true}).click()
-        await page.getByRole('button',{name:'启用舞台',exact:true}).waitFor()
-        await page.waitForFunction(()=>!document.querySelector('[data-plugin-css^="dsh-tavern-stage/"], .fork-gal-mount'))
-        await page.screenshot({path:join(output,'stage-disabled-settings.png'),fullPage:true})
-        assert.equal(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('dsh-tavern:error-history:v1')||'[]').some(row=>row.source==='对白气泡')),false,'停用舞台不能触发对白气泡错误')
-        report.userDisabledStage=true
-        await restartServer()
-        assert.equal(await page.getByRole('button',{name:'舞台',exact:true}).count(),0)
-        report.userDisableSurvivedRestart=true
-      }
       if(stageAudioLifecycle){
         await page.waitForFunction(()=>window.__stageAudioProbe().looping===0)
         report.audioStoppedOnExit=true
       }
-      const composer = page.getByRole('textbox', { name: /发消息|Message/ })
+      const composer = page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
       const priorReplies=(await savedChat()).messages.filter(row=>row.role==='assistant'&&!row.greeting).length
       await composer.fill('领取任务奖励')
       await composer.press('Enter')
@@ -964,15 +1083,7 @@ try {
       assert.deepEqual(errors, [], '舞台切换不得产生未捕获异常')
       assert.equal(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('dsh-tavern:error-history:v1')||'[]').some(row=>row.source==='对白气泡')),false,'普通正文不能依赖舞台视图就绪')
       await page.screenshot({ path: join(output, 'chat-after-stage.png'), fullPage: true })
-      if(stageAudioFault || stageMediaFault || stageUserSwitch || stageRpcFault || stageRenderFault || stageIsolation === 'activation') {
-        if(stageUserSwitch) {
-          await page.getByRole('button',{name:'设置',exact:true}).click()
-          await page.getByText('Settings',{exact:true}).click()
-          await page.getByRole('button',{name:'舞台',exact:true}).last().click()
-          await page.getByRole('button',{name:'启用舞台',exact:true}).click()
-          await page.getByRole('button',{name:'停用舞台',exact:true}).waitFor()
-          await restartServer()
-        }
+      if(stageAudioFault || stageMediaFault || stageRpcFault || stageRenderFault || stageIsolation === 'activation') {
         await page.unroute('**/plugins/**')
         if(stageMediaFault)await page.unroute('**/api/dsh-asset-library/v2/lease/*/media')
         if(stageRpcFault)await page.unroute('**/api/dsh-tavern/getStageDirection')
@@ -1201,7 +1312,7 @@ try {
       if (await candidates.getByTitle('展开行动列表', { exact: true }).isVisible()) await candidates.getByTitle('展开行动列表', { exact: true }).click()
       // Picking a candidate appends it to the input directly.
       await page.getByRole('button', { name: /再次领取奖励/ }).click()
-      const composer = page.getByRole('textbox', { name: /发消息|Message/ })
+      const composer = page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
       assert.equal(await composer.innerText(), '再次领取奖励')
       await composer.press('Enter')
       // A script reply briefly keeps a second, hidden copy of its body mounted.
@@ -1331,16 +1442,15 @@ try {
       assert.equal(row.mvu.receipt.status, 'updated', label + '：应完成结算')
       return { row, ms: Date.now() - begun }
     }
-    // A hidden tab hands its game to the server once its last visible report ages out.
+    // A hidden idle tab stays lazy and does not fork a server runtime until work arrives.
     await page.evaluate(() => {
       Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' })
       document.dispatchEvent(new Event('visibilitychange'))
     })
-    const hiddenDeadline = Date.now() + 60000
-    while (starts() === 0 && Date.now() < hiddenDeadline) await pause(500)
-    assert.ok(starts() > 0, '页面切到后台后应启动服务端运行时')
     await pause(30000)
+    assert.equal(starts(), 0, '页面切到后台且空闲时不应启动服务端运行时')
     const hidden = await resettle(latest.mvu, '页面在后台')
+    assert.ok(starts() > 0, '后台页面出现待结算任务后应按需启动服务端运行时')
     await page.goto('about:blank')
     const closed = await resettle(hidden.row.mvu, '页面关闭')
     report.serverScripts = { hiddenSettleMs: hidden.ms, closedSettleMs: closed.ms }
@@ -1433,15 +1543,16 @@ try {
     if(captured?.profile)await writeFile(join(output,'browser.cpuprofile'),JSON.stringify(captured.profile))
   }
   // Read-only evidence, independent of the status iframe and its UI assertions.
-  const chat = process.argv.includes('--settlement-performance') || storyWriteScenario || batchImportScenario ? null : await savedChat().catch(error => { report.savedStateError = String(error.message || error); return null })
+  const chat = process.argv.includes('--settlement-performance') || startupSmokeScenario || storyWriteScenario || workbenchForkScenario || batchImportScenario ? null : await savedChat().catch(error => { report.savedStateError = String(error.message || error); return null })
   if (chat) await writeFile(join(output, 'saved-state.json'), JSON.stringify({ id: chat.id, posture: chat.posture, contextCompaction: chat.contextCompaction, timeline: chat.timeline,
     messages: chat.messages.map(message => ({ role: message.role, text: message.sourceText ?? message.text, turn: message.turn, variables: message.variables, mvu: message.mvu, ...(displayScenario ? {tavernPluginData:message.tavernPluginData} : {}) })) }, null, 2))
   await context?.tracing.stop({ path: join(output, 'trace.zip') }).catch(() => {})
   await browser?.close()
-  if (child && child.exitCode === null) {
+  if (child && !serverExited()) {
+    const exit = new Promise(resolve => child.once('exit', resolve))
     child.kill('SIGTERM')
-    await Promise.race([new Promise(resolve => child.once('exit', resolve)), pause(1000)])
-    if (child.exitCode === null) child.kill('SIGKILL')
+    await Promise.race([exit, pause(1000)])
+    if (!serverExited()) child.kill('SIGKILL')
   }
   report.ms = Date.now() - started; report.errors = errors
   await writeFile(join(output, 'server.log'), log.replace(/token=[^\s&]+/g, 'token=REDACTED'))

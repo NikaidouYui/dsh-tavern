@@ -7,10 +7,10 @@ const source = await readFile(new URL('../tavern-plugin/lib/client.js', import.m
 const start = source.indexOf('function createTavernUiExtensions()')
 const factory = source.slice(start, source.indexOf('const tavernUiExtensions = createTavernUiExtensions()', start))
 
-function load() {
+function load(extra = {}) {
   const context = {
     React: { createElement: (type, props, ...children) => ({ type, props, children }) },
-    tavernPluginBoundary: () => 'Boundary', tavernPluginAllowed: () => true, DshUi: { IconPuzzleOutlineRegular: 'PluginIcon' }
+    tavernPluginBoundary: () => 'Boundary', tavernPluginAllowed: () => true, DshUi: { IconPuzzleOutlineRegular: 'PluginIcon' }, ...extra
   }
   return vm.runInNewContext(factory + '; createTavernUiExtensions()', context)
 }
@@ -29,7 +29,7 @@ test('插件面板：注册为当前游戏的侧栏页，卸载时移除；没�
   const disposeKeep = plugin.registerPanel({ id: 'sticky', title: '常驻', keepMounted: true, render: () => 'sticky' })
   assert.equal(tabs.get('tavern-plugin:memory-plugin:sticky').keepMounted, true, '显式声明 keepMounted: true 时透传保留')
   disposeKeep()
-  assert.equal(ui.service.apiVersion, 10)
+  assert.equal(ui.service.apiVersion, 11)
   const rendered = tab.component({ scope: { sessionId: 'game-1' } })
   assert.equal(rendered.type, 'Boundary')
   assert.equal(seen.length, 0, '渲染回调由边界内的子组件执行')
@@ -40,6 +40,98 @@ test('插件面板：注册为当前游戏的侧栏页，卸载时移除；没�
   assert.throws(() => plugin.registerPanel({ id: 'Bad Id', title: 'x', render() {} }), /id/)
   dispose()
   assert.equal(tabs.size, 0)
+})
+
+test('插件面板：订阅卡插件作用域与当前卡路径，作用域未加载时不误报另一张人物卡', () => {
+  let scopes = null
+  let currentCardPath = ''
+  const subscribed = []
+  const ui = load({
+    React: {
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useCallback: fn => fn,
+      useSyncExternalStore: (subscribe, getSnapshot) => {
+        const stop = subscribe(() => {})
+        subscribed.push({ stop, value: getSnapshot() })
+        return getSnapshot()
+      }
+    },
+    useTavernCardPluginScopes: () => scopes,
+    tavernPluginAllowed: (owner, gameId) => {
+      if (!scopes) return false
+      const cards = scopes[owner]
+      if (!Array.isArray(cards)) return true
+      return Boolean(gameId && currentCardPath && cards.includes(currentCardPath))
+    },
+    liveTavernView: {
+      subscribe(sessionId, _listener, paths, options) {
+        subscribed.push({ sessionId, paths, options })
+        return () => {}
+      },
+      getSnapshot() {
+        return { view: currentCardPath ? { card: { path: currentCardPath } } : null }
+      }
+    }
+  })
+  const tabs = new Map()
+  ui.attachHost({ betterSidebar: { registerTab(tab) { tabs.set(tab.id, tab); return () => tabs.delete(tab.id) } } })
+  const plugin = Object.assign(Object.create(ui.service), { ctx: { fiber: { name: 'story-compass' } } })
+  plugin.registerPanel({ id: 'compass', title: '剧情罗盘', render: ({ gameId }) => 'compass:' + gameId })
+  const tab = tabs.get('tavern-plugin:story-compass:compass')
+
+  assert.equal(tab.component({ scope: { sessionId: 'game-1' } }), null, '作用域未加载完时不应误报另一张人物卡')
+  assert.deepEqual(JSON.parse(JSON.stringify(subscribed[0])), { sessionId: 'game-1', paths: [['card']], options: { deferLoad: true } })
+
+  scopes = {}
+  const globalRendered = tab.component({ scope: { sessionId: 'game-1' } })
+  assert.equal(globalRendered.type, 'Boundary', '作用域加载完成后全局插件应正常渲染')
+
+  scopes = { 'story-compass': ['cards/hero.json'] }
+  const wrongCard = tab.component({ scope: { sessionId: 'game-1' } })
+  assert.match(wrongCard.children[0], /这是另一张人物卡的插件面板/)
+
+  currentCardPath = 'cards/hero.json'
+  const rightCard = tab.component({ scope: { sessionId: 'game-1' } })
+  assert.equal(rightCard.type, 'Boundary', '当前卡路径匹配后卡内插件应正常渲染')
+})
+
+test('舞台专用面板无需侧栏，保留全屏尺寸并在卸载时移除', () => {
+  const ui = load({tavernCardPluginScopes:{get:()=>({'table-plugin':['card-1']})}})
+  const plugin = Object.assign(Object.create(ui.service), {ctx:{fiber:{name:'table-plugin'}}})
+  const render = () => null
+  for (const host of [{betterSidebar:{registerTab() { assert.fail('舞台专用面板不应注册侧栏') }}}, {}]) {
+    ui.attachHost(host)
+    const dispose = plugin.registerPanel({id:'table', title:'牌桌', render, stage:true, stageOnly:true, stageSize:'full'})
+    const panel = ui.stagePanel('game-1', 'table-plugin', 'table')
+    assert.equal(panel.title, '牌桌')
+    assert.equal(panel.stageSize, 'full')
+    assert.equal(panel.render, render)
+    dispose()
+    assert.equal(ui.stagePanel('game-1', 'table-plugin', 'table'), null)
+  }
+})
+
+test('插件面板拒绝拼错尺寸和未开放舞台的选项', () => {
+  const ui = load({TypeError})
+  const plugin = Object.assign(Object.create(ui.service), {ctx:{fiber:{name:'table-plugin'}}})
+  const panel = {id:'table', title:'牌桌', render() {}}
+  for (const options of [{stage:true, stageSize:'fullscreen'}, {stage:true, stageOnly:'yes'}, {stageSize:'window'}, {stage:false, stageOnly:false}, {stage:true, roundAction:'go'}, {roundAction() {}}]) {
+    assert.throws(() => plugin.registerPanel({...panel, ...options}), TypeError)
+  }
+})
+
+test('舞台面板的轮末按钮：只列出这局卡自带的插件面板，卸载后不再出现', () => {
+  const ui = load({tavernCardPluginScopes:{get:()=>({'journey':['card-1']})}})
+  const plugin = name => Object.assign(Object.create(ui.service), {ctx:{fiber:{name}}})
+  ui.attachHost({})
+  const roundAction = () => null
+  const dispose = plugin('journey').registerPanel({id:'map', title:'地图', render() {}, stage:true, stageOnly:true, roundAction})
+  plugin('other').registerPanel({id:'map', title:'地图', render() {}, stage:true, stageOnly:true, roundAction})
+  plugin('journey').registerPanel({id:'plain', title:'普通', render() {}, stage:true, stageOnly:true})
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.stageRoundActions('game-1').map(row => [row.owner, row.id]))), [['journey', 'map']])
+  assert.equal(ui.stageRoundActions('game-1')[0].roundAction, roundAction)
+  dispose()
+  assert.equal(ui.stageRoundActions('game-1').length, 0)
 })
 
 function loadWith(extra) {
@@ -68,12 +160,16 @@ function loadCardGrid() {
   assert.ok(start >= 0 && end > start)
   const stored = new Map()
   const h = (type, props, ...children) => ({ type, props, children: children.flat() })
-  const List = vm.runInNewContext(source.slice(start, end) + '; TavernCardList', {
+  const shown = []
+  const loaded = vm.runInNewContext(source.slice(start, end) + '; ({ TavernCardList, useTavernCardGridColumns })', {
     React: { createElement: h, Fragment: 'Fragment', useState: init => [typeof init === 'function' ? init() : init, () => {}] },
     Switch: 'Switch', EmptyState: 'EmptyState',
+    // main.js: the cover address (a cover changed on this page adds its revision; none here)
+    tavernCardImageUrl: path => '/api/dsh-tavern/card-image?path=' + encodeURIComponent(path),
+    packUi: { Glyph: 'Glyph', useContextMenu: ({ content }) => ({ target: content ? { 'data-hold-menu': true } : {}, trigger: {}, layer: content ? 'layer' : null, show: el => shown.push(el) }) },
     window: { localStorage: { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) } }
   })
-  return { List, stored }
+  return { List: loaded.TavernCardList, useColumns: loaded.useTavernCardGridColumns, stored, shown }
 }
 
 test('人物卡库、游玩和工作台始终使用同一宫格，旧列表偏好和插件偏好均不恢复列表', () => {
@@ -123,39 +219,52 @@ test('人物卡库、游玩和工作台始终使用同一宫格，旧列表偏�
   assert.equal(input.selecting, false)
   input.open(cards[1].path)
   assert.deepEqual(opened, cards.map(card => card.path))
+  // Ctrl / Shift + click starts selecting with that card instead of opening it.
+  const begun = []
+  input = List({ ...props('library'), batch: { managing: false, begin: paths => begun.push(paths) } }).props.input
+  input.open(cards[0].path, { ctrlKey: true }); input.open(cards[1].path, { shiftKey: true })
+  assert.deepEqual(JSON.parse(JSON.stringify(begun)), [[cards[0].path], [cards[1].path]])
+  assert.equal(opened.length, 2)
 })
 
-test('人物卡宫格保留列数、封面、名称、动作、坏卡禁用及空结果', () => {
-  const { List, stored } = loadCardGrid()
-  const cards = [{ path: '甲.png', name: '甲', hasImage: true, script: { title: '剧本一' } }, { path: '乙.json', name: '乙', readError: '坏了' }]
-  const props = place => ({ place, cards, open() {}, menu: card => 'menu:' + card.name, mention: card => '@' + card.name })
+test('人物卡宫格保留列数、封面、名称、标签、收藏、菜单、坏卡禁用及空结果', () => {
+  const { List, useColumns, stored, shown } = loadCardGrid()
+  const cards = [{ path: '甲.png', name: '甲', hasImage: true, script: { title: '剧本一' }, tags: ['同人', '待玩'], starred: true }, { path: '乙.json', name: '乙', readError: '坏了' }]
+  const props = place => ({ place, cards, columns: 4, open() {}, menu: card => close => 'menu:' + card.name, mention: card => '@' + card.name })
   const viewOf = (place, extra) => { const element = List({ ...props(place), ...extra }); return element.type(element.props) }
-  let [toolbar, grid] = viewOf('library').children
+  const tiles = view => view.children[0].children.map(item => item.type(item.props))
+  const grid = viewOf('library').children[0]
   assert.equal(grid.props.className, 'dsh-tavern-card-grid')
   assert.equal(grid.props.style['--dsh-tavern-card-grid-cols'], '4')
-  const columns = toolbar.children[1].children
-  assert.deepEqual(columns.map(button => button.props['aria-pressed']), [false, false, true, false, false])
-  assert.equal(toolbar.children[2].children[0], '2 张')
-  const [first, second] = grid.children
-  assert.equal(first.children[0].props.title, '甲\n文件：甲.png\n剧本：剧本一\n未分组')
+  const [first, second] = tiles(viewOf('library'))
+  assert.equal(first.props.className, 'dsh-tavern-card-grid-item has-corner starred')
+  assert.equal(first.props['data-hold-menu'], true, '右键和长按在整张卡上打开菜单')
+  assert.equal(first.children[0].props.title, '甲\n文件：甲.png\n剧本：剧本一\n标签：同人、待玩\n已收藏')
   assert.equal(second.children[0].props.title, '坏了')
-  assert.deepEqual(first.children[2].children, ['@甲', 'menu:甲'])
-  columns[1].props.onClick()
-  assert.equal(stored.get('dsh-tavern-card-grid-cols-library'), '3')
-  ;[toolbar, grid] = viewOf('play').children
-  assert.equal(grid.props.className, 'dsh-tavern-card-grid dense')
-  assert.equal(grid.children[1].children[0].props.disabled, true)
-  assert.equal(viewOf('workbench').children[1].children[1].children[0].props.disabled, false, '坏卡仍可进入工作台修复')
+  const band = first.children[1]
+  assert.deepEqual(band.children[0].children.map(tag => tag.children[0]), ['同人', '待玩'])
+  // @ and ⋯: the bottom-right corner, not the top band
+  assert.equal(band.children.length, 1)
+  assert.equal(first.children[2], null, '不在多选时没有勾')
+  const corner = first.children[3]
+  assert.equal(corner.children[0], '@甲')
+  corner.children[1].props.onClick({ stopPropagation() {}, currentTarget: 'more-button' })
+  assert.deepEqual(shown, ['more-button'])
+  assert.equal(first.children[4], 'layer')
+  assert.equal(viewOf('play', { columns: 5 }).children[0].props.className, 'dsh-tavern-card-grid dense')
+  assert.equal(tiles(viewOf('play'))[1].children[0].props.disabled, true)
+  assert.equal(tiles(viewOf('workbench'))[1].children[0].props.disabled, false, '坏卡仍可进入工作台修复')
+  assert.ok(tiles(viewOf('library', { busy: true })).every(card => card.children[0].props.disabled))
+  assert.equal(viewOf('library', { cards: [] }).props.text, '没有匹配的人物卡')
+  // the toolbar's − n ＋: remembered per place, kept within 2–6, the plugin's old key still read
   stored.set('tavern-card-grid-cols-play', '5')
-  assert.equal(viewOf('play').children[1].props.style['--dsh-tavern-card-grid-cols'], '5')
-  for (const [saved, expected] of [['2.6', '3'], ['99', '6'], ['-1', '2'], ['invalid', '6']]) {
+  assert.equal(useColumns('play')[0], 5)
+  for (const [saved, expected] of [['2.6', 3], ['99', 6], ['-1', 2], ['invalid', 6]]) {
     stored.set('dsh-tavern-card-grid-cols-play', saved)
-    assert.equal(viewOf('play').children[1].props.style['--dsh-tavern-card-grid-cols'], expected)
+    assert.equal(useColumns('play')[0], expected)
   }
-  assert.ok(viewOf('library', { busy: true }).children[1].children.every(card => card.children[0].props.disabled))
-  const empty = viewOf('library', { cards: [] })
-  assert.equal(empty.children[0].children[2].children[0], '0 张')
-  assert.equal(empty.children[1].props.text, '没有匹配的人物卡')
+  useColumns('library')[1](9)
+  assert.equal(stored.get('dsh-tavern-card-grid-cols-library'), '6')
 })
 
 test('人物卡库的重名显示后缀不改变打开、菜单和提及操作的原始卡片', () => {
@@ -199,7 +308,7 @@ test('工作台修改、温和改写和 MVU 转换使用筛选后的共享宫格
   }
 })
 
-test('人物卡封面加载失败时保持宫格尺寸并显示名字首字，缺封面和未命名卡也可用', () => {
+test('人物卡封面加载失败时保持宫格尺寸并显示整个卡名，缺封面和未命名卡也可用', () => {
   const start = source.indexOf('function TavernCardGridCover(props)')
   const end = source.indexOf('function TavernCardGrid(props)', start)
   let failed = false
@@ -217,8 +326,8 @@ test('人物卡封面加载失败时保持宫格尺寸并显示名字首字，�
   tree = Cover({ card })
   assert.equal(tree.type, 'span')
   assert.equal(tree.props.className, 'dsh-tavern-card-grid-cover placeholder')
-  assert.equal(tree.children[0], '甲')
-  assert.equal(Cover({ card: { name: '乙', imageUrl: '' } }).children[0], '乙')
+  assert.equal(tree.children[0], '✨甲')
+  assert.equal(Cover({ card: { name: '乙：卷土重来', imageUrl: '' } }).children[0], '乙：卷土重来')
   assert.equal(Cover({ card: { name: '', imageUrl: '' } }).children[0], '?')
 })
 
@@ -334,6 +443,7 @@ test('状态分节与正文视图：注册校验；正文视图拿到 Tavern 自
   let input = null
   plugin.registerTurnView({ id: 'bubble', label: '气泡', render: value => { input = value; return value.settled ? ['wrapped', value.children] : null } })
   plugin.registerStatusSection({ id: 'scene', title: '当前场景', render: ({ gameId }) => 'scene:' + gameId })
+  plugin.registerStatusSection({ id: 'hidden', title: '隐藏标题', render: () => null })
   assert.throws(() => plugin.registerTurnView({ id: 'bubble', label: '重复', render() {} }), /已注册/)
   assert.throws(() => plugin.registerStatusSection({ id: 'Bad', title: 'x', render() {} }), /id/)
   assert.throws(() => plugin.registerStatusSection({ id: 'x', title: '', render() {} }), /title/)
@@ -349,24 +459,70 @@ test('状态分节与正文视图：注册校验；正文视图拿到 Tavern 自
   })
   const choice = view.useTavernTurnView('game-1')
   assert.equal(choice.view.label, '气泡')
-  const tree = view.tavernTurnViewElement(choice.view, { gameId: 'game-1', turn: 3, settled: true, streaming: false, text: 't', lines: [] }, 'tavern-body')
+  const tree = view.tavernTurnViewElement(choice, { gameId: 'game-1', turn: 3, settled: true, streaming: false, text: 't', lines: [] }, 'tavern-body')
   assert.equal(tree.type, 'Boundary')
   const inner = tree.children[0]
   const result = inner.type(inner.props)
   assert.equal(result[0], 'wrapped')
   assert.equal(input.children.children[0], 'tavern-body', 'children 是 Tavern 自己的渲染')
-  const streaming = view.tavernTurnViewElement(choice.view, { settled: false }, 'tavern-body')
+  const streaming = view.tavernTurnViewElement(choice, { settled: false }, 'tavern-body')
   assert.equal(streaming.children[0].type(streaming.children[0].props).children[0], 'tavern-body', '返回 null 时用内置')
   assert.equal(view.tavernTurnViewElement(null, {}, 'tavern-body'), 'tavern-body')
 
   const page = view.TavernPluginStatusSections({ sessionId: 'game-1' })
-  const [turnSwitch, section] = page.children
+  const [turnSwitch, sectionBoundary, hiddenBoundary] = page.children
   assert.equal(turnSwitch.children[0].children[0], '正文样式')
+  const content = sectionBoundary.children[0]
+  const section = content.type(content.props)
   assert.equal(section.children[0].children[0], '当前场景')
-  const content = section.children[1].children[0]
-  assert.equal(content.type(content.props), 'scene:game-1')
+  assert.equal(section.children[1], 'scene:game-1')
+  assert.equal(hiddenBoundary.children[0].type(hiddenBoundary.children[0].props), null)
+
+  plugin.registerTurnView({ id: 'after', label: '附加内容', placement: 'after', render: value => {
+    assert.equal(value.children, null)
+    return '附加正文'
+  } })
+  choice.choose('dsh-tavern:builtin')
+  const builtin = view.useTavernTurnView('game-1')
+  assert.equal(builtin.view, null)
+  assert.deepEqual(Array.from(builtin.views, entry => entry.label), ['气泡'])
+  const appended = view.tavernTurnViewElement(builtin, { gameId: 'game-1', turn: 3, settled: true }, 'tavern-body')
+  const [body, after] = appended.children
+  assert.equal(body, 'tavern-body')
+  assert.equal(after.type, 'Boundary')
+  assert.equal(after.children[0].type(after.children[0].props), '附加正文')
 })
 
+test('舞台设置页 registerStageSettings：注册校验；只列出这局可用插件的页，按注册顺序；页在插件自己的边界里拿到 gameId、compact 和 Items；卸载后移除', () => {
+  const ui = loadWith({})
+  const owner = name => { const plugin = { ctx: { fiber: { name } } }; Object.setPrototypeOf(plugin, ui.service); return plugin }
+  const card = owner('dsh-card-werewolf'), other = owner('dsh-card-other')
+  const render = props => 'page:' + props.gameId + ':' + props.compact + ':' + props.Items
+  const stop = card.registerStageSettings({ id: 'game', title: ' 狼人杀 ', render })
+  other.registerStageSettings({ id: 'game', title: '别的卡', render() {} })
+  assert.throws(() => card.registerStageSettings({ id: 'game', title: '重复', render() {} }), /已注册/)
+  assert.throws(() => card.registerStageSettings({ id: 'Bad', title: 'x', render() {} }), /id/)
+  assert.throws(() => card.registerStageSettings({ id: 'x', title: '一二三四五六七八九十一二三', render() {} }), /title/)
+  assert.throws(() => card.registerStageSettings({ id: 'x', title: 'x' }), /render/)
+
+  const start = source.indexOf('function useTavernStagePluginSettings')
+  const code = source.slice(start, source.indexOf('async function findTavernStagePluginPanel', start))
+  const h = (type, props, ...children) => ({ type, props, children: children.flat() })
+  const view = vm.runInNewContext(code + '; ({ useTavernStagePluginSettings, TavernStagePluginSettings })', {
+    React: { createElement: h }, useTavernUiExtensions() {}, tavernUiExtensions: ui, tavernPluginBoundary: () => 'Boundary',
+    tavernPluginAllowed: (plugin, gameId) => plugin === 'dsh-card-werewolf' && gameId === 'wolf-game'
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(view.useTavernStagePluginSettings('wolf-game'))), [{ key: 'dsh-card-werewolf:game', title: '狼人杀' }])
+  assert.deepEqual(JSON.parse(JSON.stringify(view.useTavernStagePluginSettings('story-game'))), [], '别的局没有这张卡的页')
+  const page = view.TavernStagePluginSettings({ sessionId: 'wolf-game', pageKey: 'dsh-card-werewolf:game', compact: true, Items: 'Items', fallback: 'broke' })
+  assert.equal(page.type, 'Boundary')
+  assert.equal(page.props.owner, 'dsh-card-werewolf')
+  assert.equal(page.props.fallback, 'broke')
+  assert.equal(page.children[0].type(page.children[0].props), 'page:wolf-game:true:Items')
+  assert.equal(view.TavernStagePluginSettings({ sessionId: 'story-game', pageKey: 'dsh-card-werewolf:game' }), null)
+  stop()
+  assert.deepEqual(JSON.parse(JSON.stringify(view.useTavernStagePluginSettings('wolf-game'))), [])
+})
 test('消息按钮：when 拿得到这条消息的正文，可以只在合适的消息下显示', () => {
   const start = source.indexOf('function TavernPluginActionButtons(props)')
   const code = source.slice(start, source.indexOf('function TavernPluginComposerActions(', start))
@@ -406,4 +562,110 @@ test('replyStates 仅保留有界数量的无订阅空闲会话，不随切换�
   stopWatchedAgain()
   stopOldIdle()
   stopRecentIdle()
+})
+
+test('内置插件专属图标表与 registerPanel({ icon })：9 个内置插件各具独立图标并支持自定义 icon', () => {
+  const iconsStart = source.indexOf('const TAB_ICONS = {')
+  const iconsEnd = source.indexOf('const SETTINGS_NAV_ICONS = {', iconsStart)
+  assert.ok(iconsStart >= 0 && iconsEnd > iconsStart)
+  const h = (type, props, ...children) => ({ type, props, children })
+  const icons = vm.runInNewContext(
+    source.slice(iconsStart, iconsEnd) + '; ({ BUILTIN_PLUGIN_ICON_PATHS, BUILTIN_PLUGIN_PANEL_ICON_PATHS, GENERIC_PLUGIN_ICON_PATH, builtinPluginIconPath, pluginTabIconPath, tabPathIcon, renderPluginGlyph })',
+    { React: { createElement: h }, DshUi: {} }
+  )
+
+  const expectedBuiltins = [
+    'dsh-tavern-plot-compass',
+    'dsh-tavern-narrative-damper',
+    'dsh-tavern-fate-dice',
+    'dsh-tavern-story-director',
+    'dsh-tavern-audiobook',
+    'dsh-tavern-achievements',
+    'dsh-tavern-STcontext',
+    'dsh-tavern-style-recall',
+    'dsh-tavern-image'
+  ]
+  const paths = expectedBuiltins.map(name => icons.builtinPluginIconPath(name))
+  assert.ok(paths.every(p => typeof p === 'string' && p.length > 10), '9 个内置插件都应有非空专属 SVG path')
+  assert.equal(new Set(paths).size, expectedBuiltins.length, '9 个内置插件图标 path 必须互不重复')
+  assert.equal(icons.builtinPluginIconPath('dsh-tavern-adventure-medal'), icons.builtinPluginIconPath('dsh-tavern-achievements'), '成就旧包名应映射到成就图标')
+  assert.equal(icons.builtinPluginIconPath('dsh-tavern-comfy'), icons.builtinPluginIconPath('dsh-tavern-image'), '配图旧包名应映射到配图图标')
+  assert.notEqual(
+    icons.builtinPluginIconPath('dsh-tavern-image', 'character-history'),
+    icons.builtinPluginIconPath('dsh-tavern-image'),
+    '角色历史子面板应使用专属肖像画框图标'
+  )
+  assert.equal(
+    icons.pluginTabIconPath('tavern-plugin:dsh-tavern-story-director:director'),
+    icons.builtinPluginIconPath('dsh-tavern-story-director'),
+    '侧栏 tabId 应反查到对应的内置插件图标'
+  )
+  const genericGlyph = icons.renderPluginGlyph('third-party-plugin', 19)
+  assert.equal(genericGlyph.children[0].props.d, icons.GENERIC_PLUGIN_ICON_PATH, '未知第三方插件列表图标回落到通用拼图')
+
+  // 验证 registerPanel 优先级：自定义函数 > 自定义 path > 内置专属图标 > 宿主默认图标
+  const ui = load({
+    TypeError,
+    DshUi: { IconCordisPluginOutline14: 'HostPluginIcon' },
+    builtinPluginIconPath: icons.builtinPluginIconPath,
+    tabPathIcon: icons.tabPathIcon
+  })
+  const tabs = new Map()
+  ui.attachHost({ betterSidebar: { registerTab(tab) { tabs.set(tab.id, tab); return () => tabs.delete(tab.id) } } })
+  const makePlugin = name => Object.assign(Object.create(ui.service), { ctx: { fiber: { name } } })
+
+  makePlugin('dsh-tavern-fate-dice').registerPanel({ id: 'fate-dice', title: '命运之骰', render() {} })
+  const diceSvg = tabs.get('tavern-plugin:dsh-tavern-fate-dice:fate-dice').icon(20)
+  assert.equal(diceSvg.type, 'svg')
+  assert.equal(diceSvg.props.width, 20)
+  assert.equal(diceSvg.children[0].props.d, icons.builtinPluginIconPath('dsh-tavern-fate-dice'))
+
+  makePlugin('dsh-tavern-image').registerPanel({ id: 'character-history', title: '角色历史', render() {} })
+  const charHistSvg = tabs.get('tavern-plugin:dsh-tavern-image:character-history').icon(18)
+  assert.equal(charHistSvg.children[0].props.d, icons.builtinPluginIconPath('dsh-tavern-image', 'character-history'))
+
+  makePlugin('custom-path').registerPanel({ id: 'p1', title: '路径图标', icon: 'M4 4h16v16H4z', render() {} })
+  assert.equal(tabs.get('tavern-plugin:custom-path:p1').icon(16).children[0].props.d, 'M4 4h16v16H4z')
+
+  makePlugin('custom-fn').registerPanel({ id: 'p2', title: '函数图标', icon: size => 'fn:' + size, render() {} })
+  assert.equal(tabs.get('tavern-plugin:custom-fn:p2').icon(22), 'fn:22')
+
+  makePlugin('plain-third-party').registerPanel({ id: 'p3', title: '默认图标', render() {} })
+  assert.equal(tabs.get('tavern-plugin:plain-third-party:p3').icon(16).type, 'HostPluginIcon')
+
+  for (const bad of ['', '   ', 123, {}, null]) {
+    assert.throws(() => makePlugin('bad-icon').registerPanel({ id: 'x', title: '错', icon: bad, render() {} }), TypeError)
+  }
+})
+
+test('registerModeLauncher：按插件与任务 id 注册和注销顶层模式启动器', () => {
+  const ui = load()
+  const plugin = name => Object.assign(Object.create(ui.service), { ctx: { fiber: { name } } })
+  assert.throws(() => plugin('reader').registerModeLauncher({ id: 'Bad', open() {} }), /id/)
+  assert.throws(() => plugin('reader').registerModeLauncher({ id: 'reading' }), /open/)
+  const open = () => {}
+  const dispose = plugin('dsh-tavern-novel-reader').registerModeLauncher({ id: 'reading', open })
+  assert.equal(ui.modeLauncher('dsh-tavern-novel-reader/reading')?.open, open)
+  assert.throws(() => plugin('dsh-tavern-novel-reader').registerModeLauncher({ id: 'reading', open }), /已注册/)
+  dispose()
+  assert.equal(ui.modeLauncher('dsh-tavern-novel-reader/reading'), null)
+})
+
+test('registerScriptReaderExtension 与 openPanel meta 透传', async () => {
+  const ui = load()
+  const opened = []
+  ui.attachPanelOpener((tabId, sessionId, meta) => { opened.push([tabId, sessionId, meta]); return true })
+  const plugin = name => Object.assign(Object.create(ui.service), { ctx: { fiber: { name } } })
+  assert.throws(() => plugin('reader').registerScriptReaderExtension({ id: 'Bad', render() {} }), /id/)
+  assert.throws(() => plugin('reader').registerScriptReaderExtension({ id: 'bar' }), /render/)
+  const render = () => null
+  const dispose = plugin('dsh-tavern-novel-reader').registerScriptReaderExtension({ id: 'bar', render })
+  assert.equal(ui.scriptReaderExtensions().length, 1)
+  assert.equal(ui.scriptReaderExtensions()[0].render, render)
+  assert.throws(() => plugin('dsh-tavern-novel-reader').registerScriptReaderExtension({ id: 'bar', render }), /已注册/)
+  await plugin('dsh-tavern-novel-reader').openPanel('dsh-tavern:resources', 'sess-1', { scriptPath: 'sources/a.txt', read: true, page: 2 })
+  assert.deepEqual(JSON.parse(JSON.stringify(opened)), [['dsh-tavern:resources', 'sess-1', { scriptPath: 'sources/a.txt', read: true, page: 2 }]])
+  await assert.rejects(() => plugin('dsh-tavern-novel-reader').openPanel('dsh-tavern:resources', 'sess-1', 'bad'), /meta/)
+  dispose()
+  assert.equal(ui.scriptReaderExtensions().length, 0)
 })

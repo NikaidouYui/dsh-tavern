@@ -6,6 +6,11 @@ import { createModelRequestLog } from '../tavern-plugin/lib/domain/model-request
 import { createForegroundOrchestrationStrategies } from '../tavern-plugin/lib/domain/foreground-orchestration-strategies.js'
 import { registerModelStreamHooks } from '../tavern-plugin/lib/hooks/model-stream.js'
 import { createInitializationNative } from './fixtures/conversation-initialization-native.mjs'
+import { legacySeedMessages } from './fixtures/legacy-seed-messages.mjs'
+import { createServerTemplateFixture } from './fixtures/server-template-runtime.mjs'
+import { createForegroundFrameSessionAdapter } from '../tavern-plugin/lib/domain/foreground-frame-session-adapter.js'
+import { foregroundFrameInputs } from '../tavern-plugin/lib/domain/turn-orchestration.js'
+import { createForegroundFrameBuilder } from '../tavern-plugin/lib/domain/agent-input-frame.js'
 
 function memoryLog() {
   const files = new Map()
@@ -20,6 +25,69 @@ function memoryLog() {
   })
 }
 
+test('普通模式和白手套模式都把渲染后的预设按前中后顺序交给正文模型', { skip: !process.env.DSH_BOOT_MODULE }, async t => {
+  const received = []
+  const host = await createInitializationNative(process.env.DSH_BOOT_MODULE, {
+    modelStream: async function * (input) {
+      received.push(input)
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  })
+  const templates = createServerTemplateFixture()
+  t.after(async () => { await host.dispose(); await templates.dispose() })
+  const sessionId = host.target.agent.session.id
+  const entry = phase => ({ role: 'system', content: phase + '·<%= 2 + 3 %>' })
+  const preset = { front: { entries: [entry('预设前段')] }, middle: { entries: [entry('预设中段')] }, back: { entries: [entry('预设后段')] } }
+  const chat = { id: 'preset-parity', mode: 'story', requestMode: 'dsh', runtimePresetSnapshot: preset }
+  const user = { id: 'fixture-input', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '玩家输入' }] }
+  const session = { id: sessionId, append() {} }
+  const frameBuilder = createForegroundFrameBuilder()
+  let whiteGlove = false
+  const strategies = createForegroundOrchestrationStrategies({ nativePlay: {
+    async modeFor() { return 'story' }, async visibleTools() { return [] }, controlledToolNames: new Set(),
+    filterMessages: messages => messages,
+    resolvePreset: async () => preset,
+    prepareTurn: async ({ turn, runtimePresetSnapshot }) => ({ frame: frameBuilder.build({
+      chatId: chat.id, branchId: 'branch', basedOnRevision: turn, operationId: 'turn-' + turn, turn,
+      inputs: foregroundFrameInputs({ sections: [{ kind: 'base', text: '固定正文规则' }] }, '玩家输入', '玩家输入', runtimePresetSnapshot, chat)
+    }) }),
+    recordFrame() {},
+    appendFrame: createForegroundFrameSessionAdapter().append,
+    writingPreparation: { forGame: async () => whiteGlove ? {} : null, prepare: async () => '白手套资料' }
+  } })
+  registerModelStreamHooks({
+    ctx: host.ctx, sessionStore: host.ctx.sessions, agentRegistry: host.ctx.agents,
+    backgroundAgentRunner: { owns: () => false, requestContext: () => undefined },
+    chatHeaderForSession: async () => chat, chatForSession: async () => chat, foregroundStrategies: strategies,
+    fullTemplateRuntime: { forSession: () => ({ projectRequestProjection: templates.projectRequest }) },
+    modelRequestLog: memoryLog(), worldbookRecallLog: { requested: async () => {} }, requestCoordinates: new Map(),
+    str: value => typeof value === 'string' ? value : ''
+  })
+  for (const turn of [1, 2]) {
+    whiteGlove = turn === 2
+    const assembly = await strategies.assembleSystemPrompt({ sections: [], tools: [] }, { sessionId, chat, pureWriter: whiteGlove, fixedSystemSections: [] })
+    strategies.recordSystemSections(sessionId, assembly.sections)
+    const decision = await strategies.prepareStep({ sessionId, chat, payload: { agent: { session }, turn, step: 1, messages: [user] },
+      decision: { kind: 'enter', messages: [user] } })
+    const system = assembly.sections.map(section => section.text).join('\n\n')
+    const result = await Array.fromAsync(host.ctx.llm.stream({ sessionId, provider: 'initialization-fixture', model: 'text', system, messages: decision.messages }))
+    assert.equal(result.at(-1)?.reason?.kind, 'stop', JSON.stringify(result.at(-1)))
+  }
+  assert.equal(received.length, 2)
+  for (const input of received) {
+    const system = input.system ?? ''
+    const prompt = input.messages.flatMap(message => message.content.map(block => block.text)).join('\n')
+    assert.match(system, /预设前段·5/)
+    assert.doesNotMatch(system, /预设中段|预设后段/)
+    assert.match(prompt, /玩家输入[\s\S]*预设中段·5[\s\S]*预设后段·5$/)
+    assert.doesNotMatch(system + prompt, /<%=/)
+    for (const phase of ['预设前段', '预设中段', '预设后段']) assert.equal((system + prompt).split(phase).length, 2)
+  }
+  const whiteGloveInput = received[1].messages.flatMap(message => message.content.map(block => block.text)).join('\n')
+  assert.match(whiteGloveInput, /白手套资料[\s\S]*预设后段·5$/)
+  assert.ok(received[1].messages.some(message => message.source?.form === 'inject'))
+})
+
 test('Tavern sends and logs the same request after a template renders blank prompts', { skip: !process.env.DSH_BOOT_MODULE }, async t => {
   const log = memoryLog()
   const received = []
@@ -28,7 +96,7 @@ test('Tavern sends and logs the same request after a template renders blank prom
       if (input.messages.some(message => message.content.every(block => block.type === 'text' && !block.text.trim()))) {
         throw Error('400: message content cannot be empty')
       }
-      received.push(input.messages)
+      received.push(input)
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
   })
@@ -50,17 +118,26 @@ test('Tavern sends and logs the same request after a template renders blank prom
   })
   const hidden = { role: 'user', content: [{ type: 'text', text: '<% if (false) { %>旧提示<% } %>' }] }
   const visible = { role: 'user', content: [{ type: 'text', text: '继续故事' }] }
-  const original = Object.freeze({ sessionId, provider: 'initialization-fixture', model: 'text', system: '模板规则', messages: Object.freeze([hidden, visible]) })
+  const oldSeeds = legacySeedMessages(sessionId)
+  oldSeeds[0].source = { kind: 'plugin', plugin: 'dsh-tavern', form: 'synthetic-trajectory', version: 1 }
+  const tools = [{ name: 'submit_story', description: 'Save story', parameters: { type: 'object' } }]
+  const toolHistory = { tools: [{ name: 'bash', description: 'Old tool', parameters: { type: 'object' } }], updates: [] }
+  const original = Object.freeze({ sessionId, provider: 'initialization-fixture', model: 'text', system: '模板规则', messages: Object.freeze([...oldSeeds, hidden, visible]),
+    tools, toolHistory })
   const before = structuredClone(original)
   const events = await Array.fromAsync(h.ctx.llm.stream(original))
 
   assert.equal(events.at(-1)?.reason.kind, 'stop', JSON.stringify(events.at(-1)))
   assert.equal(renders, 1)
-  assert.deepEqual(received.map(messages => messages.flatMap(message => message.content.map(block => block.text))), [['继续故事']])
+  assert.deepEqual(received.map(input => input.messages.flatMap(message => message.content.map(block => block.text))), [['继续故事']])
+  assert.equal(received[0].toolHistory, undefined)
+  assert.deepEqual(received[0].tools, tools)
   const { requests } = await log.evidence(chat.id)
   assert.equal(requests.length, 1)
   assert.deepEqual(requests[0].request.messages, [visible])
   assert.equal(requests[0].request.system, undefined)
+  assert.equal(requests[0].request.toolHistory, undefined)
+  assert.deepEqual(requests[0].request.tools, tools)
   assert.deepEqual(original, before)
 })
 
@@ -201,34 +278,45 @@ test('the real model-stream hook keeps foreground story text when a provider end
   assert.equal(beginnings.length, 1)
 })
 
-test('内容审核掐断时保留流式已输出的正文，不再撤销；未输出正文时仍走失败清理', async () => {
-  for (const reason of [
-    { kind: 'error', failure: { message: 'Provider finish_reason: content_filter', code: 'PI_AI_ERROR' } },
-    { kind: 'content-filter', failure: { message: 'Provider finish_reason: content_filter', code: 'CONTENT_FILTER' } }
-  ]) {
+test('内容审核或安全策略提前结束时保留已流式输出的正文，仅空正文才走失败清理', async () => {
+  for (const message of ['Provider finish_reason: content_filter', 'Provider stopped with: SAFETY']) {
     let shown = '', cancelled = 0
     const begin = () => ({ update: text => { shown = text }, cancel: () => cancelled++, discard() {} })
     const send = install(memoryLog(), {}, null, begin, async function * () {
-      yield { type: 'text-delta', text: '被审核掐断的半截正文' }
-      yield { type: 'finish', reason }
+      yield { type: 'text-delta', text: '已经流式输出的半截正文' }
+      yield { type: 'finish', reason: { kind: 'error', failure: { message, code: 'PI_AI_ERROR' } } }
     })
     const chunks = await send('session-game')
-    assert.equal(chunks.at(-1).reason.kind, 'max-tokens')
-    assert.equal(chunks.at(-1).reason.recoveredFrom, reason.kind)
-    assert.equal(shown, '被审核掐断的半截正文')
+    assert.equal(chunks.at(-1).reason.kind, 'max-tokens', message)
+    assert.equal(chunks.at(-1).reason.recoveredFrom, 'error', message)
+    assert.equal(shown, '已经流式输出的半截正文')
     assert.equal(cancelled, 0)
   }
 
-  let toolShown = '', toolCancelled = 0
-  const toolSend = install(memoryLog(), {}, null, () => ({ update: text => { toolShown = text }, cancel: () => toolCancelled++, discard() {} }), async function * () {
-    yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'submit_story', argumentsDelta: '{"content":"工具流式半截正文' }
-    yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Provider finish_reason: content_filter', code: 'PI_AI_ERROR' } } }
+  // 仅输出思考而没有正文时，仍走失败清理
+  let cancelledEmpty = 0
+  const beginEmpty = () => ({ update() {}, cancel: () => cancelledEmpty++, discard() {} })
+  const sendEmpty = install(memoryLog(), {}, null, beginEmpty, async function * () {
+    yield { type: 'reasoning-delta', text: '只有思考，没有正文' }
+    yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Provider stopped with: SAFETY', code: 'PI_AI_ERROR' } } }
   })
-  const toolChunks = await toolSend('session-game')
-  assert.equal(toolChunks.at(-1).reason.kind, 'max-tokens')
-  assert.equal(toolShown, '工具流式半截正文')
-  assert.equal(toolCancelled, 0)
+  const emptyChunks = await sendEmpty('session-game')
+  assert.equal(emptyChunks.at(-1).reason.kind, 'error')
+  assert.equal(cancelledEmpty, 1)
 
+  // submit_story 工具流已输出正文后遇到 SAFETY 也应转为 max-tokens 保留
+  let cancelledTool = 0
+  const beginTool = () => ({ update() {}, cancel: () => cancelledTool++, discard() {} })
+  const sendTool = install(memoryLog(), {}, null, beginTool, async function * () {
+    yield { type: 'tool-call-delta', id: 'c1', name: 'submit_story', argumentsDelta: '{"content":"工具流已写出的正文片段' }
+    yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Provider stopped with: SAFETY', code: 'PI_AI_ERROR' } } }
+  })
+  const toolChunks = await sendTool('session-game')
+  assert.equal(toolChunks.at(-1).reason.kind, 'max-tokens')
+  assert.equal(toolChunks.at(-1).reason.recoveredFrom, 'error')
+  assert.equal(cancelledTool, 0)
+
+  // 流中抛出非中止异常但已输出正文时同样保留已输出正文
   let throwShown = '', throwCancelled = 0
   const throwSend = install(memoryLog(), {}, null, () => ({ update: text => { throwShown = text }, cancel: () => throwCancelled++, discard() {} }), async function * () {
     yield { type: 'text-delta', text: '异常中断前的正文' }
@@ -240,15 +328,6 @@ test('内容审核掐断时保留流式已输出的正文，不再撤销；未�
   assert.equal(throwChunks.at(-1).reason.recoveredFrom, 'error')
   assert.equal(throwShown, '异常中断前的正文')
   assert.equal(throwCancelled, 0)
-
-  let emptyCancelled = 0
-  const emptySend = install(memoryLog(), {}, null, () => ({ update() {}, cancel: () => emptyCancelled++, discard() {} }), async function * () {
-    yield { type: 'reasoning-delta', text: '只有思考没有正文' }
-    yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Provider finish_reason: content_filter', code: 'PI_AI_ERROR' } } }
-  })
-  const emptyChunks = await emptySend('session-game')
-  assert.equal(emptyChunks.at(-1).reason.kind, 'error')
-  assert.equal(emptyCancelled, 1)
 })
 
 test('a plugin settlement reports which plugin is settling and whether its agent is producing output', async () => {

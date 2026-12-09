@@ -1,4 +1,4 @@
-import { sessionEvents } from './session-events.js'
+import { sessionScanState } from './session-events.js'
 import { toolResultsOf } from './tool-result-message.js'
 
 /**
@@ -23,18 +23,31 @@ export function settleToolResults(tool, results) {
   return { tool: tool.name, note: String(declared?.note || '').trim(), operations: Array.isArray(declared?.operations) ? declared.operations : [], results }
 }
 
-/** The named tools' successful results of turns `after` < turn <= `upTo` on the surface, as text, oldest first. */
-export function toolResultTexts(session, names, { after = 0, upTo }) {
+/** The named tools' successful results of turns `after` < turn <= `upTo` from Chat (preferred) or surface fallback, oldest first. */
+export function toolResultTexts(session, names, { after = 0, upTo, chat = null }) {
   const wanted = new Set(names)
+  const texts = new Map()
+  let hasChatRecords = false
+  if (Array.isArray(chat?.messages)) {
+    for (const row of chat.messages) {
+      if (!row || row.role !== 'assistant' || row.placeholder === true || row.regenerationDiscarded === true) continue
+      const turn = Number(row.turn)
+      if (!(turn > after && turn <= upTo) || !Array.isArray(row.modToolResults) || row.modToolResults.length === 0) continue
+      for (const entry of row.modToolResults) {
+        if (!entry || !wanted.has(entry.tool) || typeof entry.text !== 'string' || !entry.text) continue
+        hasChatRecords = true
+        texts.set(entry.tool, [...(texts.get(entry.tool) || []), entry.text])
+      }
+    }
+  }
+  if (hasChatRecords || !session) return texts
+
   const visible = Array.isArray(session?.surface?.nodes) ? new Set(session.surface.nodes.map(Number)) : null
-  const calls = new Map(), texts = new Map()
-  let open = null
-  for (const [index, event] of sessionEvents(session).entries()) {
+  const calls = new Map()
+  for (const { index, openTurn, event } of sessionScanState(session).toolEvents) {
     const data = event?.data
-    if (event?.type === 'turn/start') open = data?.turn ?? null
-    else if (event?.type === 'turn/end') open = null
     if (event?.type === 'tool/call' && wanted.has(data?.name)) calls.set(String(data.callId), data.name)
-    const turn = Number(data?.turn ?? open)
+    const turn = Number(data?.turn ?? openTurn)
     if (event?.type !== 'tool/result' || data?.error || !(turn > after && turn <= upTo)) continue
     if (visible && !visible.has(Number(event.seq ?? index))) continue
     for (const result of toolResultsOf(data?.message)) {

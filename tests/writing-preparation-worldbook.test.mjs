@@ -1,0 +1,230 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { projectPureWritingRequest, projectWritingPreparationRequest, pureWritingContext, pureWritingFixedSections, pureWritingInjection, pureWritingSystemSections, pureWritingTools } from '../tavern-plugin/lib/domain/pure-writing-request.js'
+import { createWritingPreparation } from '../tavern-plugin/lib/domain/writing-preparation.js'
+import { createWritingPreparationSources } from '../tavern-plugin/lib/domain/writing-preparation-sources.js'
+
+test('白手套旧资料只留引用，动态快照留在本轮任务中，正文仍用原始上下文', () => {
+  const original = '【世界书 · 旧塔】\n石塔坐北朝南。\n\n【剧情记忆 · 第 2 轮】\n他找到了罗盘。\n\n【当前状态】\n他还有三文钱。'
+  const previous = pureWritingInjection({ frameId: 'previous', turn: 2 }, original)
+  const player = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '看门里有什么。' }] }
+  const task = { role: 'user', source: { kind: 'plugin:dsh-tavern', form: 'writing-preparation-task' }, content: [{ type: 'text', text: '查本轮资料。' }] }
+  const tools = { role: 'assistant', content: [{ type: 'tool-call', name: 'find_worldbook', id: 'find', arguments: '{}' }] }
+  const context = state => {
+    const sections = pureWritingSystemSections([{ name: 'tavern:character-card', text: '固定设定' }], {
+      source: { worldBook: { variableConstantRefs: ['status'] }, regenerationMaterials: { worldbookEntries: [{ ref: 'status', text: state }] },
+        card: { systemPromptText: '固定人物规则' } }, contributions: []
+    })
+    return pureWritingContext(sections.map(section => section.text).join('\n\n'), [previous, player], sections)
+  }
+  const old = context('门关着。'), latest = context('门打开了。')
+  const request = projectWritingPreparationRequest({ messages: [task, tools] }, latest)
+  assert.equal(request.system, projectWritingPreparationRequest({ messages: [task] }, old).system)
+  assert.match(request.system, /固定人物规则/)
+  assert.doesNotMatch(request.system, /门打开了/)
+  const index = request.messages[0].content[0].text
+  assert.match(index, /已交接资料索引[\s\S]*旧塔[\s\S]*第 2 轮[\s\S]*三文钱/)
+  assert.doesNotMatch(index, /石塔坐北朝南|找到了罗盘/)
+  assert.deepEqual(request.messages[1], player)
+  assert.match(request.messages[2].content.at(-1).text, /<writing_current_worldbook>[\s\S]*门打开了/)
+  assert.deepEqual(request.messages.at(-1), tools)
+  const foreground = projectPureWritingRequest({}, { context: latest })
+  assert.match(foreground.system, /门打开了/)
+  assert.equal(foreground.messages[0].content[0].text, original)
+})
+
+test('白手套跳过历史索引里已有的世界书，仅返回并交接新资料', async () => {
+  const previous = pureWritingInjection({ frameId: 'previous', turn: 1 }, '【世界书 · 旧塔】\n塔门朝南。')
+  const context = { messages: [previous], preparation: { system: '', snapshot: '' } }
+  const preparation = createWritingPreparation({
+    allowed: async () => true,
+    readSources: () => ({ worldbook: async () => [{ title: '旧塔', text: '塔门朝南。' }, { title: '新塔', text: '塔门朝北。' }] }),
+    runAgent: async (_owner, { tools: [find] }, _context, onToolResult) => {
+      const result = find({ query: '塔' }).then(text => ({ ok: true, text }))
+      onToolResult('find_worldbook', result)
+      assert.match((await result).text, /已查到并准备交接给前台的世界书：新塔/)
+      const repeat = find({ query: '旧塔' }).then(text => ({ ok: true, text }))
+      onToolResult('find_worldbook', repeat)
+      assert.equal((await repeat).text, '命中的世界书条目已在上下文中，可以直接沿用。')
+    }
+  })
+  preparation.register('white-glove', { prepare: ({ findWorldbook, runAgent }) => runAgent({ tools: [findWorldbook] }) })
+  const entry = await preparation.forGame('game')
+  const material = await preparation.prepare(entry, { gameId: 'game', frame: { frameId: 'current', turn: 2 }, context })
+  assert.equal(material, '【世界书 · 新塔】\n塔门朝北。')
+})
+
+test('多词世界书检索优先返回命中全部关键词的条目，不混入仅命中泛词的无关角色', async () => {
+  const entries = [
+    { ref: 'a', title: '礼真私密穿搭', primaryKeys: ['礼真', '穿搭'], content: '礼真穿包臀裙。' },
+    { ref: 'b', title: '沛霖私密穿搭', primaryKeys: ['沛霖', '穿搭'], content: '沛霖穿旗袍。' },
+    { ref: 'c', title: '安媛私密穿搭', primaryKeys: ['安媛', '穿搭'], content: '安媛穿白大褂。' }
+  ]
+  const sources = createWritingPreparationSources({
+    chatForSession: async () => ({ messages: [] }),
+    worldbookForChat: async () => ({ view: { entries } })
+  })
+  const rows = await sources({ gameId: 'game', frame: { turn: 2 }, chat: {}, signal: new AbortController().signal })
+    .worldbook({ query: '礼真 穿搭 私密' })
+  assert.deepEqual(rows.map(row => row.title), ['礼真私密穿搭'])
+})
+
+test('白手套可以直接使用本轮自动注入正文，主动检索只交接缺少的资料', async () => {
+  const automatic = '【世界书 · 钟楼】\n塔钟整点鸣响。'
+  const frame = { frameId: 'current', turn: 2, source: { worldBook: { automaticContext: automatic } } }
+  const task = { role: 'user', source: { kind: 'plugin:dsh-tavern', form: 'writing-preparation-task' }, content: [{ type: 'text', text: '查本轮资料。' }] }
+  const preparation = createWritingPreparation({
+    allowed: async () => true,
+    readSources: () => ({ worldbook: async () => [{ title: '钟楼', text: '塔钟整点鸣响。' }, { title: '侧门', text: '侧门朝北。' }] }),
+    runAgent: async (_owner, { tools: [find] }, context, onToolResult) => {
+      assert.equal(projectWritingPreparationRequest({ messages: [task] }, context).messages[0].content[0].text, automatic)
+      const result = find({ query: '钟楼' }).then(text => ({ ok: true, text }))
+      onToolResult('find_worldbook', result)
+      assert.match((await result).text, /已查到并准备交接给前台的世界书：侧门/)
+    }
+  })
+  preparation.register('white-glove', { prepare: ({ findWorldbook, runAgent }) => runAgent({ tools: [findWorldbook] }) })
+  const material = await preparation.prepare(await preparation.forGame('game'), {
+    gameId: 'game', frame, context: { messages: [], preparation: { system: '', snapshot: '' } }
+  })
+  assert.equal(material, '【世界书 · 侧门】\n侧门朝北。')
+})
+
+test('white glove shows plot references by title and recognizes the same reference in legacy history', async () => {
+  const frame = { frameId: 'writing', turn: 2 }
+  const legacy = '【世界书 · [mvu_plot] 钟楼】\n塔钟在整点响。'
+  const saved = pureWritingInjection({ frameId: 'previous', turn: 1 }, legacy)
+  const player = { id: 'player', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '去钟楼' }] }
+  const storedContext = { messages: [saved, player] }
+  const visibleContext = pureWritingContext('', storedContext.messages)
+  assert.equal(visibleContext.messages[0].content[0].text, '### 钟楼\n塔钟在整点响。')
+  assert.equal(saved.content[0].text, legacy)
+
+  const preparation = createWritingPreparation({
+    allowed: async () => true,
+    readSources: () => ({
+      worldbook: async () => [
+        { title: '[mvu_plot] 钟楼', text: '塔钟在整点响。' },
+        { title: '02a_[MVU_PLOT] 钟楼', text: '塔钟改在半点响。' },
+        { title: '侧门', text: '侧门朝北。' }
+      ]
+    }),
+    runAgent: async (_owner, { tools: [find] }, _context, onToolResult) => {
+      const result = find({ query: '钟楼' }).then(text => ({ ok: true, text }))
+      onToolResult('find_worldbook', result)
+      await result
+    }
+  })
+  preparation.register('white-glove', { prepare: ({ findWorldbook, runAgent }) => runAgent({ tools: [findWorldbook] }) })
+  const entry = await preparation.forGame('game')
+  for (const context of [storedContext, visibleContext]) {
+    assert.equal(await preparation.prepare(entry, { gameId: 'game', frame, context }),
+      '### 钟楼\n塔钟改在半点响。\n\n【世界书 · 侧门】\n侧门朝北。')
+  }
+})
+
+test('白手套每次查到前缀里的静态常驻 mvu_plot 都交接原文', async () => {
+  const plot = { ref: 'plot', title: '[mvu_plot] 港城基调', constant: true, primaryKeys: ['南港'], content: '港城终年海风。' }
+  const regular = { ref: 'regular', title: '南港常驻', constant: true, content: '灯塔是白色的。' }
+  const frame = { frameId: 'writing', turn: 2, source: { regenerationMaterials: {
+    worldbookPrefix: [plot.content, regular.content].join('\n\n'),
+    worldbookEntries: [{ ref: plot.ref, text: '旧缓存正文' }]
+  } } }
+  const receipt = '### 港城基调\n' + plot.content
+  const previous = pureWritingInjection({ frameId: 'previous', turn: 1 }, receipt)
+  const system = frame.source.regenerationMaterials.worldbookPrefix
+  const context = { system, messages: [previous], preparation: { system, snapshot: '' } }
+  const sources = createWritingPreparationSources({
+    chatForSession: async () => ({ messages: [] }),
+    worldbookForChat: async () => ({ view: { entries: [plot, regular] } })
+  })
+  let queries = []
+  const preparation = createWritingPreparation({
+    allowed: async () => true, readSources: sources,
+    runAgent: async (_owner, { tools: [find] }, _context, onToolResult) => {
+      for (const query of queries) {
+        const result = find({ query }).then(text => ({ ok: true, text }))
+        onToolResult('find_worldbook', result)
+        assert.match((await result).text, /已查到并准备交接给前台的世界书：\[mvu_plot\] 港城基调/)
+      }
+    }
+  })
+  preparation.register('white-glove', { prepare: ({ findWorldbook, runAgent }) => runAgent({ tools: [findWorldbook] }) })
+  const registered = await preparation.forGame('game')
+  const prepare = () => preparation.prepare(registered, { gameId: 'game', frame, context })
+  assert.equal(await prepare(), '')
+  queries = ['南港', '港城基调']
+  const request = projectPureWritingRequest({}, { context, injection: pureWritingInjection(frame, await prepare()) })
+  assert.equal(request.messages.at(-1).content[0].text, [receipt, receipt].join('\n\n'))
+  assert.equal(request.system, context.system)
+})
+
+test('白手套前台保留系统附加指令、预设原始角色、插件段落与非自动世界书，不剥离正文上下文', () => {
+  const fixed = pureWritingFixedSections([
+    { name: 'tavern:system-append', text: '全局附加指令。' },
+    { name: 'tavern:character-card', text: '人物卡设定。' },
+    { name: 'tavern:card-system-prompt', text: '卡片系统提示。' },
+    { name: 'tavern:constant-worldbook', text: '常驻世界书。' },
+    { name: 'tavern:session-context', text: '开局存档背景。' },
+    { name: 'tavern:worldbook-skills', text: '工具说明应移除。' }
+  ], {})
+  assert.deepEqual(fixed.map(section => section.name), ['tavern:system-append', 'tavern:character-card', 'tavern:card-system-prompt', 'tavern:constant-worldbook', 'tavern:session-context'])
+
+  const frame = {
+    frameId: 'f1',
+    turn: 2,
+    source: { worldBook: {}, card: { systemPromptText: '卡片系统提示。' } },
+    contributions: [
+      { text: '中段系统预设。', source: { stage: 'runtime-preset', phase: 'middle', role: 'system' } },
+      { text: '按需激活世界书。', source: { stage: 'context-plan', sectionKind: 'world-book' } },
+      { text: '标题提示应跳过。', source: { stage: 'context-plan', sectionKind: 'world-book-title-hints' } },
+      { text: '变量提示应跳过。', source: { stage: 'context-plan', sectionKind: 'variable-update' } },
+      { text: '阻尼器单轮裁定。', source: { stage: 'plugin', plugin: 'dsh-tavern-narrative-damper', name: 'damper' } },
+      { text: 'MVU 所有权规则。', source: { stage: 'mvu-background-owner' } }
+    ]
+  }
+  const back = [{ role: 'assistant', content: '后段预填。' }]
+  const sections = pureWritingSystemSections(fixed, frame, back)
+  const player = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '推门。' }] }
+  const context = pureWritingContext(sections.map(s => s.text).join('\n\n'), [player], sections)
+  const foreground = projectPureWritingRequest({}, { context, frame })
+
+  assert.match(foreground.system, /全局附加指令/)
+  assert.match(foreground.system, /常驻世界书/)
+  assert.match(foreground.system, /按需激活世界书/)
+  assert.match(foreground.system, /阻尼器单轮裁定/)
+  assert.match(foreground.system, /MVU 所有权规则/)
+  assert.doesNotMatch(foreground.system, /标题提示应跳过|变量提示应跳过|工具说明应移除/)
+  assert.equal(foreground.messages[1].role, 'system')
+  assert.equal(foreground.messages[1].content[0].text, '中段系统预设。')
+  assert.equal(foreground.messages[2].role, 'assistant')
+  assert.equal(foreground.messages[2].content[0].text, '后段预填。')
+})
+
+test('pureWritingTools and writingPreparation respect keepSubmitStory setting', async () => {
+  const tools = [{ name: 'submit_story' }, { name: 'find_worldbook' }, { name: 'load_writing_skill' }]
+  assert.deepEqual(pureWritingTools(tools).map(t => t.name), ['submit_story'])
+  assert.deepEqual(pureWritingTools(tools, { allowSubmitStory: true }).map(t => t.name), ['submit_story'])
+  assert.deepEqual(pureWritingTools(tools, { allowSubmitStory: false }), [])
+
+  const context = { system: 'sys', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+  const kept = projectPureWritingRequest({ tools, toolChoice: 'any' }, { context, allowSubmitStory: true })
+  assert.deepEqual(kept.tools.map(t => t.name), ['submit_story'])
+  const stripped = projectPureWritingRequest({ tools, toolChoice: 'any' }, { context, allowSubmitStory: false })
+  assert.deepEqual(stripped.tools, [])
+  assert.equal(stripped.toolChoice, undefined)
+
+  let keepSubmitStory = true
+  const prep = createWritingPreparation({
+    allowed: async () => true,
+    runAgent: async () => ({}),
+    readSources: () => ({})
+  })
+  prep.register('dsh-tavern-pure-writer', {
+    prepare: async () => {},
+    settingsForGame: async () => ({ enabled: true, keepSubmitStory })
+  })
+  assert.equal((await prep.forGame('g1')).keepSubmitStory, true)
+  keepSubmitStory = false
+  assert.equal((await prep.forGame('g1')).keepSubmitStory, false)
+})

@@ -239,3 +239,72 @@ process.on('SIGTERM', () => srv.close(() => process.exit(0)))
   assert.equal(failedStatus.phase, 'failed')
   assert.match(await readFile(logFile, 'utf8'), /ready:v2:/)
 })
+
+test('runGitSelfUpdate 合并代码后自动同步随仓库发行的内置酒馆插件', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-git-self-update-bundled-'))
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 }))
+
+  const remoteRepo = path.join(root, 'remote.git')
+  const workRepo = path.join(root, 'work')
+  const localRepo = path.join(root, 'local')
+  const dshHome = path.join(root, 'dsh')
+  const dataRoot = path.join(dshHome, 'profile-data', 'tavern', 'data')
+  const statusFile = path.join(dataRoot, 'update-status.json')
+  await mkdir(dataRoot, { recursive: true })
+
+  git(root, 'init', '--bare', remoteRepo)
+  git(root, 'clone', remoteRepo, workRepo)
+  git(workRepo, 'checkout', '-B', 'main')
+  git(workRepo, 'config', 'user.name', 'Test')
+  git(workRepo, 'config', 'user.email', 'test@example.com')
+
+  // 构造最小化的内置插件安装模块，模拟真实 bin/bundled-tavern-plugins.mjs
+  const writeBundledModule = async version => {
+    await mkdir(path.join(workRepo, 'bin'), { recursive: true })
+    await writeFile(
+      path.join(workRepo, 'bin', 'bundled-tavern-plugins.mjs'),
+      `import { mkdirSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+export function installBundledTavernPlugins({ dataRoot }) {
+  const target = path.join(dataRoot, 'plugins', 'dsh-tavern-plot-compass')
+  mkdirSync(target, { recursive: true })
+  writeFileSync(path.join(target, 'package.json'), JSON.stringify({ name: 'dsh-tavern-plot-compass', version: '${version}' }), 'utf8')
+  return [{ action: 'installed', packageName: 'dsh-tavern-plot-compass', version: '${version}', target }]
+}
+`,
+      'utf8',
+    )
+  }
+
+  await writeBundledModule('1.0.0')
+  git(workRepo, 'add', 'bin/bundled-tavern-plugins.mjs')
+  git(workRepo, 'commit', '-m', 'init bundled v1')
+  git(workRepo, 'push', '-u', 'origin', 'main')
+  git(remoteRepo, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+
+  git(root, 'clone', remoteRepo, localRepo)
+
+  // 远端推进到 v2，触发自更新并验证动态加载了新版内置插件清单并写入 data/plugins
+  await writeBundledModule('2.0.0')
+  git(workRepo, 'add', 'bin/bundled-tavern-plugins.mjs')
+  git(workRepo, 'commit', '-m', 'upgrade bundled v2')
+  git(workRepo, 'push', 'origin', 'main')
+
+  const res = await runGitSelfUpdate({
+    sourceRoot: localRepo,
+    dshHome,
+    statusFile,
+    attemptId: 'attempt-bundled',
+    delay: 0,
+    skipRestart: true,
+  })
+
+  assert.equal(res.ok, true)
+  assert.equal(res.bundledPlugins.length, 1)
+  assert.equal(res.bundledPlugins[0].packageName, 'dsh-tavern-plot-compass')
+  assert.equal(res.bundledPlugins[0].version, '2.0.0')
+  const installedPkg = JSON.parse(
+    await readFile(path.join(dataRoot, 'plugins', 'dsh-tavern-plot-compass', 'package.json'), 'utf8'),
+  )
+  assert.equal(installedPkg.version, '2.0.0')
+})

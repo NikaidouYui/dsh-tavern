@@ -186,6 +186,19 @@ function resolvePnpmCommand(env = process.env) {
   return process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
 }
 
+// 同步仓库随带的内置酒馆插件到 dataRoot/plugins；动态加载刚合并后的模块，确保能识别本次更新新增的内置插件
+export async function syncBundledPluginsForGitUpdate({ sourceRoot, dshHome, logger = console } = {}) {
+  if (!sourceRoot || !dshHome) return []
+  const modulePath = path.join(sourceRoot, 'bin', 'bundled-tavern-plugins.mjs')
+  if (!existsSync(modulePath)) return []
+  const dataRoot = path.join(dshHome, 'profile-data', 'tavern', 'data')
+  const profileDir = path.join(dshHome, 'profiles', 'tavern')
+  const moduleUrl = `${pathToFileURL(modulePath).href}?gitSelfUpdate=${Date.now()}`
+  const { installBundledTavernPlugins } = await import(moduleUrl)
+  if (typeof installBundledTavernPlugins !== 'function') return []
+  return installBundledTavernPlugins({ sourceRoot, dataRoot, profileDir, logger })
+}
+
 export function parseGitSelfUpdateArgs(argv = []) {
   const parsed = {
     sourceRoot: '',
@@ -308,6 +321,15 @@ export async function runGitSelfUpdate(options = {}) {
       }
     }
 
+    // 步骤 3.5：同步随酒馆发行的内置插件（如剧情罗盘、命运之骰、侧边导演等）到 profile-data/tavern/data/plugins
+    reportStage('同步内置酒馆插件')
+    let bundledPlugins = []
+    try {
+      bundledPlugins = await syncBundledPluginsForGitUpdate({ sourceRoot, dshHome, logger: console })
+    } catch (error) {
+      console.warn('[git-self-update] 同步内置酒馆插件失败（不影响主服务重启）：', error?.message || error)
+    }
+
     // 步骤 4：按原参数平滑重启原生 DSH 服务并验证端口就绪
     let restartedPid = 0
     if (!skipRestart && restartArgv.length > 0) {
@@ -349,12 +371,16 @@ export async function runGitSelfUpdate(options = {}) {
       previousCommit: prevCommit,
       currentCommit: newCommit,
       restartedPid,
+      bundledPlugins,
     }
   } catch (error) {
     let rollbackNote = ''
     if (codeUpdated && prevCommit) {
       try {
         runCommand('git', ['-C', sourceRoot, 'reset', '--hard', prevCommit], { cwd: dshHome, env })
+        try {
+          await syncBundledPluginsForGitUpdate({ sourceRoot, dshHome, logger: console })
+        } catch {}
         rollbackNote = '（已自动回滚至更新前版本）'
       } catch (rollbackError) {
         rollbackNote = `（回滚失败：${rollbackError.message}）`

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "revision": "80bd3fbbf0948d928e5d55891eeebcf149e3879f",
-  "releaseSequence": 55,
+  "revision": "32d1ebd0b3d296ebeda04af732f1e349b085c285",
+  "releaseSequence": 56,
   "version": "3.5.0",
   "files": [
     {
@@ -601,8 +601,8 @@
     },
     {
       "path": "patches/dsh-better-sidebar@0.28.0.patch",
-      "sha256": "6955c1594d254dc98512e96fb84a4e6b3395913225c9fd4d201a106861e1fcbf",
-      "size": 91796
+      "sha256": "4e860055e4f41f05edf54f8a7cd1eb0524b4501a60a36d701b4bb600befac010",
+      "size": 92974
     },
     {
       "path": "patches/dsh-better-sidebar@0.33.0.patch",
@@ -621,7 +621,7 @@
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "dd11001bfd064c4b84c7ea741dc7a455f2a2cf3a2c6bf9ee7838d3d1d7857026",
+      "sha256": "ce6ab5e1dffc8a50f94e05224520c6362fdacce78198d0a7f2a5eddd6116651f",
       "size": 106568
     },
     {
@@ -4461,8 +4461,8 @@
     },
     {
       "path": "tavern-plugin/lib/hooks/model-stream.js",
-      "sha256": "331c568c4eda039715670cd59ef3565cbec604a4d6d9ef33ee829a2529688a88",
-      "size": 35731
+      "sha256": "66087c1622f1b0b47d1c91b8600b8051fb823b5e9e82eb6492fe317b833755d2",
+      "size": 35890
     },
     {
       "path": "tavern-plugin/lib/hooks/request.js",
@@ -9645,9 +9645,9 @@
     "tavern-plugin/lib/vendor/magvarupdate/host-build/build-host-bundle.sh"
   ],
   "archive": {
-    "commit": "c9024faeafe433bb728f0917e6b0c99bccc9f713",
+    "commit": "8a704c45854c57324775c6e7931f6c4bb2f59c92",
     "path": "runtime.zip",
-    "sha256": "86a68c5bcf86283cbfaf745a67cab5a4f7bf42d4d566e50b3f8de8e6041ef3d0",
-    "size": 12715762
+    "sha256": "d1342cd2aa98a5fdde5567e3b4e5efa56c9231d69d0b6ef322a48071f29a397f",
+    "size": 12716293
   }
 }

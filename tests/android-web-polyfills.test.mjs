@@ -35,4 +35,25 @@ for (const path of ['tavern-plugin/src/client/android-web-polyfills.js','android
   vm.runInContext(await readFile(new URL('../'+path,import.meta.url),'utf8'),nativeCtx)
   assert.equal(vm.runInContext('Map.groupBy===globalThis.__s.m && Object.groupBy===globalThis.__s.o',nativeCtx),true)
  })
+ test(path+' supports crypto.randomUUID in insecure HTTP contexts without overriding native',async()=>{
+  const uuidPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  // 模拟局域网 HTTP：仅有 crypto.getRandomValues，缺少 crypto.randomUUID
+  const httpCrypto={getRandomValues(bytes){for(let i=0;i<bytes.length;i++)bytes[i]=(i*17+3)&0xff;return bytes}}
+  const httpCtx=vm.createContext({window:{__ModuleLoader__:{load(){}}},crypto:httpCrypto,AbortSignal,AbortController,Uint8Array})
+  vm.runInContext(await readFile(new URL('../'+path,import.meta.url),'utf8'),httpCtx)
+  const generated=vm.runInContext('crypto.randomUUID()',httpCtx)
+  assert.match(generated,uuidPattern)
+  assert.equal(generated,'03142536-4758-497a-8b9c-adbecfe0f102')
+
+  // 无 getRandomValues 时也应退化生成合法 UUID v4
+  const fallbackCtx=vm.createContext({window:{__ModuleLoader__:{load(){}}},crypto:{},AbortSignal,AbortController,Uint8Array})
+  vm.runInContext(await readFile(new URL('../'+path,import.meta.url),'utf8'),fallbackCtx)
+  assert.match(vm.runInContext('crypto.randomUUID()',fallbackCtx),uuidPattern)
+
+  // 原生 crypto.randomUUID 已存在时不得覆盖
+  const sentinel=()=>'native-uuid-keep'
+  const nativeCtx=vm.createContext({window:{__ModuleLoader__:{load(){}}},crypto:{randomUUID:sentinel},AbortSignal,AbortController,Uint8Array})
+  vm.runInContext(await readFile(new URL('../'+path,import.meta.url),'utf8'),nativeCtx)
+  assert.equal(vm.runInContext('crypto.randomUUID()',nativeCtx),'native-uuid-keep')
+ })
 }

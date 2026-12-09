@@ -107,6 +107,30 @@
 			}
 		});
 	}
+	// 非安全上下文（如局域网 HTTP IP 访问）不暴露 crypto.randomUUID，补齐 RFC 4122 v4 实现。
+	if (global.crypto && typeof global.crypto.randomUUID !== "function") {
+		try {
+			Object.defineProperty(global.crypto, "randomUUID", {
+				configurable: true, writable: true,
+				value: function randomUUID() {
+					var bytes = new Uint8Array(16);
+					if (typeof global.crypto.getRandomValues === "function") {
+						global.crypto.getRandomValues(bytes);
+					} else {
+						for (var i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+					}
+					bytes[6] = (bytes[6] & 0x0f) | 0x40;
+					bytes[8] = (bytes[8] & 0x3f) | 0x80;
+					var hex = "";
+					for (var j = 0; j < 16; j++) {
+						var part = bytes[j].toString(16);
+						hex += part.length === 1 ? "0" + part : part;
+					}
+					return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" + hex.slice(16, 20) + "-" + hex.slice(20);
+				}
+			});
+		} catch (_error) {}
+	}
 })(typeof globalThis !== "undefined" ? globalThis : window);
 
 window.__ModuleLoader__.load({

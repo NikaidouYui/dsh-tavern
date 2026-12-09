@@ -237,7 +237,7 @@ export function createBackgroundAgentSessions(options, task) {
     }
     const runtimeInput = Object.assign({}, input)
     // Read capabilities are an optional part of the task contract: a task without them runs as before.
-    const readCapability = await task.resolveReadCapability?.(input) ?? null
+    const readCapability = input.undoLastTask === true ? null : (await task.resolveReadCapability?.(input) ?? null)
     runtimeInput.worldbookSkillsEnabled = !['stage-director', 'polish'].includes(input.task) && input.ownPrefix !== true && Boolean(await options.resolveWorldbookSkills?.(input))
     // The game's web search setting, unless the task rules it out (style reference, worldbook
     // filter: paid, slow, and what they look for is not on the open web).
@@ -415,20 +415,22 @@ export function createBackgroundAgentSessions(options, task) {
         }
       }
     }
-    if ((state.readCapability?.key ?? null) !== (readCapability?.key ?? null)) {
-      state.sharedRequest = null
-      state.sharedAnchor = null
-      for (const dispose of (state.stableToolDisposers || []).slice().reverse()) await dispose()
-      state.stableToolDisposers = null
-      state.readCapability = readCapability
+    if (input.undoLastTask !== true) {
+      if ((state.readCapability?.key ?? null) !== (readCapability?.key ?? null)) {
+        state.sharedRequest = null
+        state.sharedAnchor = null
+        for (const dispose of (state.stableToolDisposers || []).slice().reverse()) await dispose()
+        state.stableToolDisposers = null
+        state.readCapability = readCapability
+      }
+      state.input = runtimeInput
+      if (state.modelSelection) state.modelSelection.current = { ...input.selection }
+      // 0.2.2 installModelSelection no longer reads the caller's mutable selection:
+      // it only adds the switch notice. A reused resident Agent keeps its old
+      // model/selection event otherwise, so record the new one before its next step.
+      applyAgentModelSelection(handle?.agent, input.selection)
+      state.refreshConfiguredTools?.()
     }
-    state.input = runtimeInput
-    if (state.modelSelection) state.modelSelection.current = { ...input.selection }
-    // 0.2.2 installModelSelection no longer reads the caller's mutable selection:
-    // it only adds the switch notice. A reused resident Agent keeps its old
-    // model/selection event otherwise, so record the new one before its next step.
-    applyAgentModelSelection(handle?.agent, input.selection)
-    state.refreshConfiguredTools?.()
     activeSessions.add(traceSessionId)
     requestSessions.set(traceSessionId, handle.agent.session)
     requestContexts.set(traceSessionId, {

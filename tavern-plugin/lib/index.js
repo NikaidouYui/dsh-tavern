@@ -2608,7 +2608,9 @@ export async function apply(ctx) {
       .map(message => ({ role: message.role, content: [{ type: 'text', text: pluginSource(message).slice(-2400) }] }))
     // With a plugin member, its resident Session (one per game) instead of a fresh one.
     const ownSystem = writingPreparation?.system ?? system
-    const own = ownSystem !== undefined ? { ownPrefix: true, system: ownSystem, taskText: prompt, ...(taskContext ? { taskContext } : {}), ...(fromUser ? { fromUser: true } : {}), messages: [] } : { system: prompt, messages: recent }
+    const own = ownSystem !== undefined || undoLastTask === true
+      ? { ownPrefix: true, ...(ownSystem !== undefined ? { system: ownSystem } : {}), taskText: prompt, ...(taskContext ? { taskContext } : {}), ...(fromUser ? { fromUser: true } : {}), messages: [] }
+      : { system: prompt, messages: recent }
     if (writingPreparation) {
       const file = writingPreparationBindingPath(gameId)
       let boundId = ''

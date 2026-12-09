@@ -196,6 +196,16 @@ test('导演会话只导入一次故事设定，支持独立模型、流式回�
   await call('send', { requestId: 'variable-read', question: '现在等级是多少？' })
   assert.equal(replyWithRank, false)
 
+  // 真实宿主下撤销上一轮后再连续发送：验证 undoLastTask 不会污染常驻子代理工具作用域（不会报 get_guide / tavern_recall_history 重复注册）
+  const undoneRead = await call('undo')
+  assert.equal(undoneRead.undone.question, '现在等级是多少？')
+  const resentAfterUndo = await call('send', { requestId: 'after-undo-resend', question: '撤销后再发一条确认工具正常。' })
+  assert.equal(resentAfterUndo.traceSessionId, first.traceSessionId)
+  assert.doesNotMatch(JSON.stringify(native.requests.at(-1).messages), /现在等级是多少？/)
+  assert.deepEqual(native.requests.at(-1).tools.map(tool => tool.name).sort(), [
+    'get_character_design', 'get_guide', 'remove_character_design', 'save_character_design', 'set_guide', 'tavern_read_variables', 'tavern_recall_history'
+  ])
+
   const reset = await call('reset')
   nextRecall = { turn: 1, radius: 0 }
   const reopened = await call('send', { requestId: 'after-reset', conversationId: reset.conversationId, question: '再查第一轮。' })

@@ -360,7 +360,7 @@ export function createBackgroundAgentTask(options) {
         })
       })
       state.refreshConfiguredTools = function () {
-        if (director || ownsPrefix(state.input) || state.stableToolDisposers) return
+        if (director || ownsPrefix(state.input) || state.input?.undoLastTask === true || state.stableToolDisposers) return
         // Reuse the registrations. Assembly only exposes tools the task can use.
         if (!state.baseToolCatalog) {
           const plugins = pluginTools()
@@ -484,8 +484,10 @@ export function createBackgroundAgentTask(options) {
         if (disposers[index].counted) { await disposers[index].dispose(); disposers.splice(index, 1) }
       }
     }
-    const disposers = tools.map(function (tool) {
-      return { counted: tool.countsTowardLimit !== false, dispose: state.ctx.tools.register({
+    const disposers = []
+    try {
+      for (const tool of tools) {
+        const dispose = state.ctx.tools.register({
           name: tool.name,
           description: tool.description,
           parameters: tool.parameters,
@@ -523,8 +525,16 @@ export function createBackgroundAgentTask(options) {
             }
             return result
           }
-        }) }
-    }).filter(function (entry) { return typeof entry.dispose === 'function' })
+        })
+        if (typeof dispose === 'function') disposers.push({ counted: tool.countsTowardLimit !== false, dispose })
+      }
+    } catch (error) {
+      // 某工具注册失败时立即回滚前面已注册工具，避免泄漏并污染后续任务作用域
+      for (let index = disposers.length - 1; index >= 0; index--) {
+        try { disposers[index].dispose() } catch {}
+      }
+      throw error
+    }
     return removeTools
   }
 

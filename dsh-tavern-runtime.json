@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "revision": "100bdd176647b964ec0fbcf6cc98659a39f690cd",
-  "releaseSequence": 57,
+  "revision": "37ed483e16d9cd055f60ed15dbe123cc3853975f",
+  "releaseSequence": 58,
   "version": "3.5.0",
   "files": [
     {
@@ -4556,8 +4556,8 @@
     },
     {
       "path": "tavern-plugin/lib/index.js",
-      "sha256": "8b7f19ffb8d2eaaef93cc3db14a3f47612150d3e2c09dbd6149e3bf838097cdd",
-      "size": 325389
+      "sha256": "6596537ee8af18cd232d999f8c51b1703f51dfa586478a888e5f63c9f926f6e2",
+      "size": 325496
     },
     {
       "path": "tavern-plugin/lib/metadata-backup.js",
@@ -9645,9 +9645,9 @@
     "tavern-plugin/lib/vendor/magvarupdate/host-build/build-host-bundle.sh"
   ],
   "archive": {
-    "commit": "e9c0a13b3bce1b8cd9351f3593fb51dd1c9befd2",
+    "commit": "63c09476167143658834f03a0be3e972386a2dee",
     "path": "runtime.zip",
-    "sha256": "42f5bd959f24f56273632ea75c8fce34d57b23d215194223cf0d26d17ed28445",
-    "size": 12716784
+    "sha256": "52e3633a58ef72b52cd7b7dbf04b7e8b466796e1458b2bab1def74d2f2e7ee31",
+    "size": 12716805
   }
 }

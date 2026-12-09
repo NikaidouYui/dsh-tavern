@@ -1237,7 +1237,6 @@ index 00ee3b1..d2fb167 100755
  			const nativeRecords = createNativeTabRecords();
  			const nativeSurface = createNativeSurface(ctx, nativeRecords);
 diff --git a/lib/index.js b/lib/index.js
-index a87bddb..82d5b1c 100755
 --- a/lib/index.js
 +++ b/lib/index.js
 @@ -5921,10 +5921,14 @@ function inheritedPendingIds(events, inheritedEventCount) {
@@ -1258,6 +1257,37 @@ index a87bddb..82d5b1c 100755
  	for (let index = events.length - 1; index >= 0; index--) if (events[index]?.type === "session/end-seed") return events.slice(index + 1);
  	return [...events];
  }
+@@ -7044,16 +7048,10 @@ function buildSidechatApi(ctx, live) {
+ 				time: Date.now(),
+ 				data: { cwd: parentCwd }
+ 			}];
+-			const descriptorEvent = {
+-				type: "subagent/descriptor",
+-				seq: inheritance.seed.length + directorySeed.length,
+-				time: Date.now(),
+-				data: descriptor
+-			};
++			// DSH 0.2 要求 subagent/descriptor 的 seq >= inheritedEventCount，需在 setup 中于继承边界之后追加 (dsh-tavern patch)
+ 			const seed = [
+ 				...inheritance.seed,
+-				...directorySeed,
+-				descriptorEvent
++				...directorySeed
+ 			];
+ 			const targetEffort = parentSelection !== void 0 ? parentSelection.reasoningEffort === void 0 ? void 0 : ReasoningEffortId(parentSelection.reasoningEffort) : parent.options.reasoningEffort;
+ 			const childAgentOptions = {
+@@ -7076,7 +7074,10 @@ function buildSidechatApi(ctx, live) {
+ 				seed,
+ 				inheritedEventCount: seed.length,
+ 				agentOptions: childAgentOptions,
+-				setup,
++				setup: async (childCtx, child) => {
++					if (setup !== void 0) await setup(childCtx, child);
++					child.session.append("subagent/descriptor", descriptor);
++				},
+ 				signal: AbortSignal.timeout(CREATE_TIMEOUT_MS)
+ 			};
+ 			const agents = ctx.get("agents");
 diff --git a/lib/types/client/service.d.ts b/lib/types/client/service.d.ts
 index b50e98a..9c075ea 100755
 --- a/lib/types/client/service.d.ts

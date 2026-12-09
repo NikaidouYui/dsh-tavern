@@ -49,3 +49,10 @@ for (const events of [[message(0, 'unseeded')], [marker(0), message(1, 'inherite
     assert.deepEqual(Array.from(page.events).map(event => event.data.content[0].text), [events.at(-1).data.content[0].text])
   })
 }
+
+test('sidechat.start appends subagent/descriptor in setup after inheritedEventCount', () => {
+  const startBlock = source.slice(source.indexOf('"sidechat.start": async (payload) => {'), source.indexOf('"sidechat.prompt": async (payload) => {'))
+  assert.ok(startBlock.length > 0)
+  assert.equal(startBlock.includes('const descriptorEvent ='), false, 'descriptorEvent 不应放进继承前缀 seed')
+  assert.match(startBlock, /setup:\s*async\s*\(childCtx,\s*child\)\s*=>\s*\{[\s\S]*child\.session\.append\("subagent\/descriptor",\s*descriptor\)/)
+})

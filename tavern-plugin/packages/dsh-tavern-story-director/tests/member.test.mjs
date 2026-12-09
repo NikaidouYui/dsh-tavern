@@ -6,6 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import { createBackgroundNativeRuntime } from '../../../../tests/fixtures/background-native-runtime.mjs'
 import { pluginMemberId } from '../../../lib/domain/background-members.js'
+import { backgroundSuppressedTurns } from '../../../lib/domain/background-surface.js'
+import { sessionEvents } from '../../../lib/domain/session-events.js'
 import { createTavernPluginApi } from '../../../lib/plugin-api.js'
 import { apply, name } from '../lib/index.js'
 
@@ -275,6 +277,24 @@ test('导演跨轮复用原生子代理，模型请求使用当前正文，改�
           },
           acceptWithoutText: input.acceptWithoutText, signal: input.signal
         })
+      },
+      async undoMemberTurn(input) {
+        assert.ok(members.has(input.member))
+        const result = await native.runBackground({
+          sessionId: input.gameId, task: 'plugin', pluginName: name,
+          member: pluginMemberId(name, input.member), persistent: true, ownPrefix: true,
+          selection: input.selection || selection, undoLastTask: true,
+          resolvePersistentSessionId: async () => bindings.get(input.member) || '',
+          onPersistentSessionReady: async id => { bindings.set(input.member, id) },
+          system: '', taskText: '', messages: [], tools: [], signal: input.signal
+        })
+        const session = native.readSession?.(result.traceSessionId)
+        return { ...result, suppressedTurns: session ? backgroundSuppressedTurns(sessionEvents(session)) : [] }
+      },
+      async getMemberSuppressedTurns({ traceSessionId, member }) {
+        const id = traceSessionId || bindings.get(member) || ''
+        const session = id ? native.readSession?.(id) : null
+        return { traceSessionId: id, turns: session ? backgroundSuppressedTurns(sessionEvents(session)) : [], loaded: Boolean(session) }
       }
     }
   })
@@ -316,6 +336,19 @@ test('导演跨轮复用原生子代理，模型请求使用当前正文，改�
   assert.match(JSON.stringify(reviewMessages), /旅人读到密信/)
   assert.doesNotMatch(state.lastRequest.prompt, /旅人读到密信/)
   assert.match(await guide({ gameId, turn: 3, storyTurn: 3 }), /先追查信件来历/)
+
+  // 在重启恢复后的常驻子代理上执行撤销上一轮：验证真实 surface 与 Guide 均已回退，下次提问不包含被撤销的一轮
+  const undoneCatchUp = await handlers.get(name + '/undo')({ gameId, conversationId: state?.conversationId })
+  assert.equal(undoneCatchUp.turns.length, 2)
+  assert.equal(undoneCatchUp.undone.question, '读一下刚写的正文，按原来的方向更新 Guide。')
+  assert.equal(undoneCatchUp.undone.restoredQueue, true)
+  assert.equal(undoneCatchUp.context.storyTurn, 1)
+  assert.equal(await guide({ gameId, turn: 3, storyTurn: 3 }), '')
+  nextGuide = '先追查信件来历，关系维持原有戒备。'
+  const retryCatchUp = await ask('retry-catch-up', '换一个节奏方案来安排。')
+  assert.equal(retryCatchUp.traceSessionId, first.traceSessionId)
+  assert.match(JSON.stringify(native.requests.at(-1).messages), /让密信牵出失踪案/)
+  assert.doesNotMatch(JSON.stringify(native.requests.at(-1).messages), /读一下刚写的正文，按原来的方向更新 Guide/)
 
   scene = '改写后旅人先去客栈了。'
   await changeTimeline({ gameId, kind: 'edit', turn: 1, textVersion: 'edited-1' })

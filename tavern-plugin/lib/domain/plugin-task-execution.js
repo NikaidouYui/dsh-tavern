@@ -23,7 +23,7 @@ function taskKey(owner, name) { return owner + ':' + name }
 
 /** Own task runs, cancellation, version watches and write authority. Registrations stay with the plugin API. */
 export function createPluginTaskExecution({ runTask, currentKey, readLatestSettledTurn, readPendingTurn, data, turnState, recallTaskHistory, readTaskVariables,
-  requireGame, choicesFor, snapshotOf, recordError, reservedToolNames, settlementTasks, manualTasks, workflow }) {
+  readBackgroundSuppression, requireGame, choicesFor, snapshotOf, recordError, reservedToolNames, settlementTasks, manualTasks, workflow }) {
   const taskRuns = new Map(), phasesRan = new Set(), versionWatches = new Set()
   const taskContext = new AsyncLocalStorage()
   function staleVersion() { return Object.assign(new Error('这一轮的正文版本已不是当前显示的版本'), { code: 'TAVERN_PLUGIN_STALE_VERSION' }) }
@@ -261,6 +261,65 @@ export function createPluginTaskExecution({ runTask, currentKey, readLatestSettl
     }
   }
 
+  // 回退常驻插件成员（tavern.member）子会话中的最后一轮模型上下文，供侧边导演等对话式插件撤销使用
+  async function undoMemberTurn(owner, { gameId, member, selection, signal } = {}) {
+    const game = await requireGame(gameId)
+    if (typeof member !== 'string' || !member.trim()) throw new TypeError('member 必须是非空字符串')
+    const memberId = pluginMemberId(owner, member.trim())
+    if (!pluginMember(memberId)) throw new Error('插件 ' + owner + ' 没有注册成员 ' + member)
+    if ((await choicesFor(game.sessionId)).disabled.has(owner)) throw new Error('玩家在本局关闭了插件 ' + owner)
+    const existingSessionId = String(await data.readModeAgent(game.chatId, game.sessionId, memberId) || '').trim()
+    if (!existingSessionId) return { undone: false, traceSessionId: '', suppressedTurns: [] }
+    const modelOverride = selection && typeof selection === 'object' && selection.provider && selection.model
+      ? {
+          provider: String(selection.provider),
+          model: String(selection.model),
+          ...(selection.reasoningEffort ? { reasoningEffort: String(selection.reasoningEffort) } : {})
+        }
+      : undefined
+    const result = await bounded(runTask({
+      gameId: game.sessionId,
+      owner,
+      prompt: '',
+      tools: [],
+      call: async () => '',
+      signal,
+      member: memberId,
+      undoLastTask: true,
+      ...(modelOverride ? { selection: modelOverride } : {}),
+      resolvePersistentSessionId: () => data.readModeAgent(game.chatId, game.sessionId, memberId),
+      onPersistentSessionReady: sessionId => data.writeModeAgent(game.chatId, game.sessionId, memberId, sessionId)
+    }), '撤销插件成员上一轮', TASK_TIMEOUT_MS)
+    const traceSessionId = String(result?.traceSessionId || existingSessionId)
+    const suppressed = typeof readBackgroundSuppression === 'function' && traceSessionId
+      ? readBackgroundSuppression(traceSessionId)
+      : { turns: [] }
+    return {
+      undone: Boolean(result?.undone),
+      traceSessionId,
+      suppressedTurns: Array.isArray(suppressed?.turns) ? suppressed.turns.slice() : []
+    }
+  }
+
+  // 只读获取常驻插件成员子会话中已被回退隐藏的原生 turn 编号，便于前端在原生对话视图中同步隐藏
+  async function memberSuppressedTurns(owner, { gameId, member, traceSessionId } = {}) {
+    const game = await requireGame(gameId)
+    let sessionId = typeof traceSessionId === 'string' ? traceSessionId.trim() : ''
+    if (!sessionId && typeof member === 'string' && member.trim()) {
+      const memberId = pluginMemberId(owner, member.trim())
+      sessionId = String(await data.readModeAgent(game.chatId, game.sessionId, memberId) || '').trim()
+    }
+    if (!sessionId || typeof readBackgroundSuppression !== 'function') {
+      return { traceSessionId: sessionId, turns: [], loaded: false }
+    }
+    const result = readBackgroundSuppression(sessionId)
+    return {
+      traceSessionId: sessionId,
+      turns: Array.isArray(result?.turns) ? result.turns.slice() : [],
+      loaded: result?.loaded === true
+    }
+  }
+
   /** One plugin task under Tavern's watch: bounded, stoppable, its failure recorded for the panel. */
   async function executeTask(entry, kind, context, signal, onStart, operationId, event = 'reply-committed') {
     const controller = new AbortController()
@@ -418,6 +477,6 @@ export function createPluginTaskExecution({ runTask, currentKey, readLatestSettl
       return task.operationId
     }
   }
-  return Object.freeze({ checkTools, runAgent: runTaskAs, runSettlementTasks, hasSettlementTasks, manualTaskFor, runManualTask, stopTasks, runningTask,
+  return Object.freeze({ checkTools, runAgent: runTaskAs, undoMemberTurn, memberSuppressedTurns, runSettlementTasks, hasSettlementTasks, manualTaskFor, runManualTask, stopTasks, runningTask,
     orderedTasks, watchVersion, checkVersions, pendingReply, staleSignal: () => AbortSignal.abort(staleVersion()), writeGuard })
 }

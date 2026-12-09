@@ -186,7 +186,7 @@ export function createTavernPluginApi(deps) {
     workbenchTask: 1, workbenchModeTab: 1, mvuSettlementProvider: 1, worldbookStrategy: 1,
     worldbookStaticSelection: 1, worldbookStrategyControl: 1, galleryProvider: 1, pricingProvider: 1,
     imageModels: 1, imageLibrary: 1, bodyGeneration: 1, bodyProjection: 1, stContractService: 1, guideSource: 1,
-    requestRewriter: 1,
+    requestRewriter: 1, memberUndo: 1,
     ...(deps.scriptLibrary ? { scriptLibrary: 1, scriptLibraryRead: 1 } : {}),
     ...(deps.toolInstructions ? { toolInstructions: 1 } : {}),
     ...(deps.recallTaskHistory ? { taskHistoryRecall: 1 } : {}),
@@ -278,6 +278,7 @@ export function createTavernPluginApi(deps) {
   const taskExecution = createPluginTaskExecution({
     runTask: deps.runTask, currentKey: deps.currentKey, data: deps.data,
     turnState, recallTaskHistory: deps.recallTaskHistory, readTaskVariables: deps.readTaskVariables,
+    readBackgroundSuppression: deps.readBackgroundSuppression,
     readLatestSettledTurn: deps.readLatestSettledTurn, readPendingTurn: deps.readPendingTurn,
     requireGame, choicesFor, snapshotOf, recordError, reservedToolNames, settlementTasks, manualTasks, workflow: deps.workflow
   })
@@ -1579,6 +1580,16 @@ export function createTavernPluginApi(deps) {
       return await taskExecution.runAgent(owner, input, {
         taskInfo: { name: taskName, title: taskTitle(title, taskName), ...(Number.isSafeInteger(turn) && turn >= 0 ? { turn } : {}) }
       })
+    },
+
+    async undoMemberTurn(input = {}) {
+      const owner = ownerOf(this)
+      return await taskExecution.undoMemberTurn(owner, input)
+    },
+
+    async getMemberSuppressedTurns(input = {}) {
+      const owner = ownerOf(this)
+      return await taskExecution.memberSuppressedTurns(owner, input)
     },
 
     bodyGenerator({ name, title, prepare, generate, controlInput = false } = {}) {

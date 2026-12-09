@@ -63,6 +63,10 @@ function restoreState(saved) {
 const anchorOf = state => ({ turn: state.turn, textVersion: state.textVersion })
 const sameAnchor = (a, b) => a?.turn === b?.turn && a?.textVersion === b?.textVersion
 const rewritten = (before, after) => Boolean(before && after.turn <= before.turn && !sameAnchor(before, after))
+const isUndoableTurn = turn => Boolean(turn && turn.id !== 'prior-director-notes')
+const hasUndoableState = state => Boolean(
+  state && (state.turns?.some(isUndoableTurn) || state.traceSessionId || state.context?.member)
+)
 
 function forgetStoryContext(state) {
   return {
@@ -94,15 +98,35 @@ export function apply(ctx) {
     return archive && Array.isArray(archive.characters) ? archive : { revision: 0, updatedAt: 0, characters: [] }
   }
 
+  async function readSuppressedTurns(gameId, state, explicitTraceId = '') {
+    if (typeof tavern.getMemberSuppressedTurns !== 'function') return { traceSessionId: '', turns: [], loaded: false }
+    const traceSessionId = clean(explicitTraceId) || clean(state?.traceSessionId)
+    const member = clean(state?.context?.member)
+    if (!traceSessionId && !member) return { traceSessionId: '', turns: [], loaded: false }
+    const result = await tavern.getMemberSuppressedTurns({
+      gameId,
+      ...(traceSessionId ? { traceSessionId } : {}),
+      ...(member ? { member } : {})
+    }).catch(() => null)
+    return {
+      traceSessionId: clean(result?.traceSessionId) || traceSessionId,
+      turns: Array.isArray(result?.turns) ? result.turns : [],
+      loaded: result?.loaded === true
+    }
+  }
+
   async function present(gameId, state, phase = '', anchor) {
     const latest = anchor ?? await tavern.getTurnState({ gameId })
-    const [resolved, archive] = await Promise.all([
+    const [resolved, archive, suppressed] = await Promise.all([
       inspectQueue(tavern, gameId, state.queue, latest),
-      typeof tavern.getCharacterDesigns === 'function' ? readCharacterArchive(gameId) : null
+      typeof tavern.getCharacterDesigns === 'function' ? readCharacterArchive(gameId) : null,
+      readSuppressedTurns(gameId, state)
     ])
     return {
       ...state,
       phase,
+      canUndo: hasUndoableState(state),
+      suppressedTurns: suppressed.turns,
       ...(archive ? { characterCount: archive.characters.length } : {}),
       guideQueue: {
         used: resolved.used,
@@ -221,6 +245,7 @@ export function apply(ctx) {
     run.stream = stream
     activeRuns.set(gameId, run)
     const taskSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)])
+    const queueBeforeRun = state.queue ? structuredClone(state.queue) : null
     let currentState = state
     let proposedQueue, lastEditSummary
     const savedCharacters = []
@@ -498,7 +523,8 @@ export function apply(ctx) {
       if (!reply) throw new Error('导演回复为空，请重试')
       const report = {
         ...stream.summary(), model: state.model, reply, applied: updated, order: (state.order ?? 0) + 1,
-        ...(updated ? { appliedQueue: proposedQueue } : {}),
+        previousStoryTurn: seen,
+        ...(updated ? { appliedQueue: proposedQueue, previousQueue: queueBeforeRun } : {}),
         ...(savedCharacters.length ? { savedCharacters } : {}),
         ...(removedCharacters.length ? { removedCharacters } : {}),
         ...(traceSessionId ? { traceSessionId } : {})
@@ -517,10 +543,16 @@ export function apply(ctx) {
       })
     } catch (error) {
       traceSessionId ||= clean(error?.traceSessionId)
-      if (!signal.aborted && traceSessionId && traceSessionId !== currentState.traceSessionId &&
-          sameAnchor(await tavern.getTurnState({ gameId }).catch(() => null), anchor) && !signal.aborted) {
-        const failed = { ...currentState, context: { ...context, storyTurn: seen },
-          ...(traceSessionId ? { traceSessionId } : {}) }
+      const queueChangedBeforeError = proposedQueue !== undefined
+      const needsTracePersist = Boolean(!signal.aborted && traceSessionId && traceSessionId !== currentState.traceSessionId)
+      if ((queueChangedBeforeError || needsTracePersist) &&
+          sameAnchor(await tavern.getTurnState({ gameId }).catch(() => null), anchor)) {
+        const failed = {
+          ...currentState,
+          ...(queueChangedBeforeError ? (queueBeforeRun ? { queue: queueBeforeRun } : {}) : {}),
+          ...(needsTracePersist ? { context: { ...context, storyTurn: seen }, traceSessionId } : {})
+        }
+        if (queueChangedBeforeError && !queueBeforeRun) delete failed.queue
         await save(gameId, failed).catch(() => {})
       }
       throw error
@@ -545,6 +577,92 @@ export function apply(ctx) {
   tavern.handle(name + '/state', async ({ gameId }) => {
     const anchor = await tavern.getTurnState({ gameId })
     return present(gameId, await read(gameId), runs.get(gameId)?.phase, anchor)
+  })
+
+  tavern.handle(name + '/suppressed-turns', async ({ gameId, traceSessionId } = {}) => {
+    gameId = requireGameId(gameId)
+    const state = await read(gameId)
+    return readSuppressedTurns(gameId, state, traceSessionId)
+  })
+
+  tavern.handle(name + '/undo', async ({ gameId, conversationId } = {}) => {
+    gameId = requireGameId(gameId)
+    if (runs.has(gameId)) throw new Error('导演正在处理上一条操作')
+    let undoMeta = null
+    const presented = await start(gameId, 'switch', null, async (state, signal) => {
+      if (conversationId !== undefined && (conversationId ?? '') !== (state.conversationId ?? '')) {
+        throw new Error('导演对话已重开，请确认后再撤销')
+      }
+      const turns = Array.isArray(state.turns) ? state.turns : []
+      let lastIndex = -1
+      for (let i = turns.length - 1; i >= 0; i -= 1) {
+        if (isUndoableTurn(turns[i])) { lastIndex = i; break }
+      }
+      if (lastIndex < 0) {
+        if (!state.traceSessionId && !state.context?.member) {
+          throw new Error('没有可撤销的导演对话')
+        }
+        const cleared = { ...state, context: null, traceSessionId: '', lastRequest: null }
+        undoMeta = { clearedFailure: true, question: '', restoredQueue: false }
+        return save(gameId, cleared)
+      }
+      const removed = turns[lastIndex]
+      const nextTurns = [...turns.slice(0, lastIndex), ...turns.slice(lastIndex + 1)]
+      const hasRemainingActive = nextTurns.some(turn => isUndoableTurn(turn) && !turn.beforeRewrite)
+      if (!removed.beforeRewrite && state.context?.member && state.traceSessionId && typeof tavern.undoMemberTurn === 'function') {
+        const releaseMember = tavern.member({ name: state.context.member, title: '侧边导演' })
+        try {
+          await tavern.undoMemberTurn({
+            gameId,
+            member: state.context.member,
+            ...(state.model ? { selection: state.model } : {}),
+            signal
+          })
+        } finally {
+          if (typeof releaseMember === 'function') releaseMember()
+        }
+      }
+      signal.throwIfAborted()
+      const next = {
+        ...state,
+        turns: nextTurns,
+        lastRequest: state.lastRequest?.id === removed.id ? null : state.lastRequest
+      }
+      if (!hasRemainingActive) {
+        next.context = null
+        next.traceSessionId = ''
+        next.lastRequest = null
+      } else if (!removed.beforeRewrite && state.context) {
+        const restoredStoryTurn = Number.isSafeInteger(removed.previousStoryTurn)
+          ? removed.previousStoryTurn
+          : state.context.storyTurn
+        next.context = { ...state.context, storyTurn: restoredStoryTurn }
+      }
+      let restoredQueue = false
+      let queueSkippedReason = ''
+      if (removed.applied === true && Object.hasOwn(removed, 'previousQueue')) {
+        const latest = await tavern.getTurnState({ gameId })
+        signal.throwIfAborted()
+        const queueAfterTurn = Number(state.queue?.afterTurn ?? 0)
+        if (latest.generating) {
+          queueSkippedReason = '正文正在生成，Guide 队列保持不变'
+        } else if (latest.turn > queueAfterTurn) {
+          queueSkippedReason = '正文已推进，Guide 队列保持不变'
+        } else {
+          if (removed.previousQueue) next.queue = structuredClone(removed.previousQueue)
+          else delete next.queue
+          restoredQueue = true
+        }
+      }
+      undoMeta = {
+        id: removed.id,
+        question: clean(removed.question),
+        restoredQueue,
+        ...(queueSkippedReason ? { queueSkippedReason } : {})
+      }
+      return save(gameId, next)
+    })
+    return { ...presented, undone: undoMeta }
   })
 
   tavern.handle(name + '/models', async ({ gameId }) => {

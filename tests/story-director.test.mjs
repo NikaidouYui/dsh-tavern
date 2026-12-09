@@ -12,14 +12,24 @@ const readQueue = (request, args = {}) => toolOf(request, 'get_guide').execute(a
 const writeQueue = (request, items = [direction], action = 'replace') => toolOf(request, 'set_guide').execute({ action, items })
 
 function fixture({ model = selection, history, storySettings, characterDesign = false } = {}) {
-  const records = new Map(), handlers = new Map(), requests = [], openings = new Map()
+  const records = new Map(), handlers = new Map(), requests = [], openings = new Map(), undoCalls = []
   const characterCalls = []
   let timelineChanged, guide, generating = false, savedOnly = false, live, publishedDirector
   let generate = () => '可以从信件来源切入。', latest = 1
+  let suppressedTurns = []
   const tavern = {
-    capabilities: { guideSource: 1, taskHistoryRecall: 1, ...(characterDesign ? { characterDesignTools: 1 } : {}) },
+    capabilities: { guideSource: 1, taskHistoryRecall: 1, memberUndo: 1, ...(characterDesign ? { characterDesignTools: 1 } : {}) },
     handle(key, handler) { handlers.set(key, handler) },
     member() { return () => {} },
+    async undoMemberTurn(args) {
+      undoCalls.push(args)
+      const nextTurn = (suppressedTurns.at(-1) ?? 0) + 1
+      suppressedTurns = [...suppressedTurns, nextTurn]
+      return { undone: true, traceSessionId: 'trace-' + args.member, suppressedTurns }
+    },
+    async getMemberSuppressedTurns({ traceSessionId = '' } = {}) {
+      return { traceSessionId, turns: suppressedTurns.slice(), loaded: true }
+    },
     guideSource({ text }) { guide = text },
     turnSection() { assert.fail('Guide 队列应统一走 guideSource，不再注册独立 turnSection') },
     onTurnSettled() { assert.fail('正文结算后导演应保持静默') },
@@ -75,13 +85,14 @@ function fixture({ model = selection, history, storySettings, characterDesign = 
         : ['get_guide', 'set_guide']
       assert.deepEqual(request.tools.map(tool => tool.name), expectedTools)
       assert.deepEqual(request.historyRecall, { turn: latest, textVersion: version(latest) })
-      return { text: await generate(request) }
+      return { text: await generate(request), traceSessionId: 'trace-' + request.member }
     }
   }
   apply({ tavern, effect() {} })
   const call = (handler, args = {}) => handlers.get(name + '/' + handler)({ gameId: 'game', ...args })
   return {
-    call, requests, characterCalls, live: () => live, publishedDirector: () => publishedDirector,
+    call, requests, characterCalls, undoCalls, live: () => live, publishedDirector: () => publishedDirector,
+    setSuppressedTurns(turns) { suppressedTurns = turns.slice() },
     ask: (requestId, question) => call('send', { requestId, question }),
     restore(state) { records.set('game', structuredClone(state)) },
     model(handler) { generate = handler },
@@ -579,4 +590,77 @@ test('长存档新开或重开对话时收束未读正文并提示按需召回�
   assert.ok(reopenedContext.length <= 80000, `期望重开后 context 不超过 80000 字，实际 ${reopenedContext.length}`)
   assert.match(reopenedContext, /第 700 轮/)
   assert.match(reopenedContext, /请用 get_guide 查看完整待用队列/)
+})
+
+test('侧边导演支持撤销上一轮（同步回退子代理与 Guide 队列）、撤空重置与报错队列原子回滚', async () => {
+  const f = fixture({
+    history: ({ from, to }) => Array.from({ length: to - from + 1 }, (_, idx) => {
+      const turn = from + idx
+      return { turn, input: `行动${turn}`, text: `第${turn}轮正文。` }
+    })
+  })
+  // 1) 首轮发送直接报错：支持清理失败残留会话，且中途写入的 Guide 队列自动原子回滚
+  f.model(async request => {
+    await writeQueue(request, ['中途写入但随后失败的 Guide'])
+    const err = new Error('400: invalid_json')
+    err.traceSessionId = 'trace-failed-1'
+    throw err
+  })
+  await assert.rejects(f.ask('err-1', '安排一下这一轮'), /400: invalid_json/)
+  const afterFail = await f.call('state')
+  assert.deepEqual(afterFail.guideQueue.pending, [], '失败轮次中途写入的 Guide 队列应自动回滚')
+  assert.equal(afterFail.traceSessionId, 'trace-failed-1')
+  assert.equal(afterFail.canUndo, true)
+
+  const clearedFail = await f.call('undo')
+  assert.equal(clearedFail.undone.clearedFailure, true)
+  assert.equal(clearedFail.traceSessionId, '')
+  assert.equal(clearedFail.canUndo, false)
+
+  // 2) 同轮连续对话两次：第 1 次写入 Guide A，第 2 次改写为 Guide B
+  f.model(async request => {
+    await writeQueue(request, ['Guide A'])
+    return '已写入 Guide A。'
+  })
+  const turn1 = await f.ask('t1', '先铺垫线索 A')
+  assert.deepEqual(turn1.guideQueue.pending, ['Guide A'])
+  assert.equal(turn1.turns.length, 1)
+
+  f.model(async request => {
+    await writeQueue(request, ['Guide B'])
+    return '已改为 Guide B。'
+  })
+  const turn2 = await f.ask('t2', '改走冲突路线 B')
+  assert.deepEqual(turn2.guideQueue.pending, ['Guide B'])
+  assert.equal(turn2.turns.length, 2)
+  assert.equal(turn2.context.storyTurn, 1)
+
+  // 3) 撤销第 2 次对话：回退子代理上下文、弹出第 2 条、恢复 Guide A
+  const afterUndo2 = await f.call('undo')
+  assert.equal(f.undoCalls.length, 1)
+  assert.equal(afterUndo2.turns.length, 1)
+  assert.equal(afterUndo2.context.storyTurn, 1)
+  assert.deepEqual(afterUndo2.guideQueue.pending, ['Guide A'])
+  assert.equal(afterUndo2.undone.question, '改走冲突路线 B')
+  assert.equal(afterUndo2.undone.restoredQueue, true)
+
+  // 4) 正文推进到第 2 轮后再聊一次并撤销：验证 storyTurn 准确回退回 1
+  f.move(2)
+  f.model(async () => '好的，只讨论不改队列。')
+  const turn3 = await f.ask('t3', '聊聊第 2 轮后续')
+  assert.equal(turn3.context.storyTurn, 2)
+  const afterUndo3 = await f.call('undo')
+  assert.equal(afterUndo3.turns.length, 1)
+  assert.equal(afterUndo3.context.storyTurn, 1)
+  assert.equal(afterUndo3.undone.question, '聊聊第 2 轮后续')
+
+  // 5) 正文推进到第 3 轮后再撤销第 1 次对话：队列已被正文推进不强行覆盖，且撤空后重置会话上下文
+  f.move(3)
+  const afterUndo1 = await f.call('undo')
+  assert.equal(f.undoCalls.length, 3)
+  assert.equal(afterUndo1.turns.length, 0)
+  assert.equal(afterUndo1.context, null)
+  assert.equal(afterUndo1.traceSessionId, '')
+  assert.equal(afterUndo1.undone.restoredQueue, false)
+  assert.match(afterUndo1.undone.queueSkippedReason, /正文已推进/)
 })

@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
     const plugin = 'dsh-tavern-story-director'
     const panelKind = 'tavern-plugin:' + plugin + ':director'
     const conversationSlot = 'tavern.director.conversation'
-    const NativeView = React.createContext('chat')
+    const NativeView = React.createContext({ view: 'chat', setView: () => {} })
     const nativeViews = [
       ['chat', (globalThis.__dshTavernT?.("viewTabs.00d4cbaf") ?? "对话")], ['trajectory', (globalThis.__dshTavernT?.("viewTabs.1c508a1c") ?? "轨迹")], ['dsh-tavern:gallery', (globalThis.__dshTavernT?.("common.7032f8c7") ?? "画廊")], ['dsh-tavern:full-context', (globalThis.__dshTavernT?.("common.b05d4d87") ?? "完整上下文")]
     ]
@@ -420,10 +420,45 @@ window.__ModuleLoader__.load({
               })))
     }
 
-    function NativeConversation({ gameId, traceId, native, fallback }) {
+    function tailTurnOf(element) {
+      if (element.getAttribute('data-chat-turn')) return element.getAttribute('data-chat-turn')
+      if (element.getAttribute('data-turn-tail')) return element.getAttribute('data-turn-tail')
+      const inner = element.querySelector?.('[data-turn-tail]')
+      return inner ? inner.getAttribute('data-turn-tail') : ''
+    }
+
+    function nativeRowsWithTurns(container) {
+      const result = []
+      let pending = []
+      for (const row of container.querySelectorAll('[data-chat-flow-kind]')) {
+        const kind = row.getAttribute('data-chat-flow-kind')
+        const turn = row.getAttribute('data-chat-turn') || (kind === 'turn-tail' ? tailTurnOf(row) : '')
+        if (!turn) { pending.push(row); continue }
+        for (const owned of pending) result.push([owned, turn])
+        pending = []
+        result.push([row, turn])
+      }
+      return result
+    }
+
+    function restoreHiddenNativeRows(hiddenRows) {
+      for (const [row, previous] of hiddenRows) {
+        if (row.style.display === 'none') row.style.display = previous
+      }
+      hiddenRows.clear()
+    }
+
+    function NativeConversation({ gameId, traceId, ui, suppressedTurns, refreshKey, native, fallback }) {
       const { sessions, SessionProvider, renderSlot } = native
       const [reference, setReference] = React.useState(null)
+      const [fetchedTurns, setFetchedTurns] = React.useState([])
+      const [view, setView] = React.useState('chat')
+      const containerRef = React.useRef(null)
+      const hiddenRowsRef = React.useRef(new Map())
+      const viewContext = React.useMemo(() => ({ view, setView }), [view])
       React.useEffect(() => {
+        setReference(null)
+        setFetchedTurns([])
         const controller = new AbortController()
         let retained
         function release() {
@@ -442,21 +477,76 @@ window.__ModuleLoader__.load({
         return () => { controller.abort(); release() }
       }, [gameId, traceId, sessions])
 
+      // 子会话就绪或发生撤销/失败后主动拉取最新的 suppressedTurns，避免冷启动时读到未加载缓存
+      React.useEffect(() => {
+        if (!reference || !traceId || typeof ui?.callHost !== 'function') return
+        let disposed = false
+        void ui.callHost(plugin + '/suppressed-turns', { gameId, traceSessionId: traceId }).then(result => {
+          if (!disposed && Array.isArray(result?.turns)) setFetchedTurns(result.turns)
+        }, () => {})
+        return () => { disposed = true }
+      }, [reference, gameId, traceId, ui, refreshKey])
+
+      const mergedSuppressed = React.useMemo(() => {
+        const set = new Set()
+        for (const turn of Array.isArray(suppressedTurns) ? suppressedTurns : []) set.add(String(turn))
+        for (const turn of Array.isArray(fetchedTurns) ? fetchedTurns : []) set.add(String(turn))
+        return set
+      }, [suppressedTurns, fetchedTurns])
+      const suppressedKey = React.useMemo(() => [...mergedSuppressed].sort().join(','), [mergedSuppressed])
+
+      React.useLayoutEffect(() => {
+        const container = containerRef.current
+        if (!reference || !container) return
+        let frame = null
+        const applySuppression = () => {
+          frame = null
+          restoreHiddenNativeRows(hiddenRowsRef.current)
+          if (view !== 'chat' || !mergedSuppressed.size) return
+          for (const [row, turn] of nativeRowsWithTurns(container)) {
+            if (mergedSuppressed.has(String(turn))) {
+              if (!hiddenRowsRef.current.has(row)) hiddenRowsRef.current.set(row, row.style.display)
+              row.style.display = 'none'
+            }
+          }
+        }
+        const schedule = () => {
+          if (frame === null) frame = window.requestAnimationFrame(applySuppression)
+        }
+        applySuppression()
+        const observer = typeof window.MutationObserver === 'function'
+          ? new window.MutationObserver(schedule)
+          : null
+        observer?.observe(container, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['data-chat-flow-kind', 'data-chat-turn', 'data-turn-tail']
+        })
+        return () => {
+          observer?.disconnect()
+          if (frame !== null) window.cancelAnimationFrame(frame)
+          restoreHiddenNativeRows(hiddenRowsRef.current)
+        }
+      }, [reference, traceId, suppressedKey, view])
+
       if (!reference) return fallback
-      return h('div', { className: 'tavern-director-native' },
-        h(SessionProvider, { session: reference }, renderSlot(conversationSlot, {})))
+      return h('div', { ref: containerRef, className: 'tavern-director-native' },
+        h(NativeView.Provider, { value: viewContext },
+          h(SessionProvider, { session: reference }, renderSlot(conversationSlot, {}))))
     }
 
     function DirectorConversationView({ renderSlot }) {
-      return renderSlot('conversation.session', { view: React.useContext(NativeView) })
+      const { view } = React.useContext(NativeView)
+      return renderSlot('conversation.session', { view })
     }
 
     function DirectorConversation({ renderFactorySlot }) {
-      const [view, setView] = React.useState('chat')
-      return h(NativeView.Provider, { value: view },
+      const { view, setView } = React.useContext(NativeView)
+      return h(React.Fragment, null,
         h('div', { className: 'tavern-director-native-tabs', role: 'tablist', 'aria-label': (globalThis.__dshTavernT?.("storyDirectorClient.22e53088") ?? "导演会话视图") },
           nativeViews.map(([id, label]) => h('button', {
-            key: id, type: 'button', role: 'tab', 'aria-selected': view === id, onClick: () => setView(id)
+            key: id, type: 'button', role: 'tab', 'data-native-view': id, 'aria-selected': view === id, onClick: () => setView(id)
           }, label))),
         renderFactorySlot('conversation.content', { variant: 'embedded', phase: 'active', hero: false }, {
           slots: { views: DirectorConversationView }
@@ -469,7 +559,10 @@ window.__ModuleLoader__.load({
       const [question, setQuestion] = React.useState('')
       const [sending, setSending] = React.useState(null)
       const [switching, setSwitching] = React.useState(false)
+      const [undoing, setUndoing] = React.useState(false)
       const [resetting, setResetting] = React.useState(false)
+      const [notice, setNotice] = React.useState('')
+      const [suppressionTick, bumpSuppression] = React.useState(0)
       const [error, setError] = React.useState('')
       const [loadAttempt, reload] = React.useState(0)
       const [guideOpen, setGuideOpen] = React.useState(false)
@@ -600,6 +693,7 @@ window.__ModuleLoader__.load({
           }
         }
         setError('')
+        setNotice('')
         const request = retry.current
         submitting.current = request
         setQuestion('')
@@ -608,6 +702,7 @@ window.__ModuleLoader__.load({
           const next = await ui.callHost(plugin + '/send', { gameId, ...request })
           if (submitting.current !== request) return
           applyResponse(next)
+          bumpSuppression(value => value + 1)
           const doneTurn = next?.turns?.find(turn => turn.id === request.requestId)
           if (doneTurn?.savedCharacters?.length || doneTurn?.removedCharacters?.length) {
             ui.notifyResourceChanges?.(['cards', 'worldbooks'])
@@ -619,6 +714,7 @@ window.__ModuleLoader__.load({
           if (submitting.current !== request) return
           setQuestion(draft => draft === '' ? question : draft)
           setError(failure.message || String(failure))
+          bumpSuppression(value => value + 1)
         } finally {
           if (submitting.current === request) {
             submitting.current = null
@@ -627,9 +723,42 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function undoLastTurn() {
+        if (!state || waiting || changingGuide || undoing) return
+        setError('')
+        setNotice('')
+        setUndoing(true)
+        try {
+          const result = await ui.callHost(plugin + '/undo', { gameId, conversationId: state.conversationId })
+          applyResponse(result)
+          setActivity(null)
+          retry.current = null
+          bumpSuppression(value => value + 1)
+          const undone = result?.undone
+          if (undone?.question) {
+            setQuestion(draft => draft.trim() === '' ? undone.question : draft)
+            composerInput.current?.focus()
+          }
+          if (undone?.clearedFailure) {
+            setNotice('已清除失败记录，可以重新向导演提问。')
+          } else if (undone?.restoredQueue) {
+            setNotice('已撤销上一轮对话并恢复 Guide 队列。')
+          } else if (undone?.queueSkippedReason) {
+            setNotice('已撤销上一轮对话（' + undone.queueSkippedReason + '）。')
+          } else {
+            setNotice('已撤销上一轮对话。')
+          }
+        } catch (failure) {
+          setError(failure.message || String(failure))
+        } finally {
+          setUndoing(false)
+        }
+      }
+
       async function resetConversation() {
         if (!window.confirm((globalThis.__dshTavernT?.("storyDirectorClient.9e4610c8") ?? "重开会清空本局的导演对话和 Guide 队列。已写的正文会保留。确定重开？"))) return
         setError('')
+        setNotice('')
         setResetting(true)
         submitting.current = null
         setSending(null)
@@ -736,8 +865,11 @@ window.__ModuleLoader__.load({
       const waiting = Boolean(sending) || state?.phase === 'chat'
       const reopening = resetting || state?.phase === 'reset'
       const syncing = state?.phase === 'timeline'
-      const changingGuide = switching || state?.phase === 'switch' || reopening || syncing
+      const changingGuide = switching || undoing || state?.phase === 'switch' || reopening || syncing
       const busy = !state?.model || waiting || changingGuide
+      const canUndo = Boolean(
+        state && (state.canUndo === true || state.turns?.some(turn => turn && turn.id !== 'prior-director-notes') || state.traceSessionId)
+      )
       const live = !reopening && !syncing ? activity : null
       const messages = state?.turns.slice() ?? []
       const pending = sending ?? (live?.phase === 'chat' ? live : null)
@@ -808,6 +940,12 @@ window.__ModuleLoader__.load({
           onClick: () => trace(traceId)
         }, (globalThis.__dshTavernT?.("common.86ff6f36") ?? "查看轨迹")),
         h('button', {
+          type: 'button', className: 'tavern-director-shortcut',
+          disabled: !canUndo || waiting || changingGuide,
+          title: canUndo ? '撤销上一轮导演对话（并同步回退该轮修改的 Guide 队列）' : '暂无可撤销的导演对话',
+          onClick: () => void undoLastTurn()
+        }, undoing ? '正在撤销…' : '撤销上一轮'),
+        h('button', {
           type: 'button', className: 'tavern-director-shortcut', disabled: !state || reopening,
           onClick: resetConversation
         }, (globalThis.__dshTavernT?.("storyDirectorClient.db3222d0") ?? "重开对话")),
@@ -819,10 +957,11 @@ window.__ModuleLoader__.load({
             onClick: () => { setQuestion(draft); composerInput.current?.focus() }
           }, label)
         }))
-      const status = reopening ? (globalThis.__dshTavernT?.("storyDirectorClient.9009fcb6") ?? "正在重开对话…") : syncing ? (globalThis.__dshTavernT?.("storyDirectorClient.abc7fc0c") ?? "正在同步正文…")
+      const status = reopening ? (globalThis.__dshTavernT?.("storyDirectorClient.9009fcb6") ?? "正在重开对话…") : undoing ? "正在撤销上一轮…" : syncing ? (globalThis.__dshTavernT?.("storyDirectorClient.abc7fc0c") ?? "正在同步正文…")
         : waiting && !live?.text ? (globalThis.__dshTavernT?.("storyDirectorClient.6d4ccb18") ?? "导演正在回复…")
         : !state && !error ? (globalThis.__dshTavernT?.("storyDirectorClient.c322f6f7") ?? "正在读取导演对话…")
-        : state && !state.model ? (globalThis.__dshTavernT?.("storyDirectorClient.49b4f664") ?? "请先选择侧边导演的模型。") : ''
+        : state && !state.model ? (globalThis.__dshTavernT?.("storyDirectorClient.49b4f664") ?? "请先选择侧边导演的模型。")
+        : notice || ''
       const requestFor = item => state?.lastRequest?.id === item.id ? state.lastRequest : undefined
       const sendButton = h('button', {
         type: 'submit', className: 'tavern-director-action', disabled: busy || !question.trim(), 'aria-label': (globalThis.__dshTavernT?.("storyDirectorClient.1214d633") ?? "发送"), title: (globalThis.__dshTavernT?.("storyDirectorClient.1214d633") ?? "发送")
@@ -845,11 +984,23 @@ window.__ModuleLoader__.load({
       const nativeTraceId = live?.traceSessionId || state?.traceSessionId
       return h('section', { className: 'tavern-director-chat', 'aria-label': (globalThis.__dshTavernT?.("storyDirectorClient.a70e16ad") ?? "侧边导演") },
         native && nativeTraceId && visible !== false && !reopening && !syncing
-          ? h(NativeConversation, { key: nativeTraceId, gameId, traceId: nativeTraceId, native, fallback: localTranscript })
+          ? h(NativeConversation, {
+            key: nativeTraceId, gameId, traceId: nativeTraceId, ui,
+            suppressedTurns: state?.suppressedTurns, refreshKey: suppressionTick,
+            native, fallback: localTranscript
+          })
           : localTranscript,
         status && h('div', { className: 'tavern-director-feedback', role: 'status' }, status),
-        error && h('div', { className: 'tavern-director-feedback', role: 'alert' }, globalThis.__dshTavernI18n?.translateText?.(error) ?? error,
-          !state && h('button', { type: 'button', onClick: () => { setError(''); reload(value => value + 1) } }, (globalThis.__dshTavernT?.("common.e2d53a6d") ?? "重试"))),
+        error && h('div', { className: 'tavern-director-feedback', role: 'alert' },
+          h('span', null, globalThis.__dshTavernI18n?.translateText?.(error) ?? error),
+          !state && h('button', { type: 'button', className: 'tavern-director-guide-button', onClick: () => { setError(''); reload(value => value + 1) } }, (globalThis.__dshTavernT?.("common.e2d53a6d") ?? "重试")),
+          state && h('button', {
+            type: 'button', className: 'tavern-director-guide-button',
+            'aria-label': (globalThis.__dshTavernT?.("common.6c14bd7f") ?? "关闭"),
+            title: (globalThis.__dshTavernT?.("common.6c14bd7f") ?? "关闭"),
+            onClick: () => setError('')
+          }, h('svg', { viewBox: '0 0 12 12', width: 12, height: 12, fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M3 3l6 6M9 3l-6 6' })))),
         guidePanel, charactersPanel, shortcuts,
         h('form', { className: 'tavern-director-composer', onSubmit: event => { event.preventDefault(); void send() } },
           h('textarea', {
@@ -922,7 +1073,8 @@ window.__ModuleLoader__.load({
             .tavern-director-chat summary { cursor:pointer; }
             .tavern-director-process pre,.tavern-director-request pre { max-height:180px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
             .tavern-director-feedback { padding:4px 10px; font:var(--dsw-font-xxs-12); color:var(--dsh-tavern-accent-muted); }
-            .tavern-director-feedback[role="alert"] { color:var(--dsh-tavern-accent-error); }
+            .tavern-director-feedback[role="alert"] { display:flex; align-items:center; justify-content:space-between; gap:8px; color:var(--dsh-tavern-accent-error); }
+            .tavern-director-feedback[role="alert"] > span { min-width:0; overflow-wrap:anywhere; }
             .tavern-director-composer {
               flex:none; display:flex; flex-direction:column; gap:4px; min-width:0;
               margin:6px 8px 8px; padding:8px 8px 6px 14px; border-radius:16px;

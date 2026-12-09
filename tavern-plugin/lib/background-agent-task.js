@@ -532,10 +532,17 @@ export function createBackgroundAgentTask(options) {
   // surface in the same Session; raw events stay for the trace. Fixed seeds remain.
   async function undoLastTask(session, traceSessionId, agent) {
     const nodes = Array.isArray(session?.surface?.nodes) ? session.surface.nodes : []
-    const start = nodes.findLast(seq => {
-      const event = sessionEventAt(session, seq)
-      return event?.type === 'user/message' && !String(event.data?.id || '').startsWith('tavern-session-prefix:')
-    })
+    const isTaskBoundaryUserMessage = event => {
+      if (event?.type !== 'user/message') return false
+      const message = event.data?.message
+      const id = String(message?.id || event.data?.id || '')
+      if (id.startsWith('tavern-session-prefix:')) return false
+      const source = message?.source || event.data?.source
+      // 跳过由 pre-step 附加在玩家输入之后的本局资料与运行环境快照，避免只撤掉上下文却残留玩家原句
+      if (source?.form === 'task-context' || source?.form === 'snapshot' || source?.kind === 'runtime-context') return false
+      return true
+    }
+    const start = nodes.findLast(seq => isTaskBoundaryUserMessage(sessionEventAt(session, seq)))
     if (start === undefined) return { traceSessionId, undone: false }
     try { rewindBackgroundSurface(session, start - 1, agent) }
     catch (error) { throw new Error('撤销失败，对话未改变。原因：' + str(error?.message || error), { cause: error }) }

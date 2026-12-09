@@ -2600,7 +2600,7 @@ export async function apply(ctx) {
   // A plugin's one-off task: a fresh background Session, never the resident one settlement uses.
   // A member with a prefix of its own (`system`): that prefix, and the prompt as the task's one
   // message; the plugin hands it whatever story it needs.
-  async function runPluginTask({ gameId, owner, prompt, taskContext, fromUser, tools, call, signal, member = '', system, selection: customSelection, temperature, maxToolCalls, stopToolsWhen, acceptWithoutText, includeIntermediateText, taskInfo, onProgress, id = '', rewindTo, rewindFormatVersion, resolvePersistentSessionId, onPersistentSessionReady, writingPreparation, continueOwnConversation, ephemeralTurn, conversationOpening, preset, idleTimeoutMs }) {
+  async function runPluginTask({ gameId, owner, prompt, taskContext, fromUser, tools, call, signal, member = '', system, selection: customSelection, temperature, maxToolCalls, stopToolsWhen, acceptWithoutText, includeIntermediateText, taskInfo, onProgress, id = '', rewindTo, rewindFormatVersion, undoLastTask = false, resolvePersistentSessionId, onPersistentSessionReady, writingPreparation, continueOwnConversation, ephemeralTurn, conversationOpening, preset, idleTimeoutMs }) {
     const selection = customSelection || (writingPreparation ? modelSelection(gameId) : backgroundModelSelection(await backgroundConfigForSession(gameId)))
     if (!selection) throw new Error(writingPreparation ? '这局没有可用的前台模型' : '这局没有可用的后台模型')
     const chat = await storyContext({ sessionId: gameId })
@@ -2634,6 +2634,7 @@ export async function apply(ctx) {
       signal,
       rewindTo,
       rewindFormatVersion,
+      ...(undoLastTask === true ? { undoLastTask: true } : {}),
       resolvePersistentSessionId,
       onPersistentSessionReady,
       continueOwnConversation,
@@ -3167,6 +3168,7 @@ export async function apply(ctx) {
       return view?.aborted ? { aborted: true } : view.pluginRegeneration
     },
     runTask: runPluginTask,
+    readBackgroundSuppression,
     async readTaskVariables(sessionId, args) {
       return readVariables(await readOnlyChatForSession(sessionId), args, { settledOnly: true })
     },

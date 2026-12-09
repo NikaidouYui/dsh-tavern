@@ -123,7 +123,26 @@ test('导演侧栏支持模板、统一 Guide 队列管理、子代理轨迹和�
         return state = {
           ...state,
           turns: [], reviews: [], traceSessionId: '', conversationId: 'new-conversation',
+          canUndo: false, suppressedTurns: [],
           guideQueue: { used: [], pending: [], usedCount: 0 }
+        }
+      }
+      if (name === director + '/suppressed-turns') {
+        return { traceSessionId: args.traceSessionId || state.traceSessionId, turns: state.suppressedTurns || [], loaded: true }
+      }
+      if (name === director + '/undo') {
+        const last = state.turns.at(-1)
+        const nextTurns = state.turns.slice(0, -1)
+        state = {
+          ...state,
+          turns: nextTurns,
+          canUndo: nextTurns.some(turn => turn.id !== 'prior-director-notes'),
+          suppressedTurns: [...(state.suppressedTurns || []), 2],
+          guideQueue: { used: state.guideQueue.used, pending: [], usedCount: state.guideQueue.used.length }
+        }
+        return {
+          ...state,
+          undone: { id: last?.id, question: last?.question || '', restoredQueue: true }
         }
       }
       if (name === director + '/stop') return true
@@ -165,9 +184,11 @@ test('导演侧栏支持模板、统一 Guide 队列管理、子代理轨迹和�
     assert.equal(input.rows, 1)
     const edit = value => setFieldValue(input, value)
     assert.deepEqual(Array.from(shortcuts.querySelectorAll('button'), button => button.textContent),
-      ['Guide', '人物档案 (1)', '查看轨迹', '重开对话', '讨论后续剧情', '调控剧情节奏', '人物设计'])
+      ['Guide', '人物档案 (1)', '查看轨迹', '撤销上一轮', '重开对话', '讨论后续剧情', '调控剧情节奏', '人物设计'])
     const traceButton = [...shortcuts.querySelectorAll('button')].find(button => button.textContent === '查看轨迹')
+    const undoButton = [...shortcuts.querySelectorAll('button')].find(button => button.textContent === '撤销上一轮')
     assert.equal(traceButton.disabled, true)
+    assert.equal(undoButton.disabled, true)
     assert.ok(shortcuts.compareDocumentPosition(input) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING)
 
     // 打开合并后的 Guide 队列面板并测试队列操作：新增、多行编辑、上下移动、删除、清空、已用回看
@@ -374,6 +395,17 @@ test('导演侧栏支持模板、统一 Guide 队列管理、子代理轨迹和�
     assert.deepEqual(Array.from(calls.at(-1)[1]), ['cards', 'worldbooks'])
     assert.match(host.querySelector('.tavern-director-transcript').textContent, /已保存人物档案：沈砚舟[\s\S]*已写入世界书：沈砚舟/)
 
+    // 测试侧栏「撤销上一轮」：调用 /undo、恢复 Guide 队列、并把被撤销的提问自动回填到输入框
+    await click('撤销上一轮')
+    assert.equal(calls.at(-1)[0], director + '/undo')
+    assert.equal(calls.at(-1)[1].conversationId, 'new-conversation')
+    assert.match(input.value, /人物设计/)
+    assert.match(host.querySelector('.tavern-director-feedback[role="status"]').textContent, /已撤销上一轮对话并恢复 Guide 队列/)
+    // 重新发送一条以恢复 traceSessionId 供原生会话视图测试
+    await click('发送')
+    await act(async () => { pendingSend.resolve() })
+    state = { ...state, suppressedTurns: [2] }
+
     const slots = new Map(), tabs = new Map()
     let retained, released = 0
     const reference = { ready: Promise.resolve(), release() { released++ } }
@@ -403,7 +435,11 @@ test('导演侧栏支持模板、统一 Guide 队列管理、子代理轨迹和�
           assert.equal(props.variant, 'embedded')
           return h(options.slots.views, { renderSlot(name, { view }) {
             assert.equal(name, 'conversation.session')
-            return h('div', { 'data-native-conversation': view })
+            return h('div', { 'data-native-conversation': view },
+              h('div', { 'data-chat-flow-kind': 'user', 'data-chat-turn': '1' }, '保留的第 1 轮'),
+              h('div', { 'data-chat-flow-kind': 'user', 'data-chat-turn': '2' }, '已回退的第 2 轮'),
+              h('div', { 'data-chat-flow-kind': 'turn-error', 'data-chat-turn': '2' }, '本轮运行失败 400'),
+              h('div', { 'data-chat-flow-kind': 'turn-tail', 'data-turn-tail': '2' }, '已完成，用时 1 秒'))
           } })
         }
       })
@@ -414,8 +450,15 @@ test('导演侧栏支持模板、统一 Guide 队列管理、子代理轨迹和�
     await act(async () => { root.render(renderNativeTab(true)) })
     assert.deepEqual(retained, { parentSessionId: 'game', childSessionId: 'director-trace', mode: 'unknown', source: 'sidebarChat' })
     assert.ok(host.querySelector('[data-native-conversation="chat"]'))
+    // 对话视图中自动隐藏 suppressedTurns 里的已回退/报错轮次，保留正常轮次
+    assert.equal(host.querySelector('[data-chat-flow-kind="user"][data-chat-turn="1"]').style.display, '')
+    assert.equal(host.querySelector('[data-chat-flow-kind="user"][data-chat-turn="2"]').style.display, 'none')
+    assert.equal(host.querySelector('[data-chat-flow-kind="turn-error"][data-chat-turn="2"]').style.display, 'none')
+    assert.equal(host.querySelector('[data-chat-flow-kind="turn-tail"][data-turn-tail="2"]').style.display, 'none')
+    // 切换到轨迹视图后恢复显示，保留完整排错轨迹
     await click('轨迹')
     assert.ok(host.querySelector('[data-native-conversation="trajectory"]'))
+    assert.equal(host.querySelector('[data-chat-flow-kind="turn-error"][data-chat-turn="2"]').style.display, '')
     await click('完整上下文')
     assert.ok(host.querySelector('[data-native-conversation="dsh-tavern:full-context"]'))
     assert.ok(host.querySelector('textarea[aria-label="给侧边导演的想法"]'))

@@ -329,8 +329,10 @@ export function registerModelStreamHooks({
           : ''
         if (scope) {
           const targetChat = child ? child.chat : chat
-          const targetGameId = child ? child.context.parentSessionId : ownerSessionId
-          const turn = Number(requestCoordinates.get(sessionId)?.turn) || (backgroundContext ? Number(backgroundContext.turn) || 0 : (child ? Number(child.context.turn) || 0 : 0))
+          // gameChildSession 返回 { chat, parentSessionId }，不再嵌套 context 对象
+          const targetGameId = child ? child.parentSessionId : ownerSessionId
+          const turn = Number(requestCoordinates.get(sessionId)?.turn)
+            || (backgroundContext ? Number(backgroundContext.turn) || 0 : (child ? (Number(child.context?.turn) || (child.chat?.id ? await latestLoggedTurn(child.chat.id) : 0)) : 0))
           const rewritten = await requestRewriters.apply(options, {
             gameId: targetGameId,
             chatId: targetChat?.id || '',

@@ -32,7 +32,7 @@ function createInMemoryRequestLog() {
   })
 }
 
-function createFakeHost({ cardPath = '/cards/a.json', cardScope = new Map(), onPublishState } = {}) {
+function createFakeHost({ cardPath = '/cards/a.json', cardScope = new Map(), onPublishState, sessions = new Map() } = {}) {
   const services = new Map()
   const hooks = new Map()
   const dataStore = new Map()
@@ -130,7 +130,7 @@ function createFakeHost({ cardPath = '/cards/a.json', cardScope = new Map(), onP
     runtimePrompt: () => '',
     sessionStateForSession: async () => null,
     recentStateForSession: async () => null,
-    sessionStore: { get: () => undefined, flush() {} },
+    sessionStore: { get: id => sessions.get(id), flush() {} },
     str: v => (typeof v === 'string' ? v : (v == null ? '' : String(v))),
     updateChat: async () => {},
     worldbookRecallLog: { requested: async () => {} },
@@ -444,5 +444,55 @@ test('dsh-tavern-input-escape 全链路集成：hybrid_image 双向渲染上传�
     assert.match(fallbackRes.request.messages[0].content[0].text, /⟦U:/)
   } finally {
     stopPlugin?.()
+  }
+})
+
+test('子会话（Side Chat / subagent）经过 requestRewriter 时正确解析父游戏会话与轮次而不抛出异常', async () => {
+  const childSessions = new Map([
+    ['sidechat-1', { id: 'sidechat-1', header: { parentSession: 'game-1', origin: 'subagent' } }],
+  ])
+  const h = createFakeHost({ sessions: childSessions })
+  const observed = []
+  const rewriterPlugin = h.scopedTavern('subagent-rewriter')
+  const stopRewriter = rewriterPlugin.requestRewriter({
+    scopes: ['subagent'],
+    rewrite(request, context) {
+      observed.push({
+        gameId: context.gameId,
+        chatId: context.chatId,
+        mode: context.mode,
+        scope: context.scope,
+        turn: context.turn,
+      })
+      return { request }
+    },
+  })
+  try {
+    // 先记录一条主游戏轮次请求，验证子会话能安全读取最新轮次号
+    await h.log.record({
+      chat: { id: 'chat-1', mode: 'story' },
+      context: { scope: 'foreground', turn: 5 },
+      coordinates: { turn: 5 },
+      options: { provider: 'openai', model: 'gpt-4o', messages: [] },
+    })
+    const events = []
+    for await (const event of h.ctx.llm.stream({
+      sessionId: 'sidechat-1',
+      provider: 'openai',
+      model: 'gpt-4o',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })) {
+      events.push(event)
+    }
+    assert.ok(events.some(event => event.type === 'finish'))
+    assert.deepEqual(observed, [{
+      gameId: 'game-1',
+      chatId: 'chat-1',
+      mode: 'story',
+      scope: 'subagent',
+      turn: 5,
+    }])
+  } finally {
+    stopRewriter()
   }
 })

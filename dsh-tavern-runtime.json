@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "revision": "13fb446f280ffc865a8a2505aae50a5019407295",
-  "releaseSequence": 54,
+  "revision": "80bd3fbbf0948d928e5d55891eeebcf149e3879f",
+  "releaseSequence": 55,
   "version": "3.5.0",
   "files": [
     {
@@ -11,8 +11,8 @@
     },
     {
       "path": "android/dsh-tavern-entry/client.js",
-      "sha256": "55bfabab61cef18e09dd3182e4e103912e260ba53f9e91b6a3e26f53f69c28ca",
-      "size": 15163
+      "sha256": "dfb6c89d757cc03fee95f4aa55e853aaf0289948671c00d96f08e33e542bc421",
+      "size": 16137
     },
     {
       "path": "android/dsh-tavern-entry/cordis.patch.yml",
@@ -1116,8 +1116,8 @@
     },
     {
       "path": "tavern-plugin/lib/client.js",
-      "sha256": "65293af8e86fcfd458fc0bb66cfae2c6af64f17df25d86607892479706a6c478",
-      "size": 7037660
+      "sha256": "01822c1d79297b80879ebcefdbfd6a578b0978e0b2b8705640f44d5cbad8a9a5",
+      "size": 7038980
     },
     {
       "path": "tavern-plugin/lib/cordis-inspect.js",
@@ -7166,8 +7166,8 @@
     },
     {
       "path": "tavern-plugin/packages/dsh-tavern-image-bundled/client.js",
-      "sha256": "910153f5a796ed30752cfbf8ebddef806f05926767f6c2d22f9dca6037bc4010",
-      "size": 756688
+      "sha256": "66030d1351c0aaa538e70b7f40c008a10551df9176731ea3ed122ad331735615",
+      "size": 756785
     },
     {
       "path": "tavern-plugin/packages/dsh-tavern-image-bundled/console.html",
@@ -9645,9 +9645,9 @@
     "tavern-plugin/lib/vendor/magvarupdate/host-build/build-host-bundle.sh"
   ],
   "archive": {
-    "commit": "3b1a53a1a0fc42529ed580d34365df8ec87ac0e4",
+    "commit": "c9024faeafe433bb728f0917e6b0c99bccc9f713",
     "path": "runtime.zip",
-    "sha256": "1d21c5343c4a88e354f290cae76db483f1d37389110128ffe627e6d3ac9c64d1",
-    "size": 12715015
+    "sha256": "86a68c5bcf86283cbfaf745a67cab5a4f7bf42d4d566e50b3f8de8e6041ef3d0",
+    "size": 12715762
   }
 }

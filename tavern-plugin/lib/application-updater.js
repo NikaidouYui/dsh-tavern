@@ -540,7 +540,10 @@ export function createApplicationUpdater(options) {
     // A Git checkout is the developer's: the updater would install a separate copy (or replace this one
     // and drop its .git), never update what is running. Checking for updates still works.
     // Android is the exception: android/setup.sh installs a Git checkout and android/update.sh fast-forwards it.
-    if (installHost !== 'android' && await stat(path.join(sourceRoot, '.git')).then(() => true, () => false)) {
+    // 当显式设置 DSH_TAVERN_GIT_SELF_UPDATE=1（如 VPS 原生 DSH 部署）时，启用受控的 Git 快进自更新与平滑重启。
+    const isGitCheckout = await stat(path.join(sourceRoot, '.git')).then(() => true, () => false)
+    const gitSelfUpdate = installHost !== 'android' && isGitCheckout && (options.gitSelfUpdate ?? process.env.DSH_TAVERN_GIT_SELF_UPDATE === '1')
+    if (installHost !== 'android' && isGitCheckout && !gitSelfUpdate) {
       throw new Error(`此酒馆从 Git 仓库运行（${sourceRoot}），应用内更新不会更新它。请在仓库里用 git pull 更新，然后重新启动酒馆。`)
     }
     const identity = await localIdentity(true)
@@ -624,17 +627,28 @@ export function createApplicationUpdater(options) {
       throw error
     }
     const statusFile = path.join(dataRoot, STATUS_FILE)
-    const updaterArgs = [
-      path.join(sourceRoot, 'bin', 'dsh-tavern.mjs'),
-      'update',
-      '--host', installHost,
-      '--status-file', statusFile,
-      '--attempt-id', attemptId,
-      '--delay=800',
-      ...(desktopPids.length === 2 ? ['--desktop-pids', desktopPids.join(',')] : []),
-      ...(version.latestCommit ? ['--target-commit', version.latestCommit] : []),
-    ]
-    const args = platform === 'win32'
+    const updaterArgs = gitSelfUpdate
+      ? [
+          path.join(sourceRoot, 'bin', 'git-self-update.mjs'),
+          '--source-root', sourceRoot,
+          '--dsh-home', dshHome,
+          '--status-file', statusFile,
+          '--attempt-id', attemptId,
+          '--parent-pid', String(options.parentPid ?? process.pid),
+          '--delay', '800',
+          ...(version.latestCommit ? ['--target-commit', version.latestCommit] : []),
+        ]
+      : [
+          path.join(sourceRoot, 'bin', 'dsh-tavern.mjs'),
+          'update',
+          '--host', installHost,
+          '--status-file', statusFile,
+          '--attempt-id', attemptId,
+          '--delay=800',
+          ...(desktopPids.length === 2 ? ['--desktop-pids', desktopPids.join(',')] : []),
+          ...(version.latestCommit ? ['--target-commit', version.latestCommit] : []),
+        ]
+    const args = platform === 'win32' && !gitSelfUpdate
       ? [path.join(sourceRoot, 'bin', 'dsh-tavern-update-helper.mjs'), execPath, ...updaterArgs]
       : updaterArgs
     // Plugin-side update checks may already have translated the system proxy.
@@ -644,6 +658,14 @@ export function createApplicationUpdater(options) {
     for (const key of Object.keys(launchEnvironment)) {
       if (/^DSH_TAVERN_INSTALL_/i.test(key) || key === 'DSH_TAVERN_UPDATE_ATTEMPT') delete launchEnvironment[key]
     }
+    const gitSelfUpdateEnv = gitSelfUpdate
+      ? {
+          DSH_TAVERN_GIT_SELF_UPDATE: '1',
+          DSH_TAVERN_RESTART_EXEC: execPath,
+          DSH_TAVERN_RESTART_ARGV: JSON.stringify(options.restartArgv ?? process.argv.slice(1)),
+          DSH_TAVERN_RESTART_CWD: options.restartCwd || process.cwd(),
+        }
+      : {}
     let launchObserved = false
     try {
       const child = spawnProcess(execPath, args, {
@@ -652,15 +674,15 @@ export function createApplicationUpdater(options) {
         cwd: dshHome,
         detached: true,
         windowsHide: true,
-        stdio: platform === 'win32' ? ['ignore', 'pipe', 'pipe'] : 'ignore',
+        stdio: platform === 'win32' && !gitSelfUpdate ? ['ignore', 'pipe', 'pipe'] : 'ignore',
         env: process.versions.electron
           ? {
-              ...launchEnvironment, DSH_HOME: dshHome, ...(installHost === 'cli' ? { DSH_TAVERN_CLI_HOME: dshHome } : {}),
+              ...launchEnvironment, ...gitSelfUpdateEnv, DSH_HOME: dshHome, ...(installHost === 'cli' ? { DSH_TAVERN_CLI_HOME: dshHome } : {}),
               ...(hostDependencyAnchor ? { DSH_TAVERN_HOST_DEPENDENCY_ANCHOR: hostDependencyAnchor } : {}),
               ELECTRON_RUN_AS_NODE: '1',
             }
           : {
-              ...launchEnvironment, DSH_HOME: dshHome, ...(installHost === 'cli' ? { DSH_TAVERN_CLI_HOME: dshHome } : {}),
+              ...launchEnvironment, ...gitSelfUpdateEnv, DSH_HOME: dshHome, ...(installHost === 'cli' ? { DSH_TAVERN_CLI_HOME: dshHome } : {}),
               ...(hostDependencyAnchor ? { DSH_TAVERN_HOST_DEPENDENCY_ANCHOR: hostDependencyAnchor } : {}),
             },
       })
@@ -668,7 +690,7 @@ export function createApplicationUpdater(options) {
       if (typeof child.once === 'function') {
         await new Promise(function (resolve, reject) {
           child.once('spawn', () => { launchObserved = true })
-          if (platform === 'win32') {
+          if (platform === 'win32' && !gitSelfUpdate) {
             let launchError = '', launchOutput = ''
             child.stdout?.on('data', chunk => { launchOutput = (launchOutput + chunk.toString('utf8')).slice(-200) })
             child.stderr?.on('data', chunk => { launchError = (launchError + chunk.toString('utf8')).slice(-6000) })

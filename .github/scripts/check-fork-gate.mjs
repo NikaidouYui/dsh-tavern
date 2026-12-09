@@ -9,6 +9,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 
 export const FORK_GATE_TESTS = Object.freeze([
   'tests/sync-upstream-workflow.test.mjs',
+  'tests/git-self-update.test.mjs',
   'tests/plugin-request-monitor.test.mjs',
   'tests/plugin-input-escape.test.mjs',
   'tests/pi-ai-developer-role.test.mjs',

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "revision": "f2764f8618345686ae45df6917f699bd1f7be9f7",
-  "releaseSequence": 59,
+  "revision": "75cdd51334d46ef2fd6b4ff1b53462f52a0509d1",
+  "releaseSequence": 60,
   "version": "3.5.0",
   "files": [
     {
@@ -1291,8 +1291,8 @@
     },
     {
       "path": "tavern-plugin/lib/domain/background-surface.js",
-      "sha256": "21ff74d4d17543c72b51991e0164d7249dcc66c8229faf99536c245422084a37",
-      "size": 5877
+      "sha256": "e2081d57997905bb9e165486cdd2bf66469d8a955f57448adc65cc053958f89d",
+      "size": 6228
     },
     {
       "path": "tavern-plugin/lib/domain/background-task-coordinator.js",
@@ -8771,13 +8771,13 @@
     },
     {
       "path": "tavern-plugin/packages/dsh-tavern-story-director/client.js",
-      "sha256": "a9d2dfebd7ecbbaf6f8a2b9987d10e923ec101813c8847679c45450bcd9a3147",
-      "size": 82680
+      "sha256": "d6a13c2ae07a5bf83a5e48c8456ee70d6347b6c3397a18ce0f2e2e9484136121",
+      "size": 83178
     },
     {
       "path": "tavern-plugin/packages/dsh-tavern-story-director/lib/index.js",
-      "sha256": "b17a4c743d79ffe1833e66e8fe2baf532012c2ff2bef8e5485a3b8f720688af2",
-      "size": 42408
+      "sha256": "162643ab96237bedaa81fbdb2a9129a9dedf29889f06376f60227208f8f0702d",
+      "size": 42585
     },
     {
       "path": "tavern-plugin/packages/dsh-tavern-story-director/lib/injection-queue.js",
@@ -8796,7 +8796,7 @@
     },
     {
       "path": "tavern-plugin/packages/dsh-tavern-story-director/package.json",
-      "sha256": "210fe9c5474bb839af4daacc8c991147dba87fc0e8503ecea89f1eadedb8fa87",
+      "sha256": "4488589a68ad95a501604041ea51b710406d8dfa4db6bccd9aad07a2380b1e9c",
       "size": 384
     },
     {
@@ -9645,9 +9645,9 @@
     "tavern-plugin/lib/vendor/magvarupdate/host-build/build-host-bundle.sh"
   ],
   "archive": {
-    "commit": "ea33b46691f28d4a4981b2dba7fd0d165160783e",
+    "commit": "5d9267998b9d1cddfd188dc3959ae9917aefae6f",
     "path": "runtime.zip",
-    "sha256": "10ff1bbc7f3cdc147168fbd1740a9608a8f29abb23549dd101f7fa34590c92b1",
-    "size": 12720601
+    "sha256": "af71315aa7c8b59c3f315509dd2cdd2fa8e2ddbc67e54ed10145b115aaf4aabb",
+    "size": 12720894
   }
 }

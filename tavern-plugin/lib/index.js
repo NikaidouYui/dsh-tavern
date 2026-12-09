@@ -3389,7 +3389,7 @@ export async function apply(ctx) {
     },
     markBackground: (id, target, member = 'background') => updateChat(id, chat => {
       const participant = chat.timeline?.participants?.[member]
-      if (participant?.sessionId === target) markCompactedParticipant(participant)
+      if (participant?.sessionId === target) { participant.requiresNewSessionOnRewind = true; participant.compactionPlannedAt = Date.now() }
       return chat
     }, { source: 'compaction.background' }),
     async compact(id, side, options, signal) {
@@ -3470,7 +3470,8 @@ export async function apply(ctx) {
       await updateChat(chat.id, current => {
         const participant = current.timeline?.participants?.[member]
         if (participant?.sessionId !== target.session.id) throw new Error('后台会话已变更，取消旧会话压缩')
-        markCompactedParticipant(participant)
+        participant.requiresNewSessionOnRewind = true
+        participant.compactionPlannedAt = Date.now()
         return current
       }, { source: 'compaction.background' })
     }
@@ -4175,7 +4176,7 @@ export async function apply(ctx) {
         }, { source: 'failed-turn.cleanup' })
       }
       else if (!availability.canRollback && availability.reason && /失败回合/.test(availability.reason)) console.warn('dsh-tavern: 上一次失败回合的残留无法清理，本轮请求可能带上它:', availability.reason)
-      return cleared + staleInputs.length + abandoned
+      return cleared + staleInputs.length
     },
     cleanupFailedTurn: async function (input) {
       // Keep the failed turn (input and output) on the surface until the player

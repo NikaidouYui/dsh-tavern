@@ -867,9 +867,9 @@ window.__ModuleLoader__.load({
       const syncing = state?.phase === 'timeline'
       const changingGuide = switching || undoing || state?.phase === 'switch' || reopening || syncing
       const busy = !state?.model || waiting || changingGuide
-      const canUndo = Boolean(
-        state && (state.canUndo === true || state.turns?.some(turn => turn && turn.id !== 'prior-director-notes') || state.traceSessionId)
-      )
+      const activeUndoableTurn = state?.turns?.findLast(turn => turn && turn.id !== 'prior-director-notes' && !turn.beforeRewrite)
+      const undoMode = state?.undoMode || (activeUndoableTurn ? 'turn' : state?.traceSessionId ? 'clear-failure' : '')
+      const canUndo = undoMode !== ''
       const live = !reopening && !syncing ? activity : null
       const messages = state?.turns.slice() ?? []
       const pending = sending ?? (live?.phase === 'chat' ? live : null)
@@ -942,9 +942,13 @@ window.__ModuleLoader__.load({
         h('button', {
           type: 'button', className: 'tavern-director-shortcut',
           disabled: !canUndo || waiting || changingGuide,
-          title: canUndo ? '撤销上一轮导演对话（并同步回退该轮修改的 Guide 队列）' : '暂无可撤销的导演对话',
+          title: undoMode === 'clear-failure'
+            ? '清除当前失败会话残留（不影响之前的历史对话与 Guide 队列）'
+            : activeUndoableTurn?.question
+              ? `撤销上一轮：「${activeUndoableTurn.question.slice(0, 24)}${activeUndoableTurn.question.length > 24 ? '…' : ''}」`
+              : canUndo ? '撤销上一轮导演对话（并同步回退该轮修改的 Guide 队列）' : '暂无可撤销的当前导演对话',
           onClick: () => void undoLastTurn()
-        }, undoing ? '正在撤销…' : '撤销上一轮'),
+        }, undoing ? '正在撤销…' : undoMode === 'clear-failure' ? '清除失败记录' : '撤销上一轮'),
         h('button', {
           type: 'button', className: 'tavern-director-shortcut', disabled: !state || reopening,
           onClick: resetConversation

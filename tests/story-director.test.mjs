@@ -663,4 +663,27 @@ test('侧边导演支持撤销上一轮（同步回退子代理与 Guide 队列�
   assert.equal(afterUndo1.traceSessionId, '')
   assert.equal(afterUndo1.undone.restoredQueue, false)
   assert.match(afterUndo1.undone.queueSkippedReason, /正文已推进/)
+
+  // 6) 正文改写后旧对话标为 beforeRewrite，新发一轮报错后点撤销只清理失败残留，绝不误删旧对话
+  f.model(async () => '改写前的讨论结论。')
+  await f.ask('pre-rewrite', '改写前聊一句')
+  await f.rollback(2)
+  f.model(async () => {
+    const err = new Error('400: invalid_json')
+    err.traceSessionId = 'trace-post-rewrite-fail'
+    throw err
+  })
+  await assert.rejects(f.ask('post-rewrite-fail', '改写后发一句报错'), /400: invalid_json/)
+  const failedAfterRewrite = await f.call('state')
+  assert.equal(failedAfterRewrite.undoMode, 'clear-failure')
+  assert.equal(failedAfterRewrite.turns.length, 1)
+  assert.equal(failedAfterRewrite.turns[0].beforeRewrite, true)
+
+  const clearedPostFail = await f.call('undo')
+  assert.equal(clearedPostFail.undone.clearedFailure, true)
+  assert.equal(clearedPostFail.turns.length, 1, '清除失败残留不得删除 beforeRewrite 历史轮次')
+  assert.equal(clearedPostFail.turns[0].id, 'pre-rewrite')
+  assert.equal(clearedPostFail.canUndo, false)
+  assert.equal(clearedPostFail.undoMode, '')
+  await assert.rejects(f.call('undo'), /没有可撤销的当前导演对话/)
 })

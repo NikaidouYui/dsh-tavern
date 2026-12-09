@@ -64,9 +64,14 @@ const anchorOf = state => ({ turn: state.turn, textVersion: state.textVersion })
 const sameAnchor = (a, b) => a?.turn === b?.turn && a?.textVersion === b?.textVersion
 const rewritten = (before, after) => Boolean(before && after.turn <= before.turn && !sameAnchor(before, after))
 const isUndoableTurn = turn => Boolean(turn && turn.id !== 'prior-director-notes')
-const hasUndoableState = state => Boolean(
-  state && (state.turns?.some(isUndoableTurn) || state.traceSessionId || state.context?.member)
-)
+const isActiveUndoableTurn = turn => Boolean(isUndoableTurn(turn) && !turn.beforeRewrite)
+const undoModeOf = state => {
+  if (!state) return ''
+  if (state.turns?.some(isActiveUndoableTurn)) return 'turn'
+  if (state.traceSessionId || state.context?.member) return 'clear-failure'
+  return ''
+}
+const hasUndoableState = state => undoModeOf(state) !== ''
 
 function forgetStoryContext(state) {
   return {
@@ -126,6 +131,7 @@ export function apply(ctx) {
       ...state,
       phase,
       canUndo: hasUndoableState(state),
+      undoMode: undoModeOf(state),
       suppressedTurns: suppressed.turns,
       ...(archive ? { characterCount: archive.characters.length } : {}),
       guideQueue: {
@@ -596,11 +602,11 @@ export function apply(ctx) {
       const turns = Array.isArray(state.turns) ? state.turns : []
       let lastIndex = -1
       for (let i = turns.length - 1; i >= 0; i -= 1) {
-        if (isUndoableTurn(turns[i])) { lastIndex = i; break }
+        if (isActiveUndoableTurn(turns[i])) { lastIndex = i; break }
       }
       if (lastIndex < 0) {
         if (!state.traceSessionId && !state.context?.member) {
-          throw new Error('没有可撤销的导演对话')
+          throw new Error('没有可撤销的当前导演对话')
         }
         const cleared = { ...state, context: null, traceSessionId: '', lastRequest: null }
         undoMeta = { clearedFailure: true, question: '', restoredQueue: false }
@@ -608,8 +614,8 @@ export function apply(ctx) {
       }
       const removed = turns[lastIndex]
       const nextTurns = [...turns.slice(0, lastIndex), ...turns.slice(lastIndex + 1)]
-      const hasRemainingActive = nextTurns.some(turn => isUndoableTurn(turn) && !turn.beforeRewrite)
-      if (!removed.beforeRewrite && state.context?.member && state.traceSessionId && typeof tavern.undoMemberTurn === 'function') {
+      const hasRemainingActive = nextTurns.some(isActiveUndoableTurn)
+      if (state.context?.member && state.traceSessionId && typeof tavern.undoMemberTurn === 'function') {
         const releaseMember = tavern.member({ name: state.context.member, title: '侧边导演' })
         try {
           await tavern.undoMemberTurn({
@@ -632,7 +638,7 @@ export function apply(ctx) {
         next.context = null
         next.traceSessionId = ''
         next.lastRequest = null
-      } else if (!removed.beforeRewrite && state.context) {
+      } else if (state.context) {
         const restoredStoryTurn = Number.isSafeInteger(removed.previousStoryTurn)
           ? removed.previousStoryTurn
           : state.context.storyTurn

@@ -77,8 +77,15 @@ export function backgroundSuppressedTurns(events) {
   }
   const turns = new Set()
   if (!merged.length) return []
+  let activeTurn = 0
   for (const event of events) {
-    const seq = event.seq, turn = storyEventTurn(event)
+    if (event?.type === 'turn/start' && Number.isSafeInteger(Number(event.data?.turn)) && Number(event.data.turn) > 0) {
+      activeTurn = Number(event.data.turn)
+    }
+    const seq = event.seq
+    const directTurn = storyEventTurn(event)
+    const turn = Number.isSafeInteger(directTurn) && directTurn > 0 ? directTurn : activeTurn
+    if (event?.type === 'turn/end') activeTurn = 0
     if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(turn) || turn <= 0) continue
     // Binary search also supports imported histories whose seqs are not sorted.
     let low=0, high=merged.length-1

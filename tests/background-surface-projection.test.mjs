@@ -42,3 +42,18 @@ test('large background history scans event sequences once instead of once per ro
  assert.equal(result.length,249)
  assert.ok(reads<31564*4,`sequence inspected ${reads} times`)
 })
+
+test('backgroundSuppressedTurns 能识别 DSH v4 报错轮次中未带 data.turn 的 user/message', () => {
+  const events = [
+    { seq: 12, type: 'turn/start', data: { turn: 2 } },
+    { seq: 14, type: 'step/start', data: { turn: 2 } },
+    { seq: 16, type: 'user/message', data: { message: { role: 'user', content: [{ type: 'text', text: '测试' }] } } },
+    { seq: 17, type: 'user/message', data: { message: { role: 'user', content: [{ type: 'text', text: '资料' }] } } },
+    { seq: 22, type: 'assistant/attempt', data: { turn: 2 } },
+    { seq: 24, type: 'turn/end', data: { turn: 2, reason: { kind: 'error' } } },
+    { seq: 25, type: 'turn/start', data: { turn: 3 } },
+    { seq: 28, type: 'assistant/message', data: { turn: 3, message: { content: [] } }, surfaceOp: { op: 'replace', startSeq: 16, endSeq: 17 } },
+    { seq: 30, type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } }
+  ]
+  assert.deepEqual(backgroundSuppressedTurns(events), [2])
+})

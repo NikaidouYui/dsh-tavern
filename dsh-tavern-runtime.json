@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "revision": "5d18b360e3166bea1b47dff616fbe761950cf702",
-  "releaseSequence": 61,
+  "revision": "7f06c6fc4103ff4de0815d82abf67bfc7de2bb5d",
+  "releaseSequence": 62,
   "version": "3.5.0",
   "files": [
     {
@@ -9645,9 +9645,9 @@
     "tavern-plugin/lib/vendor/magvarupdate/host-build/build-host-bundle.sh"
   ],
   "archive": {
-    "commit": "481da4b23a99ae4707f18ae781b3d00d4d384a58",
+    "commit": "eab7d9dd834795b3a40de27695198e676e74996b",
     "path": "runtime.zip",
-    "sha256": "2b54376cd2a2f86529170318888d117b93b55492216a4502c00d8b15c53db25e",
+    "sha256": "261c03daa27e6590e2f03e4c8eddeb4b69c7a207cd4aa448e81142de13600985",
     "size": 12721056
   }
 }

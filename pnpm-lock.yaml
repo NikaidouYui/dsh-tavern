@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  dsh-better-sidebar@0.28.0: 6955c1594d254dc98512e96fb84a4e6b3395913225c9fd4d201a106861e1fcbf
+  dsh-better-sidebar@0.28.0: 4e860055e4f41f05edf54f8a7cd1eb0524b4501a60a36d701b4bb600befac010
   dsh-pocket@2.13.3: cd3010f0126bceb775d2b543611261c1740b1a4937e4235dc4f4adc0655f1b09
 
 importers:
@@ -72,7 +72,7 @@ importers:
         version: link:tavern-plugin/packages/dsh-asset-library
       dsh-better-sidebar:
         specifier: 0.28.0
-        version: 0.28.0(patch_hash=6955c1594d254dc98512e96fb84a4e6b3395913225c9fd4d201a106861e1fcbf)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
+        version: 0.28.0(patch_hash=4e860055e4f41f05edf54f8a7cd1eb0524b4501a60a36d701b4bb600befac010)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
       dsh-dream-skin:
         specifier: link:./tavern-plugin/packages/dsh-dream-skin
         version: link:tavern-plugin/packages/dsh-dream-skin
@@ -2505,7 +2505,7 @@ snapshots:
     optionalDependencies:
       '@types/trusted-types': 2.0.7
 
-  dsh-better-sidebar@0.28.0(patch_hash=6955c1594d254dc98512e96fb84a4e6b3395913225c9fd4d201a106861e1fcbf)(react-dom@19.2.0(react@19.2.0))(react@19.2.0):
+  dsh-better-sidebar@0.28.0(patch_hash=4e860055e4f41f05edf54f8a7cd1eb0524b4501a60a36d701b4bb600befac010)(react-dom@19.2.0(react@19.2.0))(react@19.2.0):
     dependencies:
       '@codemirror/commands': 6.11.0
       '@codemirror/lang-cpp': 6.0.3

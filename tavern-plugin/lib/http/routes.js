@@ -1,19 +1,22 @@
 import { MAX_PLUGIN_DATA } from '../domain/plugin-data-store.js'
 import { bodyGenerationFailure } from '../domain/body-generation-failure.js'
 import { createReadStream } from 'node:fs'
+import { gzipSync } from 'node:zlib'
 import { FULL_PROMPT_TEMPLATE_ASSET_PREFIX, readFullPromptTemplateAsset } from '../domain/full-prompt-template-assets.js'
 import { OFFICIAL_MVU_VERSION, readOfficialMvuBundle } from '../domain/official-mvu-assets.js'
 import { TAVERN_CLIENT_ASSET_PREFIX, readTavernClientAsset } from '../domain/tavern-client-assets.js'
 import { serveAssetFile } from '../http-file.js'
-import { TAVERN_RUNTIME_ASSET_PREFIX, resolveTavernRuntimeAsset } from '../domain/tavern-runtime-assets.js'
+import { ON_DEMAND_RUNTIME_ASSETS, TAVERN_RUNTIME_ASSET_PREFIX, readTavernRuntimeAsset, resolveTavernRuntimeAsset } from '../domain/tavern-runtime-assets.js'
 import { observeHttpRequests } from '../domain/http-performance-diagnostics.js'
 import { projectCachedResourceBody, StaticAssetError } from '../domain/tavern-static-resource-cache.js'
 import { redactMvuLoadError } from '../domain/mvu-diagnostics.js'
 import { pluginMediaRange, slicePluginMediaStream } from '../domain/plugin-media.js'
 import { PLUGIN_ASSET_PREFIX } from '../domain/plugin-assets.js'
+import { PLUGIN_PACK_ASSET_PREFIX } from '../domain/plugin-pack-assets.js'
 import { connectionRequestRejection, isTrustedHostRequest } from './host-fence.js'
 import { isSameOriginRequest, requestAuthorityOrigin } from './request-origin.js'
 import { createTavernWsRpcServer, TAVERN_WS_RPC_PATH } from './ws-rpc.js'
+import { registerStCompatGatewayRoutes } from '../st-compat/http-gateway.js'
 import ttsMessages from '../../packages/dsh-presentation-protocol/src/tts-messages.cjs'
 const { describeTtsError } = ttsMessages
 
@@ -21,6 +24,30 @@ const { describeTtsError } = ttsMessages
 export const DEFAULT_RPC_BODY_LIMIT = 80 * 1024 * 1024
 // Plugin data is already JSON, with a small allowance for owner/op and envelope.
 export const PLUGIN_DATA_RPC_BODY_LIMIT = MAX_PLUGIN_DATA + 64 * 1024
+
+const gzipCache = new WeakMap()
+
+function acceptsGzip(req) {
+  return /\bgzip\b/i.test(String(req?.headers?.['accept-encoding'] || ''))
+}
+
+function etagMatches(header, etag) {
+  if (!etag || !header) return false
+  return String(header).split(',').some(tag => {
+    const trimmed = tag.trim()
+    return trimmed === '*' || trimmed.replace(/^W\//, '') === etag
+  })
+}
+
+function cachedGzip(body) {
+  if (!Buffer.isBuffer(body) || body.length < 1024) return null
+  let gz = gzipCache.get(body)
+  if (gz === undefined) {
+    gz = gzipSync(body, { level: 6 })
+    gzipCache.set(body, gz)
+  }
+  return gz
+}
 
 function waitForWritable(res) {
   return new Promise(resolve => {
@@ -46,9 +73,11 @@ export function registerTavernHttpRoutes({
   requestPerformance,
   runtimeGeneration,
   runtimeReadiness,
+  runtimeAssets,
   readPluginMediaFile,
   readPluginGalleryImage,
   pluginAssets,
+  pluginPackAssets,
   sessionResources,
   str,
   tavernRemoteAssets,
@@ -57,8 +86,10 @@ export function registerTavernHttpRoutes({
   exportCardFile,
   assetPacks,
   uploads,
+  offlineUpdateUploads,
   transferExports,
   exposeHandler,
+  stCompatGateway,
 }) {
   const isFigureVoiceMethod = method => /^(?:getFigureVoiceEditor|listFigureVoiceChoices|assignFigureVoice|previewFigureVoice|openFigureVoicePreview|closeFigureVoicePreview)$/.test(method)
   const isAssetGenerationMethod = method => /^(?:prepareAssetGeneration|generateAssetCandidate|getAssetGenerationJob|cancelAssetGenerationJob|listAssetCandidates|readAssetCandidate|rejectAssetCandidate|retryAssetCandidateSave|acceptAssetCandidate|listAssetGenStyles)$/.test(method)
@@ -84,6 +115,8 @@ export function registerTavernHttpRoutes({
       ok: false,
       error: voiceCode ? describeTtsError(voiceCode) : err?.failure ? bodyGenerationFailure(err).message : str(err && err.message || err),
       errorCode: voiceCode || (typeof err?.code === 'string' ? err.code : undefined),
+      // A validator names the field it rejected (asset-pack-json.js fail): the page can say which one.
+      ...(typeof err?.path === 'string' && err.path ? { errorPath: err.path } : {}),
       ...(err?.failure ? { failure: bodyGenerationFailure(err) } : {}),
       ...(method.startsWith('managedMod') && err?.details ? { errorDetails: err.details } : {}),
     })
@@ -109,20 +142,21 @@ export function registerTavernHttpRoutes({
   }
 
   function classifyTavernRequest(method, rawUrl) {
-    const parsed = rawUrl instanceof URL ? rawUrl : new URL(rawUrl ?? '/', 'http://x')
+    const resolvedMethod = method || 'GET'
+    const parsed = rawUrl instanceof URL ? rawUrl : new URL(String(rawUrl ?? '/'), 'http://x')
     const pathname = decodeURIComponent(parsed.pathname)
     const cachedAssetMatch = /^\/api\/dsh-tavern\/remote-assets\/([0-9a-f]{64})(?:\/[^/]*)?$/i.exec(pathname)
-    const readsStaticAsset = method === 'GET' && pathname === '/api/dsh-tavern/static-assets'
-    const readsFullTemplate = method === 'GET' && pathname.startsWith(FULL_PROMPT_TEMPLATE_ASSET_PREFIX)
-    const readsOfficialMvu = method === 'GET' && pathname === OFFICIAL_MVU_VERSION.assetUrl
-    const readsRuntimeAsset = (method === 'GET' || method === 'HEAD') && pathname.startsWith(TAVERN_RUNTIME_ASSET_PREFIX)
-    const readsClientAsset = method === 'GET' && pathname.startsWith(TAVERN_CLIENT_ASSET_PREFIX)
-    const readsPluginAsset = (method === 'GET' || method === 'HEAD') && pathname.startsWith(PLUGIN_ASSET_PREFIX)
-    const readsCachedAsset = method === 'GET' && Boolean(cachedAssetMatch)
-    const castImage = method === 'GET' && pathname === '/api/dsh-tavern/cast-asset' ? parsed.searchParams : null
+    const readsStaticAsset = resolvedMethod === 'GET' && pathname === '/api/dsh-tavern/static-assets'
+    const readsFullTemplate = resolvedMethod === 'GET' && pathname.startsWith(FULL_PROMPT_TEMPLATE_ASSET_PREFIX)
+    const readsOfficialMvu = resolvedMethod === 'GET' && pathname === OFFICIAL_MVU_VERSION.assetUrl
+    const readsRuntimeAsset = (resolvedMethod === 'GET' || resolvedMethod === 'HEAD') && pathname.startsWith(TAVERN_RUNTIME_ASSET_PREFIX)
+    const readsClientAsset = resolvedMethod === 'GET' && pathname.startsWith(TAVERN_CLIENT_ASSET_PREFIX)
+    const readsPluginAsset = (resolvedMethod === 'GET' || resolvedMethod === 'HEAD') && pathname.startsWith(PLUGIN_ASSET_PREFIX)
+    const readsCachedAsset = resolvedMethod === 'GET' && Boolean(cachedAssetMatch)
+    const castImage = resolvedMethod === 'GET' && pathname === '/api/dsh-tavern/cast-asset' ? parsed.searchParams : null
     const embeddedImage = Boolean(castImage?.has('access'))
-    const readsCapability = method === 'GET' && (embeddedImage || ['/api/dsh-tavern/session-resource', '/api/dsh-tavern/helper-history'].includes(pathname))
-    const cookieFree = method === 'GET' && (readsCapability || readsCachedAsset || readsStaticAsset || readsOfficialMvu || readsFullTemplate || readsRuntimeAsset || readsClientAsset || readsPluginAsset)
+    const readsCapability = resolvedMethod === 'GET' && (embeddedImage || ['/api/dsh-tavern/session-resource', '/api/dsh-tavern/helper-history'].includes(pathname))
+    const cookieFree = readsCapability || readsCachedAsset || readsStaticAsset || readsOfficialMvu || readsFullTemplate || readsRuntimeAsset || readsClientAsset || readsPluginAsset
     return {
       parsed,
       pathname,
@@ -147,6 +181,18 @@ export function registerTavernHttpRoutes({
     } catch {
       return false
     }
+  }
+
+  function handleVersionRequest(req, res) {
+    const pathname = new URL(req.url ?? '/', 'http://localhost').pathname
+    if (pathname !== '/version') { res.writeHead(404); res.end('not found'); return }
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { Allow: 'GET, HEAD' }); res.end(); return }
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...(req.headers?.origin === 'null' ? { 'Access-Control-Allow-Origin': '*' } : {}),
+    })
+    res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ pkgVersion: '1.12.14' }))
   }
 
   const webServer = ctx.get('webServer')
@@ -178,13 +224,7 @@ export function registerTavernHttpRoutes({
         kind: 'prefix',
         path: '/version',
         auth: 'anonymous',
-        handler: async (req, res) => {
-          const pathname = new URL(req.url ?? '/', 'http://localhost').pathname
-          if (pathname !== '/version') { res.writeHead(404); res.end('not found'); return }
-          if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { Allow: 'GET, HEAD' }); res.end(); return }
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
-          res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ pkgVersion: '1.12.14' }))
-        }
+        handler: async (req, res) => { handleVersionRequest(req, res) }
       })
     })
     ctx.effect(() => webServer.register({
@@ -193,6 +233,9 @@ export function registerTavernHttpRoutes({
       auth: request => isCookieFreeTavernRequest(request) ? 'anonymous' : 'required',
       handler: (req, res, peer) => handleTavernRequest(req, res, true, peer)
     }), 'dsh-tavern: web route')
+    if (stCompatGateway) {
+      ctx.effect(() => registerStCompatGatewayRoutes(webServer, stCompatGateway, { ctx }), 'dsh-tavern: st-compat virtual backend')
+    }
     if (typeof webServer.registerUpgrade === 'function') {
       const wsRpcServer = createTavernWsRpcServer({
         ctx,
@@ -266,7 +309,11 @@ export function registerTavernHttpRoutes({
             }
           } else {
             const rejection = connectionRequestRejection(ctx.get('connection'), req, { peer, ctx })
-            if (rejection) { res.writeHead(rejection); res.end('forbidden'); return }
+            if (rejection) {
+              res.writeHead(rejection)
+              res.end(rejection === 401 ? 'unauthorized' : rejection === 503 ? 'service unavailable' : 'forbidden')
+              return
+            }
           }
         }
         const origin = req.headers.origin
@@ -317,13 +364,15 @@ export function registerTavernHttpRoutes({
             const asset = await readFullPromptTemplateAsset(pathname)
             if (!asset) { res.writeHead(404, { 'X-Content-Type-Options': 'nosniff' }); res.end('not found'); return }
             const headers = { 'Content-Type': asset.mediaType,
-              'ETag': asset.etag, 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*',
+              'ETag': asset.etag, 'Cache-Control': 'no-cache', 'Vary': 'Accept-Encoding', 'Access-Control-Allow-Origin': '*',
               'Cross-Origin-Resource-Policy': 'cross-origin', 'X-Content-Type-Options': 'nosniff' }
-            if (String(req.headers['if-none-match'] || '').split(',').some(tag => tag.trim().replace(/^W\//, '') === asset.etag || tag.trim() === '*')) {
+            if (etagMatches(req.headers['if-none-match'], asset.etag)) {
               res.writeHead(304, headers); res.end(); return
             }
-            res.writeHead(200, { ...headers, 'Content-Length': asset.body.length })
-            res.end(asset.body)
+            const gz = acceptsGzip(req) ? cachedGzip(asset.body) : null
+            const payload = gz && gz.length < asset.body.length ? gz : asset.body
+            res.writeHead(200, { ...headers, ...(payload === gz ? { 'Content-Encoding': 'gzip' } : {}), 'Content-Length': payload.length })
+            res.end(payload)
             return
           }
           if (readsClientAsset) {
@@ -333,15 +382,24 @@ export function registerTavernHttpRoutes({
               res.end('not found')
               return
             }
-            res.writeHead(200, {
+            const headers = {
               'Content-Type': asset.mediaType,
-              'Content-Length': asset.body.length,
               'Cache-Control': 'no-cache',
+              'Vary': 'Accept-Encoding',
+              ...(asset.etag ? { 'ETag': asset.etag } : {}),
               'Access-Control-Allow-Origin': '*',
               'Cross-Origin-Resource-Policy': 'cross-origin',
               'X-Content-Type-Options': 'nosniff'
-            })
-            res.end(asset.body)
+            }
+            if (asset.etag && etagMatches(req.headers['if-none-match'], asset.etag)) {
+              res.writeHead(304, headers)
+              res.end()
+              return
+            }
+            const gz = acceptsGzip(req) ? (asset.gzip || (/^(?:text\/|application\/javascript|application\/json)/i.test(asset.mediaType) ? cachedGzip(asset.body) : null)) : null
+            const payload = gz && gz.length < asset.body.length ? gz : asset.body
+            res.writeHead(200, { ...headers, ...(payload === gz ? { 'Content-Encoding': 'gzip' } : {}), 'Content-Length': payload.length })
+            res.end(payload)
             return
           }
           if (readsPluginAsset) {
@@ -363,10 +421,24 @@ export function registerTavernHttpRoutes({
             return
           }
           if (readsRuntimeAsset) {
-            const asset = await resolveTavernRuntimeAsset(pathname)
             // The stage kit is unversioned fork code and user-installed runtimes (Spine, Live2D) may be replaced; pinned vendor files stay immutable.
-            await serveAssetFile(req, res, asset.file, asset.mediaType,
-              pathname.includes('/stage-kit/') || pathname.endsWith('/pixi-spine.js') || pathname.includes('/runtime-assets/live2d/') ? 'no-cache' : 'public, max-age=31536000, immutable',
+            const cacheControl = pathname.includes('/stage-kit/') || pathname.endsWith('/pixi-spine.js') || pathname.includes('/runtime-assets/live2d/') ? 'no-cache' : 'public, max-age=31536000, immutable'
+            // Optional Pixi/Three/FontAwesome binaries are omitted from runtime.zip to keep installs small:
+            // fetch and SHA-256-verify them on first use, then serve the verified copy from the vendor cache.
+            const relative = decodeURIComponent(pathname.slice(TAVERN_RUNTIME_ASSET_PREFIX.length))
+            const expected = Object.prototype.hasOwnProperty.call(ON_DEMAND_RUNTIME_ASSETS, relative) ? ON_DEMAND_RUNTIME_ASSETS[relative] : undefined
+            if (expected) {
+              const asset = await readTavernRuntimeAsset(pathname, runtimeAssets)
+              const headers = { 'Content-Type': asset.mediaType, 'Content-Length': asset.body.length, ETag: '"' + expected.sha256 + '"', 'Cache-Control': cacheControl,
+                'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'X-Content-Type-Options': 'nosniff' }
+              if (etagMatches(req.headers['if-none-match'], headers.ETag)) { res.writeHead(304, headers); res.end(); return }
+              res.writeHead(200, headers)
+              if (req.method === 'HEAD') { res.end(); return }
+              res.end(asset.body)
+              return
+            }
+            const asset = await resolveTavernRuntimeAsset(pathname)
+            await serveAssetFile(req, res, asset.file, asset.mediaType, cacheControl,
               { 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' })
             return
           }
@@ -393,6 +465,20 @@ export function registerTavernHttpRoutes({
             res.end(JSON.stringify(reply))
             return
           }
+          if (req.method === 'POST' && pathname === '/api/dsh-tavern/offline-update-upload') {
+            let reply, status = 200
+            try {
+              if (!offlineUpdateUploads) throw new Error('离线升级上传服务未就绪')
+              const upload = await offlineUpdateUploads.receive(req)
+              reply = { ok: true, uploadId: upload.id, size: upload.size }
+            } catch (error) {
+              status = error?.code === 'TAVERN_UPLOAD_TOO_LARGE' ? 413 : 400
+              reply = { ok: false, error: String(error?.message || error) }
+            }
+            res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' })
+            res.end(JSON.stringify(reply))
+            return
+          }
           if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/dsh-tavern/pack-file') {
             const query = new URL(req.url, 'http://x').searchParams
             const found = assetPacks ? await assetPacks.file(query.get('pack'), query.get('v'), query.get('path')) : undefined
@@ -411,6 +497,17 @@ export function registerTavernHttpRoutes({
             createReadStream(found.path, { start, end }).on('error', () => res.destroy()).pipe(res)
             return
           }
+          // A file of a 其他 folder in its card's pack, for the card's plugin (tavernUi.packAssetUrl), resolved again on every request.
+          if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith(PLUGIN_PACK_ASSET_PREFIX)) {
+            const file = pluginPackAssets ? await pluginPackAssets.open(pathname) : undefined
+            if (file === undefined) { res.writeHead(404, { 'X-Content-Type-Options': 'nosniff' }); res.end('not found'); return }
+            const headers = { ETag: file.etag, 'Cache-Control': 'private, no-cache', 'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Security-Policy': 'sandbox' }
+            if (String(req.headers['if-none-match'] || '').split(',').some(tag => tag.trim() === file.etag)) { res.writeHead(304, headers); res.end(); return }
+            const { bytes, mediaType } = await file.read()
+            res.writeHead(200, { ...headers, 'Content-Type': mediaType, 'Content-Length': bytes.length })
+            res.end(req.method === 'HEAD' ? undefined : bytes)
+            return
+          }
           if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/api/dsh-tavern/transfer-export' || pathname.startsWith('/api/dsh-tavern/transfer-export/'))) {
             const token = new URL(req.url, 'http://x').searchParams.get('token') || ''
             const found = transferExports ? await transferExports.take(token) : null
@@ -423,9 +520,10 @@ export function registerTavernHttpRoutes({
             const requested = pathname.slice('/api/dsh-tavern/transfer-export/'.length)
             const name = String(found.filename || requested || 'DSH酒馆备份.dshtransfer').replace(/[\/:*?"<>|\r\n]/g, '_')
             const extMatch = /\.([a-zA-Z0-9]{1,16})$/.exec(name)
-            const asciiFallback = 'tavern-export.' + (extMatch ? extMatch[1].toLowerCase() : 'bin')
+            const ext = extMatch ? extMatch[1].toLowerCase() : 'bin'
+            const asciiFallback = 'tavern-export.' + ext
             res.writeHead(200, {
-              'Content-Type': 'application/zip',
+              'Content-Type': ext === 'jsonl' ? 'application/x-ndjson; charset=utf-8' : 'application/zip',
               'Content-Length': found.bytes,
               'Cache-Control': 'no-store',
               'X-Content-Type-Options': 'nosniff',
@@ -543,17 +641,25 @@ export function registerTavernHttpRoutes({
           }
           if (readsOfficialMvu) {
             const asset = await readOfficialMvuBundle()
-            res.writeHead(200, {
+            const headers = {
               'Content-Type': asset.mediaType,
-              'Content-Length': asset.body.length,
               'Cache-Control': 'public, max-age=31536000, immutable',
+              'Vary': 'Accept-Encoding',
               'ETag': asset.etag,
               'Access-Control-Allow-Origin': '*',
               'Cross-Origin-Resource-Policy': 'cross-origin',
               'X-Content-Type-Options': 'nosniff',
               'X-DSH-Tavern-MVU-Commit': asset.commit
-            })
-            res.end(asset.body)
+            }
+            if (etagMatches(req.headers['if-none-match'], asset.etag)) {
+              res.writeHead(304, headers)
+              res.end()
+              return
+            }
+            const gz = acceptsGzip(req) ? (asset.gzip || cachedGzip(asset.body)) : null
+            const payload = gz && gz.length < asset.body.length ? gz : asset.body
+            res.writeHead(200, { ...headers, ...(payload === gz ? { 'Content-Encoding': 'gzip' } : {}), 'Content-Length': payload.length })
+            res.end(payload)
             return
           }
           if (readsCachedAsset) {

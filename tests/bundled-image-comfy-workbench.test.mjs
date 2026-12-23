@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { access, mkdir, writeFile } from 'node:fs/promises'
+import { access, mkdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { imagePluginFixture, IMAGE_PNG, imageJson } from './fixtures/image-plugin-runtime.mjs'
 import { scanWorkflowLoras, applyWorkflowLora, loraOrderPairs } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/comfy-lora.js'
@@ -56,7 +56,7 @@ test('multiple unnamed ComfyUI API imports keep separate files, bindings and the
   const detail = await runtime.request('workflow-graph', { file: files[1] })
   const save = await runtime.request('workflow-graph', { file: files[1], revision: detail.body.revision, patch: { outputNode: '10' } })
   assert.equal(save.status, 200, JSON.stringify(save.body))
-  runtime.close()
+  await runtime.close()
   const reopened = await fixture.start()
   const state = (await reopened.request('state')).body
   assert.equal(state.workflows.length, 3)
@@ -112,6 +112,79 @@ test('workflow preflight does not write files; LoRA ordering and series compile 
   assert.equal(again.status, 200, JSON.stringify(again.body))
   assert.deepEqual(again.body.jobs.map(job => job.id), series.body.jobs.map(job => job.id))
   assert.equal(sent.length, 2)
+})
+
+test('manual mapping survives refresh and reload, writes custom fields and preserves links', async t => {
+  const fixture = await imagePluginFixture(t, { config: { imageBackend: 'comfyui', comfyMode: 'workflow', generationMode: 'text' } })
+  const runtime = await fixture.start()
+  globalThis.fetch = async () => imageJson({})
+  const workflow = {
+    source: { class_type: 'AcmeWidget', inputs: { caption: 'old', other: 'keep', x: 512, noise: 10 } },
+    frame: { class_type: 'AcmeFrame', inputs: { y: 768, avoid: '', scale: 4, guide: 2, checkpoint: 'a', count: 8 } },
+    refine: { class_type: 'AcmeRefine', inputs: { avoid: '', scale: 7, checkpoint: 'b', count: 6 } },
+    sample: { class_type: 'KSampler', inputs: { seed: ['source', 0], steps: 12 } },
+    result: { class_type: 'CustomSink', inputs: { images: ['sample', 0] } },
+  }
+  const preview = await runtime.request('workflow-import', { workflow, preview: true })
+  assert.deepEqual(preview.body.bindings.positive, [])
+  assert.equal(preview.body.mapping.options.some(field => field.input === 'caption'), true)
+  assert.equal(preview.body.mapping.options.some(field => field.input === 'seed'), false)
+  const field = (input, node = 'source') => [{ node, input }]
+  const both = input => [...field(input, 'frame'), ...field(input, 'refine')]
+  const mapping = { negative: both('avoid'), model: both('checkpoint'), cfg: both('scale'), guidance: field('guide', 'frame'),
+    positive: field('caption'), seed: field('noise'), width: field('x'), height: field('y', 'frame'), outputNode: 'result' }
+  const imported = await runtime.request('workflow-import', { workflow, mapping, outputNode: 'result' })
+  assert.equal(imported.status, 200, JSON.stringify(imported.body))
+  const file = imported.body.file
+  const detail = await runtime.request('workflow-bindings', { file })
+  const revision = detail.body.revision
+  const edit = mapping => runtime.request('workflow-bindings', { file, revision, patch: { mapping } })
+  assert.equal((await edit({ seed: field('seed', 'sample') })).body.ok, false)
+  assert.equal((await edit({ negative: field('caption') })).body.ok, false)
+  assert.equal((await edit({ steps: [], positive: field('other') })).status, 200)
+  assert.equal((await edit({ steps: [] })).body.ok, false)
+  globalThis.fetch = async input => imageJson({ [String(input).split('/').pop()]: { input: { required: {} } } })
+  const refreshed = await runtime.request('workflow-bindings', { file, refreshNodes: true })
+  assert.deepEqual(refreshed.body.workflow.bindings.steps, [])
+  const mapped = await runtime.request('workflow-bindings', { file, patch: { mapping: { steps: both('count') } } })
+  const saved = await runtime.request('workflow-values', { file, revision: mapped.body.revision,
+    values: { negative: 'blurry', model: 'new.safetensors', steps: 21, cfg: 5.5 } })
+  assert.equal(saved.status, 200, JSON.stringify(saved.body))
+  assert.equal((await runtime.request('workflow-values', { file, revision, values: { cfg: 1 } })).body.ok, false)
+  await runtime.close()
+  const reopened = await fixture.start()
+  let submitted
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(input).pathname
+    if (path === '/prompt') {
+      const request = JSON.parse(init.body)
+      submitted = request.prompt
+      return imageJson({ prompt_id: request.prompt_id })
+    }
+    if (path.startsWith('/history/')) {
+      const id = path.split('/').pop()
+      return imageJson({ [id]: { status: { completed: true }, outputs: { result: { images: [{ filename: 'out.png', type: 'output' }] } } } })
+    }
+    if (path === '/view') return new Response(IMAGE_PNG, { headers: { 'content-type': 'image/png' } })
+    return imageJson({ queue_running: [], queue_pending: [] })
+  }
+  const result = await reopened.request('jobs', { tag: 'traveler', negative: 'fog', size: '832x1216', seed: 42 })
+  assert.equal(result.status, 200, JSON.stringify(result.body))
+  const job = await reopened.terminal(result.body.id)
+  assert.equal(job.state, 'done', JSON.stringify(job))
+  assert.match(submitted.source.inputs.other, /traveler/)
+  assert.equal(submitted.source.inputs.caption, 'old')
+  assert.deepEqual([submitted.source.inputs.x, submitted.frame.inputs.y], [832, 1216])
+  assert.equal(submitted.source.inputs.noise, 42)
+  for (const node of [submitted.frame, submitted.refine]) {
+    assert.equal(node.inputs.checkpoint, 'new.safetensors')
+    assert.equal(node.inputs.scale, 5.5)
+    assert.equal(node.inputs.count, 21)
+    assert.match(node.inputs.avoid, /fog/)
+  }
+  assert.equal(submitted.frame.inputs.guide, 5.5)
+  assert.equal(submitted.sample.inputs.steps, 12)
+  assert.deepEqual(submitted.sample.inputs.seed, ['source', 0])
 })
 
 test('saved workflow dimensions reach ComfyUI across every bound node', async t => {
@@ -197,6 +270,30 @@ test('gallery trash and favorites persist and restore without deleting the image
 })
 
 
+test('gallery header index reflects replaced and removed files across restarts', async t => {
+  const fixture = await imagePluginFixture(t)
+  const cache = join(fixture.pluginRoot, 'cache')
+  const id = '11111111-1000-4000-8000-000000000123'
+  const file = join(cache, id + '.img')
+  await mkdir(cache, { recursive: true })
+  await writeFile(file, IMAGE_PNG)
+  async function sizes() {
+    const runtime = await fixture.start()
+    const { body } = await runtime.request('history?view=gallery')
+    await runtime.close()
+    return body.jobs.map(job => job.size)
+  }
+  assert.deepEqual(await sizes(), ['2x2'])
+  assert.equal((await fixture.read('cache/.gallery-index.json')).files['cache/' + id + '.img'].width, 2)
+  const updated = Buffer.concat([IMAGE_PNG, Buffer.alloc(1)])
+  updated.writeUInt32BE(320, 16)
+  await writeFile(file, updated)
+  assert.deepEqual(await sizes(), ['320x2'])
+  await unlink(file)
+  assert.deepEqual(await sizes(), [])
+  assert.deepEqual((await fixture.read('cache/.gallery-index.json')).files, {})
+})
+
 test('gallery permanently deletes single, selected and all trash beyond the history page, without resurrection', async t => {
   const fixture = await imagePluginFixture(t)
   const cache = join(fixture.pluginRoot, 'cache')
@@ -230,7 +327,7 @@ test('gallery permanently deletes single, selected and all trash beyond the hist
   for (const id of trash) await assert.rejects(access(stored[id].file), { code: 'ENOENT' })
   assert.deepEqual(Object.keys(await fixture.read('jobs-store.json')).sort(), ids.slice(65).sort())
   assert.deepEqual((await fixture.read('plans-store.json')).scene.plans.map(item => item.jobId), ids.slice(65))
-  runtime.close()
+  await runtime.close()
   const restarted = await fixture.start()
   assert.equal((await restarted.request('history?source=play&gallery=trash')).body.jobs.length, 0)
   assert.equal((await restarted.request('history?source=play&gallery=favorite')).body.jobs[0].id, ids[65])

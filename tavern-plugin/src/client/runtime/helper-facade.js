@@ -113,7 +113,7 @@
 				try { for (const entry of items) await invokeEventEntry(name, entry, args); }
 				finally { try { if (notification) notification.checked = previous; } catch (_) {} }
 			}
-			async function emitHostEvent(eventId, name, args) {
+			async function emitHostEvent(eventId, name, args, chatActivation) {
 				name = eventName(name);
 				// A synthetic empty CHAT_CHANGED resets Official MVU's last-chat guard while
 				// keeping the real chatId; companion UIs must not treat it as leaving the chat.
@@ -124,7 +124,9 @@
 				});
 				for (const entry of items) {
 					if (eventId) post({ type: "dsh-tavern-helper-event-progress", eventId: eventId, scriptId: entry.scriptId, phase: "started" });
-					try { await invokeEventEntry(name, entry, args); }
+					const listenerArgs = name === "CHAT_CHANGED" && entry.scriptId === "__lwb_task__" && chatActivation !== undefined
+						? args.concat(chatActivation) : args;
+					try { await invokeEventEntry(name, entry, listenerArgs); }
 					catch (error) {
 						if (error && typeof error === "object" && !error.dshTavernScriptId) error.dshTavernScriptId = entry.scriptId;
 						if (eventId) post({ type: "dsh-tavern-helper-event-progress", eventId: eventId, scriptId: entry.scriptId, phase: "failed" });
@@ -179,10 +181,17 @@
 				popup.options = options && typeof options === "object" ? options : {};
 				popup.root = null;
 				popup.resolve = null;
+				let stopWatching = null;
 				async function complete(result) {
-					if (popup.root) popup.root.remove();
+					const root = popup.root;
 					popup.root = null;
-					parent.postMessage({ type: "dsh-tavern-helper-ui-close", token: token }, "*");
+					if (root) {
+						stopWatching?.();
+						stopWatching = null;
+						if (root.open) root.close();
+						root.remove();
+						if (root.ownerDocument === document) parent.postMessage({ type: "dsh-tavern-helper-ui-close", token: token }, "*");
+					}
 					if (popup.resolve) { const resolve = popup.resolve; popup.resolve = null; resolve(result); }
 					return result;
 				}
@@ -190,13 +199,24 @@
 				popup.completeNegative = function () { return complete(false); };
 				popup.show = function () {
 					if (popup.root) return Promise.resolve(false);
-					const overlay = document.createElement("div");
-					overlay.setAttribute("data-dsh-helper-popup", "");
-					overlay.style.cssText = "position:fixed;inset:0;z-index:10;display:grid;place-items:center;padding:24px;background:rgba(0,0,0,.64);box-sizing:border-box";
-					const panel = document.createElement("section");
-					panel.style.cssText = "width:min(920px,100%);max-height:90vh;overflow:auto;border:1px solid rgba(255,255,255,.2);border-radius:16px;padding:16px;background:#15191f;color:#eef4fb;box-shadow:0 24px 80px rgba(0,0,0,.5);box-sizing:border-box";
-					if (title) { const heading = document.createElement("h2"); heading.textContent = String(title); panel.appendChild(heading); }
 					const node = content && content.jquery ? content[0] : content;
+					const frameWindow = document.defaultView;
+					const artifacts = frameWindow?.frameElement?.__dshTavernHostArtifacts;
+					// Trusted card nodes can depend on the parent document's styles and live DOM.
+					const hostDocument = artifacts && parent.document;
+					const inHost = hostDocument && node?.ownerDocument === hostDocument;
+					const targetDocument = inHost ? hostDocument : document;
+					const overlay = targetDocument.createElement(inHost ? "dialog" : "div");
+					overlay.setAttribute("data-dsh-helper-popup", "");
+					if (inHost) {
+						overlay.className = "dsh-tavern-prompt";
+						overlay.style.cssText = "width:min(920px,calc(100% - 48px));max-width:none;max-height:90vh;padding:0;border:0;background:transparent;overflow:visible";
+					} else {
+						overlay.style.cssText = "position:fixed;inset:0;z-index:10;display:grid;place-items:center;padding:24px;background:rgba(0,0,0,.64);box-sizing:border-box";
+					}
+					const panel = targetDocument.createElement("section");
+					panel.style.cssText = "width:min(920px,100%);max-height:90vh;overflow:auto;border:1px solid rgba(255,255,255,.2);border-radius:16px;padding:16px;background:#15191f;color:#eef4fb;box-shadow:0 24px 80px rgba(0,0,0,.5);box-sizing:border-box";
+					if (title) { const heading = targetDocument.createElement("h2"); heading.textContent = String(title); panel.appendChild(heading); }
 					if (node && typeof node.nodeType === "number") panel.appendChild(node);
 					else if (node !== undefined && node !== null) {
 						const text = document.createElement("div");
@@ -205,9 +225,9 @@
 						else { text.style.whiteSpace = "pre-wrap"; text.textContent = raw; }
 						panel.appendChild(text);
 					}
-					const actions = document.createElement("div");
+					const actions = targetDocument.createElement("div");
 					actions.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:14px";
-					const close = document.createElement("button");
+					const close = targetDocument.createElement("button");
 					close.type = "button"; close.textContent = String(popup.options.okButton || (globalThis.__dshTavernT?.("common.6c14bd7f") ?? "关闭"));
 					close.style.cssText = "border:1px solid rgba(255,255,255,.24);border-radius:9px;padding:7px 14px;background:#273241;color:#fff;cursor:pointer";
 					close.addEventListener("click", popup.completeAffirmative);
@@ -215,16 +235,43 @@
 					const cancelButton = popup.options.cancelButton;
 					const hasCancel = cancelButton === true || (typeof cancelButton === "string" && cancelButton !== "") || (type === "confirm" && cancelButton !== false);
 					if (hasCancel) {
-						const cancel = document.createElement("button");
+						const cancel = targetDocument.createElement("button");
 						cancel.type = "button"; cancel.textContent = typeof cancelButton === "string" && cancelButton ? cancelButton : (globalThis.__dshTavernT?.("common.4d0b4688") ?? "取消");
 						cancel.style.cssText = "border:1px solid color-mix(in srgb,currentColor 24%,transparent);border-radius:9px;padding:7px 14px;background:none;color:inherit;cursor:pointer";
 						cancel.addEventListener("click", popup.completeNegative);
 						actions.appendChild(cancel);
 					}
-					panel.appendChild(actions); overlay.appendChild(panel); document.body.appendChild(overlay);
+					panel.appendChild(actions); overlay.appendChild(panel);
 					popup.root = overlay;
-					parent.postMessage({ type: "dsh-tavern-helper-ui-open", token: token }, "*");
-					return new Promise(function (resolve) { popup.resolve = resolve; });
+					const result = new Promise(function (resolve) { popup.resolve = resolve; });
+					try {
+						if (inHost) {
+							const body = targetDocument.body;
+							const abort = function () { if (popup.root === overlay) return popup.completeNegative(); };
+							const observer = new frameWindow.MutationObserver(function () {
+								if (overlay.parentNode !== body || !overlay.isConnected) abort();
+							});
+							stopWatching = function () {
+								observer.disconnect();
+								frameWindow.removeEventListener("pagehide", abort);
+							};
+							overlay.addEventListener("cancel", function (event) { event.preventDefault(); abort(); });
+							overlay.addEventListener("close", abort);
+							frameWindow.addEventListener("pagehide", abort, { once: true });
+							artifacts.trackNode(overlay);
+							body.appendChild(overlay);
+							observer.observe(body, { childList: true });
+							overlay.showModal();
+							if (close.checkVisibility?.({ visibilityProperty: true }) === false) abort();
+						} else {
+							document.body.appendChild(overlay);
+							parent.postMessage({ type: "dsh-tavern-helper-ui-open", token: token }, "*");
+						}
+					} catch (error) {
+						popup.completeNegative();
+						return Promise.reject(error);
+					}
+					return result;
 				};
 			}
 			return HelperPopup;
@@ -235,7 +282,8 @@
 			const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 			const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 			const reserved = new Set(["message_id", "message", "mes", "role", "is_user", "is_system", "name", "send_date", "swipe_id", "swipes", "swipes_data", "variables", "pluginData", "original_avatar", "force_avatar"]);
-			let chat = [], metadata = {}, rows = [], metadataBase = {}, metadataRevision = 0;
+			let rows = new Map(), count = 0, metadata = {}, metadataBase = {}, metadataRevision = 0;
+            let exposed, descriptors, replacements;
 			let binding = "", chatId = "", lifecycleRevision = 0, lastRevision = -1;
 			let tail = Promise.resolve(), saving = false, deferred = null;
 			function keyOf(value) { return String(value.chatId || "") + ":" + Number(value.lifecycleRevision || 0); }
@@ -273,60 +321,96 @@
 				return core;
 			}
 			function identity(core) { return [core.message_id, core.role, core.message, core.swipe_id, core.swipes]; }
-			function layoutMatches() { return exposedLayoutMatches() && chat.length === rows.length && rows.every((row, index) => chat[index] === row.view); }
-			function dirty() { return !layoutMatches() || !same(metadata, metadataBase) || rows.some(row => !row.core.stub && (!same(pluginData(row.view), row.base) || !same(row.view.variables, row.variablesBase))); }
+            function rowLayoutMatches(id) {
+                const actual = Object.getOwnPropertyDescriptor(exposed, String(id));
+                const expected = descriptors?.[id];
+                return actual && (expected
+                    ? actual.get === expected.get && actual.set === expected.set && !replacements.has(id)
+                    : actual.value === rows.get(id)?.view);
+            }
+            function layoutMatches() {
+                if (!exposed) return true;
+                if (exposed.length !== count) return false;
+                for (let id = 0; id < count; id++) if (!rowLayoutMatches(id)) return false;
+                return true;
+            }
+            function rowDirty(row) {
+                return !row.core.stub && (!same(pluginData(row.view), row.base) || !same(row.view.variables, row.variablesBase));
+            }
+            function dirty() {
+                return !layoutMatches() || !same(metadata, metadataBase) || [...rows.values()].some(rowDirty);
+            }
+            function mergeRow(message, revision, acknowledged) {
+                const core = coreOf(message), remote = copy(message.pluginData || {});
+                const row = rows.get(core.message_id);
+                if (!row || !same(identity(row.core), identity(core))) {
+                    const view = copy(remote);
+                    for (const key of Object.keys(core)) set(view, key, core[key]);
+                    return { view, core, base: remote, revision, variablesBase: core.variables,
+                        variablesRevision: revision, observedRevision: revision, exposed: row?.exposed };
+                }
+                const ack = acknowledged?.messages.find(item => item.message_id === core.message_id);
+                mergeView(row.view, ack ? ack.data : row.base, remote, key => !reserved.has(key));
+                const variableAck = acknowledged?.variableUpdates?.find(item => item.message_id === core.message_id);
+                const priorCore = {...row.core, variables: variableAck ? copy(row.variablesBase) : row.variablesBase};
+                if (variableAck) priorCore.variables[variableAck.swipe_id] = copy(variableAck.data);
+                mergeView(row.view, priorCore, core, key => reserved.has(key));
+                if (variableAck || same(row.view.variables, core.variables)) {
+                    row.variablesBase = core.variables;
+                    row.variablesRevision = revision;
+                }
+                row.core = core;
+                row.observedRevision = revision;
+                if (ack || same(pluginData(row.view), remote)) { row.base = remote; row.revision = revision; }
+                return row;
+            }
 			function sync(value, acknowledged, variableDelta) {
-				if (!value) return;
-				if (saving && !acknowledged) {
-					if (!deferred || keyOf(value) !== keyOf(deferred) || Number(value.stateRevision || 0) >= Number(deferred.stateRevision || 0)) deferred = copy(value);
-					return;
-				}
-				const nextBinding = keyOf(value), revision = Number(value.stateRevision || 0);
-				if (binding !== nextBinding) {
-					if (binding && dirty()) console.warn("聊天或历史版本已切换，未保存的插件编辑已隔离，请在当前聊天重新操作");
-					chat = []; rows = []; metadata = {}; metadataBase = {}; metadataRevision = revision; lastRevision = -1;
-					binding = nextBinding;
-				}
-				if (revision < lastRevision && !acknowledged) return;
-				chatId = String(value.chatId || ""); lifecycleRevision = Number(value.lifecycleRevision || 0);
+                if (!value) return;
+                if (saving && !acknowledged) {
+                    if (!deferred || keyOf(value) !== keyOf(deferred.value) || Number(value.stateRevision || 0) >= Number(deferred.value.stateRevision || 0)) deferred = {value, variableDelta};
+                    return;
+                }
+                const nextBinding = keyOf(value), revision = Number(value.stateRevision || 0);
+                if (binding !== nextBinding) {
+                    if (binding && dirty()) console.warn("聊天或历史版本已切换，未保存的插件编辑已隔离，请在当前聊天重新操作");
+                    rows = new Map(); count = 0; exposed = descriptors = replacements = undefined;
+                    metadata = {}; metadataBase = {}; metadataRevision = revision; lastRevision = -1;
+                    binding = nextBinding;
+                }
+                if (revision < lastRevision && !acknowledged) return;
+                chatId = String(value.chatId || ""); lifecycleRevision = Number(value.lifecycleRevision || 0);
+                const messages = value.messages || [];
                 const variablesOnly = variableDelta && !acknowledged && revision === variableDelta.stateRevision
                     && lastRevision === (variableDelta.kind === 'transaction' ? variableDelta.stateRevision : variableDelta.baseRevision)
-                    && rows.length === (value.messages || []).length;
-                const changedRows = variableDelta?.version === 2 ? new Set((variableDelta.messages || []).map(m=>m.message_id)) : new Set([variableDelta?.messageId]);
-                function mergeRow(message, index) {
-                    if(message?.stub && rows[index] && !rows[index].core.stub && options.readMessage
-                        && !same(pluginData(rows[index].view),rows[index].base)) message=options.readMessage(index);
-					const core = coreOf(message), remote = copy(message.pluginData || {});
-					let row = rows[index];
-					if (!row || !same(identity(row.core), identity(core))) {
-						const view = copy(remote); for (const key of Object.keys(core)) set(view, key, core[key]);
-						return { view: view, core: core, base: remote, revision: revision, variablesBase: core.variables, variablesRevision: revision };
-					}
-					const ack = acknowledged && acknowledged.messages.find(item => item.message_id === core.message_id);
-					mergeView(row.view, ack ? ack.data : row.base, remote, key => !reserved.has(key));
-					const variableAck = acknowledged && (acknowledged.variableUpdates || []).find(item => item.message_id === core.message_id);
-                    const priorCore = Object.assign({}, row.core, { variables: variableAck ? copy(row.variablesBase) : row.variablesBase });
-                    if (variableAck) priorCore.variables[variableAck.swipe_id] = copy(variableAck.data);
-                    mergeView(row.view, priorCore, core, key => reserved.has(key));
-                    if (variableAck || same(row.view.variables, core.variables)) { row.variablesBase = core.variables; row.variablesRevision = revision; }
-					row.core = core;
-					if (ack || same(pluginData(row.view), remote)) { row.base = remote; row.revision = revision; }
-					return row;
-                }
+                    && count === messages.length;
                 if (variablesOnly) {
-                    // Preserve arbitrary unsaved plugin edits, including an invalid
-                    // layout elsewhere. Full save still checks every row; a receipt
-                    // must neither scan nor silently repair untouched plugin data.
-                    if (chat.length !== rows.length || [...changedRows].some(id => !rows[id] || chat[id] !== rows[id].view)) return;
-                    for (const id of changedRows) {
-                        rows[id] = mergeRow(value.messages[id], id);
-                        chat[id] = rows[id].view;
+                    const changed = variableDelta.version === 2 ? (variableDelta.messages || []) : variableDelta.message ? [variableDelta.message] : [];
+                    if (exposed && exposed.length !== count) return;
+                    for (const row of changed) {
+                        const id = row.message_id, source = messages[id];
+                        if (exposed && !rowLayoutMatches(id)) continue;
+                        if (source) rows.set(id, mergeRow(source, revision));
+                        else if (rows.has(id)) {
+                            const oldFloor = options.decorateMessage ? options.decorateMessage(copy(row)) : row;
+                            rows.set(id, mergeRow(oldFloor, revision));
+                        }
+                        if (exposed && !descriptors) exposed[id] = rows.get(id)?.view;
                     }
                 } else {
-                    if (!layoutMatches()) return;
-                    rows = (value.messages || []).map(mergeRow);
-                    chat.splice(0, chat.length, ...rows.map(row => row.view));
-                    refreshExposed();
+                    const validLayout = layoutMatches();
+                    if (!validLayout && !acknowledged) return;
+                    const present = new Set();
+                    const entries = options.messageEntries ? options.messageEntries(messages) : Object.entries(messages);
+                    for (const [, message] of entries) {
+                        if (!message || (message.stub && value.historyAccess)) continue;
+                        present.add(message.message_id);
+                        rows.set(message.message_id, mergeRow(message, revision, acknowledged));
+                    }
+                    for (const [id, row] of rows) {
+                        if (id >= messages.length || (!present.has(id) && !row.exposed && !rowDirty(row))) rows.delete(id);
+                    }
+                    count = messages.length;
+                    if (validLayout) refreshExposed();
                 }
 				const remoteMetadata = copy(value.chatMetadata || {}), ackMetadata = acknowledged && acknowledged.metadata;
 				mergeView(metadata, ackMetadata ? ackMetadata.data : metadataBase, remoteMetadata);
@@ -336,7 +420,7 @@
 			function snapshot() {
 				if (!layoutMatches()) throw new Error((globalThis.__dshTavernT?.("helperFacade.952fc140") ?? "saveChat 不支持新增、删除、替换或重排历史消息"));
 				const messages = [], variableUpdates = [];
-				for (const row of rows) {
+				for (const row of rows.values()) {
                     if (row.core.stub) continue;
 					for (const key of reserved) if (key !== "variables" && (own(row.view, key) !== own(row.core, key) || !same(row.view[key], row.core[key]))) throw new Error((globalThis.__dshTavernT ? globalThis.__dshTavernT("helperFacade.e0893fc7", { p0: key }) : ("saveChat 不支持修改正文、身份或消息版本: " + key)));
                     if (!same(row.view.variables, row.variablesBase)) {
@@ -362,11 +446,17 @@
 					saving = true;
 					try {
 						const result = await request("saveTavernChatData", { request: submitted });
-						if (!result || result.updated !== true || !result.context) throw new Error((globalThis.__dshTavernT?.("helperFacade.cb13ec9e") ?? "插件聊天数据未保存"));
-						sync(result.context, submitted);
+                        const delta = result?.chatDataDelta || result?.contextDelta;
+						if (result?.updated !== true || (!delta && !result.context)) throw new Error((globalThis.__dshTavernT?.("helperFacade.cb13ec9e") ?? "插件聊天数据未保存"));
+                        if (delta) {
+                            const message = options.decorateMessage(copy(delta.message));
+                            const row = rows.get(message.message_id);
+                            if (row) rows.set(message.message_id, mergeRow(message, delta.stateRevision, submitted));
+                            sync(options.context(), undefined, result.contextDelta);
+                        } else sync(result.context, submitted);
 					} finally {
 						saving = false;
-						const pending = deferred; deferred = null; if (pending) sync(pending);
+						const pending = deferred; deferred = null; if (pending) sync(pending.value, undefined, pending.variableDelta);
 					}
 				});
 				tail = task;
@@ -378,43 +468,55 @@
 				if (reset) reconcile(metadata, values);
 				else for (const key of Object.keys(values)) set(metadata, key, values[key]);
 			}
-            let exposed, exposedFor, accessors=[];
-            function exposedLayoutMatches() {
-                if(exposedFor!==chat)return true;
-                if(exposed.length!==chat.length)return false;
-                return accessors.slice(0,chat.length).every((pair,id)=>{
-                    const descriptor=Object.getOwnPropertyDescriptor(exposed,String(id));
-                    return descriptor?.get===pair.get && descriptor?.set===pair.set;
-                });
-            }
             function refreshExposed() {
-                if(exposedFor!==chat)return;
-                const target=chat;
-                exposed.length=chat.length;
-                for(let id=0;id<chat.length;id++) {
-                    if(Object.hasOwn(exposed,id))continue;
-                    const pair={
+                if (!exposed) return;
+                const targetRows = rows, targetReplacements = replacements;
+                const previousLength = exposed.length;
+                exposed.length = count;
+                if (!descriptors) {
+                    for (const [id, row] of rows) exposed[id] = row.view;
+                    return;
+                }
+                descriptors.length = count;
+                for (let id = previousLength; id < count; id++) {
+                    const pair = {
                         get() {
-                            if(target===chat && rows[id]?.core.stub && chat[id]===rows[id].view && options.readMessage) {
-                                const source=options.readMessage(id), core=coreOf(source), remote=copy(source.pluginData || {});
-                                const view=copy(remote);for(const field of Object.keys(core))set(view,field,core[field]);
-                                rows[id]={view,core,base:remote,revision:lastRevision,variablesBase:core.variables,variablesRevision:lastRevision};chat[id]=view;
+                            if (targetReplacements.has(id)) return targetReplacements.get(id);
+                            let row = targetRows.get(id);
+                            if (targetRows === rows && (!row || row.core.stub || (!saving && row.observedRevision !== lastRevision))) {
+                                const source = options.readMessage(id);
+                                if (source) {
+                                    row = mergeRow(source, lastRevision);
+                                    targetRows.set(id, row);
+                                }
                             }
-                            return target[id];
+                            if (row) { row.exposed = true; return row.view; }
+                            // A retained array from a previous conversation cannot load into the new one.
+                            const stub = {message_id:id, stub:true};
+                            row = {view: coreOf(stub), core: stub};
+                            targetRows.set(id, row);
+                            return row.view;
                         },
-                        set(value) {target[id]=value;}
+                        set(value) {
+                            const row = targetRows.get(id);
+                            if (row && value === row.view) targetReplacements.delete(id);
+                            else targetReplacements.set(id, value);
+                        }
                     };
-                    accessors[id]=pair;
-                    Object.defineProperty(exposed,String(id),{...pair,enumerable:true,configurable:true});
+                    descriptors[id] = pair;
+                    Object.defineProperty(exposed, String(id), {...pair, enumerable:true, configurable:true});
                 }
             }
             function exposedChat() {
-                if(exposedFor===chat)return exposed;
-                exposedFor=chat;exposed=[];accessors=[];refreshExposed();
+                if (!exposed) {
+                    exposed = [];
+                    if (options.readMessage) { descriptors = []; replacements = new Map(); }
+                    refreshExposed();
+                }
                 return exposed;
             }
             sync(options.context());
-            return { sync: sync, save: save, updateMetadata: updateMetadata, chat: () => options.readMessage ? exposedChat() : chat, metadata: () => metadata };
+            return { sync, save, updateMetadata, chat: exposedChat, metadata: () => metadata };
 		}
 
 		function installTavernCompatibilityDiagnostics(options) {
@@ -456,13 +558,49 @@
         applyTavernVariableReceipt.turnFields = createTurnFieldIndex();
 
 		function installTavernHelperFacade(options) {
-			const nativeWorldInfoSnapshots = new WeakMap();
-			const nativeWorldInfoByName = new Map();
+			// A worldbook document keeps its own read receipt by object identity.
+			// A later read (or a deep-copied document) must never lend a baseline
+			// to an old object just because it shares a name.
+			const worldInfoSnapshots = new WeakMap();
 			const functionTools = new Map();
 			const { window, copy, context, request: call, Popup: HelperPopup } = options;
-			const chatData = options.createChatData({ copy: copy, context: context, request: call, readMessage:options.readMessage });
+			const chatData = options.createChatData({ copy: copy, context: context, request: call, readMessage:options.readMessage, messageEntries:options.messageEntries, decorateMessage:options.decorateMessage });
             const localVariables = options.createLocalVariables({ context, request: call, copy, currentScript: options.currentScript, reportError: error => console.error(error) });
-            async function saveChatData() {
+			const worldInfoOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+			const sameWorldInfoValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+			function reconcileWorldInfo(target, submitted, remote) {
+				if (!target || !submitted || !remote || typeof target !== "object" || typeof submitted !== "object" || typeof remote !== "object") return;
+				for (const key of new Set([...Object.keys(submitted), ...Object.keys(remote)])) {
+					const inSubmitted = worldInfoOwn(submitted, key), inRemote = worldInfoOwn(remote, key);
+					const currentHas = worldInfoOwn(target, key);
+					const locallyUnchanged = inSubmitted ? currentHas && sameWorldInfoValue(target[key], submitted[key]) : !currentHas;
+					// Edits made while this save was in flight are newer than the
+					// acknowledgement and stay local until the next save.
+					if (!locallyUnchanged) continue;
+					if (!inRemote) {
+						if (currentHas) delete target[key];
+						continue;
+					}
+					if (currentHas && inSubmitted && target[key] && submitted[key] && remote[key]
+						&& typeof target[key] === "object" && typeof submitted[key] === "object" && typeof remote[key] === "object"
+						&& !Array.isArray(target[key]) && !Array.isArray(submitted[key]) && !Array.isArray(remote[key])) {
+						reconcileWorldInfo(target[key], submitted[key], remote[key]);
+					} else {
+						target[key] = copy(remote[key]);
+					}
+				}
+			}
+			function assertWorldInfoRecordCurrent(record) {
+				const chatId = String(context().chatId || "");
+				if (chatId && record.chatId !== chatId) {
+					throw new Error("聊天已切换或世界书绑定已变化，请重新读取世界书后重试");
+				}
+				if (context().lifecycleRevision !== undefined
+					&& Math.max(0, Number(context().lifecycleRevision) || 0) !== record.lifecycleRevision) {
+					throw new Error("聊天历史版本已变化，请重新读取世界书后重试");
+				}
+			}
+			async function saveChatData() {
                 const chatId = context().chatId, revision = context().lifecycleRevision;
                 await localVariables.flush();
                 if (context().chatId !== chatId || context().lifecycleRevision !== revision) throw new Error((globalThis.__dshTavernT?.("helperFacade.6cb01efe") ?? "聊天已切换或历史版本已变化，插件数据未保存"));
@@ -530,38 +668,16 @@
 			}
 			// Both entry points reference the same functions; plugin wrappers stay visible to each other.
 			const helper = {};
-			const helperNames = ["formatAsTavernRegexedString", "isCharacterTavernRegexesEnabled", "getMessageId", "getIframeName", "errorCatched", "retrieveDisplayedMessage", "initializeGlobal", "waitGlobalInitialized", "triggerSlash", "generateRaw", "injectPrompts", "uninjectPrompts", "getScriptId", "getScriptName", "getScriptInfo", "replaceScriptInfo", "getScriptButtons", "getAllEnabledScriptButtons", "replaceScriptButtons", "updateScriptButtonsWith", "appendInexistentScriptButtons", "getButtonEvent", "getCharData", "getCurrentCharacterName", "getCurrentMessageId", "getLastMessageId", "getChatMessages", "setChatMessages", "createChatMessages", "getVariables", "getAllVariables", "replaceVariables", "insertOrAssignVariables", "insertVariables", "updateVariablesWith", "deleteVariable", "getTavernRegexes", "replaceTavernRegexes", "updateTavernRegexesWith", "importRawTavernRegex", "replaceWorldbook", "createWorldbookEntries", "deleteWorldbookEntries", "setLorebookEntries", "createLorebookEntries", "deleteLorebookEntries", "getLorebooks", "getWorldbookNames", "getCharWorldbookNames", "getGlobalWorldbookNames", "getChatWorldbookName", "getWorldbook", "getLorebookEntries", "getCharLorebooks", "getCurrentCharPrimaryLorebook", "getLorebookSettings", "setLorebookSettings", "updateWorldbookWith", "getTavernHelperVersion", "substitudeMacros", "iframe_events", "tavern_events"];
+			const helperNames = ["formatAsTavernRegexedString", "isCharacterTavernRegexesEnabled", "getMessageId", "getIframeName", "errorCatched", "retrieveDisplayedMessage", "initializeGlobal", "waitGlobalInitialized", "triggerSlash", "generateRaw", "injectPrompts", "uninjectPrompts", "getScriptId", "getScriptName", "getScriptInfo", "replaceScriptInfo", "getScriptButtons", "getAllEnabledScriptButtons", "replaceScriptButtons", "updateScriptButtonsWith", "appendInexistentScriptButtons", "getButtonEvent", "getCharData", "getCurrentCharacterName", "getCurrentMessageId", "getLastMessageId", "getChatMessages", "setChatMessages", "createChatMessages", "deleteChatMessages", "getVariables", "getAllVariables", "replaceVariables", "insertOrAssignVariables", "insertVariables", "updateVariablesWith", "deleteVariable", "getTavernRegexes", "replaceTavernRegexes", "updateTavernRegexesWith", "importRawTavernRegex", "replaceWorldbook", "createWorldbookEntries", "deleteWorldbookEntries", "rebindCharWorldbooks", "setLorebookEntries", "createLorebookEntries", "deleteLorebookEntries", "getLorebooks", "getWorldbookNames", "getCharWorldbookNames", "getGlobalWorldbookNames", "getChatWorldbookName", "getWorldbook", "getLorebookEntries", "getCharLorebooks", "getCurrentCharPrimaryLorebook", "getLorebookSettings", "setLorebookSettings", "updateWorldbookWith", "getTavernHelperVersion", "substitudeMacros", "iframe_events", "tavern_events"];
 			for (const name of helperNames) Object.defineProperty(helper, name, { enumerable: true, configurable: true, get: function () { return window[name]; }, set: function (value) { window[name] = value; } });
 			window.TavernHelper = helper;
 			const sillyTavern = {
                 variables: Object.freeze({ local: localVariables.api }),
-				substituteParams: function (value) { return window.substitudeMacros(value); },
 				Popup: HelperPopup,
 				POPUP_TYPE: Object.freeze({ DISPLAY: "display", TEXT: "text", CONFIRM: "confirm", INPUT: "input" }),
 				POPUP_RESULT: Object.freeze({ AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null, CUSTOM1: 2 }),
 				extensionSettings: settingsView(),
-				// These ST rewriting/media restrictions are disabled in Tavern rendering.
-				powerUserSettings: Object.freeze({ auto_fix_generated_markdown: false, trim_sentences: false, forbid_external_media: false, encode_tags: false }),
-				get characters() {
-					const character = options.readCharacter ? options.readCharacter() : context().character;
-					if (!character || typeof character !== "object") return [];
-					const current = copy(character);
-                    if (!current.data) current.data = copy(character);
-                    // Legacy exports wrap scripts in {type, value}; expose the same
-                    // effective script records that the host execution reader uses.
-                    const extensions = current.data.extensions;
-                    if (Array.isArray(extensions?.TavernHelper_scripts)) {
-                        extensions.TavernHelper_scripts = extensions.TavernHelper_scripts.map(function (entry) {
-                            if (entry?.type !== "script" || !entry.value || typeof entry.value !== "object" || Array.isArray(entry.value)) return entry;
-                            return Object.assign({}, entry.value, { type: entry.type,
-                                enabled: entry.enabled !== false && entry.disabled !== true && entry.value.enabled !== false && entry.value.disabled !== true });
-                        });
-                    }
-					if (!current.avatar) current.avatar = String(current.path || "");
-					return [current];
-				},
 				get characterId() { return context().character && typeof context().character === "object" ? 0 : undefined; },
-				chatCompletionSettings: {},
 				ToolManager: Object.freeze({ isToolCallingSupported: function () { return false; } }),
 				isToolCallingSupported: function () { return false; },
 				canPerformToolCalls: function () { return false; },
@@ -575,25 +691,96 @@
 				},
 				unregisterFunctionTool: function (name) { functionTools.delete(String(name || "")); },
 				// The SillyTavern routes card scripts call are answered in the page (modules/script-card-update.js).
-				getRequestHeaders: function () { return { "Content-Type": "application/json", "X-CSRF-Token": "dsh-tavern" }; },
+				getRequestHeaders: function () {
+					const headers = { "Content-Type": "application/json", "X-CSRF-Token": "dsh-tavern" };
+					const sessionId = String(context().sessionId || "");
+					if (sessionId) headers["X-DSH-Tavern-Session-Id"] = sessionId;
+					return headers;
+				},
 				getCurrentChatId: function () { return String(context().chatId || ""); },
 				getCurrentLocale: function () { return "zh-CN"; },
-				getCharacterCardFields: function () { const character = options.readCharacter ? options.readCharacter() : context().character; return copy(character && (character.data || character) || {}); },
+				getCharacterCardFields: function () { const character = options.readCharacter ? options.readCharacter() : context().character; return options.exposeCharacterScripts(copy(character && (character.data || character) || {}), context().characterScriptAccess); },
+				getOneCharacter: async function (avatar) {
+					await call("getTavernHelperContext", {});
+					const current = sillyTavern.characters[0];
+					if (!current) return undefined;
+					const requested = avatar === undefined || avatar === null ? "" : String(avatar);
+					if (!requested) return current;
+					const name = String(current.data?.name || current.name || "");
+					const ids = [current.avatar, current.path, name ? name + ".png" : ""].filter(Boolean);
+					return ids.includes(requested) ? current : undefined;
+				},
+				reloadCurrentChat: async function () {
+					await call("getTavernHelperContext", {});
+				},
 				loadWorldInfo: async function (name) {
-					const result = await call("loadTavernWorldInfo", { name: name });
+					let result;
+					if (window.__dshTavernHelperCompatibility?.isLocalWorldbook(String(name || "").trim())) {
+						const document = window.__dshTavernHelperCompatibility.readLocalWorldInfo(String(name).trim());
+						if (!document) throw new Error("找不到本地世界书");
+						worldInfoSnapshots.set(document, {
+							kind: "local",
+							chatId: String(context().chatId || ""),
+							lifecycleRevision: Math.max(0, Number(context().lifecycleRevision) || 0),
+							expected: copy(document),
+							snapshot: null,
+							name: String(name || "current"),
+						});
+						return document;
+					}
+					result = await call("loadTavernWorldInfo", { name: name });
 					const document = copy(result.worldInfo);
-					nativeWorldInfoSnapshots.set(document, copy(document));
-					nativeWorldInfoByName.set(String(name || "current"), copy(document));
+					const snapshot = result.snapshot && typeof result.snapshot === "object" ? copy(result.snapshot) : null;
+					const contextChatId = String(context().chatId || "");
+					if (snapshot && contextChatId && String(snapshot.chatId || "") !== contextChatId) {
+						throw new Error("世界书读取回执不属于当前聊天，请重新读取");
+					}
+					if (snapshot && context().lifecycleRevision !== undefined
+						&& Math.max(0, Number(snapshot.lifecycleRevision) || 0) !== Math.max(0, Number(context().lifecycleRevision) || 0)) {
+						throw new Error("世界书读取回执已过期，请重新读取");
+					}
+					worldInfoSnapshots.set(document, {
+						kind: "host",
+						chatId: snapshot && snapshot.chatId ? String(snapshot.chatId) : contextChatId,
+						lifecycleRevision: snapshot && snapshot.lifecycleRevision !== undefined
+							? Math.max(0, Number(snapshot.lifecycleRevision) || 0)
+							: Math.max(0, Number(context().lifecycleRevision) || 0),
+						expected: copy(document),
+						snapshot: snapshot,
+						name: String(name || "current"),
+					});
 					return document;
 				},
 				saveWorldInfo: async function (name, document) {
-					const expected = nativeWorldInfoSnapshots.get(document) || nativeWorldInfoByName.get(String(name || "current"));
-					if (!expected) throw new Error((globalThis.__dshTavernT?.("helperFacade.0a1163d1") ?? "保存前请先读取世界书"));
-					const result = await call("saveTavernWorldInfo", { name: name, worldInfo: copy(document), expectedWorldInfo: copy(expected) });
-					if (!result || result.updated === false) throw new Error((globalThis.__dshTavernT?.("helperFacade.ac7f3b3c") ?? "世界书未保存"));
-					nativeWorldInfoSnapshots.set(document, copy(result.worldInfo));
-					nativeWorldInfoByName.set(String(name || "current"), copy(result.worldInfo));
-					context().worldbook = copy(result.worldbook);
+					const key = String(name || "current");
+					const record = worldInfoSnapshots.get(document);
+					if (!record) throw new Error((globalThis.__dshTavernT?.("helperFacade.0a1163d1") ?? "保存前请先读取世界书"));
+					assertWorldInfoRecordCurrent(record);
+					const submitted = copy(document);
+					if (record.kind === "host") {
+						const request = { name: name, worldInfo: submitted, expectedWorldInfo: copy(record.expected) };
+						if (record.snapshot) request.expectedSnapshot = copy(record.snapshot);
+						const result = await call("saveTavernWorldInfo", request);
+						if (!result || result.updated === false) throw new Error((globalThis.__dshTavernT?.("helperFacade.ac7f3b3c") ?? "世界书未保存"));
+						if (!result.worldInfo || typeof result.worldInfo !== "object") throw new Error("世界书保存回执缺少最新文档");
+						const remote = copy(result.worldInfo);
+						reconcileWorldInfo(document, submitted, remote);
+						worldInfoSnapshots.set(document, {
+							...record,
+							expected: copy(remote),
+							snapshot: result.snapshot && typeof result.snapshot === "object" ? copy(result.snapshot) : null,
+						});
+						if (String(context().chatId || "") === record.chatId && result.worldbook !== undefined) {
+							context().worldbook = copy(result.worldbook);
+						}
+						return;
+					}
+					if (key !== record.name || !window.__dshTavernHelperCompatibility?.isLocalWorldbook(key)) {
+						throw new Error("世界书绑定已变化，请重新读取后重试");
+					}
+					const remote = window.__dshTavernHelperCompatibility.saveLocalWorldInfo(key, submitted, record.expected);
+					reconcileWorldInfo(document, submitted, remote);
+					worldInfoSnapshots.set(document, { ...record, expected: copy(remote) });
 				},
 				callGenericPopup: function (content, type, title, options) {
 					// MVU's legacy JSONL compaction is not a DSH history operation. Decline only
@@ -608,6 +795,17 @@
 				saveChat: saveChatData,
 				saveMetadata: saveChatData,
 				saveMetadataDebounced: saveChatData,
+				deleteMessage: async function (messageId) {
+					if (typeof window.deleteChatMessages !== "function") return;
+					return await window.deleteChatMessages([messageId]);
+				},
+				deleteLastMessage: async function () {
+					if (typeof window.deleteChatMessages !== "function") return;
+					return await window.deleteChatMessages([-1]);
+				},
+				getChatCompletionModel: function () {
+					return String(context().chatCompletionModel || "");
+				},
 				updateChatMetadata: chatData.updateMetadata,
 				saveSettingsDebounced: saveExtensionSettings,
 				// ST answers from the device class; scripts use it to pick a layout.
@@ -617,6 +815,23 @@
 				}
 			};
 			Object.defineProperty(sillyTavern, "chatMetadata", { enumerable: true, get: chatData.metadata });
+			// @include st-compat/context-registry.js
+			if (typeof installStVirtualContext === "function") {
+				installStVirtualContext({
+					window: window,
+					facade: sillyTavern,
+					context: context,
+					copy: copy,
+					request: call,
+					readCharacter: options.readCharacter,
+					exposeCharacterScripts: options.exposeCharacterScripts,
+					saveChatData: saveChatData,
+					saveExtensionSettings: saveExtensionSettings,
+					extensionSettings: extensionSettings,
+					HelperPopup: HelperPopup,
+					tavernEvents: options.tavernEvents
+				});
+			}
 			options.installContext({ window, facade: sillyTavern, context, readChat: chatData.chat, readExtensionSettings: () => extensionSettings });
 			options.installCompatibility({ catalog: context().compatibilityCapabilities, surfaces: { TavernHelper: helper, SillyTavern: sillyTavern }, window: window, currentScript: options.currentScript, post: options.post });
 			window.SillyTavern = Object.freeze(sillyTavern);

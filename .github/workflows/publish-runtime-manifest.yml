@@ -28,6 +28,9 @@ concurrency:
 jobs:
   publish:
     if: github.repository == 'flizzywine/dsh-tavern'
+    outputs:
+      published: ${{ steps.distribution.outputs.published }}
+      dist_commit: ${{ steps.distribution.outputs.dist_commit }}
     # Playwright 1.58 can install Chromium dependencies on Ubuntu 24.04.
     runs-on: ubuntu-24.04
     steps:
@@ -60,6 +63,7 @@ jobs:
         shell: bash
         run: |
           pnpm install --frozen-lockfile
+          (sudo grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null || true) | xargs -r sudo rm -f
           pnpm exec playwright install --with-deps chromium
           export TAVERN_E2E_RUNTIME="$RUNNER_TEMP/tavern-smoke-runtime"
           export TAVERN_E2E_OUTPUT="$RUNNER_TEMP/tavern-smoke-results"
@@ -115,13 +119,20 @@ jobs:
             }
             local_seq=$(sequence < dsh-tavern-runtime.json)
             for attempt in 1 2 3 4 5; do
-              remote_head=$(git ls-remote --refs origin "$ref" | cut -f1)
+              if ! remote_head=$(git ls-remote --refs origin "$ref" | cut -f1); then
+                echo "Could not query $ref (attempt $attempt/5)" >&2
+                continue
+              fi
               if [ -n "$remote_head" ]; then
-                git fetch -q --depth 1 origin "$ref"
+                if ! git fetch -q --depth 1 origin "$ref"; then
+                  echo "Could not fetch $ref (attempt $attempt/5)" >&2
+                  continue
+                fi
                 remote_head=$(git rev-parse FETCH_HEAD)
                 remote_seq=0
                 if git cat-file -e "FETCH_HEAD:dsh-tavern-runtime.json" 2>/dev/null; then
-                  remote_seq=$(git show "FETCH_HEAD:dsh-tavern-runtime.json" | sequence)
+                  git show "FETCH_HEAD:dsh-tavern-runtime.json" > "$RUNNER_TEMP/prev-runtime-manifest.json"
+                  remote_seq=$(sequence < "$RUNNER_TEMP/prev-runtime-manifest.json")
                 fi
                 if [ "$remote_seq" -ge "$local_seq" ]; then
                   echo "Distribution already has release sequence $remote_seq"
@@ -130,6 +141,7 @@ jobs:
               fi
               if git push -q --force-with-lease="$ref:$remote_head" origin "HEAD:$ref"; then
                 echo "published=true" >> "$GITHUB_OUTPUT"
+                echo "dist_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
             done
@@ -146,4 +158,67 @@ jobs:
         if: steps.distribution.outputs.published == 'true'
         shell: bash
         run: |
-          node .github/scripts/refresh-cdn.mjs --best-effort
+          node .github/scripts/refresh-cdn.mjs --best-effort --previous-manifest "$RUNNER_TEMP/prev-runtime-manifest.json"
+
+  publish-dist-pointer:
+    needs: publish
+    if: needs.publish.outputs.published == 'true' && github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    env:
+      PAGES_ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/configure-pages@v5
+      - name: Build website and attach short-TTL dist pointer
+        shell: bash
+        run: |
+          node bin/build-website.mjs
+          git fetch -q --depth 1 origin refs/heads/runtime-archive-main
+          dist_commit=$(git rev-parse FETCH_HEAD)
+          git show "FETCH_HEAD:dsh-tavern-runtime.json" > "$RUNNER_TEMP/dist-manifest.json"
+          node .github/scripts/write-dist-pointer.mjs "$dist_commit" "$RUNNER_TEMP/dist-manifest.json" website/dist/dist-latest.json main
+      - uses: actions/upload-pages-artifact@v4
+        id: upload-pages
+        with:
+          name: ${{ env.PAGES_ARTIFACT_NAME }}
+          path: website/dist
+      # Wait for the exact upload to become readable through the same Actions
+      # artifact service deploy-pages queries. Retry the read before creating a deployment.
+      - name: Check Pages artifact availability
+        id: check-pages-artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          artifact-ids: ${{ steps.upload-pages.outputs.artifact_id }}
+          path: ${{ runner.temp }}/pages-artifact-check
+      - name: Wait for artifact propagation
+        if: steps.check-pages-artifact.outcome == 'failure'
+        run: sleep 10
+      - name: Recheck Pages artifact availability
+        if: steps.check-pages-artifact.outcome == 'failure'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        timeout-minutes: 1
+        with:
+          artifact-ids: ${{ steps.upload-pages.outputs.artifact_id }}
+          path: ${{ runner.temp }}/pages-artifact-check
+      - name: Deploy website with dist pointer
+        id: deployment
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}

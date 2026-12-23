@@ -1,5 +1,7 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { USE_SKILL_TOOL } from '../domain/foreground-tools.js'
+import { tavernSkillBody } from '../domain/tavern-skills.js'
+import { findWorldbookSkillReference } from '../domain/worldbook-skill-entries.js'
 
 const textOutput = {
   schema: { type: 'object', additionalProperties: false, properties: { content: { type: 'string', required: true } } },
@@ -13,16 +15,33 @@ export function registerSkillTools({
   skillRoleFor,
   tavernSkills,
   tools,
+  worldbookSkillsFor = async () => [],
 }) {
   async function modelSkill(name, agent) {
     const role = await skillRoleFor(agent)
-    const skill = await tavernSkills.read(name)
-    if (!role || !skill?.modelInvocable || !skill.agents.includes(role) || !await skillEnabledFor(skill, agent)) throw new Error('此 Skill 未分配给当前 Agent')
-    return skill
+    if (!role) throw new Error('此 Skill 未分配给当前 Agent')
+    if (role === 'foreground' && agent?.session?.id) {
+      const cardSkills = await worldbookSkillsFor(agent.session.id) || []
+      const matched = cardSkills.find(item => item.name === name)
+      if (matched && await skillEnabledFor(matched, agent)) return matched
+    }
+    let skill = null
+    try {
+      skill = await tavernSkills.read(name)
+    } catch {
+      skill = null
+    }
+    if (skill?.modelInvocable && skill.agents.includes(role) && await skillEnabledFor(skill, agent)) return skill
+    throw new Error('此 Skill 未分配给当前 Agent')
   }
 
   async function readReference({ name, path }, { agent }) {
     const skill = await modelSkill(name, agent)
+    if (skill.source === 'worldbook') {
+      const ref = findWorldbookSkillReference(skill, path)
+      if (!ref) throw new Error(`Skill「${skill.name}」中没有找到参考条目「${path}」`)
+      return { content: ref.content }
+    }
     return { content: await tavernSkills.readReference(skill.name, path) }
   }
 
@@ -43,11 +62,17 @@ export function registerSkillTools({
         return readReference(args, exec)
       }
       const skill = await modelSkill(args.name, exec.agent)
-      const native = typeof tools.executable === 'function' ? tools.executable('skill', exec.agent) : tools.get('skill', exec.agent)
-      if (!native) throw new Error('当前 Agent 没有可用的 DSH Skill 加载器')
-      const input = { name: skill.name }
-      const value = await native.execute(input, exec)
-      return { content: native.output.render(input, value).filter(block => block.type === 'text').map(block => block.text).join('') }
+      return { content: [
+        `<skill_content name="${skill.name}">`,
+        '<skill_resources>',
+        'Use `tavern_use_skill` with action `read_reference` to read referenced files when needed.',
+        '</skill_resources>',
+        '',
+        '<skill_instructions>',
+        skill.source === 'worldbook' ? skill.content : tavernSkillBody(skill.content),
+        '</skill_instructions>',
+        '</skill_content>'
+      ].join('\n') }
     }
   }))
 
@@ -86,8 +111,8 @@ export function registerSkillTools({
       name: { type: 'string', required: true, description: 'kebab-case Skill 名称' },
       description: { type: 'string', required: true, description: '用于 Skill 自动发现的一句话简介，说明做什么以及何时使用' },
       body: { type: 'string', required: true, description: '不含 YAML frontmatter 的完整 Markdown 指令正文' },
-      purpose: { type: 'string', enum: ['card', 'writing', 'background', 'image'], description: '用途：卡片制作、前台写作、后台任务、文生图；默认卡片制作' },
-      agents: { type: 'array', items: { type: 'string', enum: ['card', 'foreground', 'background', 'image'] }, description: '分配给哪些 Agent；省略时按用途默认分配' },
+      purpose: { type: 'string', enum: ['card', 'writing', 'background'], description: '用途：卡片制作、前台写作、后台任务；默认卡片制作' },
+      agents: { type: 'array', items: { type: 'string', enum: ['card', 'foreground', 'background'] }, description: '分配给哪些 Agent；省略时按用途默认分配' },
       references: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', required: true }, content: { type: 'string', required: true } } }, description: 'Skill 自带的参考资料副本，路径为 references/名称.md；省略保留旧文件，传数组替换整套文件' },
       modelInvocable: { type: 'boolean', description: '是否允许 Agent 自动发现，默认 true' },
       userInvocable: { type: 'boolean', description: '是否允许用户显式调用，默认 true' },

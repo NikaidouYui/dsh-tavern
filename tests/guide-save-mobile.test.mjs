@@ -1,11 +1,10 @@
+import { readClientSource } from './helpers/runtime-artifacts.mjs'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from './fixtures/client-vm.mjs'
-import TAVERN_PLAY_FEATURES from '../tavern-plugin/shared/play-features.cjs'
 import { parseExpressionAt } from 'acorn'
 
-const source = await readFile(new URL('../tavern-plugin/lib/client.js', import.meta.url), 'utf8')
+const source = await readClientSource()
 
 // 手机端没有可靠的回车：输入框旁必须有常驻的「添加」按钮，回车只作为桌面快捷键。
 function render({ draft = "", busy = false, guides = [] } = {}) {
@@ -16,7 +15,6 @@ function render({ draft = "", busy = false, guides = [] } = {}) {
   const view = { mode: 'story', statusBarPlacement: 'body', card: { name: '卡', path: '' }, activity: {}, guides }
   const TextArea = function TextArea() {}
   const context = {
-    TAVERN_PLAY_FEATURES,
     React: {
       useState: value => [value, () => {}], useRef: value => ({ current: value ?? null }),
       useSyncExternalStore: (subscribe, snapshot) => snapshot(), useEffect() {},
@@ -28,7 +26,8 @@ function render({ draft = "", busy = false, guides = [] } = {}) {
     TextArea,
     EmptyState: () => {}, TavernDebugButton: () => {}, TavernBackgroundWait: () => {}, TavernBackgroundRunsLink: () => {},
     TavernSaveUpgrade: () => {}, TavernCardAppDock: () => {}, TavernPluginTasks: () => {}, TavernPluginStatusSections: () => {},
-    TavernLedger: () => {}, TavernMvuVariables: () => {}, TavernLazyDetails: () => {}, ScriptNavigation: () => {}
+    TavernMvuVariables: () => {}, TavernLazyDetails: () => {}, ScriptNavigation: () => {},
+    BoundScriptJoin: () => {}, StoryGraphStatusSection: () => {}
   }
   const component = vm.runInNewContext('(' + source.slice(start, node.end) + ')', context)
   const tree = component({

@@ -1,4 +1,5 @@
 import { parse as parseYaml } from 'yaml'
+import { filterLimitsForSettlement } from './mvu-classification.js'
 
 // Value limits for MVU variables, declared where the card already describes its variables' structure: an object's
 // `$meta` in the initial values (next to extensible / required / template) may carry `limits`, keyed by a path relative
@@ -108,7 +109,11 @@ function initialValues(data) {
   const sources = block ? [block[1]] : entries.filter(entry => /^\s*\[initvar\]/i.test(String(entry?.comment || entry?.name || ''))).map(entry => String(entry.content || ''))
   let state = {}
   for (const source of sources) {
-    const text = source.replace(/^\s*```[^\n]*\n|\n```\s*$/g, '').trim()
+    let text = source.trim()
+    text = text.replace(/^\s*```[^\n]*\r?\n([\s\S]*?)\r?\n```\s*$/, '$1').trim()
+    const tagged = /^\s*<initvar\b[^>]*>([\s\S]*?)<\/initvar>\s*$/i.exec(text)
+    if (tagged) text = tagged[1].trim()
+    text = text.replace(/^\s*```[^\n]*\r?\n([\s\S]*?)\r?\n```\s*$/, '$1').trim()
     if (!text || text.includes('<%')) continue
     try { const parsed = parseYaml(text, { maxAliasCount: 50 }); if (object(parsed)) state = { ...state, ...parsed } } catch { /* the card check reports it */ }
   }
@@ -140,11 +145,68 @@ export function allowed(limit) {
   return parts.join('，')
 }
 
-/** One line per limit for the background prompt. */
-export function describeMvuLimits(limits) {
-  return (limits || []).map(limit => '/stat_data' + limit.path + '：' + allowed(limit)
+function describeLimitRule(limit) {
+  return allowed(limit)
     + (limit.meter ? '；增减当前用 op="delta" 传整数（如 -1），不要自己拼字符串；只有改上限或两边一起改时才用 replace 写 "当前/上限"' : '')
-    + (limit.clamp ? '；超出时自动按边界收回' : '')).join('\n')
+    + (limit.clamp ? '；超出时自动按边界收回' : '')
+}
+
+/** One line per limit (merging sibling paths with identical constraints) for the background prompt. */
+export function describeMvuLimits(limits, classification = null) {
+  const { limits: visibleLimits, hints } = classification
+    ? filterLimitsForSettlement(limits, classification)
+    : { limits: limits || [], hints: [] }
+  if (!visibleLimits.length) return hints.join('\n')
+  // Pass 1: merge sibling leaves sharing the same parent path and identical constraint text.
+  const byParent = new Map()
+  const parentGroups = []
+  for (const limit of visibleLimits) {
+    const desc = describeLimitRule(limit)
+    const full = '/stat_data' + limit.path
+    const slash = full.lastIndexOf('/')
+    const parent = full.slice(0, slash)
+    const leaf = full.slice(slash + 1)
+    const key = parent + '\0' + desc
+    let group = byParent.get(key)
+    if (!group) {
+      group = { parent, leaves: [], desc }
+      byParent.set(key, group)
+      parentGroups.push(group)
+    }
+    if (!group.leaves.includes(leaf)) group.leaves.push(leaf)
+  }
+  const pass1 = parentGroups.map(group => ({
+    parent: group.parent,
+    tail: group.leaves.length > 1 ? '{' + group.leaves.join(', ') + '}' : group.leaves[0],
+    desc: group.desc
+  }))
+  // Pass 2: merge sibling parent segments sharing the same grandparent, tail, and constraint text.
+  const byGrandparent = new Map()
+  const finalGroups = []
+  for (const item of pass1) {
+    const slash = item.parent.lastIndexOf('/')
+    const canFold = slash > '/stat_data'.length - 1 && item.parent !== '/stat_data'
+    const grandparent = canFold ? item.parent.slice(0, slash) : ''
+    const middle = canFold ? item.parent.slice(slash + 1) : ''
+    const key = canFold ? grandparent + '\0' + item.tail + '\0' + item.desc : Symbol()
+    let group = canFold ? byGrandparent.get(key) : null
+    if (!group) {
+      group = canFold
+        ? { canFold: true, grandparent, middles: [middle], tail: item.tail, desc: item.desc }
+        : { canFold: false, path: item.parent + '/' + item.tail, desc: item.desc }
+      if (canFold) byGrandparent.set(key, group)
+      finalGroups.push(group)
+    } else if (!group.middles.includes(middle)) {
+      group.middles.push(middle)
+    }
+  }
+  const lines = finalGroups.map(group => {
+    const path = group.canFold
+      ? group.grandparent + '/' + (group.middles.length > 1 ? '{' + group.middles.join(', ') + '}' : group.middles[0]) + '/' + group.tail
+      : group.path
+    return path + '：' + group.desc
+  })
+  return [...lines, ...hints].join('\n')
 }
 
 // The reason a value breaks a limit, or '' when it does not.

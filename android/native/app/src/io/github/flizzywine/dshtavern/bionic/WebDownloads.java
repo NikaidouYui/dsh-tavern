@@ -50,6 +50,7 @@ final class WebDownloads {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newCachedThreadPool();
     private final Map<String, PendingSave> pending = new ConcurrentHashMap<>();
+    private volatile String userAgent = "";
 
     WebDownloads(Context context, WebView web) {
         this.context = context.getApplicationContext();
@@ -57,6 +58,11 @@ final class WebDownloads {
     }
 
     void attach() {
+        try {
+            String ua = web.getSettings().getUserAgentString();
+            if (ua != null) userAgent = ua;
+        } catch (Exception ignored) {
+        }
         web.addJavascriptInterface(new Bridge(), JS_BRIDGE_NAME);
         web.setDownloadListener(this::onDownloadStart);
     }
@@ -84,7 +90,13 @@ final class WebDownloads {
     }
 
     private void downloadHttp(String url, String userAgent, String contentDisposition, String mimeType) {
-        String initialName = resolveFileName(url, contentDisposition, mimeType);
+        downloadHttp(url, userAgent, contentDisposition, mimeType, null);
+    }
+
+    private void downloadHttp(String url, String userAgent, String contentDisposition, String mimeType, String preferredName) {
+        String initialName = preferredName != null && !preferredName.trim().isEmpty()
+                ? sanitizeFileName(preferredName)
+                : resolveFileName(url, contentDisposition, mimeType);
         toast("正在保存 " + initialName + "…");
         String cookie = null;
         try {
@@ -111,7 +123,8 @@ final class WebDownloads {
                 String finalName = resolveFileName(
                         conn.getURL() != null ? conn.getURL().toString() : url,
                         serverDisposition != null && !serverDisposition.isEmpty() ? serverDisposition : contentDisposition,
-                        serverMime != null && !serverMime.isEmpty() ? serverMime : mimeType
+                        serverMime != null && !serverMime.isEmpty() ? serverMime : mimeType,
+                        preferredName
                 );
                 save = createPendingDownload(finalName);
                 try (InputStream in = conn.getInputStream()) {
@@ -124,9 +137,11 @@ final class WebDownloads {
                 save.commit(context.getContentResolver());
                 String savedName = save.fileName;
                 save = null;
+                HapticSoundEngine.get(context).playFinished("dl:" + savedName);
                 toast("已保存到下载目录：" + savedName);
             } catch (Exception e) {
                 if (save != null) save.abort(context.getContentResolver());
+                HapticSoundEngine.get(context).haptic("error");
                 toast("保存失败：" + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
             } finally {
                 if (conn != null) conn.disconnect();
@@ -155,9 +170,11 @@ final class WebDownloads {
                 save.commit(context.getContentResolver());
                 String savedName = save.fileName;
                 save = null;
+                HapticSoundEngine.get(context).playFinished("dl:" + savedName);
                 toast("已保存到下载目录：" + savedName);
             } catch (Exception e) {
                 if (save != null) save.abort(context.getContentResolver());
+                HapticSoundEngine.get(context).haptic("error");
                 toast("保存失败：" + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
             }
         });
@@ -208,6 +225,10 @@ final class WebDownloads {
     }
 
     static String resolveFileName(String url, String contentDisposition, String mimeType) {
+        return resolveFileName(url, contentDisposition, mimeType, null);
+    }
+
+    static String resolveFileName(String url, String contentDisposition, String mimeType, String preferredName) {
         if (contentDisposition != null && !contentDisposition.isEmpty()) {
             Matcher star = FILENAME_STAR.matcher(contentDisposition);
             if (star.find()) {
@@ -221,6 +242,9 @@ final class WebDownloads {
                 String decoded = decodeUrlQuietly(val);
                 if (!decoded.isEmpty()) return sanitizeFileName(decoded);
             }
+        }
+        if (preferredName != null && !preferredName.trim().isEmpty()) {
+            return sanitizeFileName(preferredName);
         }
         if (url != null && !url.isEmpty() && !url.startsWith("blob:") && !url.startsWith("data:")) {
             try {
@@ -312,6 +336,17 @@ final class WebDownloads {
 
     final class Bridge {
         @JavascriptInterface
+        public boolean downloadUrl(String url, String filename) {
+            if (url == null || url.isEmpty()) return false;
+            String lower = url.toLowerCase(Locale.ROOT);
+            if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+                return false;
+            }
+            downloadHttp(url, userAgent, "", "", filename);
+            return true;
+        }
+
+        @JavascriptInterface
         public String begin(String filename, String mimeType) {
             try {
                 String safeName = sanitizeFileName(filename);
@@ -348,10 +383,12 @@ final class WebDownloads {
             if (save == null) return false;
             try {
                 save.commit(context.getContentResolver());
+                HapticSoundEngine.get(context).playFinished("dl:" + save.fileName);
                 toast("已保存到下载目录：" + save.fileName);
                 return true;
             } catch (Exception e) {
                 save.abort(context.getContentResolver());
+                HapticSoundEngine.get(context).haptic("error");
                 toast("保存失败：" + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
                 return false;
             }

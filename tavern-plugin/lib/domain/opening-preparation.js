@@ -4,7 +4,7 @@ import { worldbookContentDigest } from './worldbook-version.js'
 import { projectFullPromptTemplateState, applyFullPromptTemplateState } from './full-prompt-template-state.js'
 import { projectTavernHelperScripts } from './tavern-helper-scripts.js'
 import { mutateScriptPrompts } from './tavern-script-prompts.js'
-import { appendTavernHelperMessages, projectTavernHelperContext, replaceTavernHelperVariables, replaceTavernHelperMessages } from './tavern-helper-context.js'
+import { appendTavernHelperMessages, deleteTavernHelperMessages, projectTavernHelperContext, replaceTavernHelperVariables, replaceTavernHelperMessages } from './tavern-helper-context.js'
 import { applyChatPluginData, validateChatPluginRequest } from './tavern-chat-plugin-data.js'
 import { OFFICIAL_MVU_VERSION } from './official-mvu-assets.js'
 import { randomUUID } from 'node:crypto'
@@ -15,6 +15,7 @@ import { hasInitialVariablesEntry } from './worldbook-entry-classification.js'
 import { patchTavernHelperWorldbookEntries, projectTavernHelperWorldbook, replaceTavernHelperWorldbookOperations, tavernHelperWorldbookChanges, tavernHelperWorldbookVersion } from './tavern-helper-worldbook.js'
 import { createHelperGenerationTasks } from './helper-generation-tasks.js'
 import { helperGenerationHistory } from './helper-generation-prompts.js'
+import { playerPersonaDescription } from './player-personas.js'
 
 const copy = value => structuredClone(value)
 const templateWorldName = draft => draft.card.name || 'opening'
@@ -52,10 +53,14 @@ export function createOpeningPreparation({ readCard, worldBooks, generate, gener
     draft.touchedAt = now()
     return draft
   }
-  function runtimeContext(draft) {
+  function runtimeContext(draft, precomputedWorldbook) {
     const character = copy(draft.projectCardImages ? draft.projectCardImages(draft.card) : draft.card)
-    return { ...projectTavernHelperContext(draft.chat), worldbook: draft.document ? projectTavernHelperWorldbook(inspectWorldBookDocument(draft.document)) : null,
+    const worldbook = precomputedWorldbook !== undefined
+      ? (precomputedWorldbook ? copy(precomputedWorldbook) : null)
+      : (draft.document ? projectTavernHelperWorldbook(inspectWorldBookDocument(draft.document)) : null)
+    return { ...projectTavernHelperContext(draft.chat), worldbook,
       characterName: draft.card.name, playerName: draft.userName, character,
+      personaDescription: playerPersonaDescription(draft.chat, draft.card.name),
       globalVariables: copy(draft.globalVariables || {}), characterVariables: copy(draft.characterVariables || {}),
       extensionSettings: copy(draft.extensionSettings), regexScripts: copy(draft.regexScripts || { global: [], character: [] }) }
   }
@@ -77,10 +82,23 @@ export function createOpeningPreparation({ readCard, worldBooks, generate, gener
     return resolved
   }
   function present(draft) {
-    return copy({ id: draft.id, cardPath: draft.cardPath, openings: draft.openings,
-      openingId: draft.openingId || draft.openings[0]?.id, diagnostics: copy(draft.diagnostics || []),
-      runtime: draft.runtimeEnabled ? { context: runtimeContext(draft), scripts: (draft.chat.mvu.enabled ? [{ id: '__dsh_official_mvu__', name: 'MVU', system: 'official-mvu', assetUrl: OFFICIAL_MVU_VERSION.assetUrl }] : []).concat(draft.helperScripts || []) } : null,
-      worldbook: draft.document ? projectTavernHelperWorldbook(inspectWorldBookDocument(draft.document)) : null })
+    const worldbook = draft.document ? projectTavernHelperWorldbook(inspectWorldBookDocument(draft.document)) : null
+    return {
+      id: draft.id,
+      cardPath: draft.cardPath,
+      openings: copy(draft.openings),
+      openingId: draft.openingId || draft.openings[0]?.id,
+      diagnostics: copy(draft.diagnostics || []),
+      runtime: draft.runtimeEnabled
+        ? {
+            context: runtimeContext(draft, worldbook),
+            scripts: (draft.chat.mvu.enabled
+              ? [{ id: '__dsh_official_mvu__', name: 'MVU', system: 'official-mvu', assetUrl: OFFICIAL_MVU_VERSION.assetUrl }]
+              : []).concat(copy(draft.helperScripts || []))
+          }
+        : null,
+      worldbook
+    }
   }
   async function createDraft(cardPath, settings = {}) {
     for (const [id, draft] of drafts) if (now() - draft.touchedAt > lifetime) { generations.stopAll('opening:' + id); drafts.delete(id) }
@@ -300,6 +318,10 @@ export function createOpeningPreparation({ readCard, worldBooks, generate, gener
         // baseline it actually read.
         for (let index = 0; index < targets.length; index++) bumpRevision(draft)
         return { updated: true, targets, context: runtimeContext(draft) }
+      } else if (method === 'deleteTavernHelperMessages') {
+        const outcome = deleteTavernHelperMessages(draft.chat, args.messageIds)
+        if (outcome.deleted.length) bumpRevision(draft)
+        return { updated: outcome.deleted.length > 0, deleted: outcome.deleted, context: runtimeContext(draft) }
       } else if (method === 'saveTavernChatData') {
         const request = args.request
         const revisions = validateChatPluginRequest(request)

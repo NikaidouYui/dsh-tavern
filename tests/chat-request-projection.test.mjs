@@ -8,7 +8,9 @@ import {
   isUnloadedChatRow,
   projectChatBackedPlayMessages,
   projectChatHistoryMessages,
-  resolveHistoryCompactionBoundary
+  projectSelfContainedTurnContext,
+  resolveHistoryCompactionBoundary,
+  sanitizeFallbackPlayMessages
 } from '../tavern-plugin/lib/domain/chat-request-projection.js'
 import { projectOpeningGreeting } from '../tavern-plugin/lib/domain/opening-greeting.js'
 import { cardSystemPromptText } from '../tavern-plugin/lib/domain/card-system-prompt.js'
@@ -1077,4 +1079,323 @@ test('开场白与普通楼层回放优先使用经 promptOnly 正则投影后�
   assert.equal(history[0].content[0].text, '雨夜的咖啡馆灯光昏黄。')
   assert.equal(history[2].content[0].text.includes('<mvu-status/>'), false, '普通回复回放同样应使用已过 promptOnly 正则的 text')
   assert.equal(history[2].content[0].text, '门铃清脆地响了一声。')
+})
+
+test('回归 #1842：完整加载历史中压缩截止消息缺失时按 throughTurn 恢复截断，保留分页空洞回退与边界助手注入', () => {
+  const compaction = {
+    version: 1,
+    throughTurn: 2,
+    throughMessageUid: 'gone-a2',
+    volumes: [{
+      id: 'v1',
+      kind: 'volume',
+      throughTurn: 2,
+      text: '【第1–2轮摘要】已经压缩过的甲事件'
+    }]
+  }
+
+  // 1. 最小复现：完整加载历史中第 2 轮截止消息缺失，不重复携带第 1 轮已压缩原文
+  const fullChat = {
+    messages: [
+      { role: 'assistant', turn: 1, messageUid: 'old-a1', text: '已经压缩过的甲事件' },
+      { role: 'user', turn: 3, messageUid: 'new-u3', text: '新行动' },
+      { role: 'assistant', turn: 3, messageUid: 'new-a3', text: '第3轮新正文' }
+    ],
+    compaction
+  }
+  const fullBoundary = resolveHistoryCompactionBoundary({ chat: fullChat })
+  assert.equal(fullBoundary.cutIndex, 0)
+  assert.equal(fullBoundary.startIndex, 1)
+  assert.deepEqual(
+    projectChatHistoryMessages({ chat: fullChat }).map(message => message.id),
+    ['tavern-compaction:v1', 'new-u3', 'new-a3']
+  )
+
+  // 2. 分页空洞保护：同一批消息加入未加载占位后，保持 cutIndex = -1 并返回 null 交给补齐流程
+  const sparseChat = {
+    messages: createScopedMessages(4, [
+      [0, fullChat.messages[0]],
+      [2, fullChat.messages[1]],
+      [3, fullChat.messages[2]]
+    ]),
+    compaction
+  }
+  const sparseBoundary = resolveHistoryCompactionBoundary({ chat: sparseChat })
+  assert.equal(sparseBoundary.cutIndex, -1)
+  assert.equal(projectChatHistoryMessages({ chat: sparseChat }), null)
+
+  // 3. 边界可见助手注入保护：截止轮与下一轮之间的可见 tavern-helper（含无 turn 或同 turn）不被误裁
+  const helperChat = {
+    messages: [
+      { role: 'assistant', turn: 1, messageUid: 'old-a1', text: '第1轮正文' },
+      { role: 'tavern-helper', tavernRole: 'assistant', messageUid: 'old-h1', text: '第1轮后的旧注入' },
+      { role: 'user', turn: 2, messageUid: 'old-u2', text: '第2轮输入（正文已缺失）' },
+      { role: 'tavern-helper', tavernRole: 'assistant', messageUid: 'after-cut-h', text: '截止轮之后的可见助手注入' },
+      { role: 'tavern-helper', tavernRole: 'assistant', turn: 2, messageUid: 'after-cut-h-turn', text: '带轮号的可见助手注入' },
+      { role: 'user', turn: 3, messageUid: 'new-u3', text: '第3轮输入' },
+      { role: 'assistant', turn: 3, messageUid: 'new-a3', text: '第3轮正文' }
+    ],
+    compaction
+  }
+  assert.deepEqual(
+    projectChatHistoryMessages({ chat: helperChat }).map(message => message.id),
+    ['tavern-compaction:v1', 'after-cut-h', 'after-cut-h-turn', 'new-u3', 'new-a3']
+  )
+
+  // 4. 精确 UID 始终优先于 throughTurn
+  const uidPriorityChat = {
+    messages: [
+      { role: 'assistant', turn: 1, messageUid: 'exact-cut', text: '精确截止消息' },
+      { role: 'assistant', turn: 2, messageUid: 'after-exact', text: '紧随其后的消息' },
+      { role: 'assistant', turn: 3, messageUid: 'new-a3', text: '第3轮正文' }
+    ],
+    compaction: { ...compaction, throughMessageUid: 'exact-cut' }
+  }
+  assert.deepEqual(
+    projectChatHistoryMessages({ chat: uidPriorityChat }).map(message => message.id),
+    ['tavern-compaction:v1', 'after-exact', 'new-a3']
+  )
+})
+
+test('回落安全网：稀疏投影返回 null 时剔除隐藏/被覆盖/墓碑旧记录，且 step>1 缺失 frozenTurnContexts 时重新水合权威历史', async () => {
+  const sparseChat = {
+    id: 'chat-fallback-leak',
+    mode: 'story',
+    suppressedDshTurns: [3],
+    regeneratedDshTurns: [4],
+    hiddenDshErrorTurns: [5],
+    messages: createScopedMessages(6, [
+      [2, { role: 'user', turn: 2, messageUid: 'u-hidden', text: '被隐藏的玩家私密指令', tavernHidden: true }],
+      [3, { role: 'assistant', turn: 2, messageUid: 'a-hidden', text: '被隐藏的旧楼层正文', tavernHidden: true }],
+      [4, { role: 'user', turn: 6, messageUid: 'u-visible', text: '继续' }],
+      [5, { role: 'assistant', turn: 6, messageUid: 'a-visible', text: '第6轮可见正文' }]
+    ])
+  }
+
+  // 1. 直接验证 sanitizeFallbackPlayMessages：剔除隐藏/被抑制/重生成残留/墓碑，保留可见楼层与当前输入
+  const dirtySurface = [
+    textMsg('system', '系统提示词', { id: 'sys-1', source: { kind: 'system-prompt' } }),
+    textMsg('user', '被隐藏的玩家私密指令', { id: 'u-hidden', source: { kind: 'user' } }),
+    textMsg('assistant', '被隐藏的旧楼层正文', { id: 'a-hidden', turn: 2, source: { kind: 'model', tavernStoryTurn: 2 } }),
+    textMsg('assistant', '已删除/抑制的第3轮拒答', { id: 'a-suppressed', turn: 3, source: { kind: 'model', tavernStoryTurn: 3 } }),
+    textMsg('assistant', '已重生成覆盖的第4轮旧正文', { id: 'a-regen-old', turn: 4, source: { kind: 'model', tavernStoryTurn: 4 } }),
+    textMsg('assistant', '已隐藏报错的第5轮', { id: 'a-err', turn: 5, source: { kind: 'model', tavernStoryTurn: 5 } }),
+    textMsg('user', '残留重生成标记', { id: 'regen-residual', source: { kind: 'plugin:dsh-tavern-regen' } }),
+    textMsg('user', '', { id: 'tombstone-1', source: { kind: 'plugin:dsh-tavern-failed-turn-cleanup' } }),
+    textMsg('user', '继续', { id: 'u-visible', source: { kind: 'user' } }),
+    textMsg('assistant', '第6轮可见正文', { id: 'a-visible', turn: 6, source: { kind: 'model', tavernStoryTurn: 6 } }),
+    textMsg('user', '第7轮新输入', { id: 'u-current', source: { kind: 'user' } })
+  ]
+  const sanitized = sanitizeFallbackPlayMessages(dirtySurface, sparseChat)
+  assert.deepEqual(
+    sanitized.map(m => m.id),
+    ['sys-1', 'u-visible', 'a-visible', 'u-current']
+  )
+
+  // 2. 端到端验证：readRequestHistoryChat 失败导致回落时，projectRequest 不泄漏上述旧记录
+  const fallbackStrategies = createForegroundOrchestrationStrategies({
+    nativePlay: {
+      modeFor: async () => 'story',
+      filterMessages: messages => messages,
+      resolvePreset: async () => null,
+      prepareTurn: async () => ({
+        frame: {
+          kind: 'foreground',
+          frameId: 'frame-fb-7',
+          operationId: 'op-fb-7',
+          turn: 7,
+          userInput: { sourceText: '第7轮新输入', projectedText: '第7轮新输入' },
+          contributions: [],
+          source: {}
+        }
+      }),
+      appendFrame: ({ messages }) => ({ messages, receipt: { appended: false } }),
+      recordFrame() {},
+      visibleTools: async () => ['query_lorebook'],
+      controlledToolNames: new Set(['query_lorebook']),
+      readRequestHistoryChat: async () => { throw new Error('simulated slice read failure') }
+    }
+  })
+
+  const currentInput = textMsg('user', '第7轮新输入', { id: 'u-current', source: { kind: 'user' } })
+  await fallbackStrategies.prepareStep({
+    sessionId: 'session-fb',
+    chat: sparseChat,
+    payload: { turn: 7, step: 1, messages: [currentInput], agent: { session: makeFakeSession() } },
+    decision: { kind: 'enter', messages: [currentInput] },
+    requestId: 'req-fb-7'
+  })
+  const fbRequest = fallbackStrategies.projectRequest({
+    sessionId: 'session-fb',
+    provider: 'anthropic',
+    model: 'claude-sonnet-4-5',
+    messages: dirtySurface
+  })
+  const fbJoined = fbRequest.messages.map(m => m.content.map(b => b.text).join('\n')).join('\n')
+  assert.doesNotMatch(fbJoined, /被隐藏的玩家私密指令|被隐藏的旧楼层正文|已删除\/抑制的第3轮拒答|已重生成覆盖的第4轮旧正文|已隐藏报错的第5轮|残留重生成标记/)
+  assert.match(fbJoined, /第6轮可见正文/)
+  assert.match(fbJoined, /第7轮新输入/)
+
+  // 3. step > 1 时 frozenTurnContexts 丢失（如进程重启后继续同轮）：重新水合权威 chat 而不回落泄漏原生 surface
+  const cleanChat = {
+    id: 'chat-step2-rehydrate',
+    mode: 'story',
+    messages: [
+      { role: 'assistant', greeting: true, turn: 1, messageUid: 'g0', text: '权威开场白' },
+      { role: 'user', turn: 2, messageUid: 'u-2', text: '被隐藏输入', tavernHidden: true },
+      { role: 'assistant', turn: 2, messageUid: 'a-2', text: '被隐藏回复', tavernHidden: true },
+      { role: 'user', turn: 3, messageUid: 'u-3', text: '第3轮有效输入' },
+      { role: 'assistant', turn: 3, messageUid: 'a-3', text: '第3轮有效正文' }
+    ]
+  }
+  const step2Strategies = createForegroundOrchestrationStrategies({
+    nativePlay: {
+      modeFor: async () => 'story',
+      filterMessages: messages => messages,
+      resolvePreset: async () => null,
+      prepareTurn: async () => { throw new Error('step 2 should not call prepareTurn') },
+      appendFrame: ({ messages }) => ({ messages, receipt: { appended: false } }),
+      recordFrame() {},
+      visibleTools: async () => ['query_lorebook'],
+      controlledToolNames: new Set(['query_lorebook'])
+    }
+  })
+  const step2Input = textMsg('user', '第4轮输入', { id: 'u-4', source: { kind: 'user' } })
+  const toolCallMsg = {
+    id: 'tc-4-1',
+    role: 'assistant',
+    content: [{ type: 'tool-call', id: 'call-1', name: 'query_lorebook', arguments: '{}' }],
+    source: { kind: 'model' }
+  }
+  const toolResMsg = {
+    id: 'tr-4-1',
+    role: 'tool',
+    toolCallId: 'call-1',
+    content: [{ type: 'text', text: '工具返回结果' }]
+  }
+  await step2Strategies.prepareStep({
+    sessionId: 'session-step2',
+    chat: cleanChat,
+    payload: { turn: 4, step: 2, messages: [step2Input, toolCallMsg, toolResMsg], agent: { session: makeFakeSession() } },
+    decision: { kind: 'enter', messages: [step2Input, toolCallMsg, toolResMsg] },
+    requestId: 'req-step2'
+  })
+  const step2Req = step2Strategies.projectRequest({
+    sessionId: 'session-step2',
+    provider: 'anthropic',
+    model: 'claude-sonnet-4-5',
+    messages: [
+      textMsg('system', '系统提示词', { id: 'sys-2', source: { kind: 'system-prompt' } }),
+      textMsg('user', '已被删掉的旧轮输入', { id: 'deleted-u', source: { kind: 'user' } }),
+      textMsg('assistant', '已被删掉的旧轮拒答', { id: 'deleted-a', source: { kind: 'model' } }),
+      textMsg('assistant', '被隐藏回复', { id: 'a-2', source: { kind: 'model' } }),
+      step2Input,
+      toolCallMsg,
+      toolResMsg
+    ]
+  })
+  const step2Wire = JSON.stringify(step2Req.messages)
+  assert.doesNotMatch(step2Wire, /已被删掉的旧轮输入|已被删掉的旧轮拒答|被隐藏输入|被隐藏回复/)
+  assert.match(step2Wire, /权威开场白/)
+  assert.match(step2Wire, /第3轮有效正文/)
+  assert.match(step2Wire, /工具返回结果/)
+})
+
+test('回归 #1922：activeWorldbook 仅有合并文本时，去重已包含的动态世界书条目且保留未包含条目与边界安全', () => {
+  const countOccurrences = (haystack, needle) => haystack.split(needle).length - 1
+
+  // 1. 合并文本含单行、多行及多段条目（含 CRLF 换行），不应与 regenerationMaterials.worldbookEntries 重复追加
+  const frameMerged = {
+    kind: 'foreground',
+    frameId: 'frame-1922-merged',
+    operationId: 'op-1922-1',
+    turn: 5,
+    contributions: [
+      {
+        slot: 'activeWorldbook',
+        text: '<lorebook_activated>\r\n动态状态：雨夜客栈\r\n当前体力：80\r\n\r\n多段设定第一段\r\n\r\n多段设定第二段\r\n\r\n关于书房的传闻由来已久。\r\n\r\n书房\r\n</lorebook_activated>',
+        source: { stage: 'context-plan', sectionKind: 'world-book' }
+      }
+    ],
+    source: {
+      regenerationMaterials: {
+        worldbookEntries: [
+          { ref: 'wb:status', text: '动态状态：雨夜客栈\n当前体力：80' },
+          { ref: 'wb:multi', text: '多段设定第一段\n\n多段设定第二段' },
+          { ref: 'wb:study-dup', text: '书房' },
+          { ref: 'wb:only-virtual', text: '仅存在于虚拟状态的常驻动态设定' }
+        ]
+      }
+    }
+  }
+
+  const projectedMerged = projectSelfContainedTurnContext({ frame: frameMerged, turnContextMessages: [] })
+  const wbMessage = projectedMerged.find(m => m.source?.form === 'worldbook-snapshot')
+  assert.ok(wbMessage, '应生成 worldbook-snapshot 消息')
+  const wbText = wbMessage.content[0].text
+  assert.equal(wbText.startsWith('<lorebook_activated>\n'), true, 'CRLF 包裹的 lorebook_activated 应正常解包不嵌套')
+  assert.equal(countOccurrences(wbText, '<lorebook_activated>'), 1, '不应嵌套 <lorebook_activated> 标签')
+  assert.equal(countOccurrences(wbText, '动态状态：雨夜客栈\n当前体力：80'), 1, '已包含的多行动态条目不应重复追加')
+  assert.equal(countOccurrences(wbText, '多段设定第一段\n\n多段设定第二段'), 1, '已包含的多段动态条目不应重复追加')
+  assert.equal(countOccurrences(wbText, '\n\n书房\n'), 1, '前文句内命中且后文独立成段的条目应识别为已包含')
+  assert.equal(countOccurrences(wbText, '仅存在于虚拟状态的常驻动态设定'), 1, '仅存在于 regenerationMaterials.worldbookEntries 的条目必须保留')
+
+  // 2. 段落边界保护：短词/子串或非独立段落行不得被误判为已包含
+  const frameBoundary = {
+    kind: 'foreground',
+    frameId: 'frame-1922-boundary',
+    operationId: 'op-1922-2',
+    turn: 6,
+    contributions: [
+      {
+        slot: 'activeWorldbook',
+        text: '<lorebook_constant>\n主角走进书房拿起了桌上的信件。\n\n【地点列表】\n客厅\n花园\n</lorebook_constant>',
+        source: { stage: 'context-plan', sectionKind: 'world-book' }
+      }
+    ],
+    source: {
+      regenerationMaterials: {
+        worldbookEntries: [
+          { ref: 'wb:short-inline', text: '书房' },
+          { ref: 'wb:line-in-block', text: '客厅' },
+          { ref: 'wb:prefix-inline', text: '主角走进书房' }
+        ]
+      }
+    }
+  }
+
+  const projectedBoundary = projectSelfContainedTurnContext({ frame: frameBoundary, turnContextMessages: [] })
+  const boundaryText = projectedBoundary.find(m => m.source?.form === 'worldbook-snapshot').content[0].text
+  assert.match(boundaryText, /\n\n书房\n\n/, '句内短词不得误杀独立虚拟条目')
+  assert.match(boundaryText, /\n\n客厅\n\n/, '多行段落内部单行不得误杀独立虚拟条目')
+  assert.match(boundaryText, /\n\n主角走进书房\n<\/lorebook_activated>$/, '前缀子串不得误杀独立虚拟条目')
+
+  // 3. 结构化 item.entries 存在时，不因某条目内含同名段落而误杀另一条不同 ref 的虚拟条目
+  const frameStructured = {
+    kind: 'foreground',
+    frameId: 'frame-1922-structured',
+    operationId: 'op-1922-3',
+    turn: 7,
+    contributions: [
+      {
+        slot: 'activeWorldbook',
+        text: '<lorebook_activated>\n第一段\n\n书房\n\n第三段\n</lorebook_activated>',
+        entries: [{ ref: 'wb:chapter', text: '第一段\n\n书房\n\n第三段' }],
+        source: { stage: 'context-plan', sectionKind: 'world-book' }
+      }
+    ],
+    source: {
+      regenerationMaterials: {
+        worldbookEntries: [
+          { ref: 'wb:chapter', text: '第一段\n\n书房\n\n第三段' },
+          { ref: 'wb:study-separate', text: '书房' }
+        ]
+      }
+    }
+  }
+
+  const projectedStructured = projectSelfContainedTurnContext({ frame: frameStructured, turnContextMessages: [] })
+  const structuredText = projectedStructured.find(m => m.source?.form === 'worldbook-snapshot').content[0].text
+  assert.equal(countOccurrences(structuredText, '第一段\n\n书房\n\n第三段'), 1, '同 ref 条目不应重复')
+  assert.match(structuredText, /第三段\n\n书房\n<\/lorebook_activated>$/, '不同 ref 的独立虚拟条目不应被结构化条目内部段落误杀')
 })

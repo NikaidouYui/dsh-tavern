@@ -74,12 +74,18 @@ export function forkConversationChat(source, options = {}) {
   delete chat.regenRecovery
   delete chat.regenInProgress
   delete chat.failedRegenerationTarget
+  // Host session leases, maintenance receipts and pending work belong to the source.
   // 分支或完整副本都不继承源会话的回滚撤销点、后台会话与导入记录所有权，防止联动或删除时误伤源会话。
   delete chat.rollbackUndo
   delete chat.backgroundSessionId
   delete chat.backgroundHistoryIds
   delete chat.importHistory
   delete chat.backgroundTasks
+  delete chat.contextCompaction
+  delete chat.taskMailbox
+  delete chat.foregroundFrames
+  delete chat.retiredForegroundSessionIds
+  delete chat.retiredForegroundOwner
   // A fork never inherits a half-replaced round; its copy of the reply is final.
   delete chat.replacingDshTurns
   chat.id = targetChatId
@@ -173,7 +179,9 @@ export function assertConversationExportable(chat, { agentRunning, settlementRun
 export function assertConversationForkable(chat, options = {}) {
   const verb = options.duplicate ? '复制' : '分叉'
   assertConversationIdle(chat, options, verb)
-  if (['pending', 'running'].includes(str(chat.settleStatus))) throw transientForkError('当前轮次尚未完成状态结算，请等待完成后再' + verb)
+  if (['pending', 'running', 'waiting-runtime'].includes(str(chat.settleStatus))) {
+    throw transientForkError('当前轮次尚未完成状态结算，请等待完成后再' + verb)
+  }
   if (options.historical !== true && chat.mvu?.enabled === true && chat.mvu?.openingInitialization?.status === 'pending') {
     throw transientForkError('MVU 开局状态尚未初始化完成，请等待完成后再' + verb)
   }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -60,6 +61,7 @@ test('Next 插件分发将更新交给宿主，忽略同一数据目录的旧更
   const updater = createApplicationUpdater({ dataRoot: root, sourceRoot: root })
   const status = await updater.status()
   assert.equal(status.phase, 'package-managed')
+  assert.equal(status.pluginManaged, true)
   assert.equal(status.currentVersion, '3.2.0')
   assert.equal(status.updateCommand, undefined)
   assert.deepEqual(await updater.check(), status)
@@ -515,14 +517,76 @@ test('Android 更新被强杀后关闭启动门，等安装进程组退出就解
   assert.equal((await updater.status()).phase, 'failed')
 })
 
+test('CLI 安装的进程组组长退出后，仍等待组内写入进程停止', { skip: process.platform === 'win32' }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'update-dead-group-leader-'))
+  const stop = path.join(root, 'stop-writer')
+  t.after(async () => {
+    await writeFile(stop, '')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    await rm(root, { recursive: true, force: true })
+  })
+  await writeFile(path.join(root, 'package.json'), JSON.stringify({ version: '2.5.0' }))
+  const script = `const { spawn } = require('node:child_process');
+    const code = ${JSON.stringify(`const fs = require('node:fs'); setInterval(() => { if (fs.existsSync(${JSON.stringify(stop)})) process.exit(0) }, 10)`)};
+    spawn(process.execPath, ['-e', code], { stdio: 'ignore' }).unref()`
+  const wrapper = spawn(process.execPath, ['-e', script], { detached: true, stdio: 'ignore' })
+  await once(wrapper, 'exit')
+  assert.throws(() => process.kill(wrapper.pid, 0), { code: 'ESRCH' })
+  const lock = path.join(root, '.tavern-install.lock')
+  const registry = path.join(lock, 'processes')
+  const ownerPid = 2 ** 22 + 12345
+  const startedAt = Date.now() - 5 * 60_000
+  await mkdir(registry, { recursive: true })
+  await writeFile(path.join(registry, 'supervisor.json'), JSON.stringify({ pid: ownerPid }))
+  await writeFile(path.join(registry, `${wrapper.pid}.json`), JSON.stringify({ pid: wrapper.pid, ancestors: [] }))
+  await writeFile(path.join(lock, 'owner.json'), JSON.stringify({ attemptId: 'a', generation: 'g', pid: ownerPid,
+    childPid: wrapper.pid, state: 'running', supervised: true, startedAt }))
+  const updater = createApplicationUpdater({ dataRoot: root, sourceRoot: root, runtimeHost: 'cli', readLocalIdentity: async () => knownIdentity })
+  assert.equal((await updater.status()).phase, 'blocked')
+  assert.equal(await readFile(path.join(registry, 'stopping'), 'utf8'), '')
+  await writeFile(stop, '')
+  let status
+  for (let attempt = 0; attempt < 30; attempt++) {
+    status = await updater.status()
+    if (status.phase !== 'blocked') break
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(status.phase, 'failed')
+  await assert.rejects(readFile(path.join(lock, 'owner.json')), { code: 'ENOENT' })
+})
+
+test('Windows CLI 更新只在登记的 Job 有停止收据时回收锁', { skip: process.platform !== 'win32' }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'update-windows-job-recovery-'))
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10 }))
+  await writeFile(path.join(root, 'package.json'), JSON.stringify({ version: '2.5.0' }))
+  const lock = path.join(root, '.tavern-install.lock')
+  const registry = path.join(lock, 'processes')
+  const dead = 2 ** 22 + 12345
+  const wrapper = dead + 1
+  const startedAt = Date.now() - 5 * 60_000
+  await mkdir(registry, { recursive: true })
+  for (const [file, value] of [
+    ['supervisor.json', { pid: dead }], [`${wrapper}.json`, { pid: wrapper, ancestors: [] }],
+    [`windows-job-${wrapper}.json`, { pid: wrapper }], ['stopping', ''],
+  ]) await writeFile(path.join(registry, file), typeof value === 'string' ? value : JSON.stringify(value))
+  await writeFile(path.join(lock, 'owner.json'), JSON.stringify({ attemptId: 'a', generation: 'g', pid: dead,
+    childPid: wrapper, state: 'running', supervised: true, startedAt }))
+  const updater = createApplicationUpdater({ dataRoot: root, sourceRoot: root, runtimeHost: 'cli', readLocalIdentity: async () => knownIdentity })
+  assert.equal((await updater.status()).phase, 'blocked')
+  await writeFile(path.join(registry, `windows-stopped-${wrapper}`), '')
+  assert.equal((await updater.status()).phase, 'failed')
+  await assert.rejects(readFile(path.join(lock, 'owner.json')), { code: 'ENOENT' })
+})
+
 test('没有安装锁的遗留「进行中」记录：超过 1 小时转为可修复，不再永久禁用更新', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'update-orphan-record-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   await writeFile(path.join(root, 'package.json'), JSON.stringify({ version: '2.5.0' }))
-  const updater = createApplicationUpdater({ dataRoot: root, sourceRoot: root, runtimeHost: 'cli' })
-  await writeFile(path.join(root, 'update-status.json'), JSON.stringify({ phase: 'running', attemptId: 'a', startedAt: Date.now() - 5 * 60_000 }))
+  let now = Date.now()
+  const updater = createApplicationUpdater({ dataRoot: root, sourceRoot: root, runtimeHost: 'cli', now: () => now })
+  await writeFile(path.join(root, 'update-status.json'), JSON.stringify({ phase: 'running', attemptId: 'a', startedAt: now - 5 * 60_000 }))
   assert.equal((await updater.status()).phase, 'blocked', 'a recent record stays fenced')
-  await writeFile(path.join(root, 'update-status.json'), JSON.stringify({ phase: 'blocked', attemptId: 'a', startedAt: Date.now() - 2 * 60 * 60_000 }))
+  now += 2 * 60 * 60_000
   const status = await updater.status()
   assert.equal(status.phase, 'failed')
   assert.equal(status.repairRequired, true)
@@ -616,4 +680,91 @@ test('APK 整体分发时不启动应用内更新，提示在启动页更新；�
     assert.equal(spawned, false)
     assert.ok(['update-available', 'up-to-date'].includes((await updater.check()).phase))
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('checked-manifest.json is persisted across updater instances and forwards DSH_TAVERN_MIN_RELEASE_SEQUENCE', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-tavern-checked-manifest-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const dataRoot = path.join(root, 'data')
+  const latestCommit = 'd'.repeat(40)
+  const manifest = { ...publication(latestCommit), releaseSequence: 777 }
+  let fetches = 0
+  const checker = createApplicationUpdater({
+    dataRoot, sourceRoot: root, dshHome: root, runtimeHost: 'cli',
+    ...verifiedUpdate,
+    fetchGithubManifest: async () => { fetches += 1; return manifest },
+  })
+  const checked = await checker.check()
+  assert.equal(checked.phase, 'update-available')
+  assert.equal(checked.latestReleaseSequence, 777)
+  assert.equal(fetches, 1)
+
+  // A brand-new updater instance (e.g. after page/plugin reload or Launcher <-> Sidebar handoff)
+  // reuses the persisted checked-manifest.json without re-fetching and pins it into the lockDir.
+  let spawnedEnv = null
+  let pinnedManifest = null
+  const starter = createApplicationUpdater({
+    dataRoot, sourceRoot: root, dshHome: root, runtimeHost: 'cli',
+    ...verifiedUpdate,
+    fetchGithubManifest: async () => { assert.fail('must reuse persisted check without fetching') },
+    spawnProcess(_cmd, _args, options) {
+      spawnedEnv = options.env
+      const lockManifestPath = path.join(root, '.tavern-install.lock', 'runtime-manifest.json')
+      pinnedManifest = JSON.parse(readFileSync(lockManifestPath, 'utf8'))
+      const child = new EventEmitter()
+      child.unref = () => {}
+      queueMicrotask(() => child.emit('spawn'))
+      return child
+    },
+  })
+  const started = await starter.start()
+  assert.equal(started.phase, 'running')
+  assert.equal(pinnedManifest?.revision, latestCommit)
+  assert.equal(pinnedManifest?.releaseSequence, 777)
+  assert.equal(spawnedEnv?.DSH_TAVERN_MIN_RELEASE_SEQUENCE, '777')
+})
+
+test('setUpdateSource persists preference, github mode skips CDN and forwards --source github', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-tavern-update-source-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const dataRoot = path.join(root, 'data')
+  const latestCommit = 'e'.repeat(40)
+  const manifest = { ...publication(latestCommit), releaseSequence: 888 }
+  let cdnCalls = 0
+  const updater = createApplicationUpdater({
+    dataRoot, sourceRoot: root, dshHome: root, runtimeHost: 'cli',
+    ...verifiedUpdate,
+    fetchGithubManifest: async () => { throw new Error('network timeout') },
+    fetchCdnMetadata: async () => { cdnCalls += 1; return manifest },
+  })
+  const switched = await updater.setUpdateSource('github')
+  assert.equal(switched.updateSource, 'github')
+  const failed = await updater.check()
+  assert.equal(failed.phase, 'check-failed')
+  assert.equal(cdnCalls, 0)
+  assert.match(failed.error, /GitHub 直连核实失败/)
+
+  let spawnedArgs = null
+  let spawnedEnv = null
+  const reloaded = createApplicationUpdater({
+    dataRoot, sourceRoot: root, dshHome: root, runtimeHost: 'cli',
+    ...verifiedUpdate,
+    fetchGithubManifest: async () => manifest,
+    fetchCdnMetadata: async () => { assert.fail('github mode must not call CDN') },
+    spawnProcess(_cmd, args, options) {
+      spawnedArgs = args
+      spawnedEnv = options.env
+      const child = new EventEmitter()
+      child.unref = () => {}
+      queueMicrotask(() => child.emit('spawn'))
+      return child
+    },
+  })
+  assert.equal((await reloaded.status()).updateSource, 'github')
+  const checked = await reloaded.check()
+  assert.equal(checked.phase, 'update-available')
+  await reloaded.start()
+  assert.ok(spawnedArgs.includes('--source'))
+  assert.equal(spawnedArgs[spawnedArgs.indexOf('--source') + 1], 'github')
+  assert.equal(spawnedEnv.DSH_TAVERN_UPDATE_SOURCE, 'github')
 })

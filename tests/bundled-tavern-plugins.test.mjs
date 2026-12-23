@@ -121,6 +121,8 @@ test('服务启动同步函数会更新数据目录下的内置插件并在无�
   assert.equal(logs.length, 0)
 
   writeFileSync(path.join(source.dir, 'client.js'), '// rebuilt client\n')
+  const guardPath = path.join(dshHome, 'profile-data', 'tavern', 'data', 'plugins', FOLDER, '.tavern-entry.mjs')
+  writeFileSync(guardPath, '// existing guard\n')
   const third = syncBundledTavernPlugins({ sourceRoot: source.root, dshHome, profileDir, logger })
   assert.equal(third[0].action, 'upgraded')
   assert.ok(logs.some(line => line.includes(`已同步内置插件 ${FOLDER}：已同步最新副本（1.0.0）`)))
@@ -128,6 +130,9 @@ test('服务启动同步函数会更新数据目录下的内置插件并在无�
     readFileSync(path.join(dshHome, 'profile-data', 'tavern', 'data', 'plugins', FOLDER, 'client.js'), 'utf8'),
     '// rebuilt client\n',
   )
+  assert.equal(readFileSync(guardPath, 'utf8'), '// existing guard\n', '就地升级内置插件时应保留 .tavern-entry.mjs')
+  const fourth = syncBundledTavernPlugins({ sourceRoot: source.root, dshHome, profileDir, logger })
+  assert.equal(fourth[0].action, 'skipped', '存在 .tavern-entry.mjs 时热启动应命中 stat 指纹快速跳过')
 })
 
 test('startService 在拉起 DSH 进程前调用 syncBundledTavernPlugins', () => {
@@ -137,6 +142,46 @@ test('startService 在拉起 DSH 进程前调用 syncBundledTavernPlugins', () =
   const spawnIndex = start.indexOf('child = spawn(')
   assert.ok(syncIndex > 0, 'startService 应调用 syncBundledTavernPlugins()')
   assert.ok(spawnIndex > syncIndex, 'syncBundledTavernPlugins() 应在拉起进程前执行')
+})
+
+test('服务启动同步函数同时同步内置剧情生图插件，同版本改代码也会更新并保留用户数据', t => {
+  const source = makeSource(t, { version: '1.0.0' })
+  const imageDir = path.join(source.root, 'tavern-plugin', 'packages', 'dsh-tavern-image-bundled')
+  mkdirSync(path.join(imageDir, 'lib'), { recursive: true })
+  writeFileSync(path.join(imageDir, 'package.json'), JSON.stringify({
+    name: 'dsh-tavern-image',
+    version: '3.17.44',
+    main: './lib/index.js',
+    dsh: { tavern: { sceneImages: 'delegate' } },
+  }))
+  writeFileSync(path.join(imageDir, 'BUNDLED-VERSION.json'), JSON.stringify({ name: 'dsh-tavern-image', version: '3.17.44' }))
+  writeFileSync(path.join(imageDir, 'cordis.patch.yml'), '[]\n')
+  writeFileSync(path.join(imageDir, 'lib', 'index.js'), 'export const imageV = 1\n')
+  writeFileSync(path.join(imageDir, 'client.js'), '// image client v1\n')
+
+  const dshHome = mkdtempSync(path.join(tmpdir(), 'tavern-service-image-home-'))
+  t.after(() => rmSync(dshHome, { recursive: true, force: true }))
+  const profileDir = path.join(dshHome, 'profiles', 'tavern')
+  mkdirSync(profileDir, { recursive: true })
+
+  const logs = []
+  const logger = { log: message => logs.push(message), warn: message => logs.push(message) }
+  const first = syncBundledTavernPlugins({ sourceRoot: source.root, dshHome, profileDir, logger })
+  assert.equal(first.find(item => item.packageName === 'dsh-tavern-image')?.action, 'installed')
+
+  const installedDir = path.join(dshHome, 'profile-data', 'tavern', 'data', 'plugins', 'dsh-tavern-image')
+  writeFileSync(path.join(installedDir, 'config.json'), '{"apiKey":"keep-user-key"}')
+
+  logs.length = 0
+  const second = syncBundledTavernPlugins({ sourceRoot: source.root, dshHome, profileDir, logger })
+  assert.equal(second.find(item => item.packageName === 'dsh-tavern-image')?.action, 'skipped')
+  assert.equal(logs.length, 0)
+
+  writeFileSync(path.join(imageDir, 'client.js'), '// image client v2 same version\n')
+  const third = syncBundledTavernPlugins({ sourceRoot: source.root, dshHome, profileDir, logger })
+  assert.equal(third.find(item => item.packageName === 'dsh-tavern-image')?.action, 'upgraded')
+  assert.equal(readFileSync(path.join(installedDir, 'client.js'), 'utf8'), '// image client v2 same version\n')
+  assert.equal(readFileSync(path.join(installedDir, 'config.json'), 'utf8'), '{"apiKey":"keep-user-key"}')
 })
 
 async function checkBundledLoadDefault(t, folder) {
@@ -187,6 +232,79 @@ async function checkBundledLoadDefault(t, folder) {
 for (const folder of ['dsh-tavern-fate-dice', 'dsh-tavern-plot-compass', 'dsh-tavern-story-director']) {
   test(`${folder} 默认加载，迁移旧版自动停用标记并保留手动停用`, t => checkBundledLoadDefault(t, folder))
 }
+
+test('记忆簿内置副本默认关闭，手动开启后持续生效，且可干净替换旧版手动 ZIP 安装并保留用户数据', async t => {
+  const sourceRoot = fileURLToPath(new URL('..', import.meta.url))
+  const folder = 'dsh-tavern-memory-book'
+  const dshHome = mkdtempSync(path.join(tmpdir(), 'tavern-memory-book-bundle-'))
+  t.after(() => rmSync(dshHome, { recursive: true, force: true }))
+  const dataRoot = path.join(dshHome, 'profile-data', 'tavern', 'data')
+  const profileDir = path.join(dshHome, 'profiles', 'tavern')
+  mkdirSync(profileDir, { recursive: true })
+  writeFileSync(path.join(profileDir, 'package.json'), '{}')
+
+  const sync = () => syncUserPlugins({ dataRoot, dshHome, logger: quiet })
+  const installer = createUserPluginInstaller({ dataRoot, sync })
+  const syncBundled = () => syncBundledTavernPlugins({ sourceRoot, dshHome, dataRoot, profileDir, logger: quiet })
+    .find(item => item.packageName === folder)
+  const listed = async () => (await installer.list()).find(item => item.folder === folder)
+
+  // 1. 全新安装默认关闭
+  const fresh = syncBundled()
+  assert.equal(fresh.action, 'installed')
+  assert.equal((await listed()).source.kind, 'builtin')
+  assert.equal((await listed()).enabled, false)
+  assert.equal((await listed()).state, 'disabled')
+  assert.equal((await sync()).plugins.some(p => p.name === folder), false)
+
+  // 手动开启后注册进运行清单，且后续同步保持开启
+  await installer.enable(folder)
+  assert.equal((await listed()).enabled, true)
+  assert.ok((await sync()).plugins.some(p => p.name === folder && p.main === './index.mjs'))
+  assert.equal(syncBundled().action, 'skipped')
+  assert.equal((await listed()).enabled, true)
+
+  // 2. 模拟用户之前手动通过 ZIP 安装了 0.1.0 旧版（处于启用状态），并留有 plugin-data 记忆数据
+  rmSync(fresh.target, { recursive: true, force: true })
+  const oldZip = writeZipEntries([
+    { path: 'package.json', content: JSON.stringify({ name: folder, version: '0.1.0', type: 'module', exports: { '.': './index.mjs', './client': './client.js' } }) },
+    { path: 'index.mjs', content: 'export const name = "dsh-tavern-memory-book"; export function apply() {}' },
+    { path: 'client.js', content: '// old zip client' },
+  ])
+  assert.equal((await installer.installFromZip(oldZip, 'dsh-tavern-memory-book.zip')).folder, folder)
+  assert.equal((await listed()).source.kind, 'zip')
+  const pluginDataDir = path.join(dataRoot, 'plugin-data')
+  mkdirSync(pluginDataDir, { recursive: true })
+  const userDataFile = path.join(pluginDataDir, `${folder}.json`)
+  const userData = JSON.stringify({ every: 10, budget: 1500 })
+  writeFileSync(userDataFile, userData)
+
+  // 同步内置版：应干净升级为 builtin、保留既有启用状态、不碰 plugin-data
+  const upgraded = syncBundled()
+  assert.equal(upgraded.action, 'upgraded')
+  assert.equal((await listed()).source.kind, 'builtin')
+  assert.equal((await listed()).enabled, true)
+  assert.equal(readFileSync(userDataFile, 'utf8'), userData)
+  assert.equal(syncBundled().action, 'skipped')
+  await assert.rejects(installer.remove(folder), /内置插件/)
+  const synced = await sync()
+  assert.ok(synced.plugins.some(p => p.name === folder && p.main === './index.mjs'))
+
+  // 旧版面板中的全局暂停只迁移一次，手动启用后不会再读取旧开关。
+  rmSync(fresh.target, { recursive: true, force: true })
+  await installer.installFromZip(oldZip, 'dsh-tavern-memory-book.zip')
+  const pausedData = JSON.stringify({ on: false, every: 10, budget: 1500 })
+  writeFileSync(userDataFile, pausedData)
+  assert.equal(syncBundled().action, 'upgraded')
+  assert.equal((await listed()).enabled, false)
+  assert.equal(readFileSync(userDataFile, 'utf8'), pausedData)
+  await installer.enable(folder)
+  assert.equal(syncBundled().action, 'skipped')
+  assert.equal((await listed()).enabled, true)
+  await installer.disable(folder)
+  assert.equal(syncBundled().action, 'skipped')
+  assert.equal((await listed()).enabled, false)
+})
 
 test('发行副本默认启用，旧名成就 ZIP 迁移到新名并保留记录和停用状态', async t => {
   const sourceRoot = new URL('..', import.meta.url)
@@ -316,4 +434,31 @@ test('命运之骰只安装校验通过的 Release，酒馆同步保留较新的
   assert.equal(sync(makeSource(t, { version: '1.5.1', folder })).action, 'upgraded')
   assert.equal(manifest().version, '1.5.1')
   assert.equal((await installer.list())[0].state, 'disabled')
+})
+
+test('内置插件同步按相对根目录路径计算内容摘要，子目录文件移动会触发同步升级', t => {
+  const folder = 'dsh-tavern-fate-dice'
+  const source = makeSource(t, { folder, version: '1.0.0' })
+  const dshHome = mkdtempSync(path.join(tmpdir(), 'tavern-bundled-digest-path-'))
+  t.after(() => rmSync(dshHome, { recursive: true, force: true }))
+  const dataRoot = path.join(dshHome, 'profile-data', 'tavern', 'data')
+  const profileDir = path.join(dshHome, 'profiles', 'tavern')
+  mkdirSync(profileDir, { recursive: true })
+  writeFileSync(path.join(profileDir, 'package.json'), '{}')
+
+  mkdirSync(path.join(source.dir, 'lib', 'a'), { recursive: true })
+  writeFileSync(path.join(source.dir, 'lib', 'a', 'helper.js'), 'export const x = 1\n')
+  const syncBundled = () => syncBundledTavernPlugins({ sourceRoot: source.root, dshHome, dataRoot, profileDir, logger: quiet })
+    .find(item => item.packageName === folder)
+
+  const first = syncBundled()
+  assert.equal(first.action, 'installed')
+  assert.equal(syncBundled().action, 'skipped')
+
+  // Move helper.js from lib/a/helper.js to lib/b/helper.js with identical content and version.
+  rmSync(path.join(source.dir, 'lib', 'a'), { recursive: true, force: true })
+  mkdirSync(path.join(source.dir, 'lib', 'b'), { recursive: true })
+  writeFileSync(path.join(source.dir, 'lib', 'b', 'helper.js'), 'export const x = 1\n')
+  const moved = syncBundled()
+  assert.equal(moved.action, 'upgraded')
 })

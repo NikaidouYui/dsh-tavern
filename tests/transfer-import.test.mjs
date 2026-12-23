@@ -4,6 +4,10 @@ import test from 'node:test'
 import { buildTransferManifest, packTransferBundle, readTransferBundle } from '../tavern-plugin/lib/domain/transfer-bundle.js'
 import { createTransferCatalog } from '../tavern-plugin/lib/domain/transfer-catalog.js'
 import { createTransferImport } from '../tavern-plugin/lib/domain/transfer-import.js'
+import { createTransferChats } from '../tavern-plugin/lib/domain/transfer-chats.js'
+import { createGameSaveExporter } from '../tavern-plugin/lib/domain/game-save-export.js'
+import { createGameSaveImporter } from '../tavern-plugin/lib/domain/game-save-import.js'
+import { createPresetLibrary } from '../tavern-plugin/lib/domain/preset-library.js'
 
 const CARD = JSON.stringify({ name: '作家', description: '写东西的人', extensions: {} })
 
@@ -12,14 +16,14 @@ function environment(options = {}) {
     cards: new Map(options.cards || [['cards/作家.json', CARD]]),
     worldbooks: new Map(options.worldbooks || [['worldbooks/世界观总纲.json', JSON.stringify({ name: '世界观总纲', entries: {} })]]),
     presets: new Map(options.presets || [['presets/默认.json', JSON.stringify({ prompts: [{ identifier: 'main', content: 'x' }] })]]),
-    profiles: options.profiles || [{ id: 'default', name: '默认长期偏好', confirmed: { injectionText: '少写心理描写', summary: '偏短句' } }],
     regex: options.regex || [{ id: 'rx-1', name: '去掉思维链', findRegex: '/<thinking>[\\s\\S]*?<\\/thinking>/g', replaceString: '', enabled: true, placement: [2], trimStrings: [] }],
     settings: options.settings || { candidateDismissMode: 'after-send', headerItems: { display: 'icon-text', items: [] }, promptSets: { sets: [{ id: 'default', name: '默认方案', active: true }], activeSetId: 'default' } },
-    imported: { cards: [], worldbooks: [], presets: [], profiles: [], prompts: [], settings: [], regex: 0 },
+    imported: { cards: [], worldbooks: [], presets: [], prompts: [], settings: [], regex: 0 },
     backups: []
   }
 
   const fileResources = {
+    absolute: path => '/fixture/' + path,
     async list(kind) {
       const map = { card: state.cards, worldbook: state.worldbooks, preset: state.presets }
       return [...(map[kind] || new Map()).keys()]
@@ -47,6 +51,7 @@ function environment(options = {}) {
   }
 
   const presetLibrary = {
+    snapshotFromText: createPresetLibrary({ resources: fileResources, state: {} }).snapshotFromText,
     async catalog() {
       return { presets: [...state.presets.keys()].map(path => ({ path, title: path.replace(/^presets\//, '').replace(/\.json$/, ''), valid: true, promptCount: 1 })), activePresetPath: 'presets/默认.json' }
     },
@@ -61,19 +66,6 @@ function environment(options = {}) {
     import(document, fallback) {
       assert.equal(document.spec, 'dsh-tavern.system-prompts')
       return { action: 'add', name: fallback || document.name, promptOverrides: { story: document.prompts.story }, systemAppendEnabled: document.systemAppendEnabled !== false }
-    }
-  }
-
-  const userPreferenceProfile = {
-    async read(id) {
-      const row = id ? state.profiles.find(item => item.id === id) : state.profiles[0]
-      return { profileId: row.id, name: row.name, confirmed: row.confirmed, profiles: state.profiles.map(item => ({ id: item.id, name: item.name, hasConfirmed: true })) }
-    },
-    async manage(args) {
-      const row = { id: 'profile-' + (state.profiles.length + 1), name: args.name, confirmed: { injectionText: args.content, summary: args.summary } }
-      state.profiles.push(row)
-      state.imported.profiles.push(args.name)
-      return { profileId: row.id, name: row.name }
     }
   }
 
@@ -107,14 +99,14 @@ function environment(options = {}) {
     worldBooks,
     presetLibrary,
     promptDocuments,
-    userPreferenceProfile,
     regexManager,
     readTavernSettings,
     fileSize: async path => Buffer.byteLength(state.cards.get(path) ?? state.worldbooks.get(path) ?? state.presets.get(path) ?? ''),
     tavernVersion: '3.1.0',
     assets: options.assets,
     chats: options.chats,
-    memory: options.memory
+    memory: options.memory,
+    pluginData: options.pluginData
   })
 
   const importer = createTransferImport({
@@ -122,7 +114,6 @@ function environment(options = {}) {
     worldBooks,
     presetLibrary,
     promptDocuments,
-    userPreferenceProfile,
     regexManager,
     readTavernSettings,
     updateTavernSettings,
@@ -139,6 +130,7 @@ function environment(options = {}) {
     assets: options.assets,
     chats: options.chats,
     memory: options.memory,
+    pluginData: options.pluginData,
     backup: options.backup ?? (async (name, text) => { state.backups.push({ name, text }); return 'backups/transfer/20261027-160000/' + name }),
     removeCreated: async (kind, path) => {
       const map = { cards: state.cards, worldbooks: state.worldbooks, presets: state.presets }[kind]
@@ -177,10 +169,14 @@ test('预览指出同名冲突，应用时全部新建、不覆盖，并在写�
     cards: new Map([['cards/作家.json', JSON.stringify({ name: '作家', description: '另一台机器的版本', extensions: {} })]]),
     presets: new Map([['presets/默认.json', JSON.stringify({ prompts: [{ identifier: 'main', content: 'other' }] })]]),
     worldbooks: new Map([['worldbooks/世界观总纲.json', JSON.stringify({ name: '世界观总纲', entries: { 1: { uid: 1, key: ['a'], content: 'x' } } })]]),
-    profiles: [{ id: 'default', name: '默认长期偏好', confirmed: { injectionText: '来自另一台机器', summary: '另一台' } }],
     regex: [{ id: 'rx-1', name: '去掉思维链', findRegex: '/<other>[\\s\\S]*?<\\/other>/g', replaceString: '', enabled: true, placement: [2], trimStrings: [] }]
   })
-  const bundle = await bundleFrom(from, { cards: ['cards/作家.json'], worldbooks: ['worldbooks/世界观总纲.json'], presets: ['presets/默认.json'], prompts: ['current'], profile: ['default'], regex: ['rx-1'], settings: ['current'] })
+  const bundle = await bundleFrom(from, { cards: ['cards/作家.json'], worldbooks: ['worldbooks/世界观总纲.json'], presets: ['presets/默认.json'], prompts: ['current'], regex: ['rx-1'], settings: ['current'] })
+
+  // Append a legacy retired `profile` part to verify old .dshtransfer bundles are previewed and imported safely without error.
+  const legacyProfileBytes = Buffer.from(JSON.stringify({ spec: 'dsh-tavern.transfer.user-profiles', version: 1, profiles: [{ name: '旧长期偏好', summary: '旧摘要', injectionText: '来自另一台机器' }] }), 'utf8')
+  bundle.manifest.parts.push({ kind: 'profile', label: '长期偏好', items: [{ key: 'profiles', title: '长期偏好 1 份', entry: 'parts/profile/user-profiles.json', bytes: legacyProfileBytes.length }] })
+  bundle.files.set('parts/profile/user-profiles.json', legacyProfileBytes)
 
   const rawSettings = { candidateTabs: true, promptOverrides: { story: '仅在原始设置中保存的提示词' } }
   const to = environment({ rawSettings })
@@ -190,6 +186,9 @@ test('预览指出同名冲突，应用时全部新建、不覆盖，并在写�
   const worldbooks = preview.parts.find(part => part.kind === 'worldbooks')
   assert.equal(worldbooks.conflicts, 1)
   assert.equal(preview.parts.find(part => part.kind === 'settings').overwriteAllowed, true)
+  const legacyProfilePreview = preview.parts.find(part => part.kind === 'profile')
+  assert.equal(legacyProfilePreview.importable, false)
+  assert.match(legacyProfilePreview.note, /已移除/)
 
   const result = await to.importer.apply({ manifest: bundle.manifest, files: bundle.files, policies: {} })
   const rows = Object.fromEntries(result.results.map(row => [row.kind, row]))
@@ -200,13 +199,13 @@ test('预览指出同名冲突，应用时全部新建、不覆盖，并在写�
   assert.deepEqual(to.state.imported.presets, ['默认 (2).json'])
   assert.equal(to.state.imported.prompts.length, 1)
   assert.match(to.state.imported.prompts[0].name, /默认方案 \(2\)/)
-  assert.deepEqual(to.state.imported.profiles, ['默认长期偏好 (2)'])
+  assert.equal(rows.profile.skipped, 1)
+  assert.equal(rows.profile.failed.length, 0)
   assert.equal(to.state.imported.regex, 1)
   assert.equal(to.state.imported.settings.filter(patch => !patch.promptSet).length, 1)
   assert.equal(to.state.backups.length, 1, '设置写入前留备份')
   assert.deepEqual(JSON.parse(to.state.backups[0].text), rawSettings)
   assert.match(result.backupPath, /^backups\/transfer\//)
-  assert.equal(to.state.profiles.at(-1).confirmed.injectionText, '来自另一台机器')
 })
 
 test('备份写入失败时不覆盖任何设置字段', async () => {
@@ -231,6 +230,48 @@ test('策略 skip 不写入该板块；导入包里的损坏条目单独记失�
   assert.equal(rows.cards.added, 0)
   assert.deepEqual(rows.presets.failed.map(item => item.error), ['包内缺少该文件'])
   assert.equal(to.state.imported.presets.length, 0)
+})
+
+test('迁移包共享快照从包内还原，跳过安装和同名冲突都不读取本地同名资源', async () => {
+  const presetPath = 'presets/默认.json', bookPath = 'worldbooks/世界观总纲.json'
+  const presetText = JSON.stringify({ prompts: [{ identifier: 'main', name: '主提示', role: 'system', content: '包内原文', enabled: true }],
+    prompt_order: [{ order: [{ identifier: 'main', enabled: true }] }] })
+  const document = { name: '原书', entries: {} }
+  const preset = await createPresetLibrary({ resources: { absolute: p => p }, state: {} }).snapshotFromText(presetPath, presetText)
+  const chat = { id: 'chat-source', sessionId: 'session-source', cardPath: 'cards/test.json', messages: [],
+    runtimePresetPath: presetPath, runtimePresetSnapshot: preset,
+    openingWorldbookSnapshot: { version: 1, source: { kind: 'standalone', path: bookPath }, document } }
+  const session = { header: { id: chat.sessionId }, events: [{ seq: 0, type: 'turn/end' }] }
+  const exportSave = createGameSaveExporter({ chatForSession: async () => chat, boundWorldbookPath: async () => bookPath,
+    gameSaveSnapshot: async (_, __, task) => task({ chat, session }), exportPluginData: async () => null,
+    gameFootprint: { readSceneFiles: async () => [] }, sceneWorldbookArchive: { exportForSave: async () => [] } })
+  const from = environment({ chats: createTransferChats({ listSessions: async () => [chat], exportSave }),
+    presets: [[presetPath, presetText]], worldbooks: [[bookPath, JSON.stringify(document)]] })
+  const bundle = await bundleFrom(from, { chats: [chat.id], presets: true, worldbooks: true })
+  for (const skip of [true, false]) {
+    let saved
+    const importSave = createGameSaveImporter({ dataRoot: '/fixture', readCard: async () => ({}),
+      prepareGameSaveResources: async () => ({ cardPath: chat.cardPath }), rawWriteChat: async value => value,
+      sessions: { create: async () => ({ agent: { session: {} }, dispose() {} }), flush() {}, attach() {} },
+      conversationRegistry: { publish: async state => { saved = state } }, sceneWorldbookArchive: { importForSave() {} } })
+    const to = environment({ chats: createTransferChats({ listSessions: async () => [], importSave }) })
+    const entry = bundle.manifest.parts.find(part => part.kind === 'chats').items[0].entry
+    await assert.rejects(importSave({ fileB64: bundle.files.get(entry).toString('base64') }), /原 .dshtransfer/)
+    const damaged = new Map(bundle.files)
+    damaged.delete(bundle.manifest.parts.find(part => part.kind === 'worldbooks').items[0].entry)
+    const failed = await to.importer.apply({ ...bundle, files: damaged, policies: { presets: 'skip', worldbooks: 'skip' } })
+    assert.match(failed.results.find(row => row.kind === 'chats').failed[0].error, /快照资源缺失/)
+    assert.equal(saved, undefined)
+    const result = await to.importer.apply({ ...bundle, policies: skip ? { presets: 'skip', worldbooks: 'skip' } : {} })
+    const rows = Object.fromEntries(result.results.map(row => [row.kind, row]))
+    assert.deepEqual(rows.chats.failed, [])
+    assert.deepEqual(saved.openingWorldbookSnapshot, chat.openingWorldbookSnapshot)
+    assert.equal(saved.transferSnapshotRefs, undefined)
+    assert.equal(saved.runtimePresetSnapshot.front.entries[0].content, '包内原文')
+    assert.equal(saved.runtimePresetSnapshot.presetPath, saved.runtimePresetPath)
+    assert.notEqual(saved.runtimePresetPath, presetPath)
+    assert.equal(saved.runtimePresetPath, skip ? '' : rows.presets.created[0].path)
+  }
 })
 
 test('游玩记忆随同包的存档并进新局；包里没带存档时明确说明无处可并', async () => {
@@ -303,4 +344,33 @@ test('带封面的人物卡导出为 PNG 卡，导入另一台机器时按 PNG �
   // 没有封面的卡照旧是 JSON
   const plain = await bundleFrom(environment(), { cards: ['cards/作家.json'] })
   assert.equal(plain.manifest.parts.find(part => part.kind === 'cards').items[0].entry, 'parts/cards/作家.json')
+})
+
+test('传入 selection 时，未包含或空数组的板块不导入也不覆盖（如取消勾选插件数据）', async () => {
+  const fromPluginData = {
+    async list() { return [{ key: 'alpha', title: 'Alpha 插件', meta: '10 B', bytes: 10 }] },
+    async collect(keys) {
+      return keys.map(key => ({ key, title: 'Alpha 插件', fileName: key + '.json', content: Buffer.from(JSON.stringify({ plugin: key, data: { mode: 'from-bundle' } })) }))
+    }
+  }
+  const bundle = await bundleFrom(environment({ pluginData: fromPluginData }), { cards: ['cards/作家.json'], 'plugin-data': ['alpha'] })
+
+  for (const selection of [{ cards: ['cards/作家.json'] }, { cards: ['cards/作家.json'], 'plugin-data': [] }]) {
+    const savedPluginData = new Map([['alpha', { mode: 'local-original' }]])
+    const toPluginData = {
+      async list() { return [{ key: 'alpha', title: 'Alpha 插件', meta: '10 B', bytes: 10 }] },
+      async importOne({ key, content }) {
+        const parsed = JSON.parse(content.toString('utf8'))
+        savedPluginData.set(key, parsed.data)
+        return { plugin: key }
+      }
+    }
+    const to = environment({ cards: [], pluginData: toPluginData })
+    const result = await to.importer.apply({ manifest: bundle.manifest, files: bundle.files, selection })
+    const rows = Object.fromEntries(result.results.map(row => [row.kind, row]))
+    assert.equal(rows.cards.added, 1)
+    assert.equal(rows['plugin-data'].overwritten, 0)
+    assert.equal(rows['plugin-data'].skipped, 1)
+    assert.deepEqual(savedPluginData.get('alpha'), { mode: 'local-original' }, '取消勾选的插件数据不应被导入覆盖')
+  }
 })

@@ -10,7 +10,7 @@ const paperCss = await readFile(new URL('../tavern-plugin/packages/dsh-dream-ski
 const stageThemesCss = await readFile(new URL('../tavern-plugin/packages/dsh-tavern-stage/src/client/themes.css', import.meta.url), 'utf8')
 const mobileLayoutSource = await readFile(new URL('../tavern-plugin/src/client/modules/mobile-layout.js', import.meta.url), 'utf8')
 const frameTouchSource = await readFile(new URL('../tavern-plugin/src/client/modules/frame-touch-scroll.js', import.meta.url), 'utf8')
-const webMobileUrl = new URL('../node_modules/dsh-web-mobile/lib/client.js', import.meta.url)
+const webMobileUrl = new URL('../tavern-plugin/packages/dsh-web-mobile/lib/client.js', import.meta.url)
 
 test('移动端左侧栏抽屉在收起与展开态保持恒定 100vw 宽度且列表项启用视口外跳过', async t => {
   const browser = await chromium.launch({ headless: true })
@@ -75,9 +75,9 @@ test('移动端左侧栏抽屉在收起与展开态保持恒定 100vw 宽度且�
 
 test('dsh-web-mobile 点击展开抽屉改为两拍：先在屏外成帧，再放行位移', { skip: !existsSync(webMobileUrl) }, async () => {
   const source = await readFile(webMobileUrl, 'utf8')
-  assert.match(source, /exports\.openDrawerAnimated = openDrawerAnimated;/, '导出 openDrawerAnimated')
-  assert.match(source, /if \(\(0, sidebar_swipe_ts_1\.openDrawerAnimated\)\(ctx\)\)\s*return;/, 'toggleDrawer 点击展开走分帧揭示路径')
-  assert.match(source, /id:\s*'mobile-nav-toggle'[\s\S]*?toggleSidebar:\s*\(\)\s*=>\s*\(0,\s*drawer_close_ts_1\.toggleDrawer\)\(ctx\)/, '顶栏左上角左侧栏按钮走 toggleDrawer（复用两拍展开动画）')
+  assert.match(source, /function openDrawerAnimated\(ctx\)/, '定义 openDrawerAnimated')
+  assert.match(source, /if \(openDrawerAnimated\(ctx\)\)\s*return;/, 'toggleDrawer 点击展开走分帧揭示路径')
+  assert.match(source, /id:\s*["']mobile-nav-toggle["'][\s\S]*?toggleSidebar:\s*\(\)\s*=>\s*toggleDrawer\(ctx\)/, '顶栏左上角左侧栏按钮走 toggleDrawer（复用两拍展开动画）')
 
   const openStart = source.indexOf('function openDrawerAnimated(ctx)')
   const openEnd = source.indexOf('\nfunction abortStroke(', openStart)
@@ -106,6 +106,9 @@ test('dsh-web-mobile 点击展开抽屉改为两拍：先在屏外成帧，再�
       setTimeout: fn => { const id = nextTimerId++; timers.set(id, fn); return id },
       clearTimeout: id => { timers.delete(id) },
     },
+    // 2026-12 起 openDrawerAnimated 走共享的减少动态判定（platform/motion.ts）
+    // 而不是自己问媒体查询，沙箱里要给上同一个函数。
+    isReducedMotion: () => false,
     getComputedStyle: () => ({ transform: 'matrix(1, 0, 0, 1, -393.9, 0)' }),
     drawerOpen: () => isOpen,
     findDrawer: () => drawer,
@@ -256,7 +259,7 @@ test('mobile-layout 点击普通按钮不触发 450ms 逐帧同步布局，且�
   let now = 1000
   const { installVisualViewportPin } = vm.runInNewContext(
     `${mobileLayoutSource}\n;({ installVisualViewportPin })`,
-    { Date: { now: () => now }, composerOffsetPx: () => 0, sheetMaxPx: () => 0 }
+    { DSH_TABLET_MEDIA_QUERY: '(max-width: 1023px)', Date: { now: () => now }, composerOffsetPx: () => 0, sheetMaxPx: () => 0 }
   )
   const release = installVisualViewportPin(doc)
   rectReads = 0
@@ -412,7 +415,8 @@ test('skin-overlay-player 对重复材质启用 CanvasPattern 缓存且 idle 态
     arc() { arcCalls += 1000 },
     fill() {},
   })
-  const under = { width: 0, height: 0, getContext: () => makeCtx() }
+  const view = new EventTarget()
+  const under = { ownerDocument: { defaultView: view }, width: 0, height: 0, getContext: () => makeCtx() }
   const over = { width: 0, height: 0, getContext: () => makeCtx() }
   let now = 0
   const rafs = []
@@ -448,6 +452,13 @@ test('skin-overlay-player 对重复材质启用 CanvasPattern 缓存且 idle 态
   now = 16
   rafs.shift()()
   assert.equal(fillRectCalls, afterFirstIdle, 'idle 态 16ms 内跳过冗余采样')
+  view.__dshNativePageCovered = true
+  now = 120
+  rafs.shift()()
+  assert.equal(rafs.length, 0, '全屏原生页面遮挡后不再空转')
+  view.__dshNativePageCovered = false
+  view.dispatchEvent(new Event('dsh-native-page-visibility'))
+  assert.equal(rafs.length, 1, '返回时恢复绘制')
   player.dispose()
 })
 

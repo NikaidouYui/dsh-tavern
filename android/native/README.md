@@ -72,6 +72,13 @@ node android/native/apk-smoke.mjs            # 卸载 → 安装 → 验收；�
     跳过 `quarantine`、`tmp` 和静态缓存）流式打成原始数据 `.zip`（含本机配置，弹窗提示妥善保管）。完成后通过系统
     `ACTION_CREATE_DOCUMENT` 让用户选位置流式保存，保存完成、关闭或丢弃后自动清理 `cache/rescue/` 释放空间；
     完整日志写进 `files/logs/rescue.log`（随「分享日志」一并带出），服务自动恢复导出前状态。
+  - 「DSH 运行环境」：按多槽位（`files/t/runtimes/<version>/`，通过 `home/.dsh-tavern/runtime` 软链接激活）管理内置与按需下载的
+    DSH 运行时。列表读取 `android/native/runtimes.json`（GitHub raw → jsDelivr，测试源可用 `extra-env` 的 `DSH_NATIVE_RUNTIME_FEED`
+    覆盖），离线时仅显示本机已下载槽位。下载包采用 `.tar.gz`（由 `pack-runtime.sh` 预裁剪并打好 bionic 替身、同版本 `@img/sharp-wasm32`
+    与对应版本线的 `hostLinePackages` 离线缓存），由 Java 边下边算 SHA-256 并通过 `GZIPInputStream` + `TarExtractor` 流式解压。
+    切换时按槽位原子换入/换出 `profiles/tavern` 依赖（保留 `cordis.patch.yml`）并原地离线重连 5 个 `@deepseek-ai/*` 宿主软链接，
+    已下载版本之间可完全离线切回；启动失败（3 分钟超时或退出）自动回滚到原运行时，完整日志记入 `files/logs/runtime-switch.log`。
+    覆盖安装新版 APK 时只更新新版自带槽位，若用户此前选择的非默认运行时仍兼容新源码与新 Node 则继续保持，否则自动切回内置版本。
   - 「修复酒馆」（取代原来的「重置程序文件」）：停服 → 清掉 `src.next`、`update-backup`、`pnpm-store` →
     数据体检（`DataRepair.java`，跳过程序文件、`node_modules`、`backups`）→ 重新解出程序文件 → 启动并等就绪（最多 3 分钟）。
     体检只移动不删除，原文件按原路径放进 `files/t/quarantine/<时间>/`：JSON/YAML 为空、含空字节、非 UTF-8 或 JSON 解析失败时，
@@ -152,6 +159,11 @@ node android/native/apk-smoke.mjs            # 卸载 → 安装 → 验收；�
   字节数与 SHA-256；再上传 APK、`.sha256`、`dsh-tavern-native.json`，下载回来逐个比对并按公开地址核对字节数，全部通过后才在本地提交
   `latest.json`（不推送）。`NO_UPLOAD=1` 只打包核对，`SKIP_BUILD=1` 复用已打好的包续跑；`RELEASE_NOTES`、`MIN_VERSION_CODE` 透传给发布信息。
   versionCode 不大于 `latest.json` 时拒绝（`FORCE=1` 跳过）；目标标签不是最新 Release 时提醒（1.0.0-beta.1 只读最新 Release）。
+- **v3.7-rc9**（versionCode 25，发布在 `v3.7`）：`WITH_AGY=1` 打包，默认只打 arm64；内置 dsh-agy-link 0.6.180 与 Antigravity CLI；原生会话侧栏默认开启；原生侧栏直接打开管理、选卡与设置，移除旧版回退列表与旧协议；键盘改为覆盖层，聊天页开合不再改变布局，收起持续跟随并同步恢复安全区；移除聊天栏的展开编辑工具；APK 565,546,570 字节。
+- **v3.7-rc8**（versionCode 24，发布在 `v3.7`）：`WITH_AGY=1` 打包，默认只打 arm64；内置 dsh-agy-link 0.6.180 与 Antigravity CLI；原生会话侧栏默认开启；新建会话直达网页流程，会话长按菜单支持置顶、重命名、存档救援与彻底删除，切换会话立即显示标题和加载动画，设置直达并等网页侧栏滑入完成后再交接；撤回短按聊天栏原生输入，保留聊天栏「展开编辑」；APK 573,414,986 字节。
+- **v3.7-rc6**（versionCode 22，发布在 `v3.7`）：`WITH_AGY=1` 打包，默认只打 arm64；原生会话侧栏默认开启，灵动岛跟踪并发会话、思考/写作字数/工具/重试/上下文整理和会话配图；内置 dsh-agy-link 0.6.180 与 Antigravity CLI，APK 565,616,202 字节。
+- **v3.7-rc5**（versionCode 21，发布在 `v3.7`）：`WITH_AGY=1` 打包，默认只打 arm64；原生会话侧栏默认开启并沿用酒馆手机布局、主题和会话分组；短按聊天栏使用原生输入框，内置 dsh-agy-link 0.6.180 与 Antigravity CLI，APK 565,587,530 字节。
+- **v3.7-rc4**（versionCode 20，发布在 `v3.7`）：`WITH_AGY=1` 打包，默认只打 arm64；原生会话侧栏默认开启，内置 dsh-agy-link 0.6.180 与 Antigravity CLI，APK 565,161,546 字节。
 - **1.0.0-beta.1**（versionCode 6，发布在 `v3.4`）：模拟器上正式版冒烟通过，首次启动 22 秒就绪、冷启动 6 秒，
   检查更新显示「已是最新」。
 
@@ -204,6 +216,55 @@ bash android/native/stage-payload.sh output/native-proto/termux-x86_64/usr outpu
 adb push output/native-proto/out/payload.tar.gz /data/local/tmp/np/ && adb shell 'cd /data/local/tmp/np && tar -xzf payload.tar.gz'
 node android/native/device-smoke.mjs        # 报告与截图在 output/native-proto/smoke/
 ```
+
+## 原生会话侧栏（实验）
+
+启动页「高级 → 原生会话侧栏（实验）」默认开启，升级保留手动关闭的选择。手机竖屏下点左上角按钮或右滑，Android 原生控件按酒馆移动侧栏的布局显示模式、新建入口、历史分组、会话预览、设置和版本号。点分组或预览箭头会同步原版的展开状态。管理、选卡与设置直接打开原有界面，关闭、取消或返回后恢复原生列表并保留位置。APK 的更新操作仍在启动页。
+
+- 点会话右侧「···」或长按会话打开操作菜单。归档会话只显示彻底删除。点「管理」可搜索会话，触感与音效在启动页调整。关闭从侧栏打开的选卡、管理或设置窗口，会回到原列表。
+- 游玩模式下点「选择人物卡」直接打开酒馆网页选卡页，可浏览封面、导入人物卡或开始游玩。其他模式的「新建对话」沿用当前模式的网页流程。
+- 详情页从左边缘右滑、底部菜单向下拖或按系统返回键，均可回到上一层。退回时保留列表位置。完全覆盖网页后暂停舞台皮肤的空闲动画，回到侧栏时恢复。
+- 改名时核对原名，收藏和改名都复用网页保存逻辑。
+- 原生侧栏只接收网页下发的布局：当前模式的有序摘要、已渲染的分组和预览文字、主题色及按钮标识，通过限定到本地酒馆来源的主文档消息端口传递；没有布局时保持关闭。旧版回退列表和旧协议已经移除。网页端负责选择存档、预取正文和恢复，Android 端负责手势、位移、遮罩和返回键。网页端先判断横滑是否属于抽屉，交接后不逐帧发送位移。
+- 按下会话行立即高亮，松手确认后收起侧栏，开启触感时异步轻震一次。点当前会话不会重新加载。切换后不再展示独立加载页、标题或转圈，仅在较慢加载时显示淡色占位。
+- 收藏和改名提交时显示「正在保存…」，收到网页确认后再关闭。失败或超时后可重试。
+- 同一时刻接受一次选择。目标成为主会话且对应区域可见后撤下占位，正文后续读取仍由酒馆管理。若打开失败，仅在仍停留于失败目标时尝试恢复上一局。超时会解除占位，迟到的确认不再改变侧栏状态。
+- 真机对照时在同一个安装中分别关闭、开启开关。测试短会话、长会话和流式回复中的开合、反向拖动、点击遮罩、系统返回、键盘弹起、连续切换及返回原生列表。通过管理搜索会话后打开存档再返回，检查列表位置。长按会话改名或收藏后回到原生列表核对，再撤销收藏。切到有历史的模式后回到正文核对。分别记录点按到开始移动、动画掉帧、点选到目标正文出现。下方 TEST_LOOP 主要覆盖生成与滚动，不能替代这组对照。
+
+## 性能基准（TEST_LOOP / 启动页高级）
+
+启动页「高级 → 性能基准测试（TEST_LOOP）」或 Firebase Test Lab 的 Game Loop 测试
+（`am start -a com.google.intent.action.TEST_LOOP -n io.github.flizzywine.dshtavern.bionic/.MainActivity`，
+data URI 为结果文件）会触发同一条基准路径：
+
+1. `TavernService` 解压完载荷、启动节点前，`PerfBenchmark` 临时写入 `assets/bench-model.mjs`
+   （固定节奏、固定段数的流式正文，后台请求只回短文本）、测试卡「性能基准卡」、profile 补丁与
+   `extra-env`，并备份原文件。
+2. 页面加载完成后注入 `assets/bench-driver.js`：进入人物卡选择、选「性能基准卡」、发固定消息，
+   等 `BENCH_STREAM_BEGIN`…`BENCH_STREAM_END` 出现后滚动正文。
+3. 页面侧采集 FCP、长任务/TBT、rAF 帧间隔、JS 堆（支持时）：流式阶段从首个正文分片出现算起，
+   「发送→首片」等待单独记为 `sendToStreamMs`；`sendToSettle` 从发送后算到流式收尾，输入前的整段另存为
+   `capture`；`stream.heap` 只取流式阶段的 `performance.memory` 样本。原生侧每秒采一份
+   `getPerformanceSnapshot()`（Choreographer 帧节奏、PSS、可用内存、电量、温控）并枚举同 UID 进程 PSS。
+4. 结果写入 intent 的 data URI（Test Lab 会收进结果目录）、内部 `files/bench/*.json` 及外部
+   `Android/data/<包名>/files/bench/result.json`，并附本次运行的 `modelLog`（基准模型 `stream`/`finish`
+   相对起始墙钟的毫秒数，用于区分首片前的等待与渲染）与 `nodeLog`（服务端日志里的酒馆耗时/装配行）；
+   随后恢复 profile、extra-env、测试卡并删除基准模型。
+
+调参：`TAVERN_BENCH_TOKEN_MS`（分片间隔，默认 24ms）、`TAVERN_BENCH_PARAGRAPHS`（段落数，默认 160），
+在 `files/t/extra-env` 里改后重跑。Test Lab 命令示例：
+
+```sh
+gcloud firebase test android run --project=dsht-44a93 --type=game-loop \
+  --app=dsh-tavern-beta.apk --device=model=shiba,version=36,locale=zh_CN,orientation=portrait \
+  --scenario-numbers=1 --timeout=20m --performance-metrics --no-record-video
+```
+
+注意：Test Lab 真机自动采集 CPU/内存/网络；FPS 项要求应用有 SurfaceView，这里拿不到，以应用内
+Choreographer 帧节奏与页面 rAF 指标为准。Choreographer 项是 5s 滑动窗口的每秒快照，样本互相重叠，
+不能把 `frameSamples` 相加求丢帧率。WebView 渲染进程是独立 UID，应用内枚举不到它的 PSS；同 UID 的
+子进程若系统不给 PSS，结果里会记 `unknownPssCount` 并省略 `totalPssMb`，不要按 0 计入。
+「基准通过」只表示页面驱动无报错、结果成功回传，不代表任何性能阈值达标。
 
 ## 还没做 / 已知问题
 

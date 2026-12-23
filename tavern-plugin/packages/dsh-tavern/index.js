@@ -1,30 +1,145 @@
 // Queue a directory switch for when Desktop exits, then ask it to quit and reopen it.
+import { once } from 'node:events'
+import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
-import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, createWriteStream, readFileSync } from 'node:fs'
+import { mkdir, readdir, rm, stat } from 'node:fs/promises'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { pathToFileURL } from 'node:url'
 import { inspectInstallation, validateInstallationRequest } from './lib/installation.mjs'
 import { readAchievementLibrary } from './lib/achievements.mjs'
 import { captureOwnedProcesses } from './lib/processes.mjs'
 import { requestDesktopQuit } from './lib/quit.mjs'
-import { confirmNextUpdate, recordPendingQuitStatus, relaunchApp, scheduleSwitch } from './lib/helper.mjs'
+import { confirmNextUpdate, originalBackup, recordPendingQuitStatus, relaunchApp, scheduleSwitch } from './lib/helper.mjs'
 import { createTavernShortcut } from './lib/shortcut.mjs'
 import { canInstallTavern, detectAppExe, fail, isActiveTavern, isDesktopApp, isOfficialDesktopApp, isDesktopTavernWindow, launcherPaths, readLinkTarget, statusPayload, validateTarget } from './lib/state.mjs'
 import { consumeProfileContinuation, initializeDefaultProfile, setDefaultProfile, startupSwitchMode } from './lib/startup-profile.mjs'
 
 /** Shared RPC channel owned by this plugin; the browser half calls it by name. */
 const CHANNEL = '/profile-bridge'
+const launcherVersion = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 const LOGO_PATH = `${CHANNEL}/logo.png`
+const OFFLINE_UPLOAD_PATH = `${CHANNEL}/offline-update-upload`
+const OFFLINE_UPLOAD_MAX_BYTES = 50 * 1024 * 1024
+const OFFLINE_UPLOAD_MAX_AGE_MS = 60 * 60 * 1000
+const UPLOAD_ID_RE = /^[0-9a-f-]{36}$/
 
 /** Control requests are tiny; anything larger is refused instead of buffered. */
 const BODY_LIMIT_BYTES = 64 * 1024
 
+function offlineUploadDir(paths) {
+  return join(paths.stateDir, 'offline-uploads')
+}
+
+async function sweepOfflineUploads(dir) {
+  const now = Date.now()
+  for (const name of await readdir(dir).catch(() => [])) {
+    const file = join(dir, name)
+    const info = await stat(file).catch(() => null)
+    if (info && now - info.mtimeMs > OFFLINE_UPLOAD_MAX_AGE_MS) {
+      await rm(file, { force: true }).catch(() => {})
+    }
+  }
+}
+
+async function receiveOfflineUpload(req, dir) {
+  await mkdir(dir, { recursive: true })
+  void sweepOfflineUploads(dir)
+  const id = randomUUID()
+  const file = join(dir, `${id}.zip`)
+  let size = 0
+  const meter = new Transform({
+    transform(chunk, _encoding, done) {
+      size += chunk.length
+      if (size > OFFLINE_UPLOAD_MAX_BYTES) {
+        done(Object.assign(new Error(`离线安装包不能超过 ${Math.round(OFFLINE_UPLOAD_MAX_BYTES / 1048576)} MB`), { code: 'payload-too-large' }))
+      } else {
+        done(null, chunk)
+      }
+    },
+  })
+  try {
+    await pipeline(req, meter, createWriteStream(file, { mode: 0o600 }))
+  } catch (error) {
+    await rm(file, { force: true }).catch(() => {})
+    throw error
+  }
+  if (!size) {
+    await rm(file, { force: true }).catch(() => {})
+    fail('bad-request', '上传的离线安装包是空的。')
+  }
+  return { id, size }
+}
+
+async function resolveOfflineUpload(dir, uploadId) {
+  const id = String(uploadId || '')
+  if (!UPLOAD_ID_RE.test(id)) fail('not-found', '上传的离线安装包不存在或已过期，请重新导入。')
+  const file = join(dir, `${id}.zip`)
+  const info = await stat(file).catch(() => null)
+  if (!info?.isFile()) fail('not-found', '上传的离线安装包不存在或已过期，请重新导入。')
+  return { file, remove: () => rm(file, { force: true }).catch(() => {}) }
+}
+
 const updateActions = new Map([
-  ['update-status', 'status'], ['check-update', 'check'],
+  ['update-status', 'status'], ['check-update', 'check'], ['set-update-source', 'setUpdateSource'],
   ['start-update', 'start'], ['cancel-update', 'cancel'], ['restart-desktop-update', 'restart'],
+  ['inspect-offline-update', 'inspectOffline'], ['start-offline-update', 'startOffline'],
 ])
 let installedUpdater
 
-async function runUpdate(method, paths) {
+async function dispatchUpdaterAction({ updater, method, paths, payload, canUpdate, next = false, installation = null }) {
+  if (method === 'inspectOffline') {
+    if (typeof updater.inspectOffline !== 'function') fail('update-unavailable', '当前酒馆版本不支持离线安装包预检，请先升级到支持离线升级的版本。')
+    const taken = await resolveOfflineUpload(offlineUploadDir(paths), payload?.uploadId)
+    try {
+      const inspection = await updater.inspectOffline(taken.file)
+      return { uploadId: payload.uploadId, inspection, canUpdate }
+    } catch (error) {
+      await taken.remove()
+      throw error
+    }
+  }
+  if (method === 'startOffline') {
+    if (typeof updater.startOffline !== 'function' || (next && typeof updater.inspectOffline !== 'function')) {
+      fail('update-unavailable', '当前酒馆版本不支持离线安装包升级。')
+    }
+    const taken = await resolveOfflineUpload(offlineUploadDir(paths), payload?.uploadId)
+    try {
+      if (next) {
+        const inspected = await updater.inspectOffline(taken.file)
+        if (!inspected.compatible) fail('incompatible', inspected.compatibilityReason || '当前宿主版本与该离线安装包不兼容。')
+        const scheduled = await runSwitch('install', paths, { confirmed: true, offlineArchive: taken.file }, installation)
+        return { ...(await updater.status()), canUpdate: false, scheduled }
+      }
+      return { ...await updater.startOffline(taken.file, { cleanupArchive: true }), canUpdate }
+    } catch (error) {
+      await taken.remove()
+      throw error
+    }
+  }
+  if (method === 'restart') {
+    if (next || !isOfficialDesktopApp()) fail('not-desktop', '请在官方 DeepSeek Harness 中重启应用。')
+    const current = await updater.status()
+    if (!current.awaitingDesktopExit) fail('update-not-ready', '新版尚未准备好，或当前更新已结束。')
+    const closesApp = await requestDesktopQuit({ pid: process.ppid, executable: process.execPath })
+    return { ...current, canUpdate, closesApp }
+  }
+  if (method === 'setUpdateSource') {
+    if (typeof updater.setUpdateSource !== 'function') fail('update-unavailable', '当前酒馆版本不支持切换更新源，请先更新到最新版。')
+    return { ...await updater.setUpdateSource(payload?.source), canUpdate }
+  }
+  if (next && method === 'start') {
+    let current = typeof updater.status === 'function' ? await updater.status() : null
+    if (!current || !['update-available', 'repair-required'].includes(current.phase)) current = await updater.check()
+    if (!['update-available', 'repair-required'].includes(current.phase)) return { ...current, canUpdate }
+    const scheduled = await runSwitch('install', paths, { confirmed: true, ...(current.updateSource ? { updateSource: current.updateSource } : {}) }, installation)
+    return { ...current, canUpdate: false, scheduled }
+  }
+  return { ...await updater[method](), canUpdate }
+}
+
+async function runUpdate(method, paths, payload) {
   const installation = inspectInstallation(paths)
   const next = paths.host === 'next'
   const original = paths.activeDir === join(paths.profilesDir, 'desktop')
@@ -38,7 +153,7 @@ async function runUpdate(method, paths) {
   // The Windows publisher needs the native desktop's exit gate to replace the running install.
   const standaloneWindows = !next && !desktopApp && process.platform === 'win32'
   const canUpdate = !standaloneWindows && (isActiveTavern(paths, installation) || (next && original))
-  if (['start', 'cancel', 'restart'].includes(method) && !canUpdate) {
+  if (['start', 'startOffline', 'cancel', 'restart'].includes(method) && !canUpdate) {
     if (standaloneWindows) fail('update-unavailable', '请打开官方 DeepSeek Harness，切换到酒馆并停止独立后台后，再在启动器中更新。')
     fail('update-unavailable', next ? '请在 NEXT 的原版 DSH 或酒馆配置中更新。' : '请先切换到 DSH 酒馆，再在启动器中更新。')
   }
@@ -58,20 +173,7 @@ async function runUpdate(method, paths) {
     service.catch(() => { if (installedUpdater?.service === service) installedUpdater = undefined })
   }
   const updater = await installedUpdater.service
-  if (method === 'restart') {
-    if (next || !isOfficialDesktopApp()) fail('not-desktop', '请在官方 DeepSeek Harness 中重启应用。')
-    const current = await updater.status()
-    if (!current.awaitingDesktopExit) fail('update-not-ready', '新版尚未准备好，或当前更新已结束。')
-    const closesApp = await requestDesktopQuit({ pid: process.ppid, executable: process.execPath })
-    return { ...current, canUpdate, closesApp }
-  }
-  if (next && method === 'start') {
-    const current = await updater.check()
-    if (!['update-available', 'repair-required'].includes(current.phase)) return { ...current, canUpdate }
-    const scheduled = await runSwitch('install', paths, { confirmed: true }, installation)
-    return { ...current, canUpdate: false, scheduled }
-  }
-  return { ...await updater[method](), canUpdate }
+  return dispatchUpdaterAction({ updater, method, paths, payload, canUpdate, next, installation })
 }
 
 /** Host services this plugin needs. */
@@ -101,13 +203,19 @@ async function runSwitch(mode, paths, payload, updateInstallation) {
   const management = ['relocate', 'uninstall'].includes(mode)
     ? validateInstallationRequest(paths, mode, request) : undefined
   const target = mode === 'link' ? validateTarget(paths, request.target) : undefined
+  if (mode === 'unlink' && (!readLinkTarget(paths.activeDir) || !originalBackup(paths.profilesDir, paths.stateDir))) {
+    fail('no-backup', '找不到当前切换对应的原版 desktop 备份，未安排重启。')
+  }
   const relaunch = next || mode === 'install' ? process.execPath : detectAppExe()
+  if (!relaunch) fail('no-app', '找不到 DeepSeek Harness，未安排重启。')
   if (!process.versions.electron || !process.send || process.ppid <= 1) {
     fail('not-desktop', '请在 DSH 桌面中执行此操作。')
   }
   // Snapshot before quitting: detached children lose a trustworthy parent once it exits.
   const ownership = await captureOwnedProcesses([process.pid, process.ppid])
-  const result = scheduleSwitch({ ...management, mode, host: paths.host, appDir: updateInstallation?.logicalAppDir,
+  const result = await scheduleSwitch({ ...management, mode, host: paths.host, appDir: updateInstallation?.logicalAppDir,
+    ...(typeof request.updateSource === 'string' && request.updateSource ? { updateSource: request.updateSource } : {}),
+    ...(typeof request.offlineArchive === 'string' && request.offlineArchive ? { offlineArchive: request.offlineArchive } : {}),
     home: paths.home, profilesRoot: management?.profilesRoot ?? paths.profilesDir, liveDir: management?.liveDir ?? paths.activeDir,
     activeName: paths.activeName, targetDir: target?.dir, stateDir: paths.stateDir,
     stamp: new Date().toISOString().replace(/[:.]/g, '-') + '-' + process.pid,
@@ -123,10 +231,10 @@ async function runSwitch(mode, paths, payload, updateInstallation) {
 }
 
 /** From the standalone DSH 酒馆 window: bring up (or start) the Desktop app, which runs the original DSH. */
-function openOriginal() {
+async function openOriginal() {
   const exe = detectAppExe()
   if (!exe) fail('no-app', '找不到 DeepSeek Harness，请手动打开它。')
-  relaunchApp(exe)
+  await once(relaunchApp(exe), 'spawn')
   return { opened: true }
 }
 
@@ -139,29 +247,33 @@ function openOriginal() {
 async function handleCall(ctx, endpoint, payload) {
   try {
     const paths = launcherPaths(ctx)
+    if (endpoint === 'status') {
+      const value = paths.host === 'cli'
+        ? { host: 'cli', updateSupported: Boolean(ctx.get?.('tavernApplicationUpdater')) }
+        : statusPayload(paths)
+      return { ok: true, value: { ...value, launcherVersion, nodeVersion: process.versions.node } }
+    }
     if (endpoint === 'achievements') {
       const sourceRoot = paths.host === 'cli' ? undefined : inspectInstallation(paths).appDir
       return { ok: true, value: await readAchievementLibrary(paths.home, { sourceRoot }) }
     }
     if (paths.host === 'cli') {
       const updater = ctx.get?.('tavernApplicationUpdater')
-      if (endpoint === 'status') return { ok: true, value: { host: 'cli', updateSupported: Boolean(updater) } }
       const method = updateActions.get(endpoint)
       if (!method || method === 'restart') fail('unsupported', '此操作仅适用于桌面宿主。')
       if (!updater) fail('update-unavailable', '酒馆更新服务尚未加载。')
-      return { ok: true, value: { ...await updater[method](), canUpdate: true } }
+      return { ok: true, value: await dispatchUpdaterAction({ updater, method, paths, payload, canUpdate: true }) }
     }
-    if (endpoint === 'status') return { ok: true, value: statusPayload(paths) }
     if (endpoint === 'set-default') {
       if (paths.host === 'next' || !isOfficialDesktopApp() || basename(paths.activeDir) !== 'desktop') fail('not-desktop', '请在官方桌面中设置默认配置。')
       if (payload?.profile === 'tavern') validateTarget(paths, 'tavern')
       return { ok: true, value: setDefaultProfile(paths.home, payload?.profile) }
     }
     if (endpoint === 'restart-update') return { ok: true, value: confirmNextUpdate(paths, payload?.stamp) }
-    if (updateActions.has(endpoint)) return { ok: true, value: await runUpdate(updateActions.get(endpoint), paths) }
+    if (updateActions.has(endpoint)) return { ok: true, value: await runUpdate(updateActions.get(endpoint), paths, payload) }
     if (['link', 'unlink', 'install', 'relocate', 'uninstall'].includes(endpoint)) return { ok: true, value: await runSwitch(endpoint, paths, payload) }
     if (endpoint === 'shortcut' && paths.host !== 'next') return { ok: true, value: createTavernShortcut({ paths }) }
-    if (endpoint === 'openOriginal') return { ok: true, value: openOriginal() }
+    if (endpoint === 'openOriginal') return { ok: true, value: await openOriginal() }
     fail('not-found', `Unknown endpoint ${JSON.stringify(endpoint)}.`)
   } catch (error) {
     return {
@@ -185,27 +297,34 @@ async function handleCall(ctx, endpoint, payload) {
  * profile surgery a local operation.
  * @param {import('@deepseek-ai/cordis').Context} ctx - host context.
  * @param {import('node:http').IncomingMessage} req - incoming request.
- * @returns {401 | 403 | undefined} rejection status, or undefined to proceed.
+ * @returns {401 | 403 | 503 | undefined} rejection status, or undefined to proceed.
  */
 function rejectRequest(ctx, req, peer) {
-  if (peer !== undefined) return peer?.signal?.aborted ? 401 : undefined
+  if (peer !== undefined) {
+    if (peer.signal?.aborted) return 401
+    if (peer.principal && peer.principal.kind !== 'owner') return 403
+    return undefined
+  }
+  let connection
   try {
-    if (typeof ctx.connection?.requestRejection === 'function') {
-      return ctx.connection.requestRejection({ headers: req.headers })
+    connection = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection
+    if (typeof connection?.requestRejection === 'function') {
+      return connection.requestRejection({ headers: req.headers })
     }
-    const auth = ctx.get?.('connection.authentication')
+    const auth = ctx?.get?.('connection.authentication')
     if (auth && typeof auth.authenticate === 'function') {
-      if (typeof ctx.connection?.isTrustedRequest === 'function' && !ctx.connection.isTrustedRequest({ headers: req.headers })) return 403
+      if (typeof connection?.isTrustedRequest === 'function' && !connection.isTrustedRequest({ headers: req.headers })) return 403
       const admission = auth.authenticate({ headers: req.headers })
       return admission && 'rejection' in admission ? admission.rejection : undefined
     }
-    if (typeof ctx.connection?.admit === 'function') {
-      const admission = ctx.connection.admit({ headers: req.headers })
+    if (typeof connection?.admit === 'function') {
+      const admission = connection.admit({ headers: req.headers })
       return admission && 'rejection' in admission ? admission.rejection : undefined
     }
   } catch {
     /* fall through to the local rule */
   }
+  if (connection !== undefined) return 503
   const host = String(req.headers.host ?? '').replace(/:\d+$/u, '').replace(/^\[|\]$/gu, '')
   return host === '127.0.0.1' || host === 'localhost' || host === '::1' ? undefined : 403
 }
@@ -258,8 +377,8 @@ export function apply(ctx) {
     Promise.resolve().then(async () => {
       const link = readLinkTarget(paths.activeDir)
       const current = link ? basename(link) : 'desktop'
-      const preferred = initializeDefaultProfile(paths.home, current)
       const continued = consumeProfileContinuation(paths.home, current)
+      const preferred = initializeDefaultProfile(paths.home, current)
       const mode = continued ? undefined : startupSwitchMode(current, preferred)
       if (mode) await runSwitch(mode, paths, { target: 'tavern' })
     }).catch(error => ctx.logger?.warn?.(`默认配置未能应用：${error.message}`))
@@ -287,6 +406,33 @@ export function apply(ctx) {
     }), 'profile-bridge: ' + filename)
   }
 
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: OFFLINE_UPLOAD_PATH,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      try {
+        const rejection = rejectRequest(ctx, req, peer)
+        if (rejection !== undefined) {
+          res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end(rejection === 401 ? 'unauthorized' : rejection === 503 ? 'service unavailable' : 'forbidden')
+          return
+        }
+        if (req.method !== 'POST') {
+          res.writeHead(405, { allow: 'POST', 'content-type': 'text/plain; charset=utf-8' })
+          res.end('method not allowed')
+          return
+        }
+        const upload = await receiveOfflineUpload(req, offlineUploadDir(launcherPaths(ctx)))
+        sendJson(res, 200, { ok: true, uploadId: upload.id, size: upload.size })
+      } catch (error) {
+        const status = error?.code === 'payload-too-large' ? 413 : 400
+        if (!res.headersSent) sendJson(res, status, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        else res.destroy()
+      }
+    },
+  }), 'profile-bridge: offline update upload')
+
   // Preferred: the Connection service's own channel registry (it also applies the
   // browser-trust fence and session authentication).
   try {
@@ -307,7 +453,7 @@ export function apply(ctx) {
         const rejection = rejectRequest(ctx, req, peer)
         if (rejection !== undefined) {
           res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8' })
-          res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
+          res.end(rejection === 401 ? 'unauthorized' : rejection === 503 ? 'service unavailable' : 'forbidden')
           return
         }
         if (req.method !== 'POST') {

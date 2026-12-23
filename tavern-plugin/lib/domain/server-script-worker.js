@@ -7,7 +7,10 @@
 // run in its VM context and module scripts through vm.SourceTextModule.
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
-import { JSDOM, VirtualConsole } from 'jsdom'
+import { createTemplateHistoryPipeClient } from './template-history-pipe.js'
+
+// The service resolves jsdom and passes its entry URL: this process has no NODE_OPTIONS, so it cannot rely on its own resolution.
+const { JSDOM, VirtualConsole } = await import(process.argv[2])
 
 const ORIGIN = 'http://tavern.invalid'
 const clientUrl = new URL('../client.js', import.meta.url)
@@ -108,6 +111,31 @@ function reportScriptError(window, error, filename) {
 }
 
 // ---- Sandbox iframe emulation ---------------------------------------------------
+const readHelperHistory = createTemplateHistoryPipeClient()
+
+function installHelperHistory(frame) {
+  // Keep the callable and its results in the frame realm. Only JSON crosses
+  // into the dedicated read-only pipe, including when a read fails.
+  const install = vm.compileFunction(`
+    "use strict";
+    Object.defineProperty(window, "__dshTavernReadHelperHistory", {
+      value(token, messageId) {
+        if (typeof token !== 'string' || !Number.isSafeInteger(messageId)) throw new Error('Invalid history request');
+        const reply = JSON.parse(read(token, messageId));
+        if (reply.error) throw new Error(reply.error);
+        return reply.result;
+      }
+    });
+  `, ['read'], { parsingContext: frame.getInternalVMContext() })
+  install((token, messageId) => {
+    try {
+      if (typeof token !== 'string' || token.length > 4096 || !Number.isSafeInteger(messageId)) throw new Error('Invalid history request')
+      return JSON.stringify({ result: readHelperHistory({ token, messageId }) })
+    }
+    catch { return '{"error":"History unavailable; refresh the session"}' }
+  })
+}
+
 function messageEvent(window, data, source) {
   const event = new window.MessageEvent('message', { data })
   Object.defineProperty(event, 'source', { value: source })
@@ -151,6 +179,7 @@ function createHeadlessFrame(hostWindow, virtualConsole) {
       }, { capture: true, once: true })
     })
     installWindowBasics(w)
+    installHelperHistory(frame)
     Object.defineProperty(w, 'parent', { value: proxyParent, configurable: true })
     try { Object.defineProperty(w, 'top', { value: proxyParent, configurable: true }) } catch {}
     Object.defineProperty(w, 'frameElement', { get: () => element.sandbox ? null : element, configurable: true })
@@ -284,19 +313,37 @@ async function start(sessionId) {
     subagentAddress: () => null
   }
   const transition = { getSnapshot: () => null, subscribe: () => () => {} }
+  // Share the browser's view protocol. A worker owns one game and its view can
+  // name a large worldbook without copying its entries into every refresh.
+  const beginViewRead = exports.createSessionViewReader(1)
   async function readView(id, request) {
     const load = async args => {
-      const response = await w.fetch('/api/dsh-tavern/getSession', { method: 'POST', body: JSON.stringify({ sessionId: id, ...args }), signal: request?.signal })
-      if (!response.ok) throw new Error('读取会话失败（HTTP ' + response.status + '）')
-      const result = await response.json()
-      if (!result.ok) throw new Error(result.error || '读取会话失败')
-      return result
+      const signal = request?.signal
+      signal?.throwIfAborted()
+      const read = beginViewRead(id)
+      signal?.addEventListener('abort', read.release, { once: true })
+      try {
+        const response = await w.fetch('/api/dsh-tavern/getSession', {
+          method: 'POST', signal, body: JSON.stringify({
+            sessionId: id, viewSync: 1, viewCursor: read.cursor, resourceSync: 1, helperWorldbookSync: 1, ...args
+          })
+        })
+        signal?.throwIfAborted()
+        if (!response.ok) throw new Error('读取会话失败（HTTP ' + response.status + '）')
+        const result = await response.json()
+        if (!result.ok) throw new Error(result.error || '读取会话失败')
+        signal?.throwIfAborted()
+        return read.accept(result)
+      } finally {
+        signal?.removeEventListener('abort', read.release)
+        read.release()
+      }
     }
-    const result = await load({ openingWindow: 1, viewSync: 1 })
+    const result = await load({ openingWindow: 1 })
     const view = result.view
     if (view && !view.historyWindow?.onDemand && !view.tavernHelper?.historyAccess
       && (view.historyWindow || view.tavernHelper?.messagesPending)) return load({ fullView: true })
-    return result.view && result.view.historyWindow ? { ...result, view: exports.expandTavernOpeningWindow(result.view) } : result
+    return result
   }
   const liveView = exports.createLiveTavernViewModule({ deduplicateViews: true, loadTimeoutMs: 30000, cacheRetentionMs: 600000, timeoutRetryDelayMs: 5000, load: readView, shouldPoll: () => false, pollWhileBusy: false })
   const signals = {

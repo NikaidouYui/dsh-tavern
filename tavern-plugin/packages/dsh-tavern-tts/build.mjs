@@ -23,11 +23,14 @@ function visit(dir, relative = '') {
 emit(join(root,'src/shared/voice-schema.js'), readFileSync(join(root,'../dsh-presentation-protocol/src/voice-schema.js'),'utf8'))
 emit(join(root,'src/shared/voice-cues.cjs'), '// Generated from dsh-presentation-protocol by build.mjs; do not edit.\n' + readFileSync(join(root,'../dsh-presentation-protocol/src/voice-cues.cjs'),'utf8'))
 emit(join(root,'src/shared/tts-messages.cjs'), '// Generated from dsh-presentation-protocol by build.mjs; do not edit.\n' + readFileSync(join(root,'../dsh-presentation-protocol/src/tts-messages.cjs'),'utf8'))
-for (const name of ['native-settings.js', 'settings-migration.js']) {
+for (const name of ['native-settings.js']) {
   emit(join(root, 'src/shared', name), '// Generated from Tavern host settings by build.mjs; do not edit.\n' +
     readFileSync(join(root, '../../lib', name), 'utf8'))
 }
 emit(join(root, 'src/shared/request-origin.js'), '// Generated from Tavern host HTTP routes by build.mjs; do not edit.\n' +
   readFileSync(join(root, '../../lib/http/request-origin.js'), 'utf8'))
+emit(join(root, 'src/shared/process-directory-lock.js'), '// Generated from Tavern process lock by build.mjs; do not edit.\n' +
+  readFileSync(join(root, '../../lib/process-directory-lock.js'), 'utf8'))
 emit(join(root,'src/shared/pcm-loudness.cjs'), '// Generated from Tavern shared/pcm-loudness.cjs; do not edit.\n' + readFileSync(join(root,'../../shared/pcm-loudness.cjs'),'utf8'))
+emit(join(root,'src/shared/gemini-catalogue.js'), '// Generated from dsh-tavern-image-bundled by build.mjs; do not edit.\n' + readFileSync(join(root,'../dsh-tavern-image-bundled/lib/gemini-catalogue.js'),'utf8'))
 visit(join(root,'src'))

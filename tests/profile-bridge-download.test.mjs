@@ -89,15 +89,68 @@ test('older runtimes use curl through the explicit proxy and report proxy HTTP e
     socket.end('HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
   })
   await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise(resolve => proxy.close(resolve)))
+  t.after(() => new Promise(resolve => { proxy.closeAllConnections(); proxy.close(resolve) }))
   const result = await runInstaller(t, `
     import http from 'node:http'
     http.setGlobalProxyFromEnv = undefined
   `, { HTTPS_PROXY: `http://user:secret@127.0.0.1:${proxy.address().port}` })
   assert.equal(result.code, 1)
   assert.match(result.result.message, /无法获取可用的酒馆安装脚本.*复制诊断日志/)
-  assert.deepEqual(requests, ['cdn.jsdelivr.net:443', 'raw.githubusercontent.com:443', 'fastly.jsdelivr.net:443', 'gcore.jsdelivr.net:443'])
+  assert.deepEqual(requests, ['raw.githubusercontent.com:443', 'flizzywine.github.io:443', 'cdn.jsdelivr.net:443', 'fastly.jsdelivr.net:443', 'gcore.jsdelivr.net:443'])
   assert.equal(result.log.match(/HTTP 407/g)?.length, 4)
   assert.doesNotMatch(result.log, /secret/)
   assert.equal(result.transcript, '')
+})
+
+test('installer-download fetches raw.githubusercontent.com from runtime-archive-main and worker surfaces failure tail', async t => {
+  const downloadSource = await readFile(new URL('../tavern-plugin/packages/dsh-tavern/lib/installer-download.mjs', import.meta.url), 'utf8')
+  assert.match(downloadSource, /raw\.githubusercontent\.com\/\$\{REPOSITORY\}\/runtime-archive-main\//)
+  const result = await runInstaller(t, `
+    globalThis.fetch = async url => {
+      if (String(url).endsWith('install.ps1')) {
+        return new Response('\\uFEFF# DSH_TAVERN_INSTALL_INACTIVE\\nWrite-Output "DSH_STATUS installing"\\n[Console]::Error.WriteLine("FATAL: EACCES permission denied on /app/node_modules")\\nexit 42\\n', { status: 200 })
+      }
+      if (String(url).endsWith('install.sh')) {
+        return new Response('\\uFEFF#!/bin/sh\\n# DSH_TAVERN_INSTALL_INACTIVE\\necho "DSH_STATUS installing"\\necho "FATAL: EACCES permission denied on /app/node_modules" >&2\\nexit 42\\n', { status: 200 })
+      }
+      return new Response('', { status: 404 })
+    }
+  `)
+  assert.equal(result.code, 1)
+  assert.match(result.result.message, /42/)
+  assert.match(result.result.message, /EACCES permission denied/)
+})
+
+test('installer-download honors DSH_TAVERN_UPDATE_SOURCE=github (skips CDN) and uses dist pointer on CDN fallback', async t => {
+  const githubOnly = await runInstaller(t, `
+    const seen = []
+    globalThis.fetch = async url => {
+      seen.push(String(url))
+      return new Response('unavailable', { status: 503 })
+    }
+    process.on('beforeExit', () => {
+      if (seen.some(u => u.includes('jsdelivr') || u.includes('github.io'))) {
+        throw new Error('unexpected CDN or pointer call: ' + seen.join(', '))
+      }
+    })
+  `, { DSH_TAVERN_UPDATE_SOURCE: 'github' })
+  assert.equal(githubOnly.code, 1)
+  assert.match(githubOnly.result.message, /GitHub 直连获取安装脚本失败/)
+
+  const distCommit = 'c'.repeat(40)
+  const pinnedFallback = await runInstaller(t, `
+    globalThis.fetch = async url => {
+      const href = String(url)
+      if (href.includes('raw.githubusercontent.com')) return new Response('blocked', { status: 503 })
+      if (href.includes('dist-latest.json')) return Response.json({ distCommit: ${JSON.stringify(distCommit)} })
+      if (href.includes('@' + ${JSON.stringify(distCommit)} + '/')) {
+        return new Response(process.platform === 'win32'
+          ? '# DSH_TAVERN_INSTALL_INACTIVE\\nWrite-Output "pinned-ok"'
+          : '# DSH_TAVERN_INSTALL_INACTIVE\\necho "pinned-ok"')
+      }
+      throw new Error('should not fall back to mutable branch when pinned CDN succeeds: ' + href)
+    }
+  `)
+  assert.equal(pinnedFallback.code, 0, pinnedFallback.log)
+  assert.equal(pinnedFallback.transcript.trim(), 'pinned-ok')
 })

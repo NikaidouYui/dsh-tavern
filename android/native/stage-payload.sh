@@ -45,7 +45,8 @@ find "$NM" "$H/profiles" -mindepth 1 -maxdepth 6 -type d \
   ! -name 'dsh-win32-process' \
   -path '*node_modules*' -prune -exec rm -rf {} +
 # node-pty 的各平台 prebuild（酒馆关了终端，不会加载）。
-rm -rf "$NM/node-pty/prebuilds"
+# libreoffice-kit 的 darwin/win32 frame-forwarding prebuild（目录名不含前导 -，需单独清理）。
+rm -rf "$NM/node-pty/prebuilds" "$NM/@deepseek-ai/libreoffice-kit/frame-forwarding/prebuilds"
 # Termux 包里与运行无关的部分。
 rm -rf "$STAGE/usr/include" "$STAGE/usr/share/doc" "$STAGE/usr/share/man" "$STAGE/usr/lib/node_modules/npm" "$STAGE/usr/lib/node_modules/corepack" "$STAGE/usr/lib/cmake" "$STAGE/usr/lib/pkgconfig"
 
@@ -64,7 +65,144 @@ mkdir -p "$STAGE/usr/lib/dsh-android"
 cp -f "$HERE/shims/android-preload.cjs" "$STAGE/usr/lib/dsh-android/preload.cjs"
 # 源码热更新工具：放在 usr（只随 APK 更新），不受热更新替换 src 的影响。
 cp -f "$HERE/shims/source-update.mjs" "$STAGE/usr/lib/dsh-android/source-update.mjs"
+cp -f "$HERE/shims/agy-link-patch.mjs" "$STAGE/usr/lib/dsh-android/agy-link-patch.mjs"
 cp -f "$STAGE/src/bin/download.cjs" "$STAGE/usr/lib/dsh-android/download.cjs"
+
+# 2-agy) WITH_AGY=1：内置 CA 证书包，并将 dsh-agy-link 安装到独立目录 <root>/agy-link（供 APK 内热更新，
+#        profile 通过相对 link:../../../../agy-link 引用，避免酒馆热更新时被 pnpm 覆盖或误删）。
+if [ "${WITH_AGY:-0}" = 1 ]; then
+  CA_SRC=${PAYLOAD_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+  [ -f "$CA_SRC" ] || { echo "WITH_AGY=1 找不到 CA 证书包：$CA_SRC（可用 PAYLOAD_CA_BUNDLE 指定）" >&2; exit 1; }
+  cp -f "$CA_SRC" "$STAGE/usr/lib/dsh-android/cacert.pem"
+  P="$H/profiles/tavern"
+  AGY_REPO=${DSH_AGY_LINK_REPO:-bigmalove/dsh-agy-link}
+  AGY_BRANCH=${DSH_AGY_LINK_BRANCH:-main}
+  AGY_DST="$STAGE/agy-link"
+  AGY_REV=""
+  AGY_SEQ=${PAYLOAD_AGY_SEQUENCE:-0}
+  rm -rf "$AGY_DST"
+  mkdir -p "$AGY_DST"
+  if [ -n "${DSH_AGY_LINK_DIR:-}" ]; then
+    AGY_SRC=$(realpath "$DSH_AGY_LINK_DIR")
+    [ -f "$AGY_SRC/package.json" ] || { echo "DSH_AGY_LINK_DIR 缺少 package.json：$AGY_SRC" >&2; exit 1; }
+    [ -f "$AGY_SRC/dist/index.js" ] || { echo "DSH_AGY_LINK_DIR 缺少 dist/index.js（请先运行 npm run build）：$AGY_SRC" >&2; exit 1; }
+    AGY_REV=$(git -C "$AGY_SRC" rev-parse HEAD 2>/dev/null || echo "")
+    python3 - "$AGY_SRC" "$AGY_DST" <<'PY'
+import os, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+for rel in ('package.json', 'cordis.patch.yml', 'LICENSE', 'dist', 'assets', 'locale'):
+    s = os.path.join(src, rel)
+    if not os.path.exists(s):
+        continue
+    d = os.path.join(dst, rel)
+    if os.path.isdir(s):
+        shutil.copytree(
+            s, d, symlinks=False, dirs_exist_ok=True,
+            ignore=lambda _dir, names: [n for n in names if n.endswith('.d.ts') or n.endswith('.map')],
+        )
+    else:
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        shutil.copy2(s, d)
+PY
+    echo "dsh-agy-link：已从本地目录打包 $AGY_SRC"
+  elif [ -n "${DSH_AGY_LINK_SPEC:-}" ]; then
+    AGY_TMP=$(mktemp -d)
+    NPM_REGISTRY=${DSH_AGY_NPM_REGISTRY:-https://registry.npmjs.org} python3 "$HERE/fetch-npm-packages.py" "$AGY_TMP" "dsh-agy-link@$DSH_AGY_LINK_SPEC"
+    cp -a "$AGY_TMP/dsh-agy-link/." "$AGY_DST/"
+    mkdir -p "$AGY_DST/node_modules"
+    for dep in "$AGY_TMP"/*; do
+      [ -e "$dep" ] || continue
+      base=$(basename "$dep")
+      [ "$base" = "dsh-agy-link" ] && continue
+      cp -a "$dep" "$AGY_DST/node_modules/$base"
+    done
+    rm -rf "$AGY_TMP"
+    echo "dsh-agy-link：已从 npm 打包 dsh-agy-link@$DSH_AGY_LINK_SPEC"
+  else
+    AGY_META=$(node --input-type=module - "$HERE/shims/source-update.mjs" "$AGY_DST" "$AGY_REPO" "$AGY_BRANCH" <<'JS'
+import { createHash } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
+const [modPath, dest, repo, branch] = process.argv.slice(2)
+const { agyEndpoints, readLatestAgyManifest, extractTarGz } = await import(pathToFileURL(modPath).href)
+const urls = agyEndpoints({ repo, branch })
+const { manifest } = await readLatestAgyManifest(urls)
+const expectedSha = String(manifest.archive.sha256).toLowerCase()
+const expectedSize = Number(manifest.archive.size)
+let buf = null
+const errs = []
+for (const url of urls.archiveUrls(manifest.archive)) {
+  try {
+    const res = await fetch(url, { cache: 'no-store', redirect: 'follow', signal: AbortSignal.timeout(60000) })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const data = Buffer.from(await res.arrayBuffer())
+    if (expectedSize > 0 && data.length !== expectedSize) throw new Error(`size ${data.length} != ${expectedSize}`)
+    const sha = createHash('sha256').update(data).digest('hex')
+    if (sha !== expectedSha) throw new Error(`sha256 ${sha} != ${expectedSha}`)
+    buf = data
+    break
+  } catch (err) {
+    errs.push(`${url}: ${err?.message || err}`)
+  }
+}
+if (!buf) throw new Error(`无法下载 dsh-agy-link 分发包（${errs.join('；')}）；也可设置 DSH_AGY_LINK_DIR 从本地目录打包`)
+await extractTarGz(buf, dest)
+console.log(`${manifest.revision} ${manifest.releaseSequence}`)
+JS
+    )
+    AGY_REV=$(echo "$AGY_META" | awk '{print $1}')
+    AGY_SEQ=$(echo "$AGY_META" | awk '{print $2}')
+    echo "dsh-agy-link：已从 $AGY_REPO ($AGY_BRANCH #$AGY_SEQ) 打包"
+  fi
+  AGY_DEPS=$(python3 - "$AGY_DST/package.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding='utf-8'))
+for dep, spec in (doc.get('dependencies') or {}).items():
+    print(f'{dep}@{spec}')
+PY
+  )
+  if [ -n "$AGY_DEPS" ]; then
+    mapfile -t agy_dep_specs <<< "$AGY_DEPS"
+    mkdir -p "$AGY_DST/node_modules"
+    NPM_REGISTRY=${DSH_AGY_NPM_REGISTRY:-https://registry.npmmirror.com} python3 "$HERE/fetch-npm-packages.py" "$AGY_DST/node_modules" "${agy_dep_specs[@]}"
+  fi
+  node "$HERE/shims/agy-link-patch.mjs" "$AGY_DST"
+  AGY_VER=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$AGY_DST/package.json")
+  AGY_DEPS_FP=$(node "$HERE/shims/source-update.mjs" agy-deps-fingerprint "$AGY_DST")
+  python3 - "$AGY_DST/.agy-link-source.json" "$OUT/payload-agy-link.json" "$AGY_REPO" "$AGY_BRANCH" "$AGY_REV" "$AGY_SEQ" "$AGY_VER" "$AGY_DEPS_FP" <<'PY'
+import json, sys
+dst, out, repo, branch, rev, seq, ver, fp = sys.argv[1:9]
+doc = {
+    'repo': repo,
+    'branch': branch,
+    'revision': rev,
+    'sequence': int(seq) if str(seq).isdigit() else 0,
+    'version': ver,
+    'depsFingerprint': fp,
+    'from': 'apk',
+}
+text = json.dumps(doc, indent=2, ensure_ascii=False) + '\n'
+open(dst, 'w', encoding='utf-8').write(text)
+open(out, 'w', encoding='utf-8').write(text)
+PY
+  mkdir -p "$P/node_modules"
+  rm -rf "$P/node_modules/dsh-agy-link"
+  ln -s ../../../../../agy-link "$P/node_modules/dsh-agy-link"
+  python3 - "$P/package.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+doc = json.load(open(path, encoding='utf-8'))
+doc.setdefault('dependencies', {})['dsh-agy-link'] = 'link:../../../../agy-link'
+# 启动页默认关闭 dsh-agy-link：打包时只保留依赖与软链接，不默认加入 bundles；
+# 由 TavernService.syncAgyProfileBundle() 在启动时按开关决定是否启用。
+bundles = doc.setdefault('dsh', {}).setdefault('profile', {}).get('bundles') or []
+if 'dsh-agy-link' in bundles:
+    doc['dsh']['profile']['bundles'] = [x for x in bundles if x != 'dsh-agy-link']
+managed = (doc.get('dshTavern') or {}).get('managedBundles')
+if isinstance(managed, list) and 'dsh-agy-link' in managed:
+    doc['dshTavern']['managedBundles'] = [x for x in managed if x != 'dsh-agy-link']
+json.dump(doc, open(path, 'w', encoding='utf-8'), indent=2, ensure_ascii=False)
+PY
+fi
 
 # 2a) 应用内依赖更新用的 pnpm：与打包时装 node_modules 的版本一致，否则 pnpm 会判定布局不同、整体重装。
 PNPM_VERSION=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["packageManager"].split("@")[1])' "$H/profiles/tavern/node_modules/.modules.yaml")
@@ -83,6 +221,7 @@ META=$(mktemp -d)
 mkdir -p "$META/home/.dsh-tavern/profiles" "$STAGE/pnpm-cache"
 cp -a "$H/profiles/tavern" "$META/home/.dsh-tavern/profiles/tavern"; rm -rf "$META/home/.dsh-tavern/profiles/tavern/node_modules"
 ln -s "$STAGE/src" "$META/src"
+[ -d "$STAGE/agy-link" ] && ln -s "$STAGE/agy-link" "$META/agy-link"
 mkdir -p "$META/plugin/packages"
 cp "$STAGE/src/tavern-plugin/package.json" "$META/plugin/"; [ -f "$STAGE/src/tavern-plugin/pnpm-workspace.yaml" ] && cp "$STAGE/src/tavern-plugin/pnpm-workspace.yaml" "$META/plugin/"
 for d in "$STAGE"/src/tavern-plugin/packages/*/; do [ -f "$d/package.json" ] || continue; mkdir -p "$META/plugin/packages/$(basename "$d")"; cp "$d/package.json" "$META/plugin/packages/$(basename "$d")/"; done
@@ -131,6 +270,40 @@ VER=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])
 printf '{"revision":"%s","sequence":%s,"version":"%s","fingerprint":"%s","branch":"%s","from":"apk"}\n' \
   "$REV" "$SEQ" "$VER" "$FP" "${PAYLOAD_SOURCE_BRANCH:-main}" > "$STAGE/src/.native-source.json"
 cp "$STAGE/src/.native-source.json" "$OUT/payload-source.json"
+
+# 3c) 多槽位 DSH 运行时布局：内置运行时落盘到 runtimes/<version>/runtime，
+#     home/.dsh-tavern/runtime 通过相对软链接指向当前激活槽位，方便 APK 内按需下载与离线切换其他 DSH 版本。
+DSH_VER=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$H/runtime/lib/node_modules/@deepseek-ai/dsh/package.json")
+DSH_MIN_NODE=$(python3 - "$HERE/fetch-termux-node.py" "$DSH_VER" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('ftn', sys.argv[1])
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+print(mod.active_node_requirement(sys.argv[2]).get('minNodeVersion', '24.9.0'))
+PY
+)
+mkdir -p "$STAGE/runtimes/$DSH_VER"
+mv "$H/runtime" "$STAGE/runtimes/$DSH_VER/runtime"
+ln -s "../../runtimes/$DSH_VER/runtime" "$H/runtime"
+RT_UNPACKED=$(du -sb "$STAGE/runtimes/$DSH_VER/runtime" | awk '{print $1}')
+python3 - "$STAGE/runtimes/$DSH_VER/.runtime-meta.json" "$STAGE/active-runtime.json" "$OUT/payload-runtime.json" "$DSH_VER" "$DSH_MIN_NODE" "$RT_UNPACKED" <<'PY'
+import datetime, json, sys
+meta_path, active_path, out_path, ver, min_node, unpacked = sys.argv[1:7]
+meta = {
+    'id': ver,
+    'version': ver,
+    'label': f'DSH {ver}',
+    'channel': 'stable',
+    'minNodeVersion': min_node,
+    'unpackedSize': int(unpacked),
+    'from': 'apk',
+    'builtAt': datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z'),
+}
+text = json.dumps(meta, indent=2, ensure_ascii=False) + '\n'
+open(meta_path, 'w', encoding='utf-8').write(text)
+open(out_path, 'w', encoding='utf-8').write(text)
+active = {'active': ver, 'bundled': ver}
+open(active_path, 'w', encoding='utf-8').write(json.dumps(active, indent=2, ensure_ascii=False) + '\n')
+PY
 
 # 4) 设备侧启动脚本。
 cat > "$STAGE/run.sh" <<EOF

@@ -33,6 +33,7 @@
 			const headerTools = [];
 			const modeLaunchers = new Map();
 			const scriptReaderExtensions = [];
+			const variableReceiptSummaries = [];
 			// Latest reply per session, fed by the observer in the composer dock (reply-observer.js):
 			// the card workbench has no transcript in Tavern's session view, so DSH's own Chat
 			// snapshot (running step blocks + finalized nodes) is the source for every mode.
@@ -42,6 +43,8 @@
 			const replyPresenterFailures = new Map();
 			const replyPresenterDisabled = new Set();
 			const stageViewWarnedOwners = new Set();
+			// packAssetUrl misses already reported in the console (plugin + reference).
+			const packAssetMisses = new Set();
 			// Work status (apiVersion 7): what a game is doing right now, for plugins such as a
 			// companion pet. One shared record per session, fed by Tavern's live view and the
 			// reply observer; success is a short pulse after a busy turn settles.
@@ -70,6 +73,13 @@
 			function owned(service, register, label) {
 				const ctx = service && service.ctx;
 				return ctx && typeof ctx.effect === "function" ? ctx.effect(register, label) : register();
+			}
+			// Bind only the advertised methods, using the registering plugin's Cordis scope.
+			function pluginCapabilities(ui) {
+				return Object.freeze({
+					assets: Object.freeze({pluginUrl: service.assetUrl.bind(ui), packUrl: service.packAssetUrl.bind(ui)}),
+					store: Object.freeze({readPlugin: service.readPluginData.bind(ui), savePlugin: service.savePluginData.bind(ui)})
+				});
 			}
 			function addTo(list, entry) {
 				list.push(entry);
@@ -450,10 +460,28 @@
 
 			const service = {
 				ctx: undefined,
-				apiVersion: 11,
-				// Tavern's own controls (apiVersion 9), so a plugin's UI looks and behaves like Tavern's: Slider, Segmented,
-				// Switch, SearchBox, Icon (Tavern's icon names), Spinner, EmptyState. Same props as Tavern uses (inline-field.js).
-				get components() { return Object.freeze({ Slider: Slider, Segmented: Segmented, Switch: Switch, SearchBox: SearchBox, Icon: Icon, Spinner: Spinner, EmptyState: EmptyState }); },
+				apiVersion: 13,
+				// Tavern's own controls (apiVersion 9+, extended in UI Architecture Phase 3), so a plugin's UI looks and behaves
+				// like Tavern's without copying CSS: Slider, Segmented, Switch, SearchBox, Icon, Spinner, EmptyState,
+				// DecisionModelField, plus canonical Button, Badge, Tabs, FieldRow, Section and placeFloating.
+				get components() {
+					return Object.freeze({
+						Slider: Slider,
+						Segmented: Segmented,
+						Switch: Switch,
+						SearchBox: SearchBox,
+						Icon: Icon,
+						Spinner: Spinner,
+						EmptyState: EmptyState,
+						DecisionModelField: DecisionModelField,
+						Button: DshButton,
+						Badge: DshBadge,
+						Tabs: DshTabs,
+						FieldRow: DshFieldRow,
+						Section: DshSection,
+						placeFloating: placeFloating,
+					});
+				},
 				// A small tool in a game's header (apiVersion 9), beside the music player: render({ gameId, menu }) returns
 				// React; on a phone the header folds into the ⋯ menu, where render runs with menu: true and draws a menu row.
 				registerHeaderTool(input) {
@@ -509,10 +537,10 @@
 					if (!input || !/^[a-z][a-z0-9._-]{0,63}$/.test(input.name) || typeof input.render !== 'function') throw new Error((globalThis.__dshTavernT?.("pluginExtensions.5950da22") ?? "玩法界面需要 name 和 render"));
 					const stage = input.presentation === 'stage' ? input.stage : null;
 					if (input.presentation === 'stage' && (!stage || typeof stage.scene !== 'function' || (stage.hud !== undefined && typeof stage.hud !== 'function'))) throw new Error((globalThis.__dshTavernT?.("pluginExtensions.0e67edba") ?? "舞台玩法界面需要 stage.scene 函数（stage.hud 可选，须为函数）"));
-					const owner = ownerOf(this), key = owner + ':' + input.name;
+					const owner = ownerOf(this), key = owner + ':' + input.name, capabilities = pluginCapabilities(this);
 					return owned(this, function () {
 						if (gameModeViews.has(key)) throw new Error((globalThis.__dshTavernT?.("pluginExtensions.19910c0e") ?? "玩法界面已注册"));
-						gameModeViews.set(key, { owner: owner, render: input.render, page: input.presentation === 'page' || !!stage, stage: stage ? { scene: stage.scene, hud: stage.hud || null } : null, lobby: typeof input.lobby === 'function' ? input.lobby : null }); changed();
+						gameModeViews.set(key, { owner: owner, capabilities, render: input.render, page: input.presentation === 'page' || !!stage, stage: stage ? { scene: stage.scene, hud: stage.hud || null } : null, lobby: typeof input.lobby === 'function' ? input.lobby : null }); changed();
 						return function () { gameModeViews.delete(key); changed(); };
 					}, 'tavernUi.registerGameModeView()');
 				},
@@ -526,7 +554,7 @@
 				registerIllustrator(input) {
 					if (!input || !Array.isArray(input.kinds) || !input.kinds.length || input.kinds.some(function (kind) { return typeof kind !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,63}$/.test(kind); })) throw new TypeError((globalThis.__dshTavernT?.("pluginExtensions.ecad825c") ?? "registerIllustrator 需要 kinds：插件自己的 <插件名>/<类型> 列表"));
 					const handlers = {};
-					["draw", "redraw", "revise", "editPrompt", "add", "cancel", "action"].forEach(function (name) {
+					["draw", "redraw", "revise", "editPrompt", "add", "cancel", "action", "setAutomatic"].forEach(function (name) {
 						if (input[name] === undefined) return;
 						if (typeof input[name] !== "function") throw new TypeError((globalThis.__dshTavernT ? globalThis.__dshTavernT("pluginExtensions.87dd20af", { p0: name }) : ("registerIllustrator 的 " + name + " 必须是函数")));
 						handlers[name] = input[name];
@@ -563,6 +591,11 @@
 					return rpc("pluginData", { plugin: owner, op: "save", data: data }).then(function () {});
 				},
 				// A plugin page for the game open beside it (apiVersion 2).
+				registerVariableReceiptSummary(summarize) {
+					if (typeof summarize !== "function") throw new TypeError("registerVariableReceiptSummary requires a function");
+					const entry = { owner: ownerOf(this), summarize };
+					return owned(this, () => addTo(variableReceiptSummaries, entry), "tavernUi.registerVariableReceiptSummary()");
+				},
 				registerPanel(input) {
 					if (!input || typeof input.id !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(input.id)) throw new TypeError((globalThis.__dshTavernT?.("pluginExtensions.c30cfbaf") ?? "registerPanel 的 id 只能用小写字母、数字、点、下划线和连字符"));
 					if (typeof input.title !== "string" || !input.title.trim() || input.title.length > 40) throw new TypeError((globalThis.__dshTavernT?.("pluginExtensions.328318da") ?? "registerPanel 需要 1–40 字的 title"));
@@ -583,8 +616,54 @@
 					}
 					const owner = ownerOf(this);
 					const tabId = "tavern-plugin:" + owner + ":" + input.id;
-					const render = input.render, title = input.title.trim();
-					const sidebar = input.stageOnly !== true;
+					const render = input.render, title = input.title.trim(), capabilities = pluginCapabilities(this);
+					const isWhiteGlovePanel = input.id === "white-glove" && (owner === "dsh-tavern-pure-writer" || owner === "dsh-tavern-white-glove");
+					function WhiteGloveGlobalDefaultPanel({ visible }) {
+						const [enabled, setEnabled] = React.useState(null);
+						const [saving, setSaving] = React.useState(false);
+						const [error, setError] = React.useState("");
+						React.useEffect(function () {
+							if (!visible) return;
+							let active = true;
+							function load() {
+								setError("");
+								rpc("getTavernSettings").then(function (result) {
+									if (active) setEnabled(result?.settings?.defaultPlaySettings?.whiteGloveEnabled === true);
+								}, function (failure) {
+									if (active) setError(String(failure && failure.message || failure));
+								});
+							}
+							load();
+							window.addEventListener("dsh-tavern-settings-changed", load);
+							return function () { active = false; window.removeEventListener("dsh-tavern-settings-changed", load); };
+						}, [visible]);
+						async function toggle(checked) {
+							setSaving(true);
+							setError("");
+							try {
+								const result = await rpc("updateTavernSettings", { patch: { defaultPlaySettings: { whiteGloveEnabled: checked } } });
+								setEnabled(result?.settings?.defaultPlaySettings?.whiteGloveEnabled === true);
+								window.dispatchEvent(new CustomEvent("dsh-tavern-settings-changed"));
+							} catch (failure) {
+								setError(String(failure && failure.message || failure));
+							} finally {
+								setSaving(false);
+							}
+						}
+						return React.createElement("div", { className: "dsh-local-settings dsh-white-glove-global-default" },
+							React.createElement("div", { className: "dsh-local-section" },
+								React.createElement("label", { className: "dsh-tavern-background-task" }, "默认开启白手套（新对局生效）",
+									React.createElement("input", {
+										type: "checkbox",
+										role: "switch",
+										"aria-label": "默认开启白手套（新对局生效）",
+										checked: enabled === true,
+										disabled: enabled === null || saving,
+										onChange: function (event) { void toggle(event.target.checked); }
+									})),
+								error ? React.createElement("p", { role: "alert", className: "dsh-local-warning" }, error) : null));
+					}
+					const sidebar = input.stageOnly !== true, openPanel = service.openPanel.bind(this);
 					const stageSize = input.stageSize ?? "window", roundAction = input.roundAction || null;
 					const customIcon = input.icon;
 					function resolvePanelIcon() {
@@ -602,7 +681,7 @@
 									React.createElement("path", { d: path }));
 							};
 						}
-						const PluginIcon = DshUi && DshUi.IconCordisPluginOutline14;
+						const PluginIcon = DshUi && (DshUi.IconCordisPluginOutlineRegular || DshUi.IconCordisPluginOutline14);
 						return PluginIcon ? function (size) { return React.createElement(PluginIcon, { size: size || 16, width: size || 16, height: size || 16 }); } : null;
 					}
 					return owned(this, function () {
@@ -614,6 +693,9 @@
 							...(panelIcon ? { icon: panelIcon } : {}),
 							component: function (props) {
 								const gameId = props.scope && props.scope.sessionId || "";
+								const available = React.useMemo(() => Object.freeze({...capabilities, navigation: Object.freeze({
+									openSidebarPanel: (id, meta) => openPanel(id, gameId, meta)
+								})}), [gameId]);
 								const scopes = typeof useTavernCardPluginScopes === "function" ? useTavernCardPluginScopes() : undefined;
 								if (typeof React.useSyncExternalStore === "function" && typeof React.useCallback === "function" && typeof liveTavernView !== "undefined" && liveTavernView && typeof liveTavernView.subscribe === "function") {
 									const subscribeCard = React.useCallback(function (notify) {
@@ -629,10 +711,15 @@
 								}
 								if (gameId && scopes === null) return null;
 								if (gameId && !tavernPluginAllowed(owner, gameId)) return React.createElement("p", { className: "dsh-tavern-plugin-panel-empty" }, (globalThis.__dshTavernT?.("pluginExtensions.9fe7f492") ?? "这是另一张人物卡的插件面板。"));
+								const panelBody = gameId
+									? React.createElement(render, { gameId: gameId, visible: props.visible !== false, capabilities: available })
+									: React.createElement("p", { className: "dsh-tavern-plugin-panel-empty" }, (globalThis.__dshTavernT?.("pluginExtensions.fa049e77") ?? "请先打开一局游戏。"));
 								return React.createElement(tavernPluginBoundary(), { owner: owner, fallback: React.createElement("p", { className: "dsh-tavern-plugin-panel-error" }, (globalThis.__dshTavernT ? globalThis.__dshTavernT("pluginExtensions.4f5758e1", { p0: owner }) : ("插件 " + owner + " 的面板出错了"))) },
-									gameId ? React.createElement(render, { gameId: gameId, visible: props.visible !== false }) : React.createElement("p", { className: "dsh-tavern-plugin-panel-empty" }, (globalThis.__dshTavernT?.("pluginExtensions.fa049e77") ?? "请先打开一局游戏。")));
+									isWhiteGlovePanel
+										? React.createElement("div", { className: "dsh-white-glove-panel-shell" }, React.createElement(WhiteGloveGlobalDefaultPanel, { visible: props.visible !== false }), panelBody)
+										: panelBody);
 							} }) : null;
-						panels.set(tabId, { owner, title, render, stage, stageSize, stageReader, roundAction });
+						panels.set(tabId, { owner, title, render, capabilities, stage, stageSize, stageReader, roundAction });
 						changed();
 						return function () { if (typeof dispose === "function") dispose(); panels.delete(tabId); changed(); };
 					}, "tavernUi.registerPanel()");
@@ -640,6 +727,23 @@
 				// URL of a file in the plugin folder's assets/ (images, maps, sounds, fonts).
 				assetUrl(file) {
 					return tavernPluginAssetUrl(ownerOf(this), file);
+				},
+				resolvePackAssets(refs) {
+					return rpc("pluginPackAsset", { plugin: ownerOf(this), op: "resolve", refs }).then(reply => reply.refs);
+				},
+				// URL of a file in a 其他 (other) entry - a folder - of an asset pack this plugin's card binds (apiVersion 12):
+				// ref { packId, assetId, path }, path relative inside the folder (battle/enemy-x.png).
+				// Resolves to a same-origin URL, or to null when the host finds no such file; the host's reason is
+				// logged to the console once per plugin and reference.
+				packAssetUrl(ref) {
+					const owner = ownerOf(this);
+					return rpc("pluginPackAsset", { plugin: owner, ref: ref }).then(function (reply) { return reply || {}; }, function (error) { return { reason: String(error && error.message || error) }; }).then(function (reply) {
+						if (typeof reply.url === "string") return reply.url;
+						let key;
+						try { key = owner + "\u0000" + JSON.stringify(ref); } catch (_) { key = owner + "\u0000" + String(ref); }
+						if (!packAssetMisses.has(key)) { packAssetMisses.add(key); console.warn("[tavernUi.packAssetUrl] " + owner + ": " + reply.reason, ref); }
+						return null;
+					});
 				},
 				notifyResourceChanges(kinds) {
 					if (!Array.isArray(kinds) || kinds.some(kind => kind !== "cards" && kind !== "worldbooks")) {
@@ -946,12 +1050,25 @@
 					if (typeof gameId !== "string" || !gameId) return Promise.reject(new TypeError((globalThis.__dshTavernT?.("pluginExtensions.fed988f9") ?? "getCardPacks 需要 gameId")));
 					return rpc("cardPacks", {}, gameId).then(function (reply) { return reply ? reply.packs || [] : []; });
 				},
-				// Say a line in its character's voice through the voice service (apiVersion 2);
+				// Say a line in its character's voice through the voice service (apiVersion 2; optional voice and throwOnError in apiVersion 13);
 				// resolves true when it was heard to the end. A new line stops the one being said.
 				speak(input) {
 					if (!input || typeof input.gameId !== "string" || !input.gameId) return Promise.reject(new TypeError((globalThis.__dshTavernT?.("pluginExtensions.89e9bd2a") ?? "speak 需要 gameId")));
 					if (typeof input.text !== "string" || !input.text.trim()) return Promise.reject(new TypeError((globalThis.__dshTavernT?.("pluginExtensions.1d0f591e") ?? "speak 需要 text")));
-					return tavernSpeech.speak({ sessionId: input.gameId, speaker: typeof input.speaker === "string" ? input.speaker : "", text: input.text, emotion: input.emotion, narration: input.narration === true });
+					let voice;
+					if (input.voice !== undefined && input.voice !== null) {
+						if (typeof input.voice !== "object") return Promise.reject(new TypeError("speak 的 voice 必须是对象"));
+						if (typeof input.voice.browser === "string") {
+							voice = { browser: input.voice.browser };
+						} else if (input.voice.figure && typeof input.voice.figure === "object"
+							&& typeof input.voice.figure.packId === "string" && input.voice.figure.packId.trim()
+							&& typeof input.voice.figure.figureId === "string" && input.voice.figure.figureId.trim()) {
+							voice = { figure: { packId: input.voice.figure.packId.trim(), figureId: input.voice.figure.figureId.trim() } };
+						} else {
+							return Promise.reject(new TypeError("speak 的 voice 需要 figure({ packId, figureId }) 或 browser"));
+						}
+					}
+					return tavernSpeech.speak({ sessionId: input.gameId, speaker: typeof input.speaker === "string" ? input.speaker : "", text: input.text, emotion: input.emotion, narration: input.narration === true, ...(voice ? { voice } : {}), throwOnError: input.throwOnError === true });
 				},
 				stopSpeech() { tavernSpeech.stop(); },
 				// Background music (apiVersion 2): one looping track; the same url keeps playing, a new one
@@ -965,6 +1082,20 @@
 				setInput(input) {
 					const composer = composerFor(input, "setInput");
 					composer.input.setDraft(composer.text);
+				},
+				stageAction(input) {
+					const { gameId } = input || {};
+					const composer = composerFor({ gameId, text: "" }, "stageAction");
+					const owner = ownerOf(this);
+					if (tavernMainSessionId(host.sessions) !== gameId || !tavernPluginAllowed(owner, gameId)) {
+						throw new Error("请先打开这局游戏再加入待发行动。");
+					}
+					return tavernPlayerActionDrafts.stage(gameId, composer.input, owner, input);
+				},
+				async submitAction(input) {
+					const { gameId, name, payload, requestId } = input || {};
+					composerFor({ gameId, text: "" }, "submitAction");
+					return rpc("submitPlayerAction", { plugin: ownerOf(this), name, payload, requestId }, gameId);
 				},
 				// Send text as the player's input; queued behind a reply already being written.
 				submitInput(input) {
@@ -989,8 +1120,6 @@
 						container.setAttribute("role", "dialog");
 						container.setAttribute("aria-modal", "true");
 						document.body.append(container);
-						// it covers the window: full screen on the Windows Desktop while open (holdWindowFullscreen, inline-field.js)
-						const unhold = holdWindowFullscreen();
 						const root = require("react-dom/client").createRoot(container);
 						let closed = false;
 						function onKey(event) { if (event.key === "Escape" && input.dismissible !== false) { event.stopPropagation(); handle.close(); } }
@@ -999,7 +1128,6 @@
 							if (closed) return;
 							closed = true;
 							document.removeEventListener("keydown", onKey, true);
-							unhold();
 							root.unmount();
 							container.remove();
 							if (input.onClose) try { input.onClose(); } catch (error) { try { tavernErrorHub.report((globalThis.__dshTavernT ? globalThis.__dshTavernT("common.0e3f7d35", { p0: owner }) : ("插件 " + owner)), error); } catch (_) {} }
@@ -1174,6 +1302,10 @@
 						rows.push({ owner: panel.owner, id: tabId.slice(tabId.lastIndexOf(":") + 1), roundAction: panel.roundAction });
 					return rows;
 				},
+				variableReceiptSummaries: function (sessionId) {
+					const scopes = tavernCardPluginScopes.get();
+					return variableReceiptSummaries.filter(({ owner }) => Array.isArray(scopes?.[owner]) && tavernPluginAllowed(owner, sessionId));
+				},
 				attachCandidateRunner: function (fn) {
 					candidateRunner = typeof fn === "function" ? fn : null;
 					return function () { if (candidateRunner === fn) candidateRunner = null; };
@@ -1215,7 +1347,7 @@
 			const leases = new Map(), consumers = new Map(), watchers = new Map();
 			function notify(sessionId) { for (const fn of Array.from(watchers.get(sessionId) || [])) fn(leases.get(sessionId) || null); }
 			return Object.freeze({
-				publish(sessionId, lease) { leases.set(sessionId, Object.freeze({ owner: lease.owner, scene: lease.scene, hud: lease.hud || null, props: lease.props })); notify(sessionId); },
+				publish(sessionId, lease) { leases.set(sessionId, Object.freeze({ owner: lease.owner, scene: lease.scene, hud: lease.hud || null, props: lease.props, game: lease.game || null })); notify(sessionId); },
 				release(sessionId, owner) { const lease = leases.get(sessionId); if (!lease || lease.owner !== owner) return; leases.delete(sessionId); notify(sessionId); },
 				get(sessionId) { return leases.get(sessionId) || null; },
 				subscribe(sessionId, fn) {
@@ -1335,14 +1467,16 @@
 		}
 
 		// stage: what the stage lends the panel it opened (stage.borrow, the stage's plugin docs); absent in the sidebar.
-		function TavernStagePluginPanel({ sessionId, plugin, id, stagePageId, reader, entryAnchor, stage }) {
+		function TavernStagePluginPanel({ sessionId, plugin, id, stagePageId, reader, entryAnchor, stage, capabilities, GameSurface }) {
 			useTavernUiExtensions();
 			useTavernCardPluginScopes();
 			const panel = tavernUiExtensions.stagePanel(sessionId, plugin, id), h = React.createElement;
+			const available = React.useMemo(() => Object.freeze({...panel?.capabilities, ...capabilities}), [panel, capabilities]);
 			if (!panel) return h("p", { role: "status" }, (globalThis.__dshTavernT?.("pluginExtensions.00a8858e") ?? "这局游戏的插件面板已不可用。"));
+			const input = { gameId: sessionId, visible: true, stagePageId, stage, capabilities: available, ...(panel.stageReader && reader ? {reader, entryAnchor} : {}) };
 			return h(tavernPluginBoundary(), {
 				owner: panel.owner, fallback: h("p", { role: "alert" }, (globalThis.__dshTavernT?.("pluginExtensions.e9f6e3ad") ?? "插件面板加载失败。"))
-			}, h(panel.render, { gameId: sessionId, visible: true, stagePageId, stage, ...(panel.stageReader && reader ? {reader, entryAnchor} : {}) }));
+			}, GameSurface ? h(GameSurface, {panel, input}) : h(panel.render, input));
 		}
 		// The plugins' pages of the stage's 设置 for this game (registerStageSettings), in registration order: [{ key, title }].
 		function useTavernStagePluginSettings(sessionId) {
@@ -1422,20 +1556,21 @@
 			};
 		})();
 
-		function useTavernPluginMedia(sessionId, turn, enabled) {
+		function useTavernPluginMedia(sessionId, turn, enabled, streaming) {
+			const isStreaming = streaming === true;
 			const subscribe = React.useCallback(function (listener) { return sessionId ? tavernPluginMediaIndex.subscribe(sessionId, listener) : function () {}; }, [sessionId]);
 			const indexVersion = React.useSyncExternalStore(subscribe, function () { return tavernPluginMediaIndex.version(sessionId); });
 			const wanted = Boolean(enabled && sessionId && turn > 0 && tavernPluginMediaIndex.has(sessionId, turn));
-			const [state, setState] = React.useState({ key: null, items: [] });
+			const [state, setState] = React.useState({ sessionId: "", turn: 0, key: null, items: [] });
 			React.useEffect(function () {
 				let active = true;
-				if (!wanted) { setState({ key: null, items: [] }); return; }
-				rpc("pluginMediaForTurn", { turn: turn }, sessionId).then(function (result) {
-					if (active) setState({ key: result.key || null, items: Array.isArray(result.items) ? result.items : [] });
+				if (!wanted) { setState({ sessionId: "", turn: 0, key: null, items: [] }); return; }
+				rpc("pluginMediaForTurn", isStreaming ? { turn: turn, streaming: true } : { turn: turn }, sessionId).then(function (result) {
+					if (active) setState({ sessionId: sessionId, turn: turn, key: result.key || null, items: Array.isArray(result.items) ? result.items : [] });
 				}, function () {});
 				return function () { active = false; };
-			}, [sessionId, turn, wanted, indexVersion]);
-			return state;
+			}, [sessionId, turn, wanted, isStreaming, indexVersion]);
+			return state.sessionId === sessionId && state.turn === turn ? { key: state.key, items: state.items } : { key: null, items: [] };
 		}
 
 		function tavernPluginMediaUrl(sessionId, item, version) {
@@ -1578,7 +1713,9 @@
 			const current = index === history.length;
 			const url = count ? tavernPluginMediaUrl(props.sessionId, item, current ? undefined : index) : "";
 			const working = item.status === "pending" || Boolean(item.activity);
-			const context = { gameId: props.sessionId, turn: props.turn, textVersion: item.textVersion, item: item };
+			const context = { gameId: props.sessionId, turn: props.turn, textVersion: item.textVersion, item: item,
+				...(current || !count ? {} : { historyIndex: index }) };
+			React.useEffect(function () { setPanel(null); setDraft(""); }, [index]);
 			async function run(name, extra) {
 				if (busy || !illustrator[name]) return;
 				setBusy(true); setError("");
@@ -1710,11 +1847,13 @@
 			const markers = tavernUiExtensions.markers().filter(function (marker) { return tavernPluginAllowed(marker.owner, input.sessionId); });
 			// `extras` are Tavern's own anchored elements (the built-in scene picture).
 			const extras = new Map((input.extras || []).filter(function (extra) { return extra.anchor; }).map(function (extra) { return [extra.id, extra]; }));
-			const anchored = input.items.filter(function (item) { return item.anchor; }).concat(Array.from(extras.values()));
+			const anchored = input.items.filter(function (item) { return Boolean(item.anchor || item.anchorPoint); }).concat(Array.from(extras.values()));
 			if (!markers.length && !anchored.length) return null;
 			const byId = new Map(input.items.map(function (item) { return [item.id, item]; }));
 			const placed = new Set();
-			let anchors = input.streaming ? [] : anchored.map(function (item) { return { id: item.id, anchor: item.anchor, anchorPoint: item.anchorPoint }; });
+			let anchors = anchored
+				.filter(function (item) { return !input.streaming || item.streaming === true; })
+				.map(function (item) { return { id: item.id, anchor: item.anchor, anchorPoint: item.anchorPoint }; });
 			return {
 				placed: placed,
 				prepare: function (parts) { anchors = resolvePluginTextAnchors(parts, anchors); },
@@ -1786,19 +1925,126 @@
 				disabled: props.running, context: { gameId: props.sessionId, turn: props.turn, busy: Boolean(props.running) } });
 		}
 
-		function tavernCardListViewCard(card) {
+		function tavernCardListViewCard(card, cardTags) {
+			const tags = cardTags ? cardTags(card) : { all: Array.isArray(card.tags) ? card.tags : [], shown: Array.isArray(card.tags) ? card.tags : [] };
 			return {
 				path: card.path, name: card.displayName || card.name || (globalThis.__dshTavernT?.("common.79091c93") ?? "未命名人物卡"), fileName: String(card.path).replace(/\\/g, "/").split("/").pop(),
 				imageUrl: card.hasImage ? tavernCardImageUrl(card.path) : "",
 				script: card.script ? { title: card.script.title } : null,
-				tags: Array.isArray(card.tags) ? card.tags : [], starred: Boolean(card.starred), error: card.readError || ""
+				tags: tags.all, shownTags: tags.shown, starred: Boolean(card.starred), error: card.readError || ""
 			};
 		}
+		// A tile's tags in one line over the cover's top edge: as many as fit, the rest folded into "+N" (the tile's tooltip and
+		// its menu's 标签 page list them all). The tags past the fold stay laid out, out of the flow, so each width is read
+		// again whenever the line's width changes; scrollWidth is a chip's whole width even while it is cut short.
+		function TavernCardGridTags(props) {
+			const h = React.createElement, tags = props.tags, line = React.useRef(null);
+			const [fit, setFit] = React.useState(tags.length);
+			const key = tags.join("\n");
+			(React.useLayoutEffect || React.useEffect)(function () {
+				const element = line.current;
+				if (!element) return undefined;
+				function measure() {
+					const chips = Array.from(element.children), more = chips.pop(), width = element.clientWidth;
+					const gap = parseFloat(getComputedStyle(element).columnGap) || 0;
+					let used = 0, count = 0;
+					for (; count < chips.length; count++) {
+						const next = used + (count ? gap : 0) + chips[count].scrollWidth;
+						const rest = count + 1 < chips.length ? gap + more.scrollWidth : 0;
+						if (next + rest > width) break;
+						used = next;
+					}
+					// The first tag always shows, cut short if it must.
+					setFit(Math.max(1, count));
+				}
+				measure();
+				if (typeof ResizeObserver !== "function") return undefined;
+				const observer = new ResizeObserver(measure);
+				observer.observe(element);
+				return function () { observer.disconnect(); };
+			}, [key]);
+			if (!tags.length) return null;
+			const shown = Math.min(fit, tags.length), folded = tags.length - shown;
+			return h("span", { ref: line, className: "dsh-tavern-card-grid-tags", "aria-hidden": "true" },
+				tags.map(function (tag, index) {
+					return dshCardTag({ key: tag, tone: "quiet", className: "dsh-tavern-card-grid-tag" + (index < shown ? "" : " is-folded") }, tag);
+				}),
+				dshCardTag({ tone: "quiet", className: "dsh-tavern-card-grid-tag dsh-tavern-card-grid-tag-more" + (folded ? "" : " is-folded") }, "+" + Math.max(1, folded)));
+		}
 
-		// Tavern's own grid of covers, built on the same render input plugin views get.
-		// From swp-z/dsh-tavern-card-grid (MIT): 2–6 columns per place, remembered; the name sits over
-		// the cover, and the file name and bound script are in the tooltip.
+		// Masonry cover gallery (2-6 columns per place, remembered). Natural aspect ratios are
+		// cached per cover URL so reopens lay out at true height with minimal shift.
 		const TAVERN_CARD_GRID_COLUMNS = [2, 3, 4, 5, 6];
+		const TAVERN_CARD_ASPECT_STORAGE = "dsh-tavern-card-aspect-v1";
+		const TAVERN_CARD_ASPECT_MIN = 0.52;
+		const TAVERN_CARD_ASPECT_MAX = 1.75;
+		const TAVERN_CARD_ASPECT_FALLBACK = 0.78;
+		const tavernCardAspectCache = (function () {
+			const map = new Map();
+			try {
+				const raw = typeof window !== "undefined" && window.localStorage ? window.localStorage.getItem(TAVERN_CARD_ASPECT_STORAGE) : null;
+				if (raw) {
+					const parsed = JSON.parse(raw);
+					if (parsed && typeof parsed === "object") {
+						for (const [k, v] of Object.entries(parsed)) {
+							const n = Number(v);
+							if (Number.isFinite(n) && n >= TAVERN_CARD_ASPECT_MIN && n <= TAVERN_CARD_ASPECT_MAX) map.set(k, n);
+						}
+					}
+				}
+			} catch (_) {}
+			let saveTimer = null;
+			function persist() {
+				saveTimer = null;
+				try {
+					if (typeof window === "undefined" || !window.localStorage) return;
+					const entries = Array.from(map.entries()).slice(-400);
+					window.localStorage.setItem(TAVERN_CARD_ASPECT_STORAGE, JSON.stringify(Object.fromEntries(entries)));
+				} catch (_) {}
+			}
+			return {
+				get(url) { return url ? (map.get(url) || 0) : 0; },
+				set(url, ratio) {
+					if (!url || !Number.isFinite(ratio) || ratio <= 0) return false;
+					const clamped = Math.round(Math.min(TAVERN_CARD_ASPECT_MAX, Math.max(TAVERN_CARD_ASPECT_MIN, ratio)) * 1000) / 1000;
+					const prev = map.get(url);
+					if (prev && Math.abs(prev - clamped) < 0.015) return false;
+					map.set(url, clamped);
+					if (!saveTimer && typeof setTimeout === "function") saveTimer = setTimeout(persist, 400);
+					return true;
+				}
+			};
+		})();
+		function clampCardAspect(ratio) {
+			if (!Number.isFinite(ratio) || ratio <= 0) return TAVERN_CARD_ASPECT_FALLBACK;
+			return Math.min(TAVERN_CARD_ASPECT_MAX, Math.max(TAVERN_CARD_ASPECT_MIN, ratio));
+		}
+		const TAVERN_CARD_MASONRY_EPSILON = 0.08;
+		const TAVERN_CARD_MASONRY_GAP_WEIGHT = 0.06;
+		function estimateMasonryCardWeight(card, aspect) {
+			return (card.imageUrl ? (1 / clampCardAspect(aspect)) : 1.18) + TAVERN_CARD_MASONRY_GAP_WEIGHT;
+		}
+		function distributeMasonryColumns(cards, colCount) {
+			const count = Math.max(1, Math.min(6, Math.round(Number(colCount) || 4)));
+			const buckets = Array.from({ length: count }, function () { return []; });
+			const heights = new Array(count).fill(0);
+			for (let i = 0; i < cards.length; i++) {
+				const card = cards[i];
+				let minHeight = heights[0];
+				for (let c = 1; c < count; c++) {
+					if (heights[c] < minHeight) minHeight = heights[c];
+				}
+				// Pick the leftmost column within visual tolerance of the shortest column so
+				// 1-2px rounding differences (e.g. 737x1106 vs 512x768) never leave gaps mid-row.
+				let best = 0;
+				for (let c = 0; c < count; c++) {
+					if (heights[c] <= minHeight + TAVERN_CARD_MASONRY_EPSILON) { best = c; break; }
+				}
+				buckets[best].push(card);
+				heights[best] += estimateMasonryCardWeight(card, tavernCardAspectCache.get(card.imageUrl));
+			}
+			return buckets;
+		}
 		// The column count of one place and its setter (remembered); the card list toolbar's − n ＋ drives it.
 		function useTavernCardGridColumns(place) {
 			const [columns, setColumns] = React.useState(function () { return readTavernCardGridColumns(place); });
@@ -1809,7 +2055,7 @@
 			}];
 		}
 		function readTavernCardGridColumns(place) {
-			const fallback = place === "play" ? 6 : 4;
+			const fallback = 6;
 			try {
 				// The plugin's own key, so its users keep their setting.
 				const stored = window.localStorage.getItem("dsh-tavern-card-grid-cols-" + place) || window.localStorage.getItem("tavern-card-grid-cols-" + place);
@@ -1817,49 +2063,116 @@
 			} catch (_) { return fallback; }
 		}
 		function TavernCardGridCover(props) {
+			const h = React.createElement;
 			const card = props.card;
-			const [failed, setFailed] = React.useState(false);
-			return card.imageUrl && !failed
-				? React.createElement("img", { className: "dsh-tavern-card-grid-cover", src: card.imageUrl, alt: "", loading: "lazy", onError: function () { setFailed(true); } })
-				: React.createElement("span", { className: "dsh-tavern-card-grid-cover placeholder", "aria-hidden": "true" }, card.name || "?");
+			const cachedRatio = tavernCardAspectCache.get(card.imageUrl);
+			if (card.imageUrl && !props.failed) {
+				return h("span", { className: "dsh-tavern-card-media" + (cachedRatio ? " has-aspect" : ""), style: cachedRatio ? { aspectRatio: String(cachedRatio) } : undefined },
+					h("img", {
+						className: "dsh-tavern-card-grid-cover", src: card.imageUrl, alt: "", loading: "lazy", decoding: "async",
+						onLoad: function (event) {
+							const img = event.currentTarget;
+							if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+								if (tavernCardAspectCache.set(card.imageUrl, img.naturalWidth / img.naturalHeight) && props.onAspect) {
+									props.onAspect();
+								}
+							}
+						},
+						onError: function () { if (props.onFailed) props.onFailed(); }
+					}));
+			}
+			const initial = String(card.name || "?").trim().slice(0, 1) || "?";
+			return h("span", { className: "dsh-tavern-card-media is-placeholder", "aria-hidden": "true" },
+				h("span", { className: "dsh-tavern-card-grid-cover placeholder" },
+					h("span", { className: "dsh-tavern-card-placeholder-glyph" }, initial)));
 		}
-		// One tile: the cover opens (or selects); right click, Shift+F10 / the menu key, a long press or its ⋯ open the card's
-		// menu (useContextMenu; input.menu gives its content). The band over the cover's top edge holds the select mark, the
-		// tags (two lines at most) and the corner buttons; a starred card glows at its edge.
+		// One gallery card: full cover on top, clean DSH-native metadata overlay at bottom.
+		// Hover reveals quiet native corner actions (star, @ mention, ⋯ menu); right-click / long-press opens the menu.
 		function TavernCardGridItem(props) {
 			const h = React.createElement, input = props.input, card = props.card;
+			const [imageFailed, setImageFailed] = React.useState(false);
+			React.useEffect(function () { setImageFailed(false); }, [card.imageUrl]);
 			const content = input.menu(card.path);
 			const menu = typeof packUi === "object" && packUi && packUi.useContextMenu ? packUi.useContextMenu({ label: (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.b2800f5b", { p0: card.name }) : (card.name + " 操作")), content: content }) : null;
 			const selected = input.isSelected(card.path);
 			const mention = input.mention(card.path);
 			const script = card.script && card.script.title ? card.script.title : "";
-			const placeholder = !card.imageUrl;
-			return h("div", Object.assign({ className: "dsh-tavern-card-grid-item" + (mention || (menu && content) ? " has-corner" : "") + (input.selecting ? " picking" : "") + (selected ? " selected" : "") + (card.starred ? " starred" : "") + (card.error ? " broken" : "") }, menu && menu.target),
-				h("button", Object.assign({ type: "button", className: "dsh-tavern-card-grid-open", title: card.error || [card.name, card.fileName ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.fc8d22fd", { p0: card.fileName }) : ("文件：" + card.fileName)) : "", script ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("pluginExtensions.743d310c", { p0: script }) : ("剧本：" + script)) : (globalThis.__dshTavernT?.("pluginExtensions.ba286961") ?? "自由故事"), card.tags.length ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.93966fd0", { p0: card.tags.join("、") }) : ("标签：" + card.tags.join("、"))) : "", card.starred ? (globalThis.__dshTavernT?.("pluginExtensions.2d2cdabf") ?? "已收藏") : ""].filter(Boolean).join("\n"), "aria-label": card.name, "aria-pressed": input.selecting ? selected : undefined,
-					disabled: input.busy || (!input.selecting && input.place === "play" && Boolean(card.error)), onClick: function (event) { input.open(card.path, event); } }, menu && menu.trigger),
-					h(TavernCardGridCover, { key: card.imageUrl, card: card }),
-					placeholder ? null : h("span", { className: "dsh-tavern-card-grid-copy" },
-						h("span", { className: "dsh-tavern-card-grid-name" }, card.name))),
-				h("div", { className: "dsh-tavern-card-grid-band" },
-					h("span", { className: "dsh-tavern-card-grid-tags", "aria-hidden": "true" }, card.tags.map(function (tag) { return h("span", { key: tag, className: "dsh-tavern-card-grid-tag" }, tag); }))),
-				// Selecting: the whole tile toggles (aria-pressed); the stage library's round tick in the bottom-right corner only
-				// shows it (ui-design §三.15), and the tiles not picked turn grey (owner 11-24: no switch, tick bottom right).
-				input.selecting ? h("span", { className: "ap-check-mark dsh-tavern-card-grid-check", "aria-hidden": "true" }, selected ? h(packUi.Glyph, { name: "check" }) : null) : null,
-				// @ and ⋯ sit in the bottom-right corner, faint until the card is hovered or focused (owner 11-24).
-				mention || (menu && content) ? h("span", { className: "dsh-tavern-card-grid-corner" }, mention,
-					menu && content ? h("button", { type: "button", className: "dsh-tavern-card-grid-more", "aria-label": (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.b2800f5b", { p0: card.name }) : (card.name + " 操作")), title: (globalThis.__dshTavernT?.("common.f3ea6d34") ?? "操作"), "aria-haspopup": "menu",
-						onClick: function (event) { event.stopPropagation(); menu.show(event.currentTarget); } }, "⋯") : null) : null,
+			const tags = card.shownTags && card.shownTags.length ? card.shownTags : null;
+			const star = card.starred && !input.selecting;
+			const canStar = typeof input.toggleStar === "function" && !input.selecting;
+			const cornerCount = (canStar ? 1 : 0) + (mention ? 1 : 0) + (menu && content ? 1 : 0);
+			const hasCorner = cornerCount > 0;
+			const placeholder = !card.imageUrl || imageFailed;
+			return h("div", Object.assign({ className: "dsh-tavern-card-grid-item" + (hasCorner ? " has-corner" : "") + (input.selecting ? " picking" : "") + (selected ? " selected" : "") + (card.starred ? " starred" : "") + (card.error ? " broken" : ""),
+				style: hasCorner ? { "--dsh-tavern-card-corner-n": String(cornerCount) } : undefined }, menu && menu.target),
+				h("button", Object.assign({
+					type: "button", className: "dsh-tavern-card-grid-open" + (placeholder ? " is-placeholder" : ""),
+					title: card.error || [card.name, card.fileName ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.fc8d22fd", { p0: card.fileName }) : ("文件：" + card.fileName)) : "", script ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("pluginExtensions.743d310c", { p0: script }) : ("剧本：" + script)) : (globalThis.__dshTavernT?.("pluginExtensions.ba286961") ?? "自由故事"), card.tags.length ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.93966fd0", { p0: card.tags.join("、") }) : ("标签：" + card.tags.join("、"))) : "", card.starred ? (globalThis.__dshTavernT?.("pluginExtensions.2d2cdabf") ?? "已收藏") : ""].filter(Boolean).join("\n"),
+					"aria-label": card.name, "aria-pressed": input.selecting ? selected : undefined,
+					disabled: input.busy || (!input.selecting && input.place === "play" && Boolean(card.error)),
+					onClick: function (event) { input.open(card.path, event); }
+				}, menu && menu.trigger),
+					h(TavernCardGridCover, { key: card.imageUrl, card: card, failed: imageFailed, onFailed: function () { setImageFailed(true); }, onAspect: props.onAspect }),
+					h("span", { className: "dsh-tavern-card-overlay" },
+						h("span", { className: "dsh-tavern-card-grid-name" }, card.name),
+						script ? h("span", { className: "dsh-tavern-card-script-tag" }, dshCardIcon("script", 11), h("span", null, script)) : null)),
+				// The band over the cover's top-left edge: the star, then the tags in one line (the rest folded into +N).
+				star || tags ? h("div", { className: "dsh-tavern-card-grid-band" },
+					star ? h("span", { className: "dsh-tavern-card-star-badge", "aria-hidden": "true" }, dshCardIcon("starFilled", 12)) : null,
+					tags ? h(TavernCardGridTags, { tags: tags }) : null) : null,
+				input.selecting ? h("span", { className: "dsh-tavern-card-grid-check", "aria-hidden": "true" }, selected ? dshCardIcon("check", 13) : null) : null,
+				hasCorner ? h("span", { className: "dsh-tavern-card-grid-corner" },
+					canStar ? dshCardIconButton({
+						icon: dshCardIcon(card.starred ? "starFilled" : "star", 14),
+						className: "dsh-tavern-card-corner-btn" + (card.starred ? " is-starred" : ""),
+						disabled: input.busy,
+						label: card.starred ? (globalThis.__dshTavernT?.("common.26acae04") ?? "取消收藏") : (globalThis.__dshTavernT?.("common.d07cee78") ?? "收藏"),
+						onClick: function (event) { event.stopPropagation(); input.toggleStar(card.path); }
+					}) : null,
+					mention,
+					menu && content ? dshCardIconButton({
+						icon: dshCardIcon("more", 15),
+						className: "dsh-tavern-card-grid-more dsh-tavern-card-corner-btn",
+						label: (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.b2800f5b", { p0: card.name }) : (card.name + " 操作")),
+						title: (globalThis.__dshTavernT?.("common.f3ea6d34") ?? "操作"),
+						"aria-haspopup": "menu",
+						onClick: function (event) { event.stopPropagation(); menu.show(event.currentTarget); }
+					}) : null) : null,
 				menu && menu.layer);
 		}
 		function TavernCardGrid(props) {
 			const h = React.createElement;
 			const input = props.input, columns = input.columns;
+			const [, bumpAspect] = React.useState(0);
+			const rafRef = React.useRef(null);
+			const scheduleRelayout = React.useCallback(function () {
+				if (rafRef.current) return;
+				const schedule = typeof requestAnimationFrame === "function" ? requestAnimationFrame : function (fn) { return setTimeout(fn, 16); };
+				rafRef.current = schedule(function () {
+					rafRef.current = null;
+					bumpAspect(function (n) { return n + 1; });
+				});
+			}, []);
+			React.useEffect(function () {
+				return function () {
+					if (!rafRef.current) return;
+					if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafRef.current);
+					else clearTimeout(rafRef.current);
+					rafRef.current = null;
+				};
+			}, []);
 			if (!input.cards.length) return h(EmptyState, { text: (globalThis.__dshTavernT?.("common.a08eb233") ?? "没有匹配的人物卡"), icon: "search" });
-			return h("div", { className: "dsh-tavern-card-grid-container" }, h("div", { className: "dsh-tavern-card-grid" + (columns >= 5 ? " dense" : ""), style: { "--dsh-tavern-card-grid-cols": String(columns) } }, input.cards.map(function (card) {
-				return h(TavernCardGridItem, { key: card.path, card: card, input: input });
-			})));
+			const buckets = distributeMasonryColumns(input.cards, columns);
+			return h("div", { className: "dsh-tavern-card-grid-container" },
+				h("div", { className: "dsh-tavern-card-grid dsh-tavern-card-masonry" + (columns >= 5 ? " dense" : ""), style: { "--dsh-tavern-card-grid-cols": String(columns) } },
+					buckets.map(function (bucket, colIndex) {
+						return h("div", { key: colIndex, className: "dsh-tavern-card-masonry-col" },
+							bucket.map(function (card) {
+								return h(TavernCardGridItem, { key: card.path, card: card, input: input, onAspect: scheduleRelayout });
+							}));
+					})));
 		}
-		// One shared cover grid for the library and every character picker. Legacy
+		// One shared masonry gallery for the library and every character picker. Legacy
 		// registerCardListView registrations remain accepted, but cannot replace it.
 		function TavernCardList(props) {
 			const byPath = new Map(props.cards.map(function (card) { return [card.path, card]; }));
@@ -1867,7 +2180,7 @@
 			const input = {
 				place: props.place, columns: props.columns,
 				cards: props.cards.map(function (card) {
-					const view = tavernCardListViewCard(card);
+					const view = tavernCardListViewCard(card, props.cardTags);
 					if (props.displayName) view.name = props.displayName(card);
 					return view;
 				}),
@@ -1875,6 +2188,7 @@
 				selecting: Boolean(batch.managing),
 				isSelected: function (path) { return batch.managing && batch.isSelected(path); },
 				toggle: function (path) { if (!props.busy && batch.managing && byPath.has(path)) batch.toggle(path); },
+				toggleStar: typeof props.toggleStar === "function" ? function (path) { const card = byPath.get(path); if (card && !props.busy) props.toggleStar(card); } : null,
 				// Ctrl / Shift / ⌘ + click starts selecting with that card, as in a file manager.
 				open: function (path, event) {
 					const card = byPath.get(path);

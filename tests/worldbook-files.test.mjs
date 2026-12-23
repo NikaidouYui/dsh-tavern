@@ -110,6 +110,30 @@ test('搜索按空白分隔关键词，任一词命中，按行分页', async t 
   assert.deepEqual(await search('harbor 秘密', { exactPhrase: true }), [])
 })
 
+test('搜索只校验当前页的派生文件，按路径读取仍修复外部修改', async t => {
+  const { provider, lookup, state } = await fixture(t)
+  const { files, version } = await provider.inspect(lookup)
+  const [first, second] = files
+  await fs.writeFile(first.path, 'external first edit')
+  await fs.writeFile(second.path, 'external second edit')
+
+  const args = { query: '港口', offset: 3, limit: 2, version }
+  const [page, parallelPage] = await Promise.all([
+    provider.searchFiles(args, lookup), provider.searchFiles(args, lookup)
+  ])
+  assert.deepEqual(page, parallelPage)
+  assert.deepEqual(page.map(row => [row.id, row.text]), [
+    [second.lookupId, '# 港口'], [second.lookupId, '另一港口']
+  ])
+  assert.equal(await fs.readFile(second.path, 'utf8'), '# 港口\n\n另一港口\n')
+  assert.equal(await fs.readFile(first.path, 'utf8'), 'external first edit')
+  assert.equal(await provider.readResource(first.path, lookup), '# 港口\n\nHarbor\n港口秘密\n另一行港口\n')
+  assert.deepEqual((await provider.inspect(lookup)).files.map(row => row.path), files.map(row => row.path))
+
+  state.worldBook.view.entries[1].content = '新港口'
+  await assert.rejects(provider.searchFiles(args, lookup), /版本已变化/)
+})
+
 test('按标题、别名或正文关键词读取；同名条目按候选 ID 区分', async t => {
   const { provider, lookup, state } = await fixture(t)
   state.worldBook.view.entries[2].primaryKeys = ['港口', '默认规则']
@@ -151,4 +175,29 @@ test('长标题按提示预算取舍，给放得下的后续短标题留机会',
   assert.ok(!hints.includes(entries.at(-1).title))
   assert.match(hints, /、短标题\n/)
   assert.equal(hints.split(entries[0].title).length, 2)
+})
+
+test('createWorldbookFiles 对静态条目应用 placement 5 正则且跳过动态快照二次改写', async t => {
+  const { virtualEntryVersion } = await import('../tavern-plugin/lib/domain/worldbook-virtual-state.js')
+  const { lookup, state, provider } = await fixture(t)
+  state.card = { name: 'Hero*1' }
+  state.worldBook.view.entries[0].content = '港口规则 [HIDE]Hero*1[/HIDE] 开放'
+  const dynamicEntry = { ref: 'h', title: '动态条', content: '<%= "val" %>' }
+  state.worldBook.view.entries.push({ ref: 'g', title: '空条目', content: '[HIDE]全删[/HIDE]' }, dynamicEntry)
+  state.chat.worldBookVirtualState = {
+    schemaVersion: 1,
+    scope: JSON.stringify([state.chat.sessionId, state.chat.cardPath]),
+    entries: { h: { text: '[HIDE]已渲染动态[/HIDE]', version: virtualEntryVersion(dynamicEntry), renderHash: 'dyn-1' } }
+  }
+  state.regexScripts = [
+    { id: 'wi-1', findRegex: '/\\[HIDE\\]{{char}}\\[\\/HIDE\\]/g', replaceString: '公开', placement: [5], substituteRegex: 2, enabled: true },
+    { id: 'wi-2', findRegex: '/\\[HIDE\\]全删\\[\\/HIDE\\]/g', replaceString: '', placement: [5], enabled: true }
+  ]
+  const { files } = await provider.listFiles({}, lookup)
+  assert.equal(files.some(f => f.title === '空条目'), false)
+  const inspected = await provider.inspect(lookup)
+  const rowA = inspected.files.find(f => f.ref === 'a')
+  const rowH = inspected.files.find(f => f.ref === 'h')
+  assert.equal((await provider.readByKeyword({ keyword: rowA.lookupId }, lookup)).text, '港口规则 公开 开放')
+  assert.equal((await provider.readByKeyword({ keyword: rowH.lookupId }, lookup)).text, '[HIDE]已渲染动态[/HIDE]')
 })

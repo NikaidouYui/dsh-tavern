@@ -7,17 +7,19 @@ import { appendWorldbookSkillChanges, latestWorldbookSkillSnapshot, worldbookSki
 import { installWorldbookSkillRead, nativeWorldbookReadAvailable } from '../domain/worldbook-skill-read.js'
 import { resolveWorldbookSkillChat } from '../domain/worldbook-skill-scope.js'
 import { createWorldbookStrategies } from '../domain/worldbook-strategies.js'
-import { recentWorldbookLookups } from '../domain/worldbook-title-hints.js'
+import { recentWorldbookLookupTurns } from '../domain/worldbook-title-hints.js'
+import { extractTurnWorldbookReadEntries } from '../domain/worldbook-auto-injection.js'
 import { projectVirtualWorldbookPrefix } from '../domain/worldbook-virtual-state.js'
+import { extractWorldbookSkills } from '../domain/worldbook-skill-entries.js'
 import { registerWorldbookFileTools } from '../tools/worldbook-files.js'
 import { QUERY_LOREBOOK_TOOL } from '../domain/foreground-tools.js'
 
 export function installWorldbookHost(ctx, {
   directory, worldBooks, readChat, readHeader = readChat, readChatCard, getAgent, flushSession, getBackground,
-  projectCapabilities, templates, poolEntries, cardBubbles, pluginScanTexts, logger = console
+  projectCapabilities, templates, poolEntries, worldbookGates, onWorldbookGateError, cardBubbles, pluginScanTexts, readRegexScripts = () => [], resolveWorldbookBudget, logger = console
 }) {
   const { playWorldBook, worldBookScanDepth, mvuUpdateRules } = createPlayWorldBook({
-    worldBooks, readChatCard, poolEntries, cardBubbles, readOnlyTemplateRuntime: templates.readOnlyRuntime,
+    worldBooks, readChatCard, poolEntries, worldbookGates, onWorldbookGateError, cardBubbles, readOnlyTemplateRuntime: templates.readOnlyRuntime,
     globalVariables: templates.globalVariables
   })
   const project = createForegroundWorldbook({
@@ -31,7 +33,8 @@ export function installWorldbookHost(ctx, {
     async scanText(chat) {
       const extras = await pluginScanTexts({ gameId: chat.sessionId }).catch(() => [])
       return [scriptPromptScanText(chat), ...extras].filter(Boolean).join('\n')
-    }
+    },
+    readRegexScripts, resolveWorldbookBudget
   })
   ctx.effect(() => () => project.dispose())
   const strategies = createWorldbookStrategies({ nativeSkills: project })
@@ -53,7 +56,8 @@ export function installWorldbookHost(ctx, {
       const { chat } = binding
       try {
         const card = await readChatCard(chat)
-        return { ...binding, card, worldBook: await playWorldBook(chat, card) }
+        const regexScripts = await Promise.resolve(readRegexScripts(chat)).catch(() => [])
+        return { ...binding, card, worldBook: await playWorldBook(chat, card), regexScripts }
       } catch (error) {
         logger.warn('dsh-tavern: 本局世界书文件不可用:', String(error?.message ?? error ?? ''))
         return null
@@ -92,9 +96,18 @@ export function installWorldbookHost(ctx, {
 
   async function projectForeground(input) {
     const agent = input.purpose === 'history-import' ? null : getAgent(input.chat.sessionId)
-    const lookups = recentWorldbookLookups(agent?.session, input.chat.messages, { chat: input.chat })
+    const lookupTurns = recentWorldbookLookupTurns(agent?.session, input.chat.messages, { chat: input.chat })
+    const recentLookupTurns = files.lookupTurnsFor(agent, lookupTurns)
     return strategies.project({ ...input, worldbookEpoch: completedCompactionEpoch(agent?.session),
-      recentlyReadRefs: files.refsForLookups(agent, lookups) })
+      recentlyReadRefs: Object.keys(recentLookupTurns), recentLookupTurns })
+  }
+
+  function extractTurnReadEntries(session, turn) {
+    const agent = session?.id ? getAgent(session.id) : null
+    if (!agent) return []
+    return extractTurnWorldbookReadEntries(session, turn, query => files.entryForLookup(agent, query), {
+      epoch: completedCompactionEpoch(session)
+    })
   }
 
   async function projectPrefix(chat, card, { foreground = false, ...options } = {}) {
@@ -107,11 +120,30 @@ export function installWorldbookHost(ctx, {
       return { context: '', refs: [], diagnostics: [{ kind: 'worldbook-template', code: 'worldbook-read-failed' }] }
     }
     if (!book?.view) return { context: '', refs: [], diagnostics: [] }
-    return projectVirtualWorldbookPrefix(book, chat, options)
+    const regexScripts = await Promise.resolve(readRegexScripts(chat)).catch(() => [])
+    const charName = typeof card?.name === 'string' ? card.name : (chat?.cardName || '')
+    return projectVirtualWorldbookPrefix(book, chat, { ...options, regexScripts, charName })
+  }
+
+  async function skillsFor(sessionId, state = null) {
+    if (!sessionId && !state) return []
+    const chat = state?.cardPath ? state : (sessionId ? await readChat(sessionId) : null)
+    if (!chat) return []
+    try {
+      const card = await readChatCard(chat)
+      const book = await playWorldBook(chat, card)
+      if (!book?.view) return []
+      const userName = chat?.macroState?.userName || '你'
+      const charName = typeof card?.name === 'string' ? card.name : (chat?.cardName || '')
+      return extractWorldbookSkills(book, { userName, charName })
+    } catch (error) {
+      logger.warn('dsh-tavern: 读取世界书内置 Skill 失败，已跳过:', String(error?.message ?? error ?? ''))
+      return []
+    }
   }
 
   return {
     read: playWorldBook, scanDepth: worldBookScanDepth, mvuRules: mvuUpdateRules,
-    projectForeground, projectPrefix, registerStrategy: strategies.register, files
+    projectForeground, projectPrefix, extractTurnReadEntries, registerStrategy: strategies.register, files, skillsFor
   }
 }

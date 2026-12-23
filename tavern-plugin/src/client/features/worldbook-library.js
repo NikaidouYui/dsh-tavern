@@ -1,59 +1,70 @@
 		// An entry's lamp, the one place its state is read: 常驻 (constant) · 非常驻 (keyword) · 禁用 (off); an entry only for the
-		// background variable update is 启用 / 禁用 (on / off). The lamp's words are the groups' titles.
+		// background variable update or program-managed rules ([mvu_code]) is 启用 / 禁用 (on / off). The lamp's words are the groups' titles.
 		function worldBookEntryLamp(entry) {
-			if (isMvuUpdateEntry(entry)) return entry.enabled === false ? "off" : "on";
+			if (isMvuUpdateEntry(entry) || isMvuCodeEntry(entry)) return entry.enabled === false ? "off" : "on";
 			return entry.enabled === false ? "off" : entry.constant === true ? "constant" : "keyword";
 		}
 		function worldBookLampPatch(mode) { return mode === "off" ? { enabled: false } : mode === "on" ? { enabled: true } : { enabled: true, constant: mode === "constant" }; }
 		const WORLD_BOOK_LAMP_WORDS = { constant: (globalThis.__dshTavernT?.("common.08a4dc38") ?? "常驻"), keyword: (globalThis.__dshTavernT?.("worldbookLibrary.6d17ba0f") ?? "非常驻"), on: (globalThis.__dshTavernT?.("common.d4e9ca3d") ?? "启用"), off: (globalThis.__dshTavernT?.("worldbookLibrary.be70be5a") ?? "禁用") };
-		// The entry list in groups — 常驻 · 非常驻 · 禁用 · 仅后台变量更新 — each in the book's order; `filter` keeps one lamp.
+		// The entry list in groups — 常驻 · 非常驻 · 禁用 · 仅后台变量更新 · 程序管理 — each in the book's order; `filter` keeps one lamp.
 		function groupWorldBookEditorEntries(entries, query, filter) {
-			const groups = { constant: [], keyword: [], off: [], background: [] };
+			const groups = { constant: [], keyword: [], off: [], background: [], code: [] };
 			const needle = String(query || "").trim().toLocaleLowerCase();
 			for (const [index, entry] of (entries || []).entries()) {
-				const background = isMvuUpdateEntry(entry), lamp = worldBookEntryLamp(entry);
-				if (filter && filter !== "all" && (background || lamp !== filter)) continue;
+				const background = isMvuUpdateEntry(entry), code = isMvuCodeEntry(entry), lamp = worldBookEntryLamp(entry);
+				if (filter && filter !== "all" && (background || code || lamp !== filter)) continue;
 				if (needle && ![entry.comment, entry.title, entry.content, ...(entry.primaryKeys || []), ...(entry.secondaryKeys || [])].join("\n").toLocaleLowerCase().includes(needle)) continue;
-				groups[background ? "background" : lamp].push({ entry: entry, index: index });
+				groups[code ? "code" : background ? "background" : lamp].push({ entry: entry, index: index });
 			}
 			return groups;
 		}
 		// @include-domain worldbook-mvu-entry.js
+		// @include-domain worldbook-entry-dynamic.js
 		// @include-domain worldbook-prompt-order.js
 		// 条目排序 (one choice for every book, like the library's sort): 书中顺序 is the book's own order; 注入顺序 is the order the
 		// entries are joined into the prompt (top first, the server's promptOrder); 标题 by the entry's name. Each group sorts on its own.
 		const WORLD_BOOK_ENTRY_SORT_STORAGE_KEY = "dsh-tavern-worldbook-entry-sort";
-		const WORLD_BOOK_ENTRY_SORTS = [["book", (globalThis.__dshTavernT?.("worldbookLibrary.236eec7f") ?? "书中顺序")], ["prompt", (globalThis.__dshTavernT?.("worldbookLibrary.02277c30") ?? "注入顺序")], ["title", (globalThis.__dshTavernT?.("common.748d7dc7") ?? "标题")]];
+		const WORLD_BOOK_ENTRY_SORT_REVERSE_STORAGE_KEY = "dsh-tavern-worldbook-entry-sort-reverse";
+		const WORLD_BOOK_ENTRY_SORTS = [["book", (globalThis.__dshTavernT?.("worldbookLibrary.3f92c922") ?? "世界书内条目顺序")], ["prompt", (globalThis.__dshTavernT?.("worldbookLibrary.02277c30") ?? "注入顺序")], ["title", (globalThis.__dshTavernT?.("common.748d7dc7") ?? "标题")]];
 		function normalizeWorldBookEntrySort(value) { return WORLD_BOOK_ENTRY_SORTS.some(function (item) { return item[0] === value; }) ? value : "book"; }
-		function sortWorldBookEditorGroups(groups, entries, sort) {
-			if (sort === "book") return groups;
-			let compare;
+		// `reversed` turns each group round (倒序).
+		function sortWorldBookEditorGroups(groups, entries, sort, reversed) {
+			let compare = null;
 			if (sort === "prompt") {
 				const rank = new Map(promptOrder(entries || []).map(function (entry, position) { return [entry, position]; }));
 				compare = function (a, b) { return rank.get(a.entry) - rank.get(b.entry); };
-			} else {
+			} else if (sort === "title") {
 				const name = function (entry) { return String(entry.comment || entry.title || ""); };
 				compare = function (a, b) { return name(a.entry).localeCompare(name(b.entry), "zh-Hans-CN", { numeric: true }) || a.index - b.index; };
 			}
 			const sorted = {};
-			for (const key of Object.keys(groups)) sorted[key] = groups[key].slice().sort(compare);
+			for (const key of Object.keys(groups)) {
+				const list = compare ? groups[key].slice().sort(compare) : groups[key].slice();
+				sorted[key] = reversed ? list.reverse() : list;
+			}
 			return sorted;
 		}
 		// @include-domain worldbook-layout-reorder.js
 		const WORLD_BOOK_BACKGROUND_HELP = (globalThis.__dshTavernT?.("worldbookLibrary.b89ac581") ?? "只交给后台变量更新任务，不发给正文模型");
+		const WORLD_BOOK_CODE_HELP = "程序管理变量的规则说明，仅供阅读参考，不发给前后台模型（0 Token）";
 		const WORLD_BOOK_ENTRY_GROUPS = [
 			{ key: "constant", title: (globalThis.__dshTavernT?.("common.08a4dc38") ?? "常驻"), help: (globalThis.__dshTavernT?.("worldbookLibrary.649105db") ?? "每轮都进入上下文，不用匹配触发词。") },
-			{ key: "keyword", title: (globalThis.__dshTavernT?.("worldbookLibrary.6d17ba0f") ?? "非常驻"), help: (globalThis.__dshTavernT?.("worldbookLibrary.6029427f") ?? "自动通道的静态条目命中触发词后可参加自动注入，也可由 Agent 按需检索。") },
+			{ key: "keyword", title: (globalThis.__dshTavernT?.("worldbookLibrary.6d17ba0f") ?? "非常驻"), help: (globalThis.__dshTavernT?.("worldbookLibrary.6029427f") ?? "静态条目命中触发词后注入尾部，也可由 Agent 按需检索。") },
 			{ key: "off", title: (globalThis.__dshTavernT?.("worldbookLibrary.be70be5a") ?? "禁用"), help: (globalThis.__dshTavernT?.("worldbookLibrary.97d3218a") ?? "不参与游玩。") },
-			{ key: "background", title: (globalThis.__dshTavernT?.("worldbookLibrary.0c3859c5") ?? "仅后台变量更新"), help: WORLD_BOOK_BACKGROUND_HELP }];
+			{ key: "background", title: (globalThis.__dshTavernT?.("worldbookLibrary.0c3859c5") ?? "仅后台变量更新"), help: WORLD_BOOK_BACKGROUND_HELP },
+			{ key: "code", title: "程序管理", help: WORLD_BOOK_CODE_HELP }];
 		const WORLD_BOOK_ENTRY_FILTERS = [["all", (globalThis.__dshTavernT?.("common.778fc8f9") ?? "全部")], ["constant", (globalThis.__dshTavernT?.("common.08a4dc38") ?? "常驻")], ["keyword", (globalThis.__dshTavernT?.("worldbookLibrary.6d17ba0f") ?? "非常驻")], ["off", (globalThis.__dshTavernT?.("worldbookLibrary.be70be5a") ?? "禁用")]];
 
 		const WORLD_BOOK_SORT_STORAGE_KEY = "dsh-tavern-worldbook-sort";
-		function normalizeWorldBookSort(value) {
-			// Retired modes (A-Z, Z-A, recently updated) fall back to the default.
-			return value === "oldest" ? "oldest" : "newest";
+		const WORLD_BOOK_SORT_REVERSE_STORAGE_KEY = "dsh-tavern-worldbook-sort-reverse";
+		// 正序 reads 导入时间 newest first, 名称 A→Z, 条目数 most first (as 人物卡库); 倒序 turns each band round.
+		const WORLD_BOOK_SORTS = [["imported", (globalThis.__dshTavernT?.("cardOrganization.86e07167") ?? "导入时间")], ["name", (globalThis.__dshTavernT?.("common.1be7ae4f") ?? "名称")], ["entries", (globalThis.__dshTavernT?.("worldbookLibrary.b795a52b") ?? "条目数")]];
+		// The saved sort: the earlier 最新导入 / 最早导入 are 导入时间 正序 / 倒序; retired or unknown values fall back to the default.
+		function readWorldBookSort(storedSort, storedReverse) {
+			if (storedSort === "newest" || storedSort === "oldest") return { sort: "imported", reversed: storedSort === "oldest" };
+			if (!WORLD_BOOK_SORTS.some(function (item) { return item[0] === storedSort; })) return { sort: "imported", reversed: false };
+			return { sort: storedSort, reversed: storedReverse === "1" };
 		}
-		const WORLD_BOOK_SORTS = [["newest", (globalThis.__dshTavernT?.("worldbookLibrary.25baf107") ?? "最新导入")], ["oldest", (globalThis.__dshTavernT?.("worldbookLibrary.b980dadf") ?? "最早导入")]];
 		const WORLD_BOOK_BANDS = { global: 0, card: 1, off: 2 };
 		function worldBookSameSource(left, right) {
 			if (!left || !right || left.kind !== right.kind) return false;
@@ -74,9 +85,9 @@
 				const state = global ? "global" : index >= 0 ? "card" : "off";
 				const options = kind === "standalone" ? (cardPath ? ["global", "card", "off"] : ["global", "off"]) : cardPath ? ["card", "off"] : [];
 				return { id: (kind === "card" ? "card:" + item.cardPath : "book:" + item.path), kind: kind, source: source, resourcePath: kind === "card" ? item.cardPath : item.path,
-					name: item.name, cardName: kind === "card" ? item.cardName || "" : "", own: kind === "card" && item.cardPath === cardPath, available: true,
+					name: item.name, cardName: kind === "card" ? item.cardName || "" : "", boundCards: item.boundCards || [], own: kind === "card" && item.cardPath === cardPath, available: true,
 					entryCount: Number(item.entryCount) || 0, enabledCount: Number(item.enabledCount) || 0, diagnostics: Number(item.diagnostics) || 0,
-					importedAt: Number(item.importedAt) || 0, bound: index >= 0, boundIndex: index, primary: index === 0, state: state, rank: WORLD_BOOK_BANDS[state], options: options };
+					importedAt: Number(item.importedAt) || 0, revision: item.revision, bound: index >= 0, boundIndex: index, primary: index === 0, state: state, rank: WORLD_BOOK_BANDS[state], options: options };
 			}
 			const rows = (catalog && catalog.standalone || []).map(function (item) { return row(item, "standalone"); })
 				.concat((catalog && catalog.embedded || []).map(function (item) { return row(item, "card"); }));
@@ -95,8 +106,12 @@
 		}
 		// Bands in a fixed order (`rank`: the band each row had when the list was read); 本卡 keeps the card's own order (主书
 		// first), 关闭 lists independent books before cards' books, and the chosen sort orders the rest.
-		function orderWorldBookLibraryRows(rows, mode, rank) {
-			const direction = normalizeWorldBookSort(mode) === "oldest" ? 1 : -1;
+		function orderWorldBookLibraryRows(rows, sort, reversed, rank) {
+			const direction = reversed ? -1 : 1;
+			const byName = function (left, right) { return String(left.name || "").localeCompare(String(right.name || ""), "zh-Hans-CN", { numeric: true }); };
+			const byKey = sort === "name" ? byName
+				: sort === "entries" ? function (left, right) { return right.entryCount - left.entryCount; }
+				: function (left, right) { return right.importedAt - left.importedAt; };
 			const band = function (row) { return rank && rank.has(row.id) ? rank.get(row.id) : row.rank; };
 			return (rows || []).slice().sort(function (left, right) {
 				const byBand = band(left) - band(right);
@@ -104,11 +119,7 @@
 				if (left.bound && right.bound && band(left) === WORLD_BOOK_BANDS.card) return left.boundIndex - right.boundIndex;
 				const byKind = (left.kind === "card" ? 1 : 0) - (right.kind === "card" ? 1 : 0);
 				if (byKind !== 0) return byKind;
-				const byTime = (left.importedAt - right.importedAt) * direction;
-				if (byTime !== 0) return byTime;
-				const byName = String(left.name || "").localeCompare(String(right.name || ""), "zh-CN");
-				if (byName !== 0) return byName;
-				return String(left.resourcePath).localeCompare(String(right.resourcePath), "zh-CN");
+				return (byKey(left, right) || byName(left, right) || String(left.resourcePath).localeCompare(String(right.resourcePath), "zh-CN")) * direction;
 			});
 		}
 		function worldBookStateTitles(cardName) {
@@ -116,7 +127,7 @@
 		}
 
 		const WORLD_BOOK_RECALL_STEPS = [
-			{ title: (globalThis.__dshTavernT?.("worldbookLibrary.909d6909") ?? "常驻条目直接加入上下文"), body: (globalThis.__dshTavernT?.("worldbookLibrary.9a88557f") ?? "自动通道的静态常驻条目每轮写入稳定前缀，无需匹配触发词。") },
+			{ title: (globalThis.__dshTavernT?.("worldbookLibrary.909d6909") ?? "常驻条目直接加入上下文"), body: (globalThis.__dshTavernT?.("worldbookLibrary.9a88557f") ?? "静态常驻条目默认写入注入头部（可改为注入尾部），无需匹配触发词。") },
 			{ title: (globalThis.__dshTavernT?.("worldbookLibrary.38371b6a") ?? "匹配触发词"), body: (globalThis.__dshTavernT?.("worldbookLibrary.c5b1b5c4") ?? "默认扫描本轮输入和上一条剧情正文，跳过开场白。非常驻条目按主触发词和启用的二级条件匹配，扫描消息数可以单独设置。") },
 			{ title: (globalThis.__dshTavernT?.("worldbookLibrary.9e114357") ?? "按相关性自动注入正文"), body: (globalThis.__dshTavernT?.("worldbookLibrary.1accaf79") ?? "用 BM25 比较对话与命中条目的标题、触发词和正文，在 Token 预算内每轮最多注入 5 条。注入后冷却 10 个已完成的剧情回合，成功压缩上下文后重置冷却。") },
 			{ title: (globalThis.__dshTavernT?.("worldbookLibrary.e6818e1b") ?? "动态条目有变化时追加"), body: (globalThis.__dshTavernT?.("worldbookLibrary.60ffde0d") ?? "参与注入的 EJS 或提示词模板初次生效或结果变化时，只在本轮上下文追加一次，保留原有消息和缓存前缀。") },
@@ -137,7 +148,7 @@
 					})),
 					h("ul", { className: "dsh-tavern-recall-notes" }, WORLD_BOOK_RECALL_NOTES.map(function (note) { return h("li", { key: note }, note); }))));
 		}
-		// One book in the library list: the name opens it (as does the row), 主书 and where a card's book lives follow the
+		// One book in the library list: the name opens it (as does the row), 主书 and where the book comes from (worldBookSourceLabel) follow the
 		// name, then the entry count and the state tag. Right click, Shift+F10 / the menu key or a long press: 打开 · 在对话中引用 ·
 		// 复制 · 导出 · 删除… (复制 makes a standalone copy, also of a card's own book).
 		function WorldBookLibraryRow(props) {
@@ -157,7 +168,7 @@
 				if (!event.currentTarget.contains(target) || (target.closest && target.closest("button,a,input,label,[role=menu],[role=dialog]"))) return;
 				props.onOpen();
 			};
-			const where = row.kind !== "card" ? "" : row.own ? (globalThis.__dshTavernT?.("common.0120d1e8") ?? "本卡自带") : (globalThis.__dshTavernT ? globalThis.__dshTavernT("worldbookLibrary.d1edc1c8", { p0: row.cardName || row.resourcePath }) : ("内置于 " + (row.cardName || row.resourcePath)));
+			const where = row.available ? worldBookSourceLabel(row.kind === "card" ? { kind: "card", cardPath: row.resourcePath, cardName: row.cardName } : row, props.cardPath) : "";
 			const count = row.enabledCount === row.entryCount ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.2a23e842", { p0: row.entryCount }) : (row.entryCount + " 条")) : (globalThis.__dshTavernT ? globalThis.__dshTavernT("worldbookLibrary.59d02571", { p0: row.enabledCount, p1: row.entryCount }) : (row.enabledCount + " / " + row.entryCount + " 条"));
 			return h("li", Object.assign({ className: "ap-pack-row dsh-tavern-wblib-row" + (row.available ? " is-openable" : " is-missing"), "data-state": row.state, onClick: row.available ? open : undefined }, rowMenu.target),
 				rowMenu.layer,
@@ -172,7 +183,46 @@
 				row.options.length ? h(packUi.PackStateTag, { scope: props.scope, id: row.id, name: row.name || (globalThis.__dshTavernT?.("common.b405aaa5") ?? "这本世界书") }) : null);
 		}
 
+		// Keep rejected edits outside the displayed snapshot: reload must show the other writer's version first.
+		function useRevisionDraft(reload, apply, setError) {
+			const rejected = React.useRef([]), banner = React.useRef(null);
+			const [phase, setPhase] = React.useState("");
+			const [epoch, setEpoch] = React.useState(0);
+			React.useEffect(() => { if (phase === "conflict") banner.current?.scrollIntoView({ block: "nearest" }); }, [phase]);
+			function reject(edit) {
+				rejected.current.push(edit);
+				setPhase("conflict");
+			}
+			async function resolve() {
+				setError("");
+				if (phase === "conflict") {
+					setPhase("loading");
+					try {
+						await reload();
+						setEpoch(n => n + 1);
+						setPhase("review");
+					} catch (err) { setError(err); setPhase("conflict"); }
+				} else if (phase === "review") {
+					const edits = rejected.current.splice(0);
+					setPhase("");
+					for (const edit of edits) {
+						try { await apply(edit); }
+						catch (err) { reject(edit); setError(err); }
+					}
+				}
+			}
+			const review = phase === "review", loading = phase === "loading", h = React.createElement;
+			const notice = phase ? h("div", { role: "alert", ref: banner },
+				h(packUi.HintLine, { text: loading ? "正在重新载入…" : review ? "已载入最新内容，请核对后再应用你的改动。" : "内容已被修改，本次未保存。你的改动已保留。",
+					action: loading ? null : review ? "重新应用" : "重新载入", onAction: resolve }),
+				h("details", null, h("summary", null, "查看未保存的改动"), rejected.current.map((edit, index) =>
+					h("p", { key: index, style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere" } }, edit.preview))),
+				review ? h("button", { type: "button", className: "dsh-tavern-btn", onClick: () => { rejected.current = []; setPhase(""); } }, "放弃未保存的改动") : null) : null;
+			return { reject, notice, epoch };
+		}
+
 		function createWorldBookLibraryFeatureModule() {
+		const bookWrites = createLibraryWriteQueue();
 		// @include features/worldbook-detail.js
 		// @include features/worldbook-layout.js
 		function WorldBookLibraryTab(props) {
@@ -199,10 +249,12 @@
 			const [busy, setBusy] = React.useState(false);
 			const [bindingBusy, setBindingBusy] = React.useState(false);
 			const [searchQuery, setSearchQuery] = React.useState("");
-			const [sortMode, setSortMode] = React.useState(function () {
-				try { return normalizeWorldBookSort(window.localStorage.getItem(WORLD_BOOK_SORT_STORAGE_KEY)); }
-				catch (_) { return "newest"; }
+			const [savedSort] = React.useState(function () {
+				try { return readWorldBookSort(window.localStorage.getItem(WORLD_BOOK_SORT_STORAGE_KEY), window.localStorage.getItem(WORLD_BOOK_SORT_REVERSE_STORAGE_KEY)); }
+				catch (_) { return readWorldBookSort(null, null); }
 			});
+			const [sortMode, setSortMode] = React.useState(savedSort.sort);
+			const [sortReversed, setSortReversedState] = React.useState(savedSort.reversed);
 			const [error, setError] = usePersistentError((globalThis.__dshTavernT?.("worldbookLibrary.4fc71981") ?? "世界书库"));
 			const [bookPending, setBookPending] = React.useState({});
 			const frozenBands = React.useRef({ key: null, rank: null });
@@ -214,6 +266,16 @@
 			const loadSequence = React.useRef(0);
 			const refreshModule = React.useRef(null);
 			const draftDirty = React.useRef(false);
+			const activeSourceRef = React.useRef(null);
+			activeSourceRef.current = record ? record.source : null;
+			function sameSource(left, right) {
+				if (!left || !right || left.kind !== right.kind) return false;
+				return left.kind === "card" ? left.cardPath === right.cardPath : left.path === right.path;
+			}
+			function sourceKey(source) {
+				if (!source) return "";
+				return source.kind === "card" ? "card:" + source.cardPath : "standalone:" + source.path;
+			}
 			const [recordStale, setRecordStale] = React.useState(false);
 			const requestedSource = props.tab && props.tab.meta && props.tab.meta.worldBookSource ? props.tab.meta.worldBookSource : null;
 			const sessionMode = useTavernSessionMode(props.scope.sessionId);
@@ -238,26 +300,45 @@
 				return refreshModule.current.whenIdle();
 			}
 			function load(source, entryRef, fromLayout) {
+				const loadId = ++loadSequence.current;
+				const sameBook = Boolean(source && sameSource(activeSourceRef.current, source));
 				setRecordStale(false);
 				setInitialEntryRef(entryRef || "");
 				setReturnToLayout(Boolean(fromLayout));
 				if (source) setLayoutOpen(false);
-				if (!source) { setRecord(null); setAssociations(null); return Promise.resolve(); }
+				if (!source) {
+					activeSourceRef.current = null;
+					draftDirty.current = false;
+					setRecordLoading(false);
+					setRecord(null);
+					setAssociations(null);
+					return Promise.resolve();
+				}
+				if (!sameBook) {
+					activeSourceRef.current = null;
+					draftDirty.current = false;
+					setRecord(null);
+					setAssociations(null);
+				}
 				setRecordLoading(true); setError("");
 				// Entries paint as soon as the book is read: the association scan walks the whole
 				// card library for the binding panel below, so it must not hold the book open.
-				const loadId = ++loadSequence.current;
 				// 已经拿着同一本书的 revision 时走条件读取：文件没改就复用本地这份，
 				// 不再把整本文档取回来再解析一遍。
-				const known = record && record.source && JSON.stringify(record.source) === JSON.stringify(source) ? record.revision : null;
+				const known = sameBook && record ? record.revision : null;
 				const bookArgs = known === undefined || known === null ? { source: source } : { source: source, ifRevision: known };
-				const bookRequest = rpcWithTimeout("getWorldBook", bookArgs, props.scope.sessionId).then(function (result) {
+				const bookRequest = bookWrites.wait(sourceKey(source)).then(function () {
+					if (loadSequence.current !== loadId) return;
+					return rpcWithTimeout("getWorldBook", bookArgs, props.scope.sessionId);
+				}).then(function (result) {
 					if (loadSequence.current !== loadId) return;
 					if (result && result.unchanged === true) { setRecordLoading(false); return; }
+					activeSourceRef.current = result && result.source ? result.source : source;
 					setRecord(result);
 					setRecordLoading(false);
 				}, function (err) {
 					if (loadSequence.current !== loadId) return;
+					activeSourceRef.current = null;
 					setRecord(null); setAssociations(null);
 					setError(String(err && err.message || err)); setRecordLoading(false);
 				});
@@ -270,7 +351,7 @@
 			function reloadAssociations(source) {
 				return rpcWithTimeout("getWorldBookAssociations", { source: source }, props.scope.sessionId).then(function (result) {
 					const relations = result && result.associations ? result.associations : { cards: [], boundCards: [], conflict: false };
-					setAssociations(relations);
+					if (sameSource(activeSourceRef.current, source)) setAssociations(relations);
 					return relations;
 				});
 			}
@@ -292,41 +373,67 @@
 				const ifRevision = record.revision === undefined ? null : record.revision;
 				return Promise.all([listed, summaryTask, rpcWithTimeout("getWorldBook", { source: source, ifRevision: ifRevision }, props.scope.sessionId).then(function (result) {
 					if (result && result.unchanged === true) return;
-					setRecord(function (current) { return current && JSON.stringify(current.source) === JSON.stringify(source) && !draftDirty.current ? result : current; });
+					if (document.activeElement?.closest?.('.dsh-wbd-detail .fork-inline-field')) { setRecordStale(true); return; }
+					setRecord(function (current) { return current === record && !draftDirty.current ? result : current; });
 				}, function () {})]);
 			}
 			useVisibleDataRefresh(props.visible, function (event) { return tavernDataChangeAffects(event, ["worldbooks", "cards"], "worldbooks"); }, refreshAll, props.scope.sessionId);
 			React.useEffect(function () { return function () { refreshModule.current.dispose(); }; }, []);
 			React.useEffect(function () { if (requestedSource) load(requestedSource); }, [JSON.stringify(requestedSource)]);
 			function clear() {
+				loadSequence.current += 1;
+				activeSourceRef.current = null;
+				draftDirty.current = false;
+				setRecordStale(false);
+				setRecordLoading(false);
 				setRecord(null); setAssociations(null); setInitialEntryRef("");
 				if (returnToLayout) { setReturnToLayout(false); setLayoutOpen(true); }
 				if (props.ctx && props.tab) props.ctx.betterSidebar.updateTab(props.tab.id, { meta: null });
 			}
+			function setSortReversed(value) {
+				setSortReversedState(value);
+				try { window.localStorage.setItem(WORLD_BOOK_SORT_REVERSE_STORAGE_KEY, value ? "1" : "0"); } catch (_) {}
+			}
+			// Another sort starts 正序 (as 人物卡库).
 			function changeSortMode(value) {
-				const next = normalizeWorldBookSort(value);
+				const next = readWorldBookSort(value, null).sort;
 				setSortMode(next);
+				setSortReversed(false);
 				try { window.localStorage.setItem(WORLD_BOOK_SORT_STORAGE_KEY, next); } catch (_) {}
 			}
 			async function importFile(file) { if (!file) return; setBusy(true); setError(""); try { const result = await rpc("importWorldBook", { payload: await parseTextResourceFile(file) }, props.scope.sessionId); await refresh(); await load({ kind: "standalone", path: result.worldBook.path }); notifyTavernDataChanged(["worldbooks"], "worldbooks"); } catch (err) { setError(String(err && err.message || err)); } finally { setBusy(false); } }
 			async function toggleGlobal(enabled) {
                 if (!record || busy) return;
+                const targetSource = record.source;
                 setBusy(true); setError("");
                 try {
-                    const result = await rpc("setGlobalWorldBook", { source: record.source, enabled: enabled }, props.scope.sessionId);
-                    setRecord(function (previous) { return Object.assign({}, previous, { globalEnabled: result.globalEnabled }); }); await refresh(); notifyTavernDataChanged(["worldbooks"], "worldbooks");
+                    const result = await rpc("setGlobalWorldBook", { source: targetSource, enabled: enabled }, props.scope.sessionId);
+                    setRecord(function (previous) { return previous && sameSource(previous.source, targetSource) ? Object.assign({}, previous, { globalEnabled: result.globalEnabled }) : previous; }); await refresh(); notifyTavernDataChanged(["worldbooks"], "worldbooks");
                 } catch (err) { setError(String(err && err.message || err)); }
                 finally { setBusy(false); }
             }
-            async function rename() { if (!record || record.source.kind !== "standalone") return; const current = record.source.path.split("/").pop(); const name = await askTavernText({ title: (globalThis.__dshTavernT?.("worldbookLibrary.78af0fbc") ?? "重命名世界书文件"), initialValue: current, maxLength: 120 }); if (name === null || name === current) return; setBusy(true); try { const result = await rpc("renameResource", { path: record.source.path, name: name }, props.scope.sessionId); await refresh(); await load({ kind: "standalone", path: result.resource.path }); } catch (err) { setError(String(err && err.message || err)); } finally { setBusy(false); } }
-			async function remove(source, name) {
+			async function rename() {
+				if (!record || record.source.kind !== "standalone" || busy) return;
+				const { source, revision } = record;
+				const current = source.path.split("/").pop();
+				const name = await askTavernText({ title: (globalThis.__dshTavernT?.("worldbookLibrary.78af0fbc") ?? "重命名世界书文件"), initialValue: current, maxLength: 120 });
+				if (name === null || name === current) return;
+				setBusy(true); setError("");
+				try {
+					const result = await rpc("renameResource", { path: source.path, name: name, expectedRevision: revision }, props.scope.sessionId);
+					await refresh();
+					if (sameSource(activeSourceRef.current, source)) await load({ kind: "standalone", path: result.resource.path });
+				} catch (err) { setError(String(err && err.message || err)); }
+				finally { setBusy(false); }
+			}
+			async function remove(source, name, revision) {
 				if (busy || bindingBusy || !source) return;
 				const detail = source.kind === "card" ? (globalThis.__dshTavernT?.("worldbookLibrary.e0dc7c45") ?? "将移除人物卡内的整本世界书，保留人物卡其他内容，并解除相关绑定。") : (globalThis.__dshTavernT?.("worldbookLibrary.acd4c777") ?? "工作版和原版都会删除，并解除相关绑定。");
 				if (!await askConfirm(detail, { title: (globalThis.__dshTavernT ? globalThis.__dshTavernT("worldbookLibrary.2bf4cf44", { p0: name }) : ("删除世界书“" + name + "”？")), confirmText: (globalThis.__dshTavernT?.("common.3755f56f") ?? "删除"), danger: true, hide: "worldbook" })) return;
 				setBusy(true); setError("");
 				try {
-					await rpc("deleteWorldBook", { source: source }, props.scope.sessionId);
-					if (record) clear();
+					await rpc("deleteWorldBook", { source: source, expectedRevision: revision }, props.scope.sessionId);
+					if (sameSource(activeSourceRef.current, source)) clear();
 					await refresh(); notifyTavernDataChanged(["worldbooks", "cards"], "worldbooks");
 				} catch (err) { setError(String(err && err.message || err)); }
 				finally { setBusy(false); }
@@ -353,12 +460,28 @@
 			if (recordLoading) return h("div", { className: "fork-tab-scroll dsh-wbd-detail-scroll" }, h("div", { className: "ap-ui dsh-wbd-detail" }, h(PanelLoading, { shape: "fields", label: (globalThis.__dshTavernT?.("common.3e46f2f1") ?? "正在读取世界书…") })));
 			if (record) {
 				const bookPath = record.source.kind === "card" ? record.source.cardPath : record.source.path;
-				return h(WorldBookDetail, { record: record, sessionId: props.scope.sessionId, initialOpenRef: initialEntryRef, onBack: clear, stale: recordStale, error: error, busy: busy || bindingBusy,
-					onReload: function () { draftDirty.current = false; return load(record.source, initialEntryRef, returnToLayout); }, onDirty: function (value) { draftDirty.current = value; if (!value) setRecordStale(false); },
-					onSaved: function (result) { setRecord(result); refresh(); refreshLayoutSummary(); },
+				return h(WorldBookDetail, { key: sourceKey(record.source), record: record, sessionId: props.scope.sessionId, initialOpenRef: initialEntryRef, onBack: clear, stale: recordStale, error: error, busy: busy || bindingBusy,
+					enqueueWrite: function (write) { return bookWrites.enqueue(sourceKey(record.source), write); },
+					onReload: function () { if (!draftDirty.current) return load(record.source, initialEntryRef, returnToLayout); },
+					onDirty: function (value, dirtySource) {
+						if (dirtySource && !sameSource(activeSourceRef.current, dirtySource)) return;
+						draftDirty.current = value;
+						if (!value) setRecordStale(false);
+					},
+					onSaved: function (result, savedSource) {
+						const targetSource = savedSource || (result && typeof result === "object" ? result.source : null);
+						setRecord(function (current) {
+							if (!current || !current.source || (targetSource && !sameSource(current.source, targetSource))) return current;
+							const next = typeof result === "function" ? result(current) : result;
+							if (!next || !next.source || !sameSource(next.source, current.source)) return current;
+							return next;
+						});
+						refresh();
+						refreshLayoutSummary();
+					},
 					globalEnabled: record.globalEnabled === true, onToggleGlobal: toggleGlobal,
 					associations: associations, bindingBusy: bindingBusy, onBindCard: bindCard, onUnbindCard: unbindCard, onOpenCard: props.openCard,
-					onExport: exportFile, onRename: record.source.kind === "standalone" ? rename : null, onDelete: function () { remove(record.source, record.view.displayName); },
+					onExport: exportFile, onRename: record.source.kind === "standalone" ? rename : null, onDelete: function () { remove(record.source, record.view.displayName, record.revision); },
 					onMention: sessionMode === "card" ? function () { props.appendMention("worldbook", bookPath, record.view.displayName); } : null });
 			}
 			if (layoutOpen) {
@@ -402,7 +525,7 @@
 			// Bands are fixed while the same books are listed, so a row never jumps away from its tag after a change.
 			const bandKey = rows.map(function (row) { return row.id; }).join("\n") + "\n" + (catalog && catalog.sessionCardPath || "");
 			if (frozenBands.current.key !== bandKey) frozenBands.current = { key: bandKey, rank: new Map(rows.map(function (row) { return [row.id, row.rank]; })) };
-			const shown = orderWorldBookLibraryRows(rows.filter(function (row) { return worldBookRowMatches(row, searchQuery); }), sortMode, frozenBands.current.rank);
+			const shown = orderWorldBookLibraryRows(rows.filter(function (row) { return worldBookRowMatches(row, searchQuery); }), sortMode, sortReversed, frozenBands.current.rank);
 			const scope = {
 				pending: bookPending,
 				stateOf: function (id) { const row = rows.find(function (item) { return item.id === id; }); return row ? row.state : "off"; },
@@ -414,7 +537,7 @@
 				: !rows.length ? h(EmptyState, { noun: (globalThis.__dshTavernT?.("common.fb67f57f") ?? "世界书") })
 				: !shown.length ? h(EmptyState, { query: searchQuery, onClear: function () { setSearchQuery(""); } })
 				: h("ul", { className: "ap-pack-list dsh-tavern-wblib-list", "aria-label": (globalThis.__dshTavernT?.("common.fb67f57f") ?? "世界书") }, shown.map(function (row) {
-					return h(WorldBookLibraryRow, { key: row.id, row: row, scope: scope, busy: busy, mention: sessionMode === "card", onOpen: function () { load(row.source); }, onMention: function () { props.appendMention("worldbook", row.resourcePath, row.name); }, onCopy: function () { copyBook(row); }, onExport: function () { exportBook(row); }, onDelete: function () { remove(row.source, row.name); } });
+					return h(WorldBookLibraryRow, { key: row.id, row: row, cardPath: catalog && catalog.sessionCardPath || "", scope: scope, busy: busy, mention: sessionMode === "card", onOpen: function () { load(row.source); }, onMention: function () { props.appendMention("worldbook", row.resourcePath, row.name); }, onCopy: function () { copyBook(row); }, onExport: function () { exportBook(row); }, onDelete: function () { remove(row.source, row.name, row.revision); } });
 				}));
 			const layoutSum = layoutSnapshot && layoutSnapshot.summary ? layoutSnapshot.summary : null;
 			const layoutBtnLabel = layoutSum
@@ -427,7 +550,7 @@
 				h("div", { className: "ap-pack-toolbar" },
 					h(packUi.PackSearchBox, { label: (globalThis.__dshTavernT?.("worldbookLibrary.fa3094ee") ?? "搜索世界书"), placeholder: (globalThis.__dshTavernT?.("worldbookLibrary.87a4b154") ?? "搜索世界书或人物卡"), value: searchQuery, onChange: setSearchQuery }),
 					h(packUi.IconButton, { icon: "layers", label: layoutBtnLabel, onClick: function () { setLayoutOpen(true); } }),
-					h(packUi.SortMenu, { sort: sortMode, onSort: changeSortMode, sorts: WORLD_BOOK_SORTS }),
+					h(packUi.SortMenu, { sort: sortMode, onSort: changeSortMode, sorts: WORLD_BOOK_SORTS, reversed: sortReversed, onReverse: setSortReversed }),
 					h(packUi.IconButton, { icon: "download", label: (globalThis.__dshTavernT?.("common.0270837c") ?? "导入世界书"), disabled: busy, onClick: function () { importInput.current && importInput.current.click(); } })),
 				error ? h(packUi.HintLine, { text: error, action: (globalThis.__dshTavernT?.("common.7784972f") ?? "重新读取"), onAction: refresh }) : null,
 				catalogWarning ? h(packUi.HintLine, { text: catalogWarning }) : null,

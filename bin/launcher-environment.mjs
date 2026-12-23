@@ -1,4 +1,4 @@
-import { DEFAULT_BIND_HOST, resolveBindHost } from './service-address.mjs'
+import { DEFAULT_BIND_HOST, resolveBindHost, resolveServicePort } from './service-address.mjs'
 import { runInstallationProcess } from './installation-process.mjs'
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -6,6 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveDshCliEntry, resolveNpmCliEntry } from './plugin-dependencies.mjs'
+
+export { resolveServicePort }
 
 // Shared installation paths and process invocation; no install/start/update effects on import.
 export const INSTALL_HOSTS = new Set(['cli', 'desktop', 'next', 'android'])
@@ -30,8 +32,30 @@ export const BACKUP_ROOT = installationBackupRoot(installation, DSH_ROOT)
 export function readInstallationFile(file = INSTALLATION_FILE) {
   return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}
 }
-export function writeInstallationFile({ host, dshHome }, file = INSTALLATION_FILE) {
-  writeFileSync(file, JSON.stringify({ ...readInstallationFile(file), host, dshHome }) + '\n')
+export function writeInstallationFile({ host, dshHome, desktopExecutable }, file = INSTALLATION_FILE) {
+  writeFileSync(file, JSON.stringify({ ...readInstallationFile(file), host, dshHome, ...(desktopExecutable ? { desktopExecutable } : {}) }) + '\n')
+}
+// `DSH_TAVERN_CLI_HOME` belongs to the current command. Installing into a
+// throwaway home (benchmarks, CI) must not repoint a source checkout's default
+// home, or the next plain `dsh-tavern` run looks in a directory that is gone.
+// Apps living inside the chosen home (install.sh / install.ps1) and the default
+// home still record it, as does an explicit reinstall of the recorded home.
+export function shouldPersistInstallationFile({ host, dshHome, sourceRoot, file, env = process.env, homeDirectory = os.homedir() }) {
+  if (host !== 'cli' || !env.DSH_TAVERN_CLI_HOME) return true
+  const target = path.resolve(dshHome)
+  const source = path.resolve(sourceRoot)
+  const relative = path.relative(target, source)
+  if (!relative || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative))) return true
+  if (target === path.resolve(homeDirectory, '.dsh-tavern')) return true
+  try {
+    const recorded = readInstallationFile(file)
+    return recorded.host === 'cli' && typeof recorded.dshHome === 'string' && path.resolve(recorded.dshHome) === target
+  } catch { return false }
+}
+export function persistInstallationFile({ host = RUNTIME_HOST, dshHome = DSH_ROOT, desktopExecutable, sourceRoot = SOURCE_ROOT, env = process.env, homeDirectory = os.homedir() } = {}, file = path.join(sourceRoot, '.dsh-tavern-local.json')) {
+  if (!shouldPersistInstallationFile({ host, dshHome, sourceRoot, file, env, homeDirectory })) return false
+  writeInstallationFile({ host, dshHome, desktopExecutable }, file)
+  return true
 }
 // Install-time migration backups go to `backupRoot` (absolute) when the machine
 // keeps them on another disk; otherwise beside the profiles in <DSH home>/backups.
@@ -49,12 +73,17 @@ export function runtimeEnvironment({ installation = true } = {}) {
   // Windows treats these names case-insensitively; do not leave conflicting keys.
   for (const key of Object.keys(environment)) {
     if (['npm_config_registry', 'pnpm_config_registry'].includes(key.toLowerCase())) delete environment[key]
+    if (installation && key.toLowerCase() === 'pnpm_config_minimum_release_age') delete environment[key]
     if (!installation && (/^DSH_TAVERN_INSTALL_/i.test(key) || key === 'DSH_TAVERN_UPDATE_ATTEMPT')) delete environment[key]
   }
   const registry = process.env.DSH_TAVERN_NPM_REGISTRY || 'https://registry.npmmirror.com'
   // pnpm's optional update check can keep Node alive after a completed install.
+  // Disable pnpm 11's minimum-release-age gate during installation so fresh transitive
+  // dependencies recorded in the profile lockfile do not abort upgrades.
   return { ...environment, npm_config_registry: registry, pnpm_config_registry: registry,
-    pnpm_config_update_notifier: 'false', DSH_HOME: DSH_ROOT, DSH_TAVERN_RUNTIME_HOST: RUNTIME_HOST,
+    pnpm_config_update_notifier: 'false',
+    ...(installation ? { pnpm_config_minimum_release_age: '0' } : {}),
+    DSH_HOME: DSH_ROOT, DSH_TAVERN_RUNTIME_HOST: RUNTIME_HOST,
     ...(RUNTIME_HOST === 'cli' ? { DSH_TAVERN_CLI_HOME: DSH_ROOT, DSH_TAVERN_LEGACY_DSH_HOME: LEGACY_DSH_ROOT } : {}) }
 }
 export const PROFILE_DIR = path.join(DSH_ROOT, 'profiles', PROFILE)
@@ -108,15 +137,6 @@ export const REQUIRED_SOURCE_FILES = [
 export function argsBeforeOptionTerminator(args) {
   const terminator = args.indexOf('--')
   return terminator === -1 ? args : args.slice(0, terminator)
-}
-
-export function resolveServicePort(value, fallback = 3081) {
-  if (value === undefined || value === null || String(value).trim() === '') return fallback
-  const port = Number(value)
-  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`DSH_TAVERN_PORT 必须是 1 到 65535 之间的整数，当前值：${value}`)
-  }
-  return port
 }
 
 export function sleep(milliseconds) {
@@ -250,7 +270,7 @@ export function runDsh(command, args, options = {}) {
 export async function runInstallCommand(command, args, options = {}) {
   const nativeNpm = process.platform === 'win32' && command === 'npm'
   const result = await runInstallationProcess(nativeNpm ? process.execPath : commandName(command), nativeNpm ? [resolveNpmCliEntry(), ...args] : args, {
-    ...options, env: runtimeEnvironment(), shell: process.platform === 'win32' && !nativeNpm,
+    ...options, env: { ...runtimeEnvironment(), ...options.env }, shell: process.platform === 'win32' && !nativeNpm,
     stdio: options.capture ? 'pipe' : 'inherit', timeoutMs: options.timeoutMs || 10 * 60 * 1000,
     label: options.label || command,
   })

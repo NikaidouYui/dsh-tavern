@@ -2,77 +2,12 @@ import { createHash } from 'node:crypto'
 import { helperMessagesComplete, completeTavernHelperContext } from './tavern-helper-context.js'
 import { projectSceneImageState, projectChatBackgroundConfig } from './chat-session-state.js'
 import { isMobileRuntime, mobileScaled } from './mobile-runtime.js'
+import { createBoundedMap, measureMemory, registerWeakMemoryTrimmer } from './memory-budget.js'
 
-function estimateViewBytes(value, seen = new Set()) {
-  if (typeof value === 'string') return 24 + value.length * 2
-  if (value === null || typeof value !== 'object') return 8
-  if (seen.has(value)) return 8
-  seen.add(value)
-  if (Array.isArray(value)) {
-    let total = 64 + value.length * 8
-    for (let i = 0; i < value.length; i++) total += estimateViewBytes(value[i], seen)
-    return total
-  }
-  let total = 64
-  for (const key in value) {
-    if (!Object.hasOwn(value, key)) continue
-    total += 24 + key.length * 2 + estimateViewBytes(value[key], seen)
-  }
-  return total
+function createViewCache(maxEntries, maxBytes, allowPinned) {
+  return createBoundedMap(maxEntries, maxBytes, { allowPinned, measure: entry => measureMemory(entry?.view) })
 }
 
-function measureView(value) {
-  try { return estimateViewBytes(value) } catch { return Number.POSITIVE_INFINITY }
-}
-
-function createBoundedMap(maxEntries, maxBytes, allowPinned = false) {
-  const entries = new Map()
-  let bytes = 0
-  function remove(key) {
-    const existing = entries.get(key)
-    if (!existing) return
-    bytes -= existing.bytes || 0
-    entries.delete(key)
-  }
-  function touch(key) {
-    const existing = entries.get(key)
-    if (!existing) return undefined
-    entries.delete(key)
-    entries.set(key, existing)
-    return existing
-  }
-  function put(key, entry, size = measureView(entry?.view)) {
-    remove(key)
-    if (!(maxEntries > 0) || !(maxBytes > 0) || !Number.isFinite(size)) return false
-    if (size > maxBytes) {
-      if (!allowPinned) return false
-      for (const existingKey of [...entries.keys()]) remove(existingKey)
-      entries.set(key, { ...entry, bytes: size })
-      bytes += size
-      return true
-    }
-    while (entries.size && (entries.size >= maxEntries || bytes + size > maxBytes)) {
-      remove(entries.keys().next().value)
-    }
-    entries.set(key, { ...entry, bytes: size })
-    bytes += size
-    return true
-  }
-  function pruneWhere(predicate) {
-    for (const [key, entry] of [...entries]) {
-      if (predicate(entry, key)) remove(key)
-    }
-  }
-  return {
-    get: key => entries.get(key),
-    touch,
-    put,
-    delete: remove,
-    pruneWhere,
-    get size() { return entries.size },
-    get bytes() { return bytes }
-  }
-}
 function identity(chat) {
   const mode = chat.mode || 'story'
   return { revision: Number(chat._storageRevision) || 0, cardPath: String(chat.cardPath ?? ''),
@@ -83,7 +18,7 @@ function matches(cached, next) {
 }
 function canProjectDirty(previous, chat, indices, changedHeaderFields) {
   // A deferred resource must never retain a capability for an outdated snapshot.
-  if (previous?.cardResourceAccess && (!Array.isArray(changedHeaderFields)
+  if ((previous?.cardResourceAccess || previous?.tavernHelper?.characterScriptAccess) && (!Array.isArray(changedHeaderFields)
     || changedHeaderFields.some(key => ['cardDefinitionSnapshot', 'openingWorldbookSnapshot'].includes(key)))) return false
   const helper = previous?.tavernHelper, before = helper?.messages, after = chat.messages
   if (!indices || !Array.isArray(after)) return false
@@ -108,26 +43,36 @@ function canProjectDirty(previous, chat, indices, changedHeaderFields) {
  */
 export function createSessionViewReader({ readState, readChat, readChanges, readViewDelta, readOpeningWindow, readStoryWindow, readStoryVersion, project, activity,
   trace, foregroundRunning, synchronize, resourceVersion = async () => '', storyResourceVersion = project?.storyVersion ?? resourceVersion,
-  maxViewEntries = mobileScaled(12, 2), maxStoryEntries = mobileScaled(12, 4), maxOpeningEntries = mobileScaled(12, 4),
-  maxViewBytes = mobileScaled(96, 32) * 1024 * 1024, maxStoryBytes = mobileScaled(96, 24) * 1024 * 1024, maxOpeningBytes = mobileScaled(64, 24) * 1024 * 1024,
+  maxViewEntries = mobileScaled(3, 2), maxStoryEntries = mobileScaled(3, 2), maxOpeningEntries = mobileScaled(3, 2),
+  maxViewBytes = mobileScaled(8, 4) * 1024 * 1024, maxStoryBytes = mobileScaled(8, 4) * 1024 * 1024, maxOpeningBytes = mobileScaled(4, 2) * 1024 * 1024,
   allowPinned = !isMobileRuntime() }) {
-  // 桌面端保留较宽的会话切页缓存，并在单活跃视图超预算时仅保留该活跃项避免缓存雪崩；
-  // 手机内存有限，限制条数与总字节预算，避免长存档视图长期钉住堆空间，
-  // 同时留出 32 MiB 完整视图与 24 MiB 窗口视图预算容纳长 MVU 对话，避免因估算略超上限导致反复全量重投。
-  const cache = createBoundedMap(maxViewEntries, maxViewBytes, allowPinned)
-  const openingCache = createBoundedMap(maxOpeningEntries, maxOpeningBytes, allowPinned)
+  // 桌面端保留适度切页缓存，并在单活跃视图超预算时仅保留该活跃项避免缓存雪崩；
+  // 手机内存更紧，限制条数与总字节预算，避免长存档视图长期钉住堆空间。
+  const cache = createViewCache(maxViewEntries, maxViewBytes, allowPinned)
+  const openingCache = createViewCache(maxOpeningEntries, maxOpeningBytes, allowPinned)
   const openingByRequest = new Map()
   const openingPending = new Map()
   const openingNegative = new Map()
-  const helperContextCache = createBoundedMap(maxOpeningEntries, maxOpeningBytes, allowPinned)
+  const helperContextCache = createViewCache(maxOpeningEntries, maxOpeningBytes, allowPinned)
   const helperContextBySession = new Map()
   const helperContextPending = new Map()
   const helperContextInFlight = new Map()
-  const helperWindows = createBoundedMap(maxViewEntries, maxViewBytes, allowPinned)
+  const helperWindows = createViewCache(maxViewEntries, maxViewBytes, allowPinned)
   // 故事窗口的投影比视图投影更贵：同一份窗口快照被重复请求时直接复用，但同一局只保留当前 revision。
-  const storyCache = createBoundedMap(maxStoryEntries, maxStoryBytes, allowPinned)
+  const storyCache = createViewCache(maxStoryEntries, maxStoryBytes, allowPinned)
   const storyPending = new Map()
   const pending = new Map()
+  const trimTarget = { cache, openingCache, openingByRequest, openingNegative, helperContextCache, helperContextBySession, helperWindows, storyCache }
+  registerWeakMemoryTrimmer(trimTarget, target => {
+    target.cache.clear()
+    target.openingCache.clear()
+    target.openingByRequest.clear()
+    target.openingNegative.clear()
+    target.helperContextCache.clear()
+    target.helperContextBySession.clear()
+    target.helperWindows.clear()
+    target.storyCache.clear()
+  })
   function rememberLookup(map, key, value, limit = 16) {
     map.delete(key)
     map.set(key, value)
@@ -238,7 +183,14 @@ export function createSessionViewReader({ readState, readChat, readChanges, read
       }
       const window = await trace.stage('readStoryWindow', () => readStoryWindow(sessionId, args.historyFrom,
         { includeToolCalls: includeTools }))
-      if (!window) return { view: null, storyTranscript: null, revision: 0 }
+      if (!window || !window.chat) {
+        return {
+          view: null,
+          storyTranscript: null,
+          revision: 0,
+          ...(window?.emptyReason ? { emptyReason: window.emptyReason } : {})
+        }
+      }
       // 同一份窗口快照 + 同一份外部资源（世界书/扩展）才算同一份正文。签名里带上
       // 全部投影输入，客户端把上次拿到的签名带回来时才能断言「屏幕上那份就是这份」。
       // 只凭 revision 相等不行：世界书被外部改过时 revision 不变、正文却变了。
@@ -417,7 +369,7 @@ export function createSessionViewReader({ readState, readChat, readChanges, read
     helperContextInFlight.set(sid, work)
     return work
   }
-  return Object.freeze({ read, response, acceptHelperMessages, openingHelperContext })
+  return Object.freeze({ read, response, acceptHelperMessages, openingHelperContext, clearCache: () => { trimTarget.cache.clear(); trimTarget.openingCache.clear(); trimTarget.storyCache.clear(); trimTarget.helperContextCache.clear(); trimTarget.helperWindows.clear() } })
 }
 
 /** Partial state is never handed to a migration that can persist a Chat. */

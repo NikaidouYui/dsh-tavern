@@ -53,11 +53,13 @@ test('剧情罗盘已加载时，本局开关控制状态区和输入框入口',
     registerStatusSection: entry => { status = entry },
   } })
   assert.equal(panel.title, '剧情罗盘')
-  const renderStatus = () => status.render({ gameId: 'g1' })
-  const renderComposer = () => {
-    const tool = composer.render({ sessionId: 'g1' })
-    return tool.type(tool.props)
+  // Render the registered surface and its session-keyed child in this stub.
+  const render = element => {
+    while (typeof element?.type === 'function') element = element.type(element.props)
+    return element
   }
+  const renderStatus = () => render(status.render({ gameId: 'g1' }))
+  const renderComposer = () => render(composer.render({ sessionId: 'g1' }))
   assert.equal(renderStatus(), null)
   assert.equal(renderComposer(), null)
   enabled = true
@@ -2520,9 +2522,9 @@ test('附加预设选项：规范化、偏好校验、RPC 预设目录与发送�
   assert.equal(catalogRes.gamePresetPath, 'presets/default.json')
   assert.equal(catalogRes.gamePresetTitle, '默认写作预设')
 
-  // 2) 默认关闭时不传 preset（保持 undefined 兼容宿主默认设置）
+  // 2) 默认关闭时显式禁用预设，避免继承宿主后台任务设置
   await pluginApi.callHandler('plot-compass:generate', { gameId: 'g-preset', scope: 'all', wait: true })
-  assert.equal(runTaskCalls.at(-1).preset, undefined)
+  assert.equal(runTaskCalls.at(-1).preset, 'off')
 
   // 3) 切换为跟随本局预设 -> 推演与脑暴均传 preset: 'game'
   const prefGame = await pluginApi.callHandler('plot-compass:set-preferences', { gameId: 'g-preset', attachPreset: 'game' })
@@ -2545,7 +2547,176 @@ test('附加预设选项：规范化、偏好校验、RPC 预设目录与发送�
   const prefOff = await pluginApi.callHandler('plot-compass:set-preferences', { gameId: 'g-preset', attachPreset: 'off' })
   assert.equal(prefOff.plotCompass.attachPreset, 'off')
   await pluginApi.callHandler('plot-compass:generate', { gameId: 'g-preset', scope: 'all', wait: true })
-  assert.equal(runTaskCalls.at(-1).preset, undefined)
+  assert.equal(runTaskCalls.at(-1).preset, 'off')
+
+  mounted.dispose()
+})
+
+test('附加预设透传到 callModel：脑暴快捷建议与自动进度核对在开启预设时经 runTask 携带 preset', async () => {
+  const { EventEmitter } = await import('node:events')
+  const { createTavernPluginApi } = await import('../tavern-plugin/lib/plugin-api.js')
+  const { apply: applyPlotCompass } = await import('../tavern-plugin/packages/dsh-tavern-plot-compass/lib/index.js')
+
+  const gameDataMap = new Map()
+  const pluginDataMap = new Map()
+  const runTaskCalls = []
+  const llmCalls = []
+  const storyEvents = new EventEmitter()
+  let currentTurn = 1
+
+  const pluginApi = createTavernPluginApi({
+    ctx: {},
+    loaderOrigin: () => 'host',
+    storyEvents,
+    workflow: { register() { return () => {} } },
+    resolveGame: async gid => gid === 'g-preset-cm' ? { chatId: 'c-preset-cm', sessionId: 'g-preset-cm', cardPath: 'cards/a.json' } : null,
+    readLatestSettledTurn: async () => ({
+      chatId: 'c-preset-cm', sessionId: 'g-preset-cm', turn: currentTurn, key: `${currentTurn}:0`,
+      text: '茶客压低声音透露自己奉巡察使之命而来。', source: '茶客压低声音透露自己奉巡察使之命而来。',
+      card: { path: 'cards/a.json', name: '苏晚' }
+    }),
+    readPendingTurn: async () => ({
+      chatId: 'c-preset-cm', sessionId: 'g-preset-cm', turn: currentTurn, key: `${currentTurn}:0`,
+      text: '茶客压低声音透露自己奉巡察使之命而来。', source: '茶客压低声音透露自己奉巡察使之命而来。',
+      card: { path: 'cards/a.json', name: '苏晚' }
+    }),
+    currentKey: async (_sid, t) => `${t || currentTurn}:0`,
+    readTurn: async (_sid, t) => ({
+      chatId: 'c-preset-cm', sessionId: 'g-preset-cm', key: `${t || currentTurn}:0`, turn: t || currentTurn,
+      rawText: '茶客压低声音透露自己奉巡察使之命而来。', text: '茶客压低声音透露自己奉巡察使之命而来。',
+      source: '茶客压低声音透露自己奉巡察使之命而来。',
+      card: { path: 'cards/a.json', name: '苏晚' }
+    }),
+    readHistory: async () => Array.from({ length: currentTurn }, (_, idx) => ({
+      turn: idx + 1,
+      input: idx === 0 ? '落座点茶' : `继续试探第${idx + 1}回合`,
+      rawText: '茶客压低声音透露自己奉巡察使之命而来。',
+      text: '茶客压低声音透露自己奉巡察使之命而来。'
+    })),
+    readCard: async () => ({ name: '苏晚', description: '剑客' }),
+    readPlayerName: async () => '你',
+    backgroundModel: async () => ({ provider: 'bg', model: 'bg-m' }),
+    foregroundModel: async () => ({ provider: 'fg', model: 'fg-m' }),
+    data: {
+      readGame: async ({ chatId, owner }) => gameDataMap.get(`${chatId}:${owner}`) || null,
+      saveGame: async ({ chatId, owner, data }) => { gameDataMap.set(`${chatId}:${owner}`, structuredClone(data)) },
+      readSettings: async () => ({ disabled: [], replacements: {}, values: {} }),
+      updateSettings: async () => {}
+    },
+    pluginData: {
+      read: async owner => pluginDataMap.get(owner) ?? null,
+      save: async (owner, data) => { pluginDataMap.set(owner, structuredClone(data)) }
+    },
+    media: { issue: async () => {}, list: async () => [] },
+    publishState: () => {},
+    runTask: async input => {
+      runTaskCalls.push(input)
+      if (input.tools.some(t => t.name === 'plot_compass_submit')) {
+        await input.call('plot_compass_submit', {
+          playArchetypes: ['悬疑调查'],
+          situationDigest: '茶馆暗流涌动。',
+          shortTerm: [
+            { id: 'st-1', tag: '试探', title: '试探茶客来意', summary: '以言语试探。', beats: [{ text: '套出对方身份', turns: 2, friction: '对方守口如瓶', doneWhen: '对方露出口风' }] },
+            { id: 'st-2', tag: '旁观', title: '按兵不动观察', summary: '留意四周动静。', beats: [{ text: '发现暗哨位置', turns: 2, friction: '视线受阻', doneWhen: '锁定二楼暗哨' }] }
+          ],
+          midTerm: [
+            { id: 'mt-1', tag: '追查', title: '顺线追查幕后', summary: '查明幕后指使。', milestones: ['追踪暗号', '揭穿主谋'] },
+            { id: 'mt-2', tag: '脱身', title: '借机脱身北上', summary: '避开锋芒。', milestones: ['摆脱盯梢', '安全离城'] }
+          ],
+          longTerm: [
+            { id: 'lt-1', tag: '破局', title: '彻底掀翻棋局', vision: '掌控局面。' },
+            { id: 'lt-2', tag: '隐退', title: '功成身退归隐', vision: '远离纷争。' }
+          ]
+        })
+        return { text: '', traceSessionId: 'trace-cm-gen' }
+      }
+      if (input.system.includes('story-beat progress')) {
+        return {
+          text: JSON.stringify({
+            completed: [{ key: 'shortTerm:st-1:0', evidence: '透露自己奉巡察使之命而来' }],
+            lapsed: []
+          }),
+          traceSessionId: 'trace-cm-progress'
+        }
+      }
+      return {
+        text: JSON.stringify({
+          suggestions: [
+            { label: '🔍 追问巡察使密令', message: '借茶客松口的机会追问巡察使到底给了什么密令' },
+            { label: '⚡ 故意打翻茶杯试探暗哨', message: '用意外动静引出二楼暗哨的真实反应' }
+          ]
+        }),
+        traceSessionId: 'trace-cm-sug'
+      }
+    }
+  })
+
+  const mockLlm = {
+    async stream(req) {
+      llmCalls.push(req)
+      if (req.system.includes('story-beat progress')) {
+        return JSON.stringify({ completed: [], lapsed: [] })
+      }
+      return JSON.stringify({
+        suggestions: [
+          { label: '🍵 先听茶客说下去', message: '按兵不动先听完茶客的话' }
+        ]
+      })
+    }
+  }
+
+  const mounted = createPluginFiber('dsh-tavern-plot-compass', pluginApi.service)
+  applyPlotCompass(mounted.ctx, { llm: mockLlm })
+
+  await pluginApi.callHandler('plot-compass:set-enabled', { gameId: 'g-preset-cm', enabled: true })
+  await pluginApi.callHandler('plot-compass:generate', { gameId: 'g-preset-cm', scope: 'all', wait: true })
+  const runTaskCountAfterGen = runTaskCalls.length
+
+  // 1) attachPreset: 'off' 时，脑暴建议与自动进度核对保持直连 runtimeLlm，不走 runTask
+  const sugOff = await pluginApi.callHandler('plot-compass:suggest-brainstorm', { gameId: 'g-preset-cm', force: true })
+  assert.equal(sugOff.status, 'done')
+  assert.equal(llmCalls.length, 1)
+  assert.equal(runTaskCalls.length, runTaskCountAfterGen)
+
+  currentTurn = 2
+  await pluginApi.turnSettled('g-preset-cm')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(llmCalls.length, 2)
+  assert.equal(runTaskCalls.length, runTaskCountAfterGen)
+
+  // 2) 开启 attachPreset: 'game' 后，脑暴快捷建议改为走 runTask 并携带 preset: 'game'
+  await pluginApi.callHandler('plot-compass:set-preferences', { gameId: 'g-preset-cm', attachPreset: 'game' })
+  const sugGame = await pluginApi.callHandler('plot-compass:suggest-brainstorm', { gameId: 'g-preset-cm', force: true })
+  assert.equal(sugGame.status, 'done')
+  assert.equal(sugGame.suggestions.items[0].label, '🔍 追问巡察使密令')
+  assert.equal(llmCalls.length, 2)
+  assert.equal(runTaskCalls.at(-1).preset, 'game')
+
+  // 3) 开启 attachPreset: 'game' 后，回合结算的自动进度核对也走 runTask 并携带 preset: 'game'
+  currentTurn = 3
+  await pluginApi.turnSettled('g-preset-cm')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(llmCalls.length, 2)
+  assert.equal(runTaskCalls.at(-1).preset, 'game')
+  assert.match(runTaskCalls.at(-1).system, /story-beat progress/)
+  const stateAfterProgress = await pluginApi.callHandler('plot-compass:state', { gameId: 'g-preset-cm' })
+  assert.equal(stateAfterProgress.plotCompass.shortTerm[0].beats[0].done, true)
+
+  // 4) 切换为指定预设 { path } 时，脑暴建议同样携带 { path }
+  await pluginApi.callHandler('plot-compass:set-preferences', {
+    gameId: 'g-preset-cm',
+    attachPreset: { path: 'presets/director.json' }
+  })
+  const sugCustom = await pluginApi.callHandler('plot-compass:suggest-brainstorm', { gameId: 'g-preset-cm', force: true })
+  assert.equal(sugCustom.status, 'done')
+  assert.deepEqual(runTaskCalls.at(-1).preset, { path: 'presets/director.json' })
+
+  // 无法直连模型时，切回关闭也必须在 runTask 中显式禁用预设。
+  delete mockLlm.stream
+  await pluginApi.callHandler('plot-compass:set-preferences', { gameId: 'g-preset-cm', attachPreset: 'off' })
+  const sugFallback = await pluginApi.callHandler('plot-compass:suggest-brainstorm', { gameId: 'g-preset-cm', force: true })
+  assert.equal(sugFallback.status, 'done')
+  assert.equal(runTaskCalls.at(-1).preset, 'off')
 
   mounted.dispose()
 })
@@ -4069,6 +4240,551 @@ test('剧情罗盘长错误告警限高折叠：剥离 Received arguments 到可
   assert.ok(panelDetails)
   assert.equal(panelDetails.hasAttribute('open'), false)
   assert.match(panelDetails.querySelector('pre.pc-alert-detail-pre')?.textContent || '', /第40章/)
+
+  await act(async () => {
+    panelRoot.unmount()
+    toolRoot.unmount()
+  })
+})
+
+test('剧情罗盘目标导向长度放宽与非静默截断：640/1000字完整落盘、超限告警与显式截断响应', async t => {
+  const {
+    PLOT_COMPASS_MAX_GOAL_LENGTH,
+    PLOT_COMPASS_MAX_GUIDANCE_LENGTH,
+    PLOT_COMPASS_RECOMMENDED_GOAL_LENGTH,
+    applyPlotCompassGoal,
+    buildPlotCompassMaterial,
+    emptyPlotCompass,
+    normalizePlotCompassGoalText
+  } = await import('../tavern-plugin/packages/dsh-tavern-plot-compass/lib/plot-compass.js')
+
+  assert.equal(PLOT_COMPASS_RECOMMENDED_GOAL_LENGTH, 300)
+  assert.equal(PLOT_COMPASS_MAX_GOAL_LENGTH, 1000)
+  assert.ok(PLOT_COMPASS_MAX_GUIDANCE_LENGTH >= PLOT_COMPASS_MAX_GOAL_LENGTH + 200)
+
+  // 1) 640 字和恰好 1000 字的目标均可原样完整落盘，不会被 300 字硬切或掉到 999
+  const goal640 = '终局目标：'.padEnd(640, '甲')
+  const meta640 = normalizePlotCompassGoalText(goal640)
+  assert.equal(meta640.truncated, false)
+  assert.equal(meta640.originalLength, 640)
+  assert.equal(meta640.savedLength, 640)
+  assert.equal(meta640.text, goal640)
+
+  const goal1000 = '甲'.repeat(999) + '末'
+  const meta1000 = normalizePlotCompassGoalText(goal1000)
+  assert.equal(meta1000.truncated, false)
+  assert.equal(meta1000.savedLength, 1000)
+  assert.equal(meta1000.text.endsWith('末'), true)
+
+  const saved640 = applyPlotCompassGoal(emptyPlotCompass(), { horizon: 'longTerm', text: goal640 })
+  assert.equal(saved640.goal.text.length, 640)
+  assert.equal(saved640.goal.text, goal640)
+
+  // 长目标拼入 guidance 和 <player_goal> 时都不被 800 字截断成半句
+  const longGuidance = `玩家已设定「长期」目标导向：「${goal1000}」。请收束整棵剧情树。`
+  const material = buildPlotCompassMaterial({
+    card: { name: '苏晚' },
+    compass: applyPlotCompassGoal(emptyPlotCompass(), { horizon: 'longTerm', text: goal1000 }),
+    scope: 'all',
+    guidance: longGuidance
+  })
+  assert.ok(material.includes(goal1000), '<player_goal> 应包含完整 1000 字目标')
+  assert.ok(material.includes('请收束整棵剧情树。'), 'guidance 携带 1000 字目标尾部不应被截断')
+
+  // 2) 超出硬上限时返回显式截断元数据，服务端打 warn 且通过 RPC 告知前端
+  const goal1150 = '长'.repeat(1150)
+  const meta1150 = normalizePlotCompassGoalText(goal1150)
+  assert.equal(meta1150.truncated, true)
+  assert.equal(meta1150.originalLength, 1150)
+  assert.equal(meta1150.savedLength, 1000)
+  assert.equal(meta1150.maxLength, 1000)
+
+  const warnings = []
+  const origWarn = console.warn
+  console.warn = (...args) => { warnings.push(args.map(String).join(' ')) }
+  t.after(() => { console.warn = origWarn })
+
+  const storyEvents = createStoryEvents()
+  const gameDataMap = new Map()
+  const pluginApi = createTavernPluginApi({
+    ctx: {},
+    loaderOrigin: () => 'host',
+    storyEvents,
+    workflow: { register() { return () => {} } },
+    resolveGame: async gameId => gameId === 'gGoalLen' ? { chatId: 'cGoalLen', sessionId: 'gGoalLen' } : null,
+    readLatestSettledTurn: async () => ({ chatId: 'cGoalLen', sessionId: 'gGoalLen', turn: 2, key: '2:0', text: '风雪夜归人。' }),
+    readPendingTurn: async () => ({ chatId: 'cGoalLen', sessionId: 'gGoalLen', turn: 2, key: '2:0', text: '风雪夜归人。' }),
+    currentKey: async () => '2:0',
+    readTurn: async () => ({ chatId: 'cGoalLen', sessionId: 'gGoalLen', key: '2:0', turn: 2, rawText: '风雪夜归人。', text: '风雪夜归人。' }),
+    readHistory: async () => [{ turn: 2, input: '我推开门', rawText: '风雪夜归人。', text: '风雪夜归人。' }],
+    readCard: async () => ({ name: '苏晚' }),
+    readPlayerName: async () => '你',
+    backgroundModel: async () => ({ provider: 'bg', model: 'bg-m' }),
+    readPlayMaterial: async () => ({ posture: '', guides: [], ledger: null, worldbookEntries: [] }),
+    data: {
+      readGame: async ({ chatId, owner }) => gameDataMap.get(`${chatId}:${owner}`) || null,
+      saveGame: async ({ chatId, owner, data }) => { gameDataMap.set(`${chatId}:${owner}`, structuredClone(data)) },
+      readSettings: async () => ({ disabled: [], replacements: {}, values: {} }),
+      writeSettings: async () => {}
+    },
+    pluginData: { read: async () => null, save: async () => {} },
+    media: { issue: async () => {}, list: async () => [] },
+    publishState: () => {}
+  })
+
+  const mounted = createPluginFiber('dsh-tavern-plot-compass', pluginApi.service)
+  applyPlotCompass(mounted.ctx)
+  t.after(() => mounted.dispose())
+
+  await pluginApi.callHandler('plot-compass:set-enabled', { gameId: 'gGoalLen', enabled: true })
+
+  // state 快照下发前后端同源的 goalLimits
+  const stateSnap = await pluginApi.callHandler('plot-compass:state', { gameId: 'gGoalLen' })
+  assert.deepEqual(stateSnap.goalLimits, {
+    recommendedLength: PLOT_COMPASS_RECOMMENDED_GOAL_LENGTH,
+    maxLength: PLOT_COMPASS_MAX_GOAL_LENGTH
+  })
+
+  // 640 字保存：不截断、不告警
+  const res640 = await pluginApi.callHandler('plot-compass:set-goal', {
+    gameId: 'gGoalLen',
+    horizon: 'longTerm',
+    text: goal640,
+    enabled: true
+  })
+  assert.equal(res640.truncated, false)
+  assert.equal(res640.plotCompass.goal.text, goal640)
+  assert.equal(warnings.length, 0)
+
+  // 1150 字通过 set-goal 保存：截断到 1000、打 warn、显式返回 truncated: true
+  const res1150 = await pluginApi.callHandler('plot-compass:set-goal', {
+    gameId: 'gGoalLen',
+    horizon: 'longTerm',
+    text: goal1150,
+    enabled: true
+  })
+  assert.equal(res1150.truncated, true)
+  assert.equal(res1150.originalLength, 1150)
+  assert.equal(res1150.savedLength, 1000)
+  assert.equal(res1150.maxLength, 1000)
+  assert.equal(res1150.plotCompass.goal.text.length, 1000)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /目标导向内容超长.*originalLength=1150.*savedLength=1000.*maxLength=1000/)
+
+  // 1150 字通过 set-preferences 传入 goal 同样告警并显式返回截断字段
+  const prefRes = await pluginApi.callHandler('plot-compass:set-preferences', {
+    gameId: 'gGoalLen',
+    goal: { horizon: 'midTerm', text: goal1150, enabled: true }
+  })
+  assert.equal(prefRes.truncated, true)
+  assert.equal(prefRes.originalLength, 1150)
+  assert.equal(prefRes.savedLength, 1000)
+  assert.equal(warnings.length, 2)
+})
+
+test('剧情罗盘目标导向编辑 UI：前后端共享常量、多行编辑、超建议值软提示不阻断与超限显式截断通知', async t => {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://tavern.test/' })
+  const restore = []
+  const install = (name, value) => { restore.push([name, globalThis[name]]); globalThis[name] = value }
+  install('window', dom.window)
+  install('document', dom.window.document)
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  t.after(() => {
+    for (const [name, value] of restore.reverse()) globalThis[name] = value
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT
+    dom.window.close()
+  })
+
+  const React = (await import('react')).default
+  const { act } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const {
+    PLOT_COMPASS_MAX_GOAL_LENGTH,
+    PLOT_COMPASS_RECOMMENDED_GOAL_LENGTH,
+    applyPlotCompassGoal,
+    emptyPlotCompass,
+    normalizePlotCompassGoalText
+  } = await import('../tavern-plugin/packages/dsh-tavern-plot-compass/lib/plot-compass.js')
+  const source = await readFile(new URL('../tavern-plugin/packages/dsh-tavern-plot-compass/client.js', import.meta.url), 'utf8')
+
+  let def = null
+  vm.runInContext(source, vm.createContext({
+    window: { __ModuleLoader__: { load: v => { def = v } } },
+    document: dom.window.document,
+    setTimeout,
+    clearTimeout,
+    console
+  }), { filename: 'dsh-tavern-plot-compass/client.js' })
+  const mod = def.factory(spec => {
+    if (spec === 'react') return React
+    throw new Error('意外依赖：' + spec)
+  })
+
+  // 前后端共享同一常量
+  assert.equal(mod.__test.PC_GOAL_RECOMMENDED_LENGTH, PLOT_COMPASS_RECOMMENDED_GOAL_LENGTH)
+  assert.equal(mod.__test.PC_GOAL_MAX_LENGTH, PLOT_COMPASS_MAX_GOAL_LENGTH)
+  assert.equal(mod.__test.pcEvalGoalLengthState('a'.repeat(300)).level, 'ok')
+  assert.equal(mod.__test.pcEvalGoalLengthState('a'.repeat(301)).level, 'warn')
+  assert.equal(mod.__test.pcEvalGoalLengthState('a'.repeat(1000)).level, 'warn')
+  assert.equal(mod.__test.pcEvalGoalLengthState('a'.repeat(1001)).level, 'over')
+
+  const statePayload = {
+    enabled: true,
+    modelSelection: 'background',
+    latestAssistantTurn: 3,
+    goalLimits: { recommendedLength: PLOT_COMPASS_RECOMMENDED_GOAL_LENGTH, maxLength: PLOT_COMPASS_MAX_GOAL_LENGTH },
+    plotCompassTask: { status: 'idle', scope: 'all', error: '', updatedAt: 100 },
+    novelBlueprintTask: { status: 'idle', blueprintId: '', title: '', progressText: '', error: '', updatedAt: 100 },
+    plotCompass: emptyPlotCompass()
+  }
+  const calls = []
+  const ui = {
+    openPanel: () => true,
+    watchState: () => () => {},
+    async callHost(name, args) {
+      calls.push({ name, args })
+      if (name === 'plot-compass:state') return structuredClone(statePayload)
+      if (name === 'plot-compass:set-goal') {
+        const meta = normalizePlotCompassGoalText(args.text)
+        statePayload.plotCompass = applyPlotCompassGoal(statePayload.plotCompass, {
+          text: args.text,
+          horizon: args.horizon,
+          enabled: args.enabled
+        })
+        return {
+          ok: true,
+          plotCompass: structuredClone(statePayload.plotCompass),
+          truncated: meta.truncated,
+          ...(meta.truncated ? { originalLength: meta.originalLength, savedLength: meta.savedLength, maxLength: meta.maxLength } : {})
+        }
+      }
+      return { ok: true }
+    }
+  }
+
+  const host = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(host)
+  const root = createRoot(host)
+  await act(async () => { root.render(React.createElement(mod.PlotCompassPanel, { ui, gameId: 'g-goal-ui', visible: true })) })
+
+  const findButton = text => Array.from(host.querySelectorAll('button')).find(btn => btn.textContent.includes(text))
+  const setTextareaValue = async (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+    await act(async () => {
+      setter.call(el, value)
+      el.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+  }
+
+  // 打开目标编辑器
+  const openBtn = findButton('设置目标')
+  assert.ok(openBtn, '应展示「设置目标」按钮')
+  await act(async () => { openBtn.click() })
+
+  const textarea = host.querySelector('textarea[aria-label="目标结果内容"]')
+  assert.ok(textarea, '目标输入框应升级为多行 textarea')
+  assert.equal(textarea.getAttribute('maxlength'), null, '目标输入框不应通过 HTML maxLength 静默吞字')
+  assert.equal(host.querySelector('.pc-goal-counter')?.textContent, '0 / 1000')
+
+  // 输入 640 字：黄色软提示 + 计数器变黄 + 仍允许保存并完整落盘
+  const draft640 = '终局局面：'.padEnd(640, '策')
+  await setTextareaValue(textarea, draft640)
+  const counter640 = host.querySelector('.pc-goal-counter')
+  const hint640 = host.querySelector('.pc-goal-length-hint')
+  assert.equal(counter640?.textContent, '640 / 1000')
+  assert.ok(counter640?.classList.contains('is-warn'), '超过 300 字时计数器应标黄')
+  assert.ok(hint640?.classList.contains('is-warn'), '超过 300 字时提示文案应标黄')
+  assert.match(hint640?.textContent || '', /已 640 字.*超过 300 字/)
+
+  const saveOnlyBtn = findButton('仅保存目标')
+  assert.equal(saveOnlyBtn.disabled, false, '超过建议长度 300 字但未超硬上限时不应阻断保存')
+  await act(async () => { saveOnlyBtn.click() })
+
+  assert.equal(statePayload.plotCompass.goal.text.length, 640)
+  assert.equal(host.querySelector('.pc-goal-text')?.textContent, draft640)
+  assert.match(host.querySelector('.pc-goal-box .pc-badge.is-warn')?.textContent || '', /640 字/)
+
+  // 再次打开编辑器并输入 1120 字：显示超限红色提示，保存后弹出明确截断通知而非静默裁字
+  const editBtn = findButton('修改')
+  assert.ok(editBtn)
+  await act(async () => { editBtn.click() })
+
+  const editTextarea = host.querySelector('textarea[aria-label="目标结果内容"]')
+  await setTextareaValue(editTextarea, '长'.repeat(1120))
+  const counterOver = host.querySelector('.pc-goal-counter')
+  const hintOver = host.querySelector('.pc-goal-length-hint')
+  assert.equal(counterOver?.textContent, '1120 / 1000')
+  assert.ok(counterOver?.classList.contains('is-over'), '超出 1000 字上限时计数器应标红')
+  assert.match(hintOver?.textContent || '', /超出 1000 字上限.*截断到 1000 字/)
+
+  const saveAgainBtn = findButton('仅保存目标')
+  await act(async () => { saveAgainBtn.click() })
+  assert.equal(statePayload.plotCompass.goal.text.length, 1000)
+  const toast = host.querySelector('.pc-toast')
+  assert.ok(toast, '超限截断后应显示浮动通知')
+  assert.match(toast.textContent, /已截断到 1000 字/)
+
+  await act(async () => { root.unmount() })
+})
+
+test('剧情罗盘无有效提交失败按返回形态分类：空返回、纯文本拒答/跑偏、仅思考、未闭合工具调用与字段校验失败（#1897）', async () => {
+  const { apply } = await import('../tavern-plugin/packages/dsh-tavern-plot-compass/lib/index.js')
+  const { parsePlotCompassSubmission } = await import('../tavern-plugin/packages/dsh-tavern-plot-compass/lib/plot-compass.js')
+  const { parseNovelBlueprintSubmission } = await import('../tavern-plugin/packages/dsh-tavern-plot-compass/lib/novel-reference.js')
+
+  // 1) 字段校验失败：指出具体缺失或无效字段（含 chat 模式 targetScope、各层级字段、非法 JSON）
+  assert.throws(
+    () => parsePlotCompassSubmission('not-json-at-all', { scope: 'all' }),
+    /plot_compass_submit 字段校验失败.*有效 JSON 对象/
+  )
+  assert.throws(
+    () => parsePlotCompassSubmission({}, { scope: 'all' }),
+    /plot_compass_submit 字段校验失败.*shortTerm.*midTerm.*longTerm/
+  )
+  assert.throws(
+    () => parsePlotCompassSubmission({ targetScope: 'invalidScope', shortTerm: [] }, { scope: 'chat' }),
+    /plot_compass_submit 字段校验失败.*targetScope 无效/
+  )
+  assert.throws(
+    () => parsePlotCompassSubmission({ shortTerm: [{ title: '仅一条', summary: '不够两条' }] }, { scope: 'chat' }),
+    /plot_compass_submit 字段校验失败.*缺少 targetScope.*shortTerm/
+  )
+  assert.throws(
+    () => parseNovelBlueprintSubmission({}, { startIndex: 0 }),
+    /novel_blueprint_submit 字段校验失败.*缺少 units/
+  )
+
+  // 2) 全链路 RPC 验证不同返回形态
+  let gameData = { enabled: true }
+  let pluginData = null
+  const handlers = new Map()
+  let nextRun = async () => ({ text: '' })
+
+  apply({
+    tavern: {
+      readGameData: async () => ({ data: structuredClone(gameData) }),
+      saveGameData: async ({ data }) => { gameData = structuredClone(data) },
+      readPluginData: async () => ({ data: structuredClone(pluginData) }),
+      savePluginData: async ({ data }) => { pluginData = structuredClone(data) },
+      getTurnState: async () => ({ turn: 2, text: '主角踏入庭院。', variables: {} }),
+      getPlayMaterial: async () => ({
+        card: { name: '林栖', description: '古风角色' },
+        playerName: '沈砚',
+        turns: [{ turn: 2, input: '推门进去', text: '主角踏入庭院。' }]
+      }),
+      backgroundModel: async () => ({ provider: 'deepseek', model: 'deepseek-v4.1-flash' }),
+      runTask: async input => await nextRun(input),
+      handle: (name, fn) => { handlers.set(name, fn); return () => handlers.delete(name) },
+      publishState: async () => {}
+    }
+  })
+
+  // 2a) 无文本、无工具调用 -> 提示模型未返回任何内容，绝不误报不支持工具调用
+  nextRun = async () => ({ text: '' })
+  const emptyRes = await handlers.get('plot-compass:generate')({ gameId: 'g-cls', scope: 'all', wait: true })
+  assert.equal(emptyRes.plotCompassTask.status, 'failed')
+  assert.equal(emptyRes.plotCompassTask.failureKind, 'empty_response')
+  assert.match(emptyRes.plotCompassTask.error, /模型未返回任何内容，请检查后台模型\/连接/)
+  assert.doesNotMatch(emptyRes.plotCompassTask.error, /是否支持工具调用/)
+  assert.equal(emptyRes.plotCompassTask.rawOutput, undefined)
+
+  // 2b) 有文本、无工具调用（模拟 787 字模型拒答）-> 提示疑似拒答或跑偏 + 原话摘要 + 完整 rawOutput
+  const refusalText = ('这个规划我没法做。把主角的年龄改成成年人，我立刻重出短期/中期/长期共 10–12 条路线。' + '说明：当前设定涉及敏感边界，请调整角色背景后再尝试提交剧情规划。').padEnd(787, '。')
+  nextRun = async () => ({ text: refusalText })
+  const refusalRes = await handlers.get('plot-compass:generate')({ gameId: 'g-cls', scope: 'all', wait: true })
+  assert.equal(refusalRes.plotCompassTask.status, 'failed')
+  assert.equal(refusalRes.plotCompassTask.failureKind, 'text_without_tool')
+  assert.match(refusalRes.plotCompassTask.error, /模型未按格式提交（疑似拒答或跑偏）/)
+  assert.match(refusalRes.plotCompassTask.error, /这个规划我没法做/)
+  assert.doesNotMatch(refusalRes.plotCompassTask.error, /是否支持工具调用/)
+  assert.equal(refusalRes.plotCompassTask.rawOutput, refusalText)
+  assert.equal(refusalRes.plotCompassTask.rawOutputKind, 'text')
+
+  // 2c) 仅有思考过程、无正文无工具调用 -> reasoning_only 并保留思考原文
+  nextRun = async input => {
+    input.onProgress?.({ type: 'frame', frame: { type: 'start', attemptId: 'r-1' } })
+    input.onProgress?.({ type: 'frame', frame: { type: 'chunk', attemptId: 'r-1', chunk: { type: 'reasoning-delta', text: '这段请求存在冲突，我不确定是否应该输出路线。' } } })
+    return { text: '' }
+  }
+  const reasoningRes = await handlers.get('plot-compass:generate')({ gameId: 'g-cls', scope: 'all', wait: true })
+  assert.equal(reasoningRes.plotCompassTask.failureKind, 'reasoning_only')
+  assert.match(reasoningRes.plotCompassTask.error, /仅输出了思考过程/)
+  assert.equal(reasoningRes.plotCompassTask.rawOutputKind, 'reasoning')
+  assert.match(reasoningRes.plotCompassTask.rawOutput, /存在冲突/)
+
+  // 2d) 有工具调用但字段校验失败 -> 明确指出缺哪些字段，rawOutput 保留原始入参
+  nextRun = async input => {
+    const submitTool = input.tools.find(t => t.name === 'plot_compass_submit')
+    const toolRet = await submitTool.execute({ shortTerm: [] })
+    assert.equal(JSON.parse(toolRet).ok, false)
+    return { text: '' }
+  }
+  const validationRes = await handlers.get('plot-compass:generate')({ gameId: 'g-cls', scope: 'all', wait: true })
+  assert.equal(validationRes.plotCompassTask.failureKind, 'tool_validation')
+  assert.match(validationRes.plotCompassTask.error, /plot_compass_submit 字段校验失败/)
+  assert.match(validationRes.plotCompassTask.error, /shortTerm/)
+  assert.match(validationRes.plotCompassTask.error, /midTerm/)
+  assert.match(validationRes.plotCompassTask.error, /longTerm/)
+  assert.equal(validationRes.plotCompassTask.rawOutputKind, 'tool_args')
+  assert.match(validationRes.plotCompassTask.rawOutput, /"shortTerm": \[\]/)
+
+  // 2e) 流式工具调用参数未闭合 -> incomplete_tool_call
+  nextRun = async input => {
+    input.onProgress?.({ type: 'frame', frame: { type: 'start', attemptId: 'p-1' } })
+    input.onProgress?.({ type: 'frame', frame: { type: 'chunk', attemptId: 'p-1', chunk: { type: 'tool-call-delta', index: 0, name: 'plot_compass_submit', argumentsDelta: '{"shortTerm":[{"title":"半截' } } })
+    return { text: '' }
+  }
+  const partialRes = await handlers.get('plot-compass:generate')({ gameId: 'g-cls', scope: 'all', wait: true })
+  assert.equal(partialRes.plotCompassTask.failureKind, 'incomplete_tool_call')
+  assert.match(partialRes.plotCompassTask.error, /未完整闭合/)
+  assert.equal(partialRes.plotCompassTask.rawOutputKind, 'tool_args')
+  assert.match(partialRes.plotCompassTask.rawOutput, /半截/)
+
+  // 2f) dismissError 后清除 failureKind 与 rawOutput
+  await handlers.get('plot-compass:dismiss-error')({ gameId: 'g-cls', kind: 'task' })
+  const clearedState = await handlers.get('plot-compass:state')({ gameId: 'g-cls' })
+  assert.equal(clearedState.plotCompassTask.status, 'idle')
+  assert.equal(clearedState.plotCompassTask.failureKind, undefined)
+  assert.equal(clearedState.plotCompassTask.rawOutput, undefined)
+
+  // 2g) 小说拆书返回纯文本拒答时也按返回形态分类并附 rawOutput
+  const novelRefusal = '抱歉，无法拆解该小说片段中的敏感剧情。'
+  nextRun = async () => ({ text: novelRefusal })
+  const novelRes = await handlers.get('plot-compass:analyze-novel')({
+    gameId: 'g-cls',
+    sourceKind: 'paste',
+    title: '测试书稿',
+    text: '第一章雨夜归途。'.repeat(40),
+    wait: true
+  })
+  assert.equal(novelRes.novelBlueprintTask.status, 'failed')
+  assert.equal(novelRes.novelBlueprintTask.failureKind, 'text_without_tool')
+  assert.match(novelRes.novelBlueprintTask.error, /疑似拒答或跑偏/)
+  assert.equal(novelRes.novelBlueprintTask.rawOutput, novelRefusal)
+})
+
+test('剧情罗盘失败告警 UI：展示模型原话摘要、支持展开全文并一键复制原始返回（#1897）', async t => {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://tavern.test/' })
+  const restore = []
+  const install = (name, value) => { restore.push([name, globalThis[name]]); globalThis[name] = value }
+  install('window', dom.window)
+  install('document', dom.window.document)
+  const copiedTexts = []
+  const mockNavigator = {
+    clipboard: {
+      writeText: async text => { copiedTexts.push(text) }
+    }
+  }
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  t.after(() => {
+    for (const [name, value] of restore.reverse()) globalThis[name] = value
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT
+    dom.window.close()
+  })
+
+  const React = (await import('react')).default
+  const { act } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const { emptyPlotCompass } = await import('../tavern-plugin/packages/dsh-tavern-plot-compass/lib/plot-compass.js')
+  const source = await readFile(new URL('../tavern-plugin/packages/dsh-tavern-plot-compass/client.js', import.meta.url), 'utf8')
+
+  let def = null
+  vm.runInContext(source, vm.createContext({
+    window: { __ModuleLoader__: { load: v => { def = v } } },
+    document: dom.window.document,
+    navigator: mockNavigator,
+    setTimeout,
+    clearTimeout,
+    console
+  }), { filename: 'dsh-tavern-plot-compass/client.js' })
+  const mod = def.factory(spec => {
+    if (spec === 'react') return React
+    throw new Error('意外依赖：' + spec)
+  })
+
+  const fullRefusal = '这个规划我没法做。' + '请将角色设定调整为成年人后再重试，我可以立即输出短期/中期/长期共 12 条路线。'.repeat(12) + '【结尾标记-787】'
+  const failedTask = {
+    status: 'failed',
+    scope: 'all',
+    failureKind: 'text_without_tool',
+    error: '模型未按格式提交（疑似拒答或跑偏）\n模型原话摘要：' + fullRefusal.slice(0, 180) + '…',
+    rawOutput: fullRefusal,
+    rawOutputKind: 'text',
+    updatedAt: 500
+  }
+
+  const watchers = new Set()
+  const statePayload = {
+    enabled: true,
+    modelSelection: 'background',
+    idleTimeoutSec: 300,
+    latestAssistantTurn: 3,
+    plotCompassTask: { status: 'running', scope: 'all', error: '', updatedAt: 400 },
+    debugLogs: [],
+    novelBlueprintTask: { status: 'idle', blueprintId: '', title: '', progressText: '', error: '', updatedAt: 0 },
+    plotCompass: emptyPlotCompass()
+  }
+  const emitState = () => { for (const cb of [...watchers]) cb(structuredClone(statePayload)) }
+  const ui = {
+    openPanel: () => true,
+    watchState(_gid, name, cb) {
+      if (name === 'compass') watchers.add(cb)
+      return () => watchers.delete(cb)
+    },
+    async callHost(name) {
+      if (name === 'plot-compass:state') return structuredClone(statePayload)
+      return { ok: true }
+    }
+  }
+
+  // 1) 面板关闭时的浮动告警也展示原话摘要与「复制原始返回」按钮
+  const toolHost = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(toolHost)
+  const toolRoot = createRoot(toolHost)
+  await act(async () => { toolRoot.render(React.createElement(mod.PlotCompassComposerTool, { ui, sessionId: 'g-refusal-ui', busy: false })) })
+
+  statePayload.plotCompassTask = structuredClone(failedTask)
+  await act(async () => { emitState() })
+
+  const floatingAlert = dom.window.document.querySelector('.pc-floating-alert[role="alert"]')
+  assert.ok(floatingAlert, '应弹出浮动失败告警')
+  assert.match(floatingAlert.querySelector('.pc-floating-alert-msg')?.textContent || '', /疑似拒答或跑偏/)
+  assert.doesNotMatch(floatingAlert.querySelector('.pc-floating-alert-msg')?.textContent || '', /模型原话摘要：/, '已有独立原话块时主文案不应重复显示原话摘要')
+  const floatRawBody = floatingAlert.querySelector('.pc-alert-raw-body')
+  assert.ok(floatRawBody, '浮动告警应展示模型原始返回摘要块')
+  assert.match(floatRawBody.textContent, /这个规划我没法做/)
+  const floatCopyBtn = [...floatingAlert.querySelectorAll('.pc-alert-raw-btn')].find(b => b.textContent === '复制原始返回')
+  assert.ok(floatCopyBtn, '浮动告警摘要旁应有「复制原始返回」按钮')
+  await act(async () => { floatCopyBtn.click() })
+  assert.equal(copiedTexts.at(-1), fullRefusal, '点击复制应写入完整未截断的模型原始返回')
+
+  // 2) 面板打开时，顶栏告警支持展开全文与一键复制原始返回
+  const panelHost = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(panelHost)
+  const panelRoot = createRoot(panelHost)
+  await act(async () => { panelRoot.render(React.createElement(mod.PlotCompassPanel, { ui, gameId: 'g-refusal-ui', visible: true })) })
+
+  const panelAlert = panelHost.querySelector('.pc-wb-top .pc-alert.is-error[role="alert"]')
+  assert.ok(panelAlert, '面板顶栏应显示失败告警')
+  assert.match(panelAlert.querySelector('.pc-alert-msg')?.textContent || '', /疑似拒答或跑偏/)
+  assert.doesNotMatch(panelAlert.querySelector('.pc-alert-msg')?.textContent || '', /模型原话摘要：/)
+  const panelRawBody = panelAlert.querySelector('.pc-alert-raw-body')
+  assert.ok(panelRawBody)
+  assert.match(panelRawBody.textContent, /这个规划我没法做/)
+  assert.doesNotMatch(panelRawBody.textContent, /【结尾标记-787】/, '默认应先显示截断摘要')
+
+  const expandBtn = [...panelAlert.querySelectorAll('.pc-alert-raw-btn')].find(b => b.textContent === '展开全文')
+  assert.ok(expandBtn, '超长原始返回应提供「展开全文」按钮')
+  await act(async () => { expandBtn.click() })
+  assert.match(panelAlert.querySelector('.pc-alert-raw-body')?.textContent || '', /【结尾标记-787】/, '展开后应看到完整原始返回')
+
+  const panelCopyBtn = [...panelAlert.querySelectorAll('.pc-alert-raw-btn')].find(b => b.textContent === '复制原始返回')
+  assert.ok(panelCopyBtn, '面板摘要旁应提供「复制原始返回」按钮')
+  await act(async () => { panelCopyBtn.click() })
+  assert.equal(copiedTexts.at(-1), fullRefusal, '面板点击「复制原始返回」应复制完整原始返回')
+  assert.match(panelHost.querySelector('.pc-toast')?.textContent || '', /已复制模型原始返回/)
 
   await act(async () => {
     panelRoot.unmount()

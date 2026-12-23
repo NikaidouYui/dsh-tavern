@@ -5,8 +5,11 @@ import path from 'node:path'
 import { channel } from 'node:diagnostics_channel'
 import { performance } from 'node:perf_hooks'
 import { createDurableFilePromotion } from '../durable-file-promotion.js'
+import { normalizeJsonCopy } from './copy-json-tree.js'
 import { createConversationReadLanes, conversationReadLane } from './conversation-read-lanes.js'
 import { createConversationSqliteBackend, SQLITE_FORMAT } from './conversation-sqlite-store.js'
+import { isMobileRuntime } from './mobile-runtime.js'
+import { registerWeakMemoryTrimmer } from './memory-budget.js'
 
 const readMetrics = channel('dsh.chat.read')
 
@@ -23,7 +26,7 @@ const QUOTE = 0x22, BACKSLASH = 0x5c
 const noopIO = () => {}
 const readablePointer = format => format === 1 || format === POINTER_FORMAT || format === SQLITE_FORMAT
 const hash = value => createHash('sha256').update(value).digest('hex')
-const copy = value => JSON.parse(JSON.stringify(value))
+const copy = value => normalizeJsonCopy(value)
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const integer = (value, min = 0) => Number.isSafeInteger(value) && value >= min
 const conflict = () => Object.assign(new Error('Conversation revision conflict'), { code: 'CONVERSATION_CONFLICT' })
@@ -57,16 +60,6 @@ async function writeFileAtomic(target, bytes) {
     if (handle) await handle.close()
     await rm(staging, { force: true })
   }
-}
-
-async function raceDeadline(work, deadlineMs) {
-  let timer
-  const late = await Promise.race([
-    work.then(() => false),
-    new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadlineMs - performance.now()), true) })
-  ])
-  clearTimeout(timer)
-  return late
 }
 
 async function fsyncDirectoryRaw(dir) {
@@ -200,7 +193,7 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
   root = path.resolve(root)
   const independentFiles = process.env.DSH_STORAGE_COPY_ONLY === '1'
   const sqlite = createConversationSqliteBackend({ onIO, keepOpenMs })
-  const promotion = createDurableFilePromotion({ writeLockStaleMs: Number.MAX_SAFE_INTEGER })
+  const promotion = createDurableFilePromotion()
   const removing = new Map(), reusing = new Map()
 
   async function reusingName(file, work) {
@@ -213,37 +206,57 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
     }
   }
 
-  const packedLimit = 16 * 1024 * 1024
-  const packed = new Map(), packs = new Map(), loading = new Map()
-  let packedBytes = 0
+  const packedLimit = (isMobileRuntime() ? 1 : 2) * 1024 * 1024
+  const packedState = { packed: new Map(), packs: new Map(), packedBytes: 0, dirIds: new Map(), nextDirId: 1 }
+  const { packed, packs, dirIds } = packedState
+  const loading = new Map()
   const scheduleRead = createConversationReadLanes()
+  registerWeakMemoryTrimmer(packedState, target => {
+    target.packed.clear()
+    target.packs.clear()
+    target.packedBytes = 0
+  })
+
+  function packedKey(dir, id) {
+    let dirId = dirIds.get(dir)
+    if (dirId === undefined) {
+      dirId = packedState.nextDirId++
+      dirIds.set(dir, dirId)
+    }
+    return `${dirId}:${id}`
+  }
 
   function evict(keep) {
-    while (packs.size > (keep ? 1 : 0) && packedBytes > packedLimit) {
+    while (packs.size > (keep ? 1 : 0) && packedState.packedBytes > packedLimit) {
       const oldest = packs.keys().next().value
-      packedBytes -= packs.get(oldest); packs.delete(oldest)
+      packedState.packedBytes -= packs.get(oldest); packs.delete(oldest)
       for (const key of oldest) if (packed.get(key)?.pack === oldest) packed.delete(key)
     }
   }
 
-  function admit(pack, entries, size) {
-    if (size > packedLimit) return
-    packedBytes += size; evict(false); packedBytes -= size
+  function admit(pack, entries, size, { force = false } = {}) {
+    if (size > packedLimit) return false
+    if (!force && conversationReadLane() === 'background') return false
+    packedState.packedBytes += size; evict(false); packedState.packedBytes -= size
     entries.forEach((entry, index) => { entry.pack = pack; packed.set(pack[index], entry) })
-    packs.set(pack, size); packedBytes += size
+    packs.set(pack, size); packedState.packedBytes += size
+    return true
   }
 
   function forget(dir) {
+    const dirId = dirIds.get(dir)
+    if (dirId === undefined) return
+    const prefix = `${dirId}:`
     for (const [pack, size] of packs) {
-      if (!pack[0].startsWith(dir + '/')) continue
-      packs.delete(pack); packedBytes -= size
+      if (!pack[0].startsWith(prefix)) continue
+      packs.delete(pack); packedState.packedBytes -= size
       for (const key of pack) if (packed.get(key)?.pack === pack) packed.delete(key)
     }
   }
 
-  const cachePacked = (dir, entries, size) => admit(entries.map(([id]) => `${dir}/${id}`), entries.map(([, value]) => ({ value })), size)
-  const cacheRawPack = (dir, raw, { blocks, offsets }) =>
-    admit(offsets.map(([ref]) => `${dir}/${ref}`), offsets.map(([, start, end]) => ({ raw, blocks, start, end })), raw.length)
+  const cachePacked = (dir, entries, size, options) => admit(entries.map(([id]) => packedKey(dir, id)), entries.map(([, value]) => ({ value })), size, options)
+  const cacheRawPack = (dir, raw, { blocks, offsets }, options) =>
+    admit(offsets.map(([ref]) => packedKey(dir, ref)), offsets.map(([, start, end]) => ({ raw, blocks, start, end })), raw.length, options)
 
   function decodeBlock(dir, id, bytes) {
     let value
@@ -340,20 +353,30 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
   }
 
   function cachedBlock(dir, id) {
-    const entry = packed.get(`${dir}/${id}`)
+    const dirId = dirIds.get(dir)
+    if (dirId === undefined) return undefined
+    const entry = packed.get(`${dirId}:${id}`)
     if (!entry) return undefined
     let decoded = 0
     if (entry.value === undefined) { entry.value = decodeEntry(entry); decoded = (entry.end - entry.start) * 2 }
     const size = packs.get(entry.pack) + decoded
-    packs.delete(entry.pack); packs.set(entry.pack, size); packedBytes += decoded; evict(true)
+    packs.delete(entry.pack); packs.set(entry.pack, size); packedState.packedBytes += decoded; evict(true)
     return entry.value
   }
 
-  function admitFile(dir, id, bytes) {
+  function admitFile(dir, id, bytes, options) {
     let value = cachedBlock(dir, id)
     if (!value) {
       const pack = packOffsets(bytes)
-      if (pack?.offsets.some(([ref]) => ref === id)) { cacheRawPack(dir, bytes, pack); value = cachedBlock(dir, id) }
+      const hit = pack?.offsets.find(([ref]) => ref === id)
+      if (hit) {
+        if (options?.force || conversationReadLane() !== 'background') {
+          cacheRawPack(dir, bytes, pack, options)
+          value = cachedBlock(dir, id)
+        } else {
+          value = decodeEntry({ raw: bytes, blocks: pack.blocks, start: hit[1], end: hit[2] })
+        }
+      }
       value ||= decodeBlock(dir, id, bytes.toString('utf8'))
     }
     return value
@@ -455,7 +478,10 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
       if (kind && value.kind !== kind) throw Error('Invalid block type')
       return value
     }
-    const flushFiles = dir => writePacked(dir, [...pending.values()].map(e => e.block), [...pending.keys()])
+    const flushFiles = dir => {
+      const entries = [...pending.values()]
+      return writePacked(dir, entries.map(e => e.block), entries.map(e => e.ref), entries.map(e => e.bytes))
+    }
     return { pending, write, read, flushFiles }
   }
 
@@ -479,6 +505,21 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
     const headId = isSqlite ? sqlite.getHeadId(dir) : pointer.headId
     if (!headId) throw Error('Invalid conversation head')
     return { head: validateHead(await read(headId, 'head'), id), headId }
+  }
+
+  async function readHeadId(id) {
+    const dir = directory(id)
+    return sqlite.withSession(dir, async () => {
+      const bytes = await scheduleRead(() => promotion.read(path.join(dir, 'head.json'))).promise
+      if (bytes === undefined) return undefined
+      const pointer = parseHeadPointer(bytes)
+      const isSqlite = pointer.format === SQLITE_FORMAT
+      const backend = isSqlite ? 'sqlite' : 'files'
+      sqlite.setSessionBackend(dir, backend)
+      const headId = isSqlite ? sqlite.getHeadId(dir) : pointer.headId
+      if (!headId) throw Error('Invalid conversation head')
+      return headId
+    })
   }
 
   const resolveHead = async (dir, id, read, snapshotId) =>
@@ -619,13 +660,24 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
     if (extraRecords === undefined) return
     if (!Array.isArray(extraRecords)) throw Error('Invalid extra records')
     for (const item of extraRecords) {
-      const block = { kind: 'record', value: item.value }, bytes = item.bytes ?? JSON.stringify(block), ref = item.ref ?? hash(bytes)
+      const block = { kind: 'record', value: item.bytes !== undefined ? item.value : copy(item.value) }
+      const bytes = item.bytes ?? JSON.stringify(block), ref = item.ref ?? hash(bytes)
       pending.set(ref, { ref, block, bytes })
     }
   }
 
   async function commit(id, input, { assertCurrent } = {}) {
-    const dir = directory(id), change = copy(input)
+    const dir = directory(id)
+    if (!record(input)) throw Error('Invalid commit')
+    const change = {
+      expectedRevision: input.expectedRevision,
+      ...(Object.hasOwn(input, 'state') ? { state: copy(input.state) } : {}),
+      ...(input.edits !== undefined ? { edits: copy(input.edits) } : {}),
+      ...(input.append !== undefined ? { append: copy(input.append) } : {}),
+      ...(input.truncateTo !== undefined ? { truncateTo: input.truncateTo } : {}),
+      ...(input.records !== undefined ? { records: copy(input.records) } : {}),
+      ...(input.extraRecords !== undefined ? { extraRecords: input.extraRecords } : {}),
+    }
     if (!integer(change.expectedRevision, 1) || !Array.isArray(change.append ?? []) || !(change.append ?? []).every(record)
       || !Array.isArray(change.edits ?? []) || (Object.hasOwn(change, 'state') && !record(change.state))) throw Error('Invalid commit')
     const detected = await detectBackend(dir, false)
@@ -663,14 +715,14 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
     return limit
   }
 
-  async function page(read, head, headId, before, limit) {
+  async function page(read, head, headId, before, limit, shared = false) {
     if (!integer(before) || before > head.count) throw Error('Invalid cursor position')
     const start = Math.max(0, before - limit), messages = []
     for (let p = Math.floor(start / PAGE_SIZE); p < Math.ceil(before / PAGE_SIZE); p++) {
       const rows = await leaf(read, head.root, head.height, p)
       for (let position = Math.max(start, p * PAGE_SIZE); position < Math.min(before, (p + 1) * PAGE_SIZE); position++) {
         if (!record(rows[position % PAGE_SIZE])) throw Error('History page missing message')
-        messages.push({ position, message: copy(rows[position % PAGE_SIZE]) })
+        messages.push({ position, message: shared ? rows[position % PAGE_SIZE] : copy(rows[position % PAGE_SIZE]) })
       }
     }
     return {
@@ -679,15 +731,17 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
     }
   }
 
-  async function readHead(id, { snapshotId } = {}) {
+  async function readHead(id, { snapshotId, shared = false } = {}) {
     const dir = directory(id)
     return sqlite.withSession(dir, async () => {
       const read = reader(dir), selected = await resolveHead(dir, id, read, snapshotId)
       if (!selected) return undefined
       const { head, headId } = selected
+      const stateVal = (await read(head.stateId, 'state')).value
+      const metaVal = (await read(head.metadataId, 'metadata')).value
       return {
-        revision: head.revision, messageCount: head.count, snapshotCursor: { snapshotId: headId, before: head.count },
-        state: copy((await read(head.stateId, 'state')).value), metadata: copy((await read(head.metadataId, 'metadata')).value)
+        revision: head.revision, messageCount: head.count, historyRoot: head.root, snapshotCursor: { snapshotId: headId, before: head.count },
+        state: shared ? stateVal : copy(stateVal), metadata: shared ? metaVal : copy(metaVal)
       }
     })
   }
@@ -706,7 +760,59 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
     })
   }
 
-  async function readHistoryPage(id, { cursor, limit = 50 } = {}) {
+  async function collectPageRefs(read, root, height, pageCount) {
+    if (!pageCount) return []
+    const refs = []
+    async function walk(nodeRef, level, basePage) {
+      if (basePage >= pageCount) return
+      if (!nodeRef) throw Error('History index missing page')
+      if (level === 0) { refs.push(nodeRef); return }
+      const node = await read(nodeRef, 'index')
+      const span = FANOUT ** (level - 1)
+      const slots = Math.min(FANOUT, Math.ceil((pageCount - basePage) / span))
+      for (let slot = 0; slot < slots; slot++) {
+        await walk(node.children[slot], level - 1, basePage + slot * span)
+      }
+    }
+    await walk(root, height, 0)
+    return refs
+  }
+
+  async function readHistoryPageRefs(id, { snapshotId } = {}) {
+    const dir = directory(id)
+    return sqlite.withSession(dir, async () => {
+      const read = reader(dir)
+      let selected
+      try { selected = await resolveHead(dir, id, read, snapshotId) }
+      catch (error) { if (snapshotId && error.code === 'ENOENT') throw Error('Invalid history cursor'); throw error }
+      if (!selected) return undefined
+      const { head } = selected
+      const pageCount = Math.ceil(head.count / PAGE_SIZE)
+      const refs = await collectPageRefs(read, head.root, head.height, pageCount)
+      return {
+        pageSize: PAGE_SIZE,
+        messageCount: head.count,
+        pages: refs.map((ref, pageIndex) => ({
+          pageIndex,
+          ref,
+          start: pageIndex * PAGE_SIZE,
+          count: Math.min(PAGE_SIZE, head.count - pageIndex * PAGE_SIZE)
+        }))
+      }
+    })
+  }
+
+  async function readHistoryPageByRef(id, ref, { shared = false } = {}) {
+    if (typeof ref !== 'string' || !HEX64.test(ref)) throw Error('Invalid history page reference')
+    const dir = directory(id)
+    return sqlite.withSession(dir, async () => {
+      const messages = (await reader(dir)(ref, 'page')).messages
+      if (!Array.isArray(messages)) throw Error('History page missing message')
+      return shared ? messages : copy(messages)
+    })
+  }
+
+  async function readHistoryPage(id, { cursor, limit = 50, shared = false } = {}) {
     pageLimit(limit)
     if (!record(cursor)) throw Error('Invalid history cursor')
     const dir = directory(id)
@@ -717,7 +823,7 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
       catch (error) { if (error.code === 'ENOENT') throw Error('Invalid history cursor'); throw error }
       if (head.id !== id) throw Error('Foreign history cursor')
       validateHead(head, id)
-      return page(read, head, cursor.snapshotId, cursor.before, limit)
+      return page(read, head, cursor.snapshotId, cursor.before, limit, shared)
     })
   }
 
@@ -733,26 +839,29 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
     const dir = directory(id), { backend } = await detectBackend(dir, true)
     const block = { kind: 'record', value: copy(value) }
     if (backend === 'sqlite') return sqlite.withSession(dir, () => sqlite.writeBlocks(dir, [{ block }])[0])
-    return writeBlock(dir, block)
+    return promotion.withLock(path.join(dir, 'head.json'), () => writeBlock(dir, block))
   }
 
-  async function writeRecords(id, values, known) {
+  async function writeRecords(id, values, known, knownBytes) {
     const dir = directory(id), { backend } = await detectBackend(dir, true)
-    const blocks = copy(values).map(value => ({ kind: 'record', value }))
+    const blocks = knownBytes ? values.map(value => ({ kind: 'record', value })) : copy(values).map(value => ({ kind: 'record', value }))
     if (backend === 'sqlite') {
       if (known !== undefined && (!Array.isArray(known) || known.length !== blocks.length)) throw Error('Invalid record references')
-      const entries = blocks.map((block, i) => { const bytes = JSON.stringify(block); return { block, bytes, ref: known ? known[i] : hash(bytes) } })
+      const entries = blocks.map((block, i) => {
+        const bytes = knownBytes?.[i] ?? JSON.stringify(block)
+        return { block, bytes, ref: known ? known[i] : hash(bytes) }
+      })
       return sqlite.withSession(dir, () => sqlite.writeBlocks(dir, entries))
     }
-    return writePacked(dir, blocks, known)
+    return promotion.withLock(path.join(dir, 'head.json'), () => writePacked(dir, blocks, known, knownBytes))
   }
 
-  async function writePacked(dir, blocks, known) {
+  async function writePacked(dir, blocks, known, knownBytes) {
     const directories = new Set(), refs = new Array(blocks.length)
     if (known !== undefined && (!Array.isArray(known) || known.length !== blocks.length)) throw Error('Invalid record references')
     const entries = new Map(), groups = []
     for (let i = 0; i < blocks.length; i++) {
-      const bytes = JSON.stringify(blocks[i]), ref = known ? known[i] : hash(bytes)
+      const bytes = knownBytes?.[i] ?? JSON.stringify(blocks[i]), ref = known ? known[i] : hash(bytes)
       refs[i] = ref; entries.set(ref, { ref, block: blocks[i], bytes })
     }
     const grouped = packer(g => { groups.push(g) }, independentFiles ? 1 : PACK_ENTRIES)
@@ -1092,27 +1201,29 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
         try { await work } finally { if (removing.get(item.file) === work) removing.delete(item.file) }
       }
       async function removeAll(files) {
-        let straggling = null
         const step = async pointer => {
           const started = performance.now()
-          if (pointer === undefined) { files.length = 0; return }
-          const { headId } = JSON.parse(pointer)
+          if (pointer === undefined) { stopped = true; return }
+          const { headId, format } = parseHeadPointer(pointer)
+          if (format === SQLITE_FORMAT) { stopped = true; return }
           if (headId !== markedHead) { await mark(headId); markedHead = headId }
-          const workers = Promise.all(Array.from({ length: SWEEP_PARALLEL }, async () => {
-            while (files.length && performance.now() < started + RELAYOUT_YIELD_MS) await removeFile(files.shift())
-          }))
-          if (await raceDeadline(workers, started + RELAYOUT_STEP_MS - 25)) straggling = workers
+          if (signal?.aborted) { stopped = true; return }
+          // Finish every submitted unlink (including on error) before releasing
+          // the head lock. The budget only limits starting another batch.
+          do {
+            await runPool(files.splice(0, SWEEP_PARALLEL), SWEEP_PARALLEL, removeFile)
+          } while (files.length && !signal?.aborted && performance.now() < started + RELAYOUT_YIELD_MS)
           lockHolds++; maxLockMs = Math.max(maxLockMs, Math.round(performance.now() - started))
         }
-        while (files.length) {
+        while (files.length && !stopped) {
           if (signal?.aborted) { stopped = true; return }
           const pointer = await promotion.read(headPath)
-          if (pointer === undefined) return
-          const { headId } = JSON.parse(pointer)
+          if (pointer === undefined) { stopped = true; return }
+          const { headId, format } = parseHeadPointer(pointer)
+          if (format === SQLITE_FORMAT) { stopped = true; return }
           if (headId !== markedHead) { await mark(headId); markedHead = headId }
           if (dryRun) await step(pointer)
           else await exclusive(() => promotion.update(headPath, async currentPointer => { await step(currentPointer); return undefined }))
-          await straggling; straggling = null
         }
       }
       for await (const shards of listed(blocks)) for (const shard of shards) {
@@ -1134,7 +1245,18 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
         if (stopped) break
       }
       if (dryRun) for (const entry of inodes.values()) if (entry.removed >= entry.nlink) bytes += entry.size
-      const repacked = dryRun || stopped ? { packs: 0, bytes: 0 } : await repack(dir, cutoff)
+      let repacked = { packs: 0, bytes: 0 }
+      if (!dryRun && !stopped && !independentFiles) {
+        await exclusive(() => promotion.update(headPath, async pointer => {
+          if (signal?.aborted || pointer === undefined || parseHeadPointer(pointer).format === SQLITE_FORMAT) {
+            stopped = true
+            return
+          }
+          const started = performance.now()
+          repacked = await repack(dir, cutoff)
+          lockHolds++; maxLockMs = Math.max(maxLockMs, Math.round(performance.now() - started))
+        }))
+      }
       return { reachable: marked.size, kept, removed, bytes: bytes + repacked.bytes, repackedPacks: repacked.packs, lockHolds, maxLockMs, stopped }
     })
   }
@@ -1148,10 +1270,11 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
         value = await scheduleRead(async () => {
           const bytes = await readFile(blobPath(dir, ref))
           onIO({ kind: 'read', bytes: bytes.length, chatId: path.basename(dir), ref, reason: 'relayout' })
-          return admitFile(dir, ref, bytes)
+          return admitFile(dir, ref, bytes, { force: true })
         }, 'background').promise
       }
-      return { value, pack: packed.get(`${dir}/${ref}`)?.pack[0] ?? ref }
+      const dirId = dirIds.get(dir)
+      return { value, pack: (dirId === undefined ? undefined : packed.get(`${dirId}:${ref}`)?.pack[0]) ?? ref }
     }
     async function walk(roots) {
       const stack = [...roots].reverse()
@@ -1239,27 +1362,32 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
     try {
       while (next < written.length || prepared.length) {
         if (!prepared.length) { await prepare(); continue }
-        let gone = false, straggling = null
+        let gone = false
         const directories = new Set()
         await promotion.update(path.join(dir, 'head.json'), async currentPointer => {
-          if (currentPointer === undefined) { gone = true; return undefined }
-          const started = performance.now()
-          let taken = 0
-          while (!straggling && prepared.length && (!taken || performance.now() < started + RELAYOUT_YIELD_MS)) {
-            const batch = prepared.splice(0, 8)
-            taken += batch.length
-            const renames = Promise.all(batch.map(async ([temporary, destination]) => {
-              try { await rename(temporary, destination); directories.add(path.dirname(destination)); result.relinked++ }
-              catch (error) { await rm(temporary, { force: true }); if (!skipped(error)) throw error }
-            }))
-            if (await raceDeadline(renames, started + RELAYOUT_STEP_MS - 25)) straggling = renames
+          if (currentPointer === undefined || parseHeadPointer(currentPointer).headId !== reference.headId) {
+            gone = true
+            return
           }
+          const started = performance.now()
+          do {
+            await runPool(prepared.splice(0, 8), 8, async ([temporary, destination]) => {
+              try {
+                await stat(destination)
+                await rename(temporary, destination)
+                directories.add(path.dirname(destination))
+                result.relinked++
+              } catch (error) {
+                await rm(temporary, { force: true })
+                if (!skipped(error)) throw error
+              }
+            })
+          } while (prepared.length && performance.now() < started + RELAYOUT_YIELD_MS)
           const held = performance.now() - started
           result.lockHolds++; result.maxLockMs = Math.max(result.maxLockMs, Math.round(held))
           if (held > RELAYOUT_STEP_MS) result.overBudget++
           return undefined
         })
-        await straggling
         for (const d of directories) await syncDirectory(d)
         if (gone) break
       }
@@ -1271,7 +1399,7 @@ export function createConversationPageStore({ root, onIO = noopIO, linkFile = li
   }
 
   return Object.freeze({
-    create, commit, readHead, openConversation, readHistoryPage, readState,
+    create, commit, readHead, readHeadId, openConversation, readHistoryPage, readHistoryPageRefs, readHistoryPageByRef, readState,
     writeRecord, writeRecords, readRecord, readEntries, sweep, pruneEntries, relayout,
     withSession: (id, work) => sqlite.withSession(directory(id), work),
     close: id => sqlite.close(directory(id)),

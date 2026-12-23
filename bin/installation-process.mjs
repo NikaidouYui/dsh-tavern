@@ -1,9 +1,11 @@
 import { spawn, execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { removeTreeSync } from './portable-fs.mjs'
+import installationState from './installation-state.cjs'
 
 const moduleFile = fileURLToPath(import.meta.url)
 const DIRECTORY_ENV = 'DSH_TAVERN_INSTALL_PROCESS_DIR'
@@ -209,9 +211,21 @@ export async function verifyInstallationProcessesStopped(processDirectory, optio
     // SIGKILL can stop both the supervisor and wrapper before either closes the gate.
     if (gateOpen) writeFileSync(gate, '')
     const registered = records(processDirectory)
-    const stoppedGroups = readdirSync(processDirectory).filter(name => /^stopped-\d+$/.test(name))
+    const files = readdirSync(processDirectory)
+    const stoppedGroups = files.filter(name => /^stopped-\d+$/.test(name))
     if (registered.length === 0 && stoppedGroups.length === 0) return { safe: false, reason: 'missing-process-records' }
     const processGroups = registered.map(record => record.pid)
+    if (options.expectedProcessId > 1 && !processGroups.includes(options.expectedProcessId) &&
+        !stoppedGroups.includes(`stopped-${options.expectedProcessId}`)) return { safe: false, reason: 'missing-process-records' }
+    if (process.platform === 'win32') {
+      for (const file of files) {
+        const job = /^windows-job-(\d+)\.json$/.exec(file)
+        if (!job) continue
+        const pid = Number(job[1])
+        if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0xffffffff) return { safe: false, reason: 'invalid-job-registration' }
+        if (!processGroups.includes(pid)) processGroups.push(pid)
+      }
+    }
     const registeredByPid = new Map(registered.map(record => [record.pid, record]))
     for (const processId of processGroups) {
       if (process.platform === 'win32') {
@@ -226,6 +240,38 @@ export async function verifyInstallationProcessesStopped(processDirectory, optio
     }
     return { safe: true, reason: 'process-trees-stopped', processGroups }
   } catch (error) { return { safe: false, reason: 'process-records-unverifiable', error: error.message } }
+}
+
+/** Recover both the updater's root registry and independent installer stages. */
+export async function recoverAbandonedInstallation(dshHome, owner) {
+  if (!owner?.generation || owner.state === 'reserved' || (!owner.ownerDone && (!Number.isSafeInteger(owner.pid) || owner.pid <= 1))) return false
+  if (!owner.ownerDone) {
+    try { process.kill(owner.pid, 0); return false } catch (error) { if (error.code !== 'ESRCH') return false }
+  }
+  const evidence = installationState.installationProcessEvidence(owner.lockDir, owner)
+  if (!evidence?.registries.length) return false
+  const rootRegistry = path.join(owner.lockDir, 'processes')
+  if ((owner.supervised || owner.childPid > 1) && !evidence.registries.includes(rootRegistry)) return false
+  for (const directory of evidence.registries) {
+    let verification
+    try {
+      installationState.withRecoveryOwnership(dshHome, owner, () => {
+        const supervisorPid = JSON.parse(readFileSync(path.join(directory, 'supervisor.json'), 'utf8')).pid
+        const updaterRoot = directory === rootRegistry && (owner.supervised || owner.childPid > 1)
+        if (updaterRoot && supervisorPid !== owner.pid) return
+        // The verifier closes the POSIX gate synchronously before awaiting its
+        // process snapshot. Fence that write against a successor's generation.
+        verification = verifyInstallationProcessesStopped(directory, { orphanedSupervisorPid: supervisorPid,
+          expectedProcessId: updaterRoot ? owner.childPid : undefined })
+      })
+    } catch (error) {
+      if (error.code === 'INSTALLATION_OWNERSHIP_LOST') throw error
+      return false
+    }
+    if (!(await verification)?.safe) return false
+  }
+  return installationState.releaseStoppedInstallation({ dshHome, attemptId: owner.attemptId, generation: owner.generation,
+    processesVerifiedStopped: true, verifiedRegistries: evidence.registries })
 }
 
 /**
@@ -247,7 +293,7 @@ export async function runInstallationProcess(command, args = [], options = {}) {
   const label = options.label || command
   const timeoutMs = positiveInteger(options.timeoutMs, 30 * 60 * 1000)
   const killGraceMs = positiveInteger(options.killGraceMs, 250)
-  const cleanupTimeoutMs = positiveInteger(options.cleanupTimeoutMs, 5000)
+  const cleanupTimeoutMs = positiveInteger(options.cleanupTimeoutMs, process.platform === 'win32' ? 15000 : 5000)
   const makeError = (code, message, details = {}) => Object.assign(new Error(message), { code, unsafeToRetry: false, ...details })
   if (options.signal?.aborted) throw makeError('INSTALLATION_ABORTED', `${label} 已取消`, { cause: options.signal.reason })
   const environment = options.env || process.env
@@ -341,7 +387,7 @@ const windowsJobScript = String.raw`param([string] $ConfigFile)
 $ErrorActionPreference = 'Stop'
 $config = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
 try {
-Add-Type -TypeDefinition @'
+$jobSource = @'
 using System;
 using System.IO;
 using System.Text;
@@ -425,7 +471,7 @@ public static class TavernInstallationJob {
           while (true) {
             Accounting accounting; Check(QueryInformationJobObject(job, 1, out accounting, (uint)Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero));
             if (accounting.active == 0) break;
-            if (watch.ElapsedMilliseconds > 3000) throw new TimeoutException("Windows installation job did not stop");
+            if (watch.ElapsedMilliseconds > 10000) throw new TimeoutException("Windows installation job did not stop");
             Thread.Sleep(20);
           }
           Publish(stopped, ""); Hold();
@@ -446,6 +492,24 @@ public static class TavernInstallationJob {
   }
 }
 '@
+$loaded = $false
+if ($config.assembly -and (Test-Path -LiteralPath $config.assembly -PathType Leaf)) {
+  try { Add-Type -Path $config.assembly; $loaded = $true } catch {}
+}
+if (-not $loaded) {
+  if ($config.assembly) {
+    $tempDll = $config.assembly + '.' + $PID + '.tmp.dll'
+    try {
+      Add-Type -TypeDefinition $jobSource -OutputAssembly $tempDll
+      try { [IO.File]::Move($tempDll, $config.assembly) } catch { Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue }
+      Add-Type -Path $config.assembly
+      $loaded = $true
+    } catch {
+      Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
+    }
+  }
+  if (-not $loaded) { Add-Type -TypeDefinition $jobSource }
+}
 [TavernInstallationJob]::Run([string] $config.command, [string[]] $config.args, [bool] $config.verbatimArguments, [string] $config.result, [string] $config.ready, [string] $config.stopped, [string[]] $config.stopFiles)
 } catch {
   if (-not (Test-Path -LiteralPath $config.result)) {
@@ -539,22 +603,52 @@ export function resolveWindowsCommand(command, env = process.env, execPath = pro
   return name
 }
 
+// Unwrap official Desktop's generated node.cmd / pnpm.cmd / dsh.cmd shims directly to
+// the underlying Electron executable with ELECTRON_RUN_AS_NODE=1, avoiding cmd.exe
+// double-escaping issues and an extra shell process hop on every installation step.
+export function unwrapDesktopWindowsShim(command, args, env = process.env, exists = existsSync) {
+  if (!/\.cmd$/i.test(command)) return null
+  const normalized = path.win32.normalize(command).toLowerCase()
+  const isDesktopShim = /[\\/]tools[\\/](?:official-desktop|desktop-next)[\\/]bin[\\/](node|pnpm|dsh)\.cmd$/i.exec(normalized)
+  if (!isDesktopShim) return null
+  const kind = isDesktopShim[1].toLowerCase()
+  if (kind === 'node' && env.DSH_DESKTOP_NODE_EXECUTABLE && exists(env.DSH_DESKTOP_NODE_EXECUTABLE)) {
+    return { command: env.DSH_DESKTOP_NODE_EXECUTABLE, args: ['--expose-internals', ...args], env: { ELECTRON_RUN_AS_NODE: '1' } }
+  }
+  if (kind === 'pnpm' && env.DSH_DESKTOP_PNPM_RUNNER && env.DSH_DESKTOP_PNPM_ENTRY && exists(env.DSH_DESKTOP_PNPM_RUNNER)) {
+    return { command: env.DSH_DESKTOP_PNPM_RUNNER, args: ['--expose-internals', env.DSH_DESKTOP_PNPM_ENTRY, ...args], env: { ELECTRON_RUN_AS_NODE: '1' } }
+  }
+  if (kind === 'dsh' && env.DSH_DESKTOP_DSH_RUNNER && env.DSH_DESKTOP_DSH_BOOTSTRAP && exists(env.DSH_DESKTOP_DSH_RUNNER)) {
+    return { command: env.DSH_DESKTOP_DSH_RUNNER, args: ['--expose-internals', env.DSH_DESKTOP_DSH_BOOTSTRAP, ...args], env: { ELECTRON_RUN_AS_NODE: '1' } }
+  }
+  return null
+}
+
 function startWindowsJob({ command: requested, args, directory, ancestors, shell: requestedShell }, pid, send) {
   const base = path.join(directory, `windows-${pid}`)
   const resultFile = `${base}-result.json`
   const scriptFile = `${base}.ps1`
   const configFile = `${base}-config.json`
-  const command = resolveWindowsCommand(requested)
-  const shell = requestedShell || /\.(?:cmd|bat)$/i.test(command)
-  const invocation = resolveWindowsInstallationInvocation(command, args, { shell })
+  const resolved = resolveWindowsCommand(requested)
+  const unwrapped = unwrapDesktopWindowsShim(resolved, args)
+  const command = unwrapped ? unwrapped.command : resolved
+  const finalArgs = unwrapped ? unwrapped.args : args
+  const shell = unwrapped ? false : (requestedShell || /\.(?:cmd|bat)$/i.test(command))
+  const invocation = resolveWindowsInstallationInvocation(command, finalArgs, { shell })
   writeFileSync(scriptFile, windowsJobScript, { mode: 0o600 })
+  const lockDir = process.env.DSH_TAVERN_INSTALL_LOCK
+  const assemblyDir = lockDir && existsSync(lockDir) ? path.join(path.dirname(lockDir), '.cache', 'installation-job') : directory
+  let cacheReady = false
+  try { mkdirSync(assemblyDir, { recursive: true }); cacheReady = true } catch {}
+  const assemblyHash = createHash('sha256').update(windowsJobScript).digest('hex').slice(0, 12)
   writeFileSync(configFile, JSON.stringify({ ...invocation, result: resultFile,
+    assembly: cacheReady ? path.join(assemblyDir, `TavernInstallationJob-${assemblyHash}.dll`) : null,
     ready: path.join(directory, `windows-job-${pid}.json`), stopped: path.join(directory, `windows-stopped-${pid}`),
     stopFiles: [path.join(directory, 'stopping'), ...[...ancestors, pid].map(id => path.join(directory, `stopping-${id}`))],
   }), { mode: 0o600 })
   const powerShell = process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'powershell.exe'
   const target = spawn(powerShell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile, '-ConfigFile', configFile], {
-    env: { ...process.env, [ANCESTORS_ENV]: JSON.stringify([...ancestors, pid]) }, stdio: 'inherit', windowsHide: true,
+    env: { ...process.env, ...(unwrapped?.env || {}), [ANCESTORS_ENV]: JSON.stringify([...ancestors, pid]) }, stdio: 'inherit', windowsHide: true,
   })
   let reported = false
   const readResult = () => {
@@ -659,7 +753,7 @@ async function runCommandLine(argv) {
     const attemptId = process.env.DSH_TAVERN_INSTALL_ATTEMPT
     if (lockDir || attemptId) {
       if (!lockDir || !attemptId) throw new Error('Installation lock and attempt must be supplied together')
-      const state = (await import('./installation-state.cjs')).default
+      const state = installationState
       const dshHome = path.dirname(lockDir)
       const owner = state.readInstallation(dshHome)
       if (!owner || owner.attemptId !== attemptId || path.resolve(owner.lockDir) !== path.resolve(lockDir)) {

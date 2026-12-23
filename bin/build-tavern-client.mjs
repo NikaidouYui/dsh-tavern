@@ -96,7 +96,7 @@ async function expand(source, seen) {
   return output
 }
 
-export async function assembleTavernClient() {
+export async function assembleClientSource() {
   forkSurfaces.validate(forkSurfaces.SURFACES)
   const template = normalized(await readFile(templatePath, 'utf8').then(value => value.replace(/\r\n?/g, '\n')))
   const readCss = async name => {
@@ -106,7 +106,11 @@ export async function assembleTavernClient() {
     return source
   }
   // train always runs this builder with --check, even with an explicit test selection.
-  const css = await minifiedCss(await readCss('tavern.css'), 'tavern.css')
+  // Keep a first-frame illustration available even when WebView is still fetching the cover.
+  const lake = await readFile(path.join(root, 'tavern-plugin/lib/client-assets/story-loading/lake.webp'))
+  const css = await minifiedCss((await readCss('tavern.css')).replace(
+    '/api/dsh-tavern/client-assets/story-loading/lake.webp', 'data:image/webp;base64,' + lake.toString('base64')
+  ), 'tavern.css')
   const featureCss = await readCss('theme.css')
     + await readFile(path.join(root, 'tavern-plugin/lib/client-assets/layered-sprite.css'), 'utf8').then(value => value.replace(/\r\n?/g, '\n')).then(value => '\n' + value)
     + '\n' + await readFile(path.join(root, 'tavern-plugin/lib/client-assets/mod-config.css'), 'utf8').then(value => value.replace(/\r\n?/g, '\n'))
@@ -132,13 +136,17 @@ export async function assembleTavernClient() {
   }
   const localeZh = expanded.includes('__TAVERN_LOCALE_ZH__') ? await readLocaleJson('zh.json') : null
   const localeEn = expanded.includes('__TAVERN_LOCALE_EN__') ? await readLocaleJson('en.json') : null
-  const assembled = normalized(expanded
+  return normalized(expanded
     .replace('__TAVERN_BUNDLED_CSS__', () => JSON.stringify(css))
     .replace('__TAVERN_FEATURE_CSS__', () => JSON.stringify(featureParts))
     .replace('__TAVERN_BUBBLE_MOODS__', () => JSON.stringify(moods))
     .replace('__TAVERN_BRAND_URLS__', () => JSON.stringify(brand))
     .replace('__TAVERN_LOCALE_ZH__', () => JSON.stringify(localeZh ?? {}))
     .replace('__TAVERN_LOCALE_EN__', () => JSON.stringify(localeEn ?? {})))
+}
+
+export async function assembleTavernClient() {
+  const assembled = await assembleClientSource()
   return banner + normalized(await minifiedJs(assembled, 'client.js'))
 }
 

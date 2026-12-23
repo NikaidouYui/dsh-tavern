@@ -1,6 +1,6 @@
 // one workbench, one slot registration, one transport lifetime.
 let packTransport;
-const packUi = createAssetPackUI(React,{VoicePicker:BubbleLibraryPicker,AvatarImage:PackImage,HelpTip:typeof HelpTip==='function'?HelpTip:undefined,
+const packUi = createAssetPackUI(React,{DecisionModelField,VoicePicker:BubbleLibraryPicker,AvatarImage:PackImage,HelpTip:typeof HelpTip==='function'?HelpTip:undefined,
     live2d:typeof LIVE2D_PREVIEW_KIT==='object'?LIVE2D_PREVIEW_KIT:undefined,
     // the Spine importer's reader and live preview (spine-preview.js).
     spine:typeof forkSpineKit==='function'?forkSpineKit():undefined,
@@ -41,24 +41,54 @@ function stageSetupGate(sessionId, current = () => true) {
 // so this opens it the way a player does (the sidebar's 设置 button › its 「设置」 item, then the section in the window's list),
 // like the theme menu's 「更多外观设置…」.
 let settingsWatch = null;
-function openSettingsSection(name) {
+function findSettingsEntry() {
+    const launcher = document.querySelector('[data-slot="settings.launcher"] button[aria-haspopup="menu"]')
+        || document.querySelector('[data-slot="settings.launcher"] button[aria-haspopup="dialog"]')
+        || [...document.querySelectorAll('[data-slot="settings.launcher"] button')].find(node => !node.closest('[data-slot="settings.launcher.notifications"]'))
+        || document.querySelector('[data-slot="sidebar.settings"] button[aria-haspopup="dialog"]');
+    if (launcher) return launcher;
+    const settingsLabel = (globalThis.__dshTavernT?.("common.7debf9cb") ?? "设置").trim();
+    const own = node => (node.getAttribute('aria-label') || node.textContent || '').trim();
+    return [...document.querySelectorAll('button')].find(node =>
+        (own(node) === settingsLabel || own(node) === '设置' || own(node) === 'Settings')
+        && !node.closest('[role="dialog"]:not([data-shortcut-modal="sidebar"]), .ap-ui')
+    ) || null;
+}
+function openSettingsSection(name, signal) {
     if (settingsWatch) settingsWatch();
-    const own = node => node.getAttribute('aria-label') || node.textContent.trim();
-    const pick = () => { const item = [...document.querySelectorAll('[data-shortcut-modal="settings"] nav button')].find(node => node.textContent.trim() === name); if (item) item.click(); return !!item; };
-    if (pick()) return;
-    const entry = [...document.querySelectorAll('button')].find(node => own(node) === '设置' && !node.closest('[role="dialog"], .ap-ui'));
-    if (!entry) { navFailed((globalThis.__dshTavernT?.("assetLauncher.857329ea") ?? "打开设置"), new Error((globalThis.__dshTavernT?.("assetLauncher.58daf6fb") ?? "找不到「设置」入口"))); return; }
+    const settingsLabel = (globalThis.__dshTavernT?.("common.7debf9cb") ?? "设置").trim();
+    const pick = () => {
+        if (!name) return !!document.querySelector('[data-shortcut-modal="settings"]');
+        const item = [...document.querySelectorAll('[data-shortcut-modal="settings"] nav button')].find(node => node.textContent.trim() === name);
+        if (item) item.click();
+        return !!item;
+    };
+    if (pick()) return true;
+    const entry = findSettingsEntry();
+    if (!entry) { navFailed((globalThis.__dshTavernT?.("assetLauncher.857329ea") ?? "打开设置"), new Error((globalThis.__dshTavernT?.("assetLauncher.58daf6fb") ?? "找不到「设置」入口"))); return false; }
     let menu = false;
     const step = () => {
         if (pick()) { settingsWatch(); return; }
-        const item = !menu && [...document.querySelectorAll('[role="menuitem"]')].find(node => /^(Settings|设置)/.test(node.textContent.trim()));
+        const item = !menu && [...document.querySelectorAll('[role="menuitem"]')].find(node => {
+            const text = node.textContent.trim();
+            return (settingsLabel && text.startsWith(settingsLabel)) || /^(Settings|设置)/.test(text);
+        });
         if (item) { menu = true; item.click(); }
     };
     const observer = new MutationObserver(step), timer = setTimeout(() => settingsWatch(), 3000);
-    settingsWatch = () => { observer.disconnect(); clearTimeout(timer); settingsWatch = null; };
+    const abort = () => {
+        stop();
+        if (!menu && entry.getAttribute('aria-expanded') === 'true') entry.click();
+    };
+    const stop = settingsWatch = () => {
+        signal?.removeEventListener('abort', abort);
+        observer.disconnect(); clearTimeout(timer); settingsWatch = null;
+    };
+    signal?.addEventListener('abort', abort, { once: true });
     observer.observe(document.body, { subtree: true, childList: true });
-    entry.click();
+    if (entry.getAttribute('aria-expanded') !== 'true') entry.click();
     step();
+    return true;
 }
 function stageNav(sessionId) {
     return { openTab: type => openSidebarTab(type, sessionId).catch(error => navFailed((globalThis.__dshTavernT?.("assetLauncher.4eb281e0") ?? "打开侧栏标签"), error)),
@@ -120,7 +150,7 @@ function AssetLibraryTab(props) {
 }
 // the host half of 舞台设置 › 提示词 (asset-pack-card-ui.js StagePrompts). usePrompts() reads what
 // the story model receives (the shared dialogue store: getDialogueBubbles `injection`, `config.injection` for 恢复默认)
-// and the director preview; the 对白格式 editor and its reset write the global engine dialogue.injection.
+// and the director preview; the 对话气泡 page body (dialogueEditor) and its reset write the global engine dialogue.injection.
 function stagePrompts(sessionId) {
     return {
         usePrompts() {
@@ -131,8 +161,7 @@ function stagePrompts(sessionId) {
                 entries: Array.isArray(data.placement?.entries) ? data.placement.entries : null, userName: data.userName || '' } : null,
                 director, refresh: () => { bubbleStore.load(sessionId, true); refreshDirector(); } };
         },
-        dialogueEditor: close => React.createElement(StageDialogueEditor, { sessionId, onClose: close }),
-        resetDialogue: () => resetDialogueInjection(sessionId)
+        dialogueEditor: onBack => React.createElement(StageDialogueEditor, { sessionId, onClose: onBack })
     };
 }
 // The game's card as its session view names it (view.card): the page needs only the path to start reading, so it never

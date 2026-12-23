@@ -1,14 +1,97 @@
 import { existsSync, readFileSync, writeFileSync, appendFileSync, rmSync, rmdirSync, lstatSync, realpathSync, openSync, fsyncSync, closeSync, renameSync } from 'node:fs'
 import { join, dirname, resolve } from 'node:path'
 import { createRequire } from 'node:module'
-import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
-import { installPublishGate, nextUpdateRestartMarker, processAlive, stagesNextUpdate, waitForExit, switchProfile, relaunchApp } from './helper.mjs'
-import { cleanupOwnedProcesses, waitForOwnedExit } from './processes.mjs'
-import { hasNextTavern } from './state.mjs'
+import { inflateRawSync } from 'node:zlib'
+import { installPublishGate, nextUpdateRestartMarker, processAlive, publishResult, stagesNextUpdate, waitForExit, switchProfile, relaunchApp } from './helper.mjs'
+import { waitForOwnedExit } from './processes.mjs'
+import { hasInstalledBridge, hasNextTavern, readManifest } from './state.mjs'
 import { downloadInstaller } from './installer-download.mjs'
 import { recordProfileContinuation } from './startup-profile.mjs'
+import { tavernScript } from './shortcut.mjs'
+
+const execFileAsync = promisify(execFile)
+
+export async function stopStandaloneTavernService(request, { log = () => {}, run = execFileAsync, resolveScript = tavernScript } = {}) {
+  if (request.host === 'next' || request.mode !== 'link') return false
+  const home = request.home || dirname(resolve(request.stateDir))
+  const pidFile = join(home, 'logs', 'tavern.pid.json')
+  if (!existsSync(pidFile)) return false
+  try {
+    const tavernDir = join(request.profilesRoot, 'tavern')
+    if (!existsSync(tavernDir) || realpathSync(request.targetDir) !== realpathSync(tavernDir)) return false
+  } catch {
+    return false
+  }
+  const script = resolveScript(request.profilesRoot)
+  const env = {
+    ...process.env,
+    DSH_HOME: home,
+    DSH_TAVERN_RUNTIME_HOST: 'desktop',
+    ...(request.relaunch ? { DSH_DESKTOP_APP_EXECUTABLE: request.relaunch } : {}),
+    ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+  }
+  for (const key of ['DSH_PROFILE', 'DSH_PROFILE_DIR']) delete env[key]
+  const args = [...(process.versions.electron ? ['--expose-internals'] : []), script, 'stop', '--recorded-only']
+  await run(process.execPath, args, { env, windowsHide: true, timeout: 15000 })
+  log('已停止残留的独立酒馆服务。')
+  return true
+}
+
+function summarizeTranscriptError(transcriptPath) {
+  try {
+    const raw = readFileSync(transcriptPath, 'utf8')
+    const sanitized = raw
+      .replace(/https?:\/\/[^\s<>"')]+/g, value => { try { const u = new URL(value); return u.origin + u.pathname } catch { return '[URL]' } })
+      .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+      .replace(/((?:authorization|token|password|api[_-]?key)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+    const lines = sanitized.split(/\r?\n/).map(line => line.trim()).filter(line =>
+      line !== ''
+      && !/^DSH_STATUS\s/.test(line)
+      && !/^Progress:\s/.test(line)
+      && !/^\+/.test(line)
+      && !/^(所在位置|At )\S*/.test(line)
+      && !/^(CategoryInfo|FullyQualifiedErrorId)\s*:/.test(line)
+      && !/^Node\.js v\d+/.test(line),
+    )
+    const tail = lines.slice(-6).join('\n').trim()
+    return tail.length > 600 ? tail.slice(-600) : tail
+  } catch {
+    return ''
+  }
+}
+
+function readZipTextEntry(zipPath, targetName) {
+  const buffer = readFileSync(zipPath)
+  let end = -1
+  for (let at = buffer.length - 22; at >= Math.max(0, buffer.length - 65557); at--) {
+    if (buffer.readUInt32LE(at) === 0x06054b50) { end = at; break }
+  }
+  if (end < 0) throw new Error('离线安装包结构损坏')
+  const count = buffer.readUInt16LE(end + 10)
+  let at = buffer.readUInt32LE(end + 16)
+  for (let index = 0; index < count; index++) {
+    if (at + 46 > end || buffer.readUInt32LE(at) !== 0x02014b50) throw new Error('离线安装包目录损坏')
+    const method = buffer.readUInt16LE(at + 10)
+    const compressed = buffer.readUInt32LE(at + 20)
+    const size = buffer.readUInt32LE(at + 24)
+    const nameLength = buffer.readUInt16LE(at + 28)
+    const local = buffer.readUInt32LE(at + 42)
+    const name = buffer.toString('utf8', at + 46, at + 46 + nameLength)
+    at += 46 + nameLength + buffer.readUInt16LE(at + 30) + buffer.readUInt16LE(at + 32)
+    if (name !== targetName) continue
+    const start = local + 30 + buffer.readUInt16LE(local + 26) + buffer.readUInt16LE(local + 28)
+    const data = buffer.subarray(start, start + compressed)
+    const bytes = method === 0 ? data : method === 8 ? inflateRawSync(data) : null
+    if (!bytes || bytes.length !== size) throw new Error(`离线安装包内容损坏：${name}`)
+    return bytes.toString('utf8')
+  }
+  throw new Error(`离线安装包缺少 ${targetName}`)
+}
 
 async function installTavern(request, { log, waitForDesktop }) {
   const windows = process.platform === 'win32'
@@ -19,11 +102,22 @@ async function installTavern(request, { log, waitForDesktop }) {
   const gate = installPublishGate(request.stateDir)
   const transcriptPath = join(request.stateDir, 'last-run.log.out')
   writeFileSync(transcriptPath, '')
-  writeFileSync(gate + '.progress', '正在下载安装脚本…')
-  const { content, proxyEnv } = await downloadInstaller(name, { log, preparingUpdate: Boolean(waitForDesktop), next, replacesNext })
-  writeFileSync(script, windows ? '\uFEFF' + content : content, { flag: 'wx', mode: 0o600 })
+  let content
+  let proxyEnv = {}
+  if (request.offlineArchive) {
+    if (!existsSync(request.offlineArchive)) throw new Error(`找不到离线安装包：${request.offlineArchive}`)
+    writeFileSync(gate + '.progress', '离线安装：正在准备本地安装脚本…')
+    content = readZipTextEntry(request.offlineArchive, name)
+  } else {
+    writeFileSync(gate + '.progress', '正在下载安装脚本…')
+    ;({ content, proxyEnv } = await downloadInstaller(name, { log, preparingUpdate: Boolean(waitForDesktop), next, replacesNext, updateSource: request.updateSource }))
+  }
+  const normalizedContent = content.replace(/^\uFEFF/, '')
+  writeFileSync(script, windows ? '\uFEFF' + normalizedContent : normalizedContent, { flag: 'wx', mode: 0o600 })
   const env = { ...process.env, ...proxyEnv, DSH_HOME: request.home, DSH_TAVERN_HOST: next ? 'next' : 'desktop',
-    DSH_DESKTOP_APP_EXECUTABLE: request.relaunch, DSH_TAVERN_LAUNCHER_INSTALL: '1', DSH_TAVERN_PUBLISH_GATE: gate }
+    DSH_DESKTOP_APP_EXECUTABLE: request.relaunch, DSH_TAVERN_LAUNCHER_INSTALL: '1', DSH_TAVERN_PUBLISH_GATE: gate,
+    ...(request.updateSource ? { DSH_TAVERN_UPDATE_SOURCE: request.updateSource } : {}),
+    ...(request.offlineArchive ? { DSH_TAVERN_OFFLINE_ARCHIVE: request.offlineArchive } : {}) }
   if (next) {
     env.DSH_TAVERN_NEXT_EXECUTABLE = request.relaunch
     if (!waitForDesktop) writeFileSync(gate, 'publish', { flag: 'wx' })
@@ -45,8 +139,11 @@ async function installTavern(request, { log, waitForDesktop }) {
     // Keep the outcome handled even if the installer exits while waiting for NEXT.
     const completion = new Promise(resolve => {
       child.once('error', resolve)
-      child.once('exit', (code, signal) => resolve(code === 0 ? undefined
-        : new Error(`酒馆安装失败（${signal ?? code}），请查看「说明与日志」。`)))
+      child.once('exit', (code, signal) => {
+        if (code === 0) return resolve(undefined)
+        const detail = summarizeTranscriptError(transcriptPath)
+        return resolve(new Error(`酒馆安装失败（${signal ?? code}）${detail ? `：${detail}` : '，请查看「说明与日志」。'}`))
+      })
     }).then(error => { finished = true; return error })
     if (waitForDesktop) {
       try {
@@ -70,12 +167,18 @@ async function installTavern(request, { log, waitForDesktop }) {
     if (error) throw error
   } finally {
     closeSync(transcript)
+    if (request.offlineArchive && existsSync(request.offlineArchive)) {
+      try { rmSync(request.offlineArchive, { force: true }) } catch {}
+    }
   }
   return { installed: true }
 }
 
 async function performJob(request, options) {
   if (request.mode === 'install') return installTavern(request, options)
+  if (request.mode === 'link' && !hasInstalledBridge(readManifest(request.targetDir), request.targetDir)) {
+    throw Error('目标配置的酒馆启动器缺失或不完整，未修改当前入口。')
+  }
   if (!['relocate', 'uninstall'].includes(request.mode)) return switchProfile(request, options)
   const require = createRequire(import.meta.url)
   const { acquireInstallation } = require('./installation-state.cjs')
@@ -135,8 +238,8 @@ async function performJob(request, options) {
 
 /** Run outside the profiles tree; never relaunch an app after failed recovery. */
 export async function runSwitchJob(job, {
-  wait = waitForExit, waitOwned = waitForOwnedExit, perform = performJob, cleanup = cleanupOwnedProcesses,
-  relaunch = relaunchApp,
+  wait = waitForExit, waitOwned = waitForOwnedExit, perform = performJob,
+  relaunch = relaunchApp, stopStandalone = stopStandaloneTavernService,
 } = {}) {
   const lock = dirname(job)
   try { writeFileSync(join(lock, 'worker.json'), JSON.stringify({ pid: process.pid, startedAt: Date.now() }), { flag: 'wx', mode: 0o600 }) } catch {}
@@ -144,14 +247,18 @@ export async function runSwitchJob(job, {
   let exited = false
   let recoveryRequired = false
   let failed = false
+  let outcome
+  const persist = result => {
+    outcome = { mode: request.mode, stamp: request.stamp, finishedAt: new Date().toISOString(),
+      logPath: join(request.stateDir, 'last-run.log'), ...result }
+    publishResult(request.stateDir, outcome)
+  }
   let log = () => {}
   try {
     request = JSON.parse(readFileSync(job, 'utf8'))
-    log = message => appendFileSync(join(request.stateDir, 'last-run.log'), new Date().toISOString() + ' ' + message + '\n')
-    const persist = result => writeFileSync(join(request.stateDir, 'last-result.json'), JSON.stringify({
-      mode: request.mode, stamp: request.stamp, finishedAt: new Date().toISOString(),
-      logPath: join(request.stateDir, 'last-run.log'), ...result,
-    }), { mode: 0o600 })
+    log = message => {
+      try { appendFileSync(join(request.stateDir, 'last-run.log'), new Date().toISOString() + ' ' + message + '\n') } catch {}
+    }
     log(`已排队 ${request.stamp} (${request.mode})。`)
     try {
       const stagedUpdate = stagesNextUpdate(request)
@@ -166,23 +273,21 @@ export async function runSwitchJob(job, {
         }
       }
       if (!stagedUpdate && (request.mode !== 'install' || request.host === 'next')) await waitForDesktop()
-      let cleaned = false
-      const result = await perform(request, { log, waitForDesktop: stagedUpdate ? waitForDesktop : undefined, retry: { onRetry: async ({ from, to, code, attempt }) => {
+      // Ancestry alone cannot identify the holder of a directory lock.
+      const result = await perform(request, { log, waitForDesktop: stagedUpdate ? waitForDesktop : undefined, retry: { onRetry: ({ from, to, code, attempt }) => {
         log(`目录占用重试 ${attempt}: ${code} ${from} → ${to}`)
-        if (!cleaned) {
-          cleaned = true
-          // Only identities captured while Desktop was still alive are eligible.
-          // Unrelated sessions and unknown occupiers are never force-closed.
-          if (request.ownership && !['relocate', 'uninstall'].includes(request.mode)) await cleanup(request.ownership, { log })
-          else log('无可验证的桌面子进程记录；仅等待目录锁释放，不结束任何进程。')
-        }
       } } })
       log(JSON.stringify(result))
       if (request.host !== 'next' && ['link', 'unlink'].includes(request.mode)) {
+        if (request.mode === 'link') {
+          try { await stopStandalone(request, { log }) } catch (error) {
+            log(`清理残留独立酒馆服务失败（继续重启桌面）：${error?.message || error}`)
+          }
+        }
         try { recordProfileContinuation(request.home || dirname(resolve(request.stateDir)), request.mode === 'link' ? 'tavern' : 'desktop') } catch {}
       }
       const message = stagedUpdate ? '酒馆更新完成。' : request.mode === 'install' ? '酒馆安装完成。' : '切换完成。'
-      persist({ status: 'succeeded', message, updated: stagedUpdate })
+      persist({ status: 'succeeded', message, updated: stagedUpdate, warning: result?.warning })
       log(message)
     } catch (error) {
       failed = true
@@ -195,7 +300,19 @@ export async function runSwitchJob(job, {
     log('ERROR: ' + error.message)
   } finally {
     if (exited && !recoveryRequired && request?.relaunch) {
-      try { relaunch(request.relaunch, { continueProfile: request.host !== 'next' }); log('已重新打开桌面。') } catch (error) { log('ERROR: 无法重新打开桌面：' + error.message) }
+      try {
+        const child = relaunch(request.relaunch, { continueProfile: request.host !== 'next' })
+        if (child) await once(child, 'spawn')
+        log('已发起桌面启动。')
+      } catch (error) {
+        failed = true
+        const message = `${outcome?.message ?? ''} 无法重新打开桌面，请手动启动：${error.message}`
+        log('ERROR: ' + message)
+        const code = outcome?.status === 'succeeded' ? 'relaunch-failed' : outcome?.code
+        try { persist({ ...outcome, status: 'failed', code, message }) } catch (writeError) {
+          log('ERROR: 无法保存启动失败记录：' + writeError.message)
+        }
+      }
     }
     if (recoveryRequired) log('入口需要手动恢复，未重新打开桌面；请保留备份和日志。')
     try {
@@ -208,6 +325,14 @@ export async function runSwitchJob(job, {
   return failed ? 1 : 0
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// A redirected home can put a junction in argv[1], while Node has already
+// resolved the physical file in import.meta.url.
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  if (process.argv[3] === '--handshake') {
+    const accepted = Promise.race([once(process, 'message'), once(process, 'disconnect')])
+    process.send('ready')
+    const [command] = await accepted
+    if (command !== 'start') process.exit(1)
+  }
   process.exitCode = await runSwitchJob(process.argv[2])
 }

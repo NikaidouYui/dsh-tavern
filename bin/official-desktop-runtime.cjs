@@ -1,12 +1,18 @@
 // Bootstrap for official DeepSeek Harness only. Electron reads packaged app.asar files.
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const OFFICIAL = '@deepseek-ai/dsh-desktop';
 const NEXT = 'dsh-desktop-next';
 const APP_NAMES = ['DeepSeek Harness'];
 // Read archive metadata under plain Node as well, so unsupported hosts fail before mutation.
 function withoutAsar(fn) { const prev = process.noAsar; process.noAsar = true; try { return fn(); } finally { process.noAsar = prev; } }
-function asarRead(archive, relative, contents) { return withoutAsar(() => {
+const asarHeaderCache = new Map();
+function readAsarHeader(archive) {
+  const st = fs.statSync(archive);
+  const stamp = `${st.size}:${st.mtimeMs}`;
+  const cached = asarHeaderCache.get(archive);
+  if (cached && cached.stamp === stamp) return cached;
   const fd = fs.openSync(archive, 'r');
   try {
     const sizes = Buffer.alloc(16);
@@ -14,15 +20,26 @@ function asarRead(archive, relative, contents) { return withoutAsar(() => {
     const headerSize = sizes.readUInt32LE(4), jsonSize = sizes.readUInt32LE(12);
     const json = Buffer.alloc(jsonSize);
     fs.readSync(fd, json, 0, jsonSize, 16);
-    let entry = JSON.parse(json.toString('utf8'));
+    const parsed = { stamp, headerSize, header: JSON.parse(json.toString('utf8')) };
+    asarHeaderCache.set(archive, parsed);
+    return parsed;
+  } finally { fs.closeSync(fd); }
+}
+function asarRead(archive, relative, contents) { return withoutAsar(() => {
+  try {
+    const { headerSize, header } = readAsarHeader(archive);
+    let entry = header;
     for (const part of relative.split(/[\\/]/).filter(Boolean)) entry = entry?.files?.[part];
     if (!entry || entry.files) return null;
     if (!contents) return '';
     if (entry.unpacked || !Number.isSafeInteger(Number(entry.offset))) return null;
-    const data = Buffer.alloc(entry.size);
-    fs.readSync(fd, data, 0, entry.size, 8 + headerSize + Number(entry.offset));
-    return data.toString('utf8');
-  } catch { return null; } finally { fs.closeSync(fd); } });
+    const fd = fs.openSync(archive, 'r');
+    try {
+      const data = Buffer.alloc(entry.size);
+      fs.readSync(fd, data, 0, entry.size, 8 + headerSize + Number(entry.offset));
+      return data.toString('utf8');
+    } finally { fs.closeSync(fd); }
+  } catch { return null; } });
 }
 // Split a path at the archive that contains it; null when it is not inside one. A directory named
 // *.asar is not told apart here: exists() finds its files directly, and asarRead fails on it.
@@ -77,7 +94,9 @@ function prepare({ executable, home, env = process.env, platform = process.platf
     const text = platform === 'win32'
       ? '@echo off\r\nsetlocal DisableDelayedExpansion\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"%' + variableOf(name) + '%" --expose-internals ' + (entry ? '"%' + (name === 'dsh' ? 'DSH_DESKTOP_DSH_BOOTSTRAP' : 'DSH_DESKTOP_PNPM_ENTRY') + '%" ' : '') + '%*\r\nexit /b %errorlevel%\r\n'
       : '#!/bin/sh\nexport ELECTRON_RUN_AS_NODE=1\nexec ' + quote(runnerOf(name)) + ' --expose-internals ' + (entry ? quote(entry) + ' ' : '') + '"$@"\n';
-    fs.writeFileSync(file, text, { mode: 0o755 });
+    let existing = null;
+    try { existing = fs.readFileSync(file, 'utf8'); } catch {}
+    if (existing !== text) fs.writeFileSync(file, text, { mode: 0o755 });
   }
   const key = Object.keys(env).find(key => key.toUpperCase() === 'PATH') || 'PATH';
   // NODE_EXECUTABLE runs installer code and `node`; PNPM_RUNNER runs pnpm; DSH_RUNNER runs the DSH entry.
@@ -93,21 +112,33 @@ function discoverNext(env = process.env) {
   }
   return executable;
 }
-function discover(env = process.env, platform = process.platform) {
+function isOfficialDesktop(executable, platform) { return layout(executable, platform).name === OFFICIAL; }
+function discover(env = process.env, platform = process.platform, configuredExecutable) {
   // A standalone node executable is not a desktop host.
   const node = env.DSH_DESKTOP_NODE_EXECUTABLE && !/^node(\.exe)?$/i.test(path.basename(env.DSH_DESKTOP_NODE_EXECUTABLE)) ? env.DSH_DESKTOP_NODE_EXECUTABLE : undefined;
   const candidates = [env.DSH_DESKTOP_APP_EXECUTABLE, node, env === process.env && process.versions.electron ? process.execPath : undefined];
+  if (typeof configuredExecutable === 'string' && path.isAbsolute(configuredExecutable)) candidates.push(configuredExecutable);
   for (const app of APP_NAMES) {
     if (platform === 'darwin') candidates.push(`/Applications/${app}.app/Contents/MacOS/${app}`, path.join(require('node:os').homedir(), `Applications/${app}.app/Contents/MacOS/${app}`));
-    if (platform === 'win32') for (const root of [env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs'), env.ProgramFiles]) if (root) candidates.push(path.join(root, app, app + '.exe'));
+    if (platform === 'win32' && process.platform !== 'win32') for (const root of [env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs'), env.ProgramFiles]) if (root) candidates.push(path.join(root, app, app + '.exe'));
   }
-  const executable = candidates.find(file => file && fs.existsSync(file));
+  const isFile = file => { try { return typeof file === 'string' && fs.statSync(file).isFile(); } catch { return false; } };
+  let executable = candidates.find(isFile);
+  if (!executable && platform === 'win32' && process.platform === 'win32') {
+    // Share registry and portable discovery with the standalone Windows installer.
+    const script = fs.readFileSync(path.join(__dirname, 'windows-desktop-discovery.ps1'), 'utf8')
+      + "\n[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Find-DesktopExecutable @('DeepSeek Harness') @() @(Get-DesktopUninstallRegistryEntries)";
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+      { encoding: 'utf8', windowsHide: true, timeout: 5000, env });
+    const found = result.status === 0 && result.stdout.trim();
+    if (isFile(found)) executable = found;
+  }
   if (!executable) throw Error('找不到官方 DeepSeek Harness；请先安装，或用 DSH_DESKTOP_APP_EXECUTABLE 指定程序路径');
   return executable;
 }
 // Installer code always runs under the official app's Electron.
 function runner(executable) { return executable; }
-module.exports = { layout, prepare, discover, discoverNext, runner, APP_NAMES };
+module.exports = { layout, prepare, discover, discoverNext, isOfficialDesktop, runner, APP_NAMES };
 if (require.main === module) {
   try {
     const host = process.argv.includes('--next') ? 'next' : 'desktop';

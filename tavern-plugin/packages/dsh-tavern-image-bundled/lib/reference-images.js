@@ -178,10 +178,14 @@ function decodeUpload(value, maxBytes) {
   if (!encoded || encoded.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw fail('REFERENCE_UPLOAD_INVALID', '参考图 Base64 格式无效')
   const bytes = Buffer.from(encoded, 'base64')
   if (bytes.toString('base64') !== encoded) throw fail('REFERENCE_UPLOAD_INVALID', '参考图 Base64 编码不规范')
+  return describeBytes(bytes, value.name, declared, maxBytes)
+}
+
+function describeBytes(bytes, name, declared, maxBytes) {
   if (!bytes.length || bytes.length > maxBytes) throw fail('REFERENCE_IMAGE_TOO_LARGE', '参考图超过允许的字节大小')
   const mediaType = inspectImage(bytes)
   if (declared && mediaType !== declared) throw fail('REFERENCE_MEDIA_TYPE_MISMATCH', '参考图真实类型与声明不一致')
-  return { bytes, descriptor: { id: hash(bytes), mediaType, name: cleanName(value.name), byteLength: bytes.length } }
+  return { bytes, descriptor: { id: hash(bytes), mediaType, name: cleanName(name), byteLength: bytes.length } }
 }
 
 /**
@@ -249,7 +253,9 @@ export function createReferenceImageStore(root, { maxBytes = DEFAULT_MAX_BYTES, 
     return { ...result, referenceImage: { id, mediaType: result.mediaType, name: result.name, byteLength: result.data.length } }
   }
   async function put(value) {
-    const { bytes, descriptor } = decodeUpload(value, maxBytes)
+    const { bytes, descriptor } = Buffer.isBuffer(value?.data)
+      ? describeBytes(value.data, value.name, mediaTypeOf(value.mediaType), maxBytes)
+      : decodeUpload(value, maxBytes)
     const directory = await ready(), file = join(directory, descriptor.id)
     let pending = writes.get(file)
     if (!pending) {
@@ -301,11 +307,20 @@ const GARMENT = /\b(?:dress|gown|skirt|shirt|blouse|sweater|cardigan|hoodie|jack
 const NOT_WORN = /\b(?:hold(?:ing|s)?|carr(?:y|ies|ying)|remov(?:e|ed|ing)|took off|tak(?:e|ing) off|discard(?:ed|ing)?|on (?:the )?(?:floor|chair|bed|hanger))\b|手里|手中|拿着|提着|放在|挂在|脱下|脱掉|脱去|扔掉/i
 const NAKED = /^(?:nude|naked|nothing|no clothes|completely (?:nude|naked)|全裸|裸体|赤裸|一丝不挂|没穿)/i
 
+// Keep duplicate IDs visible to unique(). Only index a wardrobe when a shot actually uses it.
 function catalog(definitions) {
   const people = arr(definitions?.characters).filter(enabled)
-  const outfits = people.flatMap(person => arr(person.outfits).filter(enabled).map(item => ({ item, owner: person })))
-    .concat(arr(definitions?.outfits).filter(enabled).map(item => ({ item, owner: null })))
-  return { people, outfits }
+  const peopleById = Map.groupBy(people, idOf)
+  const wardrobes = new Map()
+  function wardrobe(owner) {
+    if (!wardrobes.has(owner)) {
+      const outfits = owner ? owner.outfits : definitions?.outfits
+      const entries = arr(outfits).filter(enabled).map(item => ({ item, owner }))
+      wardrobes.set(owner, { entries, byId: Map.groupBy(entries, entry => idOf(entry.item)) })
+    }
+    return wardrobes.get(owner)
+  }
+  return { people, peopleById, wardrobe, shared: wardrobe(null) }
 }
 function unique(items, label, required = false) {
   if (items.length > 1) throw fail('REFERENCE_ID_AMBIGUOUS', '参考图对象存在歧义：' + label)
@@ -318,14 +333,17 @@ function requireId(value, label) {
 }
 function personById(lib, id) {
   const key = requireId(id, 'characterId')
-  return unique(lib.people.filter(item => idOf(item) === key), 'characterId=' + key, true)
+  return unique(lib.peopleById.get(key) ?? [], 'characterId=' + key, true)
 }
 function availableOutfits(lib, person) {
-  return lib.outfits.filter(entry => !entry.owner || entry.owner === person)
+  return person ? lib.wardrobe(person).entries.concat(lib.shared.entries) : lib.shared.entries
 }
 function outfitById(lib, person, id) {
   const key = requireId(id, 'outfitId')
-  return unique(availableOutfits(lib, person).filter(entry => idOf(entry.item) === key), 'outfitId=' + key, true)
+  const owned = person && lib.wardrobe(person).byId.get(key)
+  const shared = lib.shared.byId.get(key)
+  const matches = owned && shared ? owned.concat(shared) : owned || shared || []
+  return unique(matches, 'outfitId=' + key, true)
 }
 function matchObject(item, name) {
   const key = keyOf(name)
@@ -344,7 +362,7 @@ function imageFieldOf(item, field = 'referenceImage', label = '参考图') {
 }
 const referenceOf = item => imageFieldOf(item)
 const sheetOf = item => imageFieldOf(item, 'characterOutfitImage', '角色×服装设定图')
-const sharedOutfitById = (lib, id) => unique(lib.outfits.filter(entry => !entry.owner && idOf(entry.item) === id), '通用服装=' + id, true)
+const sharedOutfitById = (lib, id) => unique(lib.shared.byId.get(id) ?? [], '通用服装=' + id, true)
 const outfitKey = (characterId, outfitId) => JSON.stringify([characterId || '', outfitId])
 function filterNonOverlapping(matches, entityKey, onAmbiguous) {
   const accepted = []
@@ -440,10 +458,10 @@ function legacySubjects(text, lib) {
     }
   }
   const extra = []
-  const preceding = position => characterEvents.filter(event => event.position <= position).at(-1)?.person || (rows.length === 1 ? rows[0].person : null)
+  const preceding = position => characterEvents.findLast(event => event.position <= position)?.person || (rows.length === 1 ? rows[0].person : null)
   for (const event of macroEvents.filter(event => !event.person)) {
     const person = preceding(event.position)
-    const candidates = person ? availableOutfits(lib, person) : lib.outfits.filter(entry => !entry.owner)
+    const candidates = availableOutfits(lib, person)
     const outfit = own(event.call, 'outfitId')
       ? unique(candidates.filter(entry => idOf(entry.item) === requireId(event.call.outfitId, 'outfitId')), 'outfitId=' + event.call.outfitId, true)
       : unique(candidates.filter(entry => matchObject(entry.item, event.name)), '服装=' + event.name)
@@ -476,14 +494,14 @@ function legacySubjects(text, lib) {
       const current = cleanText(row.person.current?.outfit)
       if (!row.blocked && !BARE.test(plain) && !CHANGE.test(plain) && !GARMENT.test(plain) && !NAKED.test(current)) {
         row.outfit = current ? outfitByName(lib, row.person, current)
-          : unique(lib.outfits.filter(entry => entry.owner === row.person && entry.item.default === true), '常穿服装：' + displayName(row.person))
+          : unique(lib.wardrobe(row.person).entries.filter(entry => entry.item.default === true), '常穿服装：' + displayName(row.person))
       }
     }
     if (row.outfit) outfitById(lib, row.person, idOf(row.outfit.item))
     row.subject = { characterId: idOf(row.person), outfitId: row.outfit ? idOf(row.outfit.item) : '' }
   }
   if (!rows.length) {
-    const mentions = lib.outfits.filter(entry => !entry.owner).flatMap(outfit => nameMatches(plain, aliases(outfit.item)).map(match => ({ ...match, outfit })))
+    const mentions = lib.shared.entries.flatMap(outfit => nameMatches(plain, aliases(outfit.item)).map(match => ({ ...match, outfit })))
       .filter(match => !NOT_WORN.test(sentenceAt(plain, match.position)))
       .sort((a, b) => a.position - b.position || b.end - a.end)
     for (const mention of filterNonOverlapping(mentions, 'outfit', () => { throw fail('REFERENCE_ID_AMBIGUOUS', '通用服装名称存在歧义') })) {
@@ -636,9 +654,14 @@ export function buildStructuredReferenceText(references, definitions) {
 }
 
 /** Planner gets labels/IDs/availability, never bytes, local paths, or remote URLs. */
-export function referencePlannerGuidance(definitions = {}, { structured = false, prose = structured } = {}) {
+export function referencePlannerGuidance(definitions = {}, { structured = false, prose = structured, tool = false } = {}) {
   const lib = catalog(definitions)
-  const lines = ['【参考图模式规划规则】',
+  const lines = tool ? [
+    '【参考图模式规划规则】',
+    '只在 characters 中填写入镜者，每人一次。用 who 绑定清单中的唯一姓名或角色 ID，动作对象的 target 复用对应的 who。库外人物用正文称呼并填写 appearance。',
+    '沿用当时穿着时省略 outfit，换装时在本人名下填写对应服装名或正文描述。拿在手里的衣服写入 action。',
+    '插件按入镜者和穿着匹配参考图并编号。身份图约束本人外貌，服装图约束穿着，角色×服装图同时约束两者。姿势、表情、视角和背景按本段填写，别沿用参考图的构图。只依据清单文字和正文，省略图片编号和人物宏。',
+  ] : ['【参考图模式规划规则】',
     '只为当前这张 image 中实际出现的人物选择参考图，不得把整个图库或仅在正文被提及但不出镜的人物传入。',
     '每个 <image> 内必须输出一次 <subjects>JSON数组</subjects>，例如 <subjects>[{"characterId":"精确角色ID"}]</subjects>。ID 必须从下列清单原样复制，不使用姓名代替 ID，不猜测 ID。无人时输出 []。',
     '同一角色仅列一次。outfitId 可省略：省略时按舞台当刻让这个人穿的服装出图；只有正文明确这一刻穿的是清单里另一套服装时，才填那套的精确 outfitId。没有舞台服装时，不选图库服装、裸露、衣物不可见或用纯文字描述衣物也省略 outfitId，不要因此补常穿。未知或未建库人物保留在画面描述中，可在 subjects 中写 {"name":"该人物名称"}，不要编造 characterId；若穿通用服装，可另外填写该通用服装的 outfitId。',
@@ -654,18 +677,19 @@ export function referencePlannerGuidance(definitions = {}, { structured = false,
       '不要重复写“身份以参考图为准”、参考图编号、内部ID或通用参考图约束，不另设人物及参考图对应分节；绑定与用途说明由插件生成一次，人物节只描述本张状态。精确ID放在 subjects 元数据中。同名人物需要区别动作时，使用人物宏 ${"name":"精确角色ID"}$ 绑定各自描述，朝向与动作直接写在句子里。独立成行的人物宏可填写朝向。普通正文使用可读称呼。',
       '多人同框时，写清每个动作及身体接触的双方；按前后景、裁切和遮挡交代可见范围，只描写入镜部位的细节。',
     ] : []),
-    '【可用对象与参考图清单；仅文字元数据】']
+  ]
+  lines.push('【可用对象与参考图清单；仅文字元数据】')
   for (const person of lib.people) {
     personById(lib, idOf(person))
     const image = referenceOf(person)
     lines.push(JSON.stringify({ characterId: idOf(person), name: displayName(person), referenceImage: image ? '有图' : '无图', consistencyText: normalizeConsistencyText(person.consistencyText) }))
-    for (const entry of lib.outfits.filter(entry => entry.owner === person)) {
+    for (const entry of lib.wardrobe(person).entries) {
       outfitById(lib, person, idOf(entry.item))
       lines.push('  ' + JSON.stringify({ characterId: idOf(person), outfitId: idOf(entry.item), name: displayName(entry.item), referenceImage: referenceOf(entry.item) ? '有图' : '无图',
         ...(sheetOf(entry.item) ? { characterOutfitImage: '有图' } : {}), consistencyText: normalizeConsistencyText(entry.item.consistencyText) }))
     }
   }
-  for (const entry of lib.outfits.filter(entry => !entry.owner)) {
+  for (const entry of lib.shared.entries) {
     const id = requireId(idOf(entry.item), 'outfitId')
     sharedOutfitById(lib, id)
     const image = referenceOf(entry.item)
@@ -679,6 +703,38 @@ export function referencePlannerGuidance(definitions = {}, { structured = false,
   return lines.join('\n')
 }
 
+// Narrow the shot before cloning. A shared outfit needs an independent copy on each
+// wearer, and its reference is keyed by the shared ID, not by the wearer's ID.
+function projectSubjects(definitions, subjects, references) {
+  const lib = catalog(definitions)
+  const selected = normalizeSubjects(subjects, lib)
+  const sharedIds = new Set(), sharedWearers = new Set()
+  const characters = []
+  for (const { person, outfit } of selected) {
+    if (outfit && !outfit.owner) sharedIds.add(idOf(outfit.item))
+    if (!person) continue
+    const character = { ...person, outfits: [] }
+    delete character.current
+    if (outfit) {
+      if (!outfit.owner) sharedWearers.add(idOf(person))
+      const parts = outfit.owner ? outfit.item : structuredClone(normalizeOutfitParts(outfit.item))
+      character.outfits.push({ ...parts, default: true })
+    }
+    characters.push(character)
+  }
+  const outfits = arr(definitions.outfits).filter(item => sharedIds.has(idOf(item)))
+  // A standalone shared outfit can be referenced without any wearer.
+  for (const ref of references) {
+    if (ref.kind !== 'outfit' || ref.characterId || sharedIds.has(ref.outfitId)) continue
+    const entry = lib.shared.byId.get(ref.outfitId)?.[0]
+    if (entry) {
+      outfits.push(entry.item)
+      sharedIds.add(ref.outfitId)
+    }
+  }
+  return { source: { ...definitions, characters, outfits }, sharedWearers }
+}
+
 /**
  * Clone, never mutate the library. Supplying resolved subjects also restricts
  * automatic outfit injection to the exact per-image choice ('' means none).
@@ -687,10 +743,11 @@ export function referencePlannerGuidance(definitions = {}, { structured = false,
  * never as fake visual traits. Re-scoping also upgrades old frozen definitions.
  */
 export function referenceScopedDefinitions(definitions = {}, references = [], { subjects, markers = true } = {}) {
-  const result = structuredClone(definitions)
   const checked = checkedReferences(references)
+  const { source, sharedWearers } = subjects === undefined ? { source: definitions } : projectSubjects(definitions, subjects, checked)
+  const result = structuredClone(source)
+  const people = arr(result.characters).filter(enabled)
   for (const outfit of arr(result.outfits).filter(enabled)) Object.assign(outfit, normalizeOutfitParts(outfit))
-  const original = catalog(result)
   const characterRefs = new Map(checked.filter(ref => ref.kind !== 'outfit').map(ref => [ref.characterId, ref]))
   const outfitRefs = new Map(checked.filter(ref => ref.kind !== 'character').map(ref => [outfitKey(ref.characterId, ref.outfitId), ref]))
   const identityNames = markers ? null : structuredIdentityNames(checked)
@@ -701,7 +758,7 @@ export function referenceScopedDefinitions(definitions = {}, references = [], { 
     if (markers) { outfit.upper = marker; outfit.body = marker }
     return outfit
   }
-  for (const person of original.people) {
+  for (const person of people) {
     const reference = characterRefs.get(idOf(person))
     if (reference) {
       delete person.imagePrompt; delete person.imageDetails
@@ -710,32 +767,17 @@ export function referenceScopedDefinitions(definitions = {}, references = [], { 
       const marker = '角色「' + displayName(person) + '」[characterId=' + idOf(person) + ']身份参照图' + reference.index
       person.traits = { ...(typeof feature === 'string' ? { feature } : {}), ...(markers ? { face: marker, faceBack: marker } : {}) }
     }
-    for (const outfit of arr(person.outfits)) trimOutfit(outfit, outfitRefs.get(outfitKey(idOf(person), idOf(outfit))))
-  }
-  for (const outfit of arr(result.outfits)) trimOutfit(outfit, outfitRefs.get(outfitKey('', idOf(outfit))))
-  for (const person of original.people) {
-    const known = arr(person.outfits).filter(outfit => outfitRefs.has(outfitKey(idOf(person), idOf(outfit))))
+    const ownerId = sharedWearers?.has(idOf(person)) ? '' : idOf(person)
+    const known = []
+    for (const outfit of arr(person.outfits)) {
+      const ref = outfitRefs.get(outfitKey(ownerId, idOf(outfit)))
+      if (ref) known.push(outfit)
+      trimOutfit(outfit, ref)
+    }
     if (known.length === 1 && person.current?.outfit) person.current = { ...person.current, outfit: displayName(known[0]), previous: '' }
   }
-  if (subjects !== undefined) {
-    const selected = normalizeSubjects(subjects, original)
-    result.characters = selected.filter(row => row.person).map(({ person, outfit }) => {
-      delete person.current
-      person.outfits = outfit ? [{ ...structuredClone(outfit.item), default: true }] : []
-      if (outfit && !outfit.owner) trimOutfit(person.outfits[0], outfitRefs.get(outfitKey('', idOf(outfit.item))))
-      return person
-    })
-    const selectedShared = new Set(selected.filter(row => row.outfit && !row.outfit.owner).map(row => idOf(row.outfit.item)))
-    result.outfits = arr(result.outfits).filter(outfit => selectedShared.has(idOf(outfit)))
-    for (const reference of checked.filter(ref => ref.kind === 'outfit' && !ref.characterId)) {
-      if (!result.outfits.some(item => idOf(item) === reference.outfitId)) {
-        const entry = original.outfits.find(item => !item.owner && idOf(item.item) === reference.outfitId)
-        if (entry) result.outfits.push(entry.item)
-      }
-    }
-  }
+  for (const outfit of arr(result.outfits)) trimOutfit(outfit, outfitRefs.get(outfitKey('', idOf(outfit))))
   if (!markers) {
-    const people = arr(result.characters).filter(enabled)
     const counts = new Map()
     for (const person of people) {
       const name = displayName(person)

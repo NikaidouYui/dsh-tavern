@@ -1,4 +1,11 @@
 {
+  "android/native/shims/agy-link-patch.mjs": [
+    "@deepseek-ai/dsh-client-locale",
+    "@deepseek-ai/dsh-client-ui-slots"
+  ],
+  "android/native/shims/source-update.mjs": [
+    "@deepseek-ai/dsh"
+  ],
   "android/native/shims/termux-preload.cjs": [
     "@deepseek-ai/node-addon-system/flock"
   ],
@@ -8,7 +15,13 @@
   "bin/chat-reasoning-fold-patch.mjs": [
     "@deepseek-ai/dsh-client-ui-chat"
   ],
+  "bin/chat-stream-batch-patch.mjs": [
+    "@deepseek-ai/dsh-api-session-controller"
+  ],
   "bin/chat-tool-reply-stream-patch.mjs": [
+    "@deepseek-ai/dsh-client-ui-chat"
+  ],
+  "bin/chat-turn-usage-timing-patch.mjs": [
     "@deepseek-ai/dsh-client-ui-chat"
   ],
   "bin/cli-runtime.mjs": [
@@ -48,12 +61,24 @@
     "@deepseek-ai/dsh-web-app"
   ],
   "bin/profile-installation.mjs": [
+    "@deepseek-ai/dsh-api-session-controller",
     "@deepseek-ai/dsh-client-ui-chat",
     "@deepseek-ai/dsh-client-ui-conversation",
     "@deepseek-ai/dsh-client-ui-settings-models",
     "@deepseek-ai/dsh-client-ui-theme",
     "@deepseek-ai/dsh-llm-deepseek",
     "@deepseek-ai/dsh-llm-pi-ai"
+  ],
+  "bin/repair-session-log.mjs": [
+    "@deepseek-ai/dsh-session-format-catalog"
+  ],
+  "bin/replay-transcript.mjs": [
+    "@deepseek-ai/cordis",
+    "@deepseek-ai/dsh-session-data",
+    "@deepseek-ai/dsh-tools"
+  ],
+  "bin/runtime-startup-optimization.mjs": [
+    "@deepseek-ai/schemastery"
   ],
   "bin/service-lifecycle.mjs": [
     "@deepseek-ai/dsh-client-ui-chat",
@@ -94,15 +119,30 @@
     "@deepseek-ai/dsh-agent",
     "@deepseek-ai/dsh-llm"
   ],
+  "tavern-plugin/lib/card-mcp.js": [
+    "@deepseek-ai/dsh-tools"
+  ],
   "tavern-plugin/lib/director-probe.js": [
     "@deepseek-ai/schemastery"
+  ],
+  "tavern-plugin/lib/domain/background-descriptors.js": [
+    "@deepseek-ai/dsh-subagent"
   ],
   "tavern-plugin/lib/domain/chat-answer-boot-patch.js": [
     "@deepseek-ai/dsh-client-ui-chat",
     "@deepseek-ai/dsh-client-ui-trajectory"
   ],
+  "tavern-plugin/lib/domain/chat-stream-batch.js": [
+    "@deepseek-ai/dsh-api-session-controller"
+  ],
   "tavern-plugin/lib/domain/chat-tool-reply-stream.js": [
     "@deepseek-ai/dsh-client-ui-chat"
+  ],
+  "tavern-plugin/lib/domain/chat-turn-usage-timing.js": [
+    "@deepseek-ai/dsh-client-ui-chat"
+  ],
+  "tavern-plugin/lib/domain/director-descriptor-repair.js": [
+    "@deepseek-ai/dsh-subagent"
   ],
   "tavern-plugin/lib/domain/host-compatibility.js": [
     "@deepseek-ai/dsh-session",
@@ -112,14 +152,18 @@
     "@deepseek-ai/dsh-session-persistence"
   ],
   "tavern-plugin/lib/domain/host-session-patch.js": [
+    "@deepseek-ai/cordis",
     "@deepseek-ai/dsh-api-session-controller/client",
     "@deepseek-ai/dsh-session",
+    "@deepseek-ai/dsh-session-data",
+    "@deepseek-ai/dsh-session-data-persisted",
     "@deepseek-ai/dsh-session-format-catalog",
     "@deepseek-ai/dsh-session-format-v2-to-v3",
     "@deepseek-ai/dsh-session-format-v3-to-v4",
     "@deepseek-ai/dsh-session-persistence",
     "@deepseek-ai/dsh-session-persistence-jsonl",
     "@deepseek-ai/dsh-session-query",
+    "@deepseek-ai/dsh-session-store",
     "@deepseek-ai/dsh-session/package.json",
     "@deepseek-ai/dsh-session/surface",
     "@deepseek-ai/dsh-tools"
@@ -147,13 +191,19 @@
     "@deepseek-ai/dsh-system-prompt",
     "@deepseek-ai/dsh-time-context"
   ],
-  "tavern-plugin/lib/domain/native-surface-repair.js": [
-    "@deepseek-ai/dsh-system-prompt"
-  ],
   "tavern-plugin/lib/domain/model-calls.js": [
     "@deepseek-ai/dsh-llm"
   ],
+  "tavern-plugin/lib/domain/native-surface-repair.js": [
+    "@deepseek-ai/dsh-system-prompt"
+  ],
+  "tavern-plugin/lib/domain/pi-ai-request-payload.js": [
+    "@deepseek-ai/dsh-llm-pi-ai/lib/index.js"
+  ],
   "tavern-plugin/lib/domain/session-events.js": [
+    "@deepseek-ai/dsh-system-prompt"
+  ],
+  "tavern-plugin/lib/domain/session-log-repair.js": [
     "@deepseek-ai/dsh-system-prompt"
   ],
   "tavern-plugin/lib/domain/skill-catalog-session-scope.js": [
@@ -172,7 +222,8 @@
   ],
   "tavern-plugin/lib/host/tools.js": [
     "@deepseek-ai/dsh-tool-executor-native",
-    "@deepseek-ai/dsh-tool-registry-native"
+    "@deepseek-ai/dsh-tool-registry-native",
+    "@deepseek-ai/dsh-tools/pipeline"
   ],
   "tavern-plugin/lib/index.js": [
     "@deepseek-ai/dsh-skill-filesystem",
@@ -264,12 +315,6 @@
     "@deepseek-ai/dsh-client-runtime/client",
     "@deepseek-ai/dsh-client-store"
   ],
-  "tavern-plugin/packages/dsh-tavern/index.js": [
-    "@deepseek-ai/cordis"
-  ],
-  "tavern-plugin/packages/dsh-tavern/lib/state.mjs": [
-    "@deepseek-ai/dsh-desktop"
-  ],
   "tavern-plugin/packages/dsh-tavern-remote/lib/client.js": [
     "@deepseek-ai/dsh-api-gateway/client"
   ],
@@ -346,6 +391,116 @@
   "tavern-plugin/packages/dsh-tavern-tts/tests/package.test.mjs": [
     "@deepseek-ai/dsh-client-runtime"
   ],
+  "tavern-plugin/packages/dsh-tavern/index.js": [
+    "@deepseek-ai/cordis"
+  ],
+  "tavern-plugin/packages/dsh-tavern/lib/state.mjs": [
+    "@deepseek-ai/dsh-desktop"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/lib/client.js": [
+    "@deepseek-ai/dsh-client-ui-conversation",
+    "@deepseek-ai/dsh-client-ui-primitives"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/components/file-share-controls.tsx": [
+    "@deepseek-ai/dsh-client-ui-primitives",
+    "@deepseek-ai/dsh-client-ui-slots"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/components/file-share-locale.ts": [
+    "@deepseek-ai/dsh-client-ui-slots"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/components/MobileNavToggle.tsx": [
+    "@deepseek-ai/dsh-client-ui-slots"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/core/icon-compat.ts": [
+    "@deepseek-ai/dsh-client-ui-primitives"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/attachment-mention.ts": [
+    "@deepseek-ai/dsh-client-runtime/client",
+    "@deepseek-ai/dsh-client-ui-slots"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/chat-jump.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/composer-clearance.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/composer-enter-newline.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/composer-keyboard-guard.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/composer-paste-guard.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/composer-plus-toggle.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/document-scroll-lock.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/drawer-close.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/drawer-layer.ts": [
+    "@deepseek-ai/dsh-client-ui-slots"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/drawer-open-marker.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/file-share.ts": [
+    "@deepseek-ai/dsh-client-locale/client",
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/focus-gesture-guard.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/model-menu-anchor.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/model-menu-keyboard-guard.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/native-bridge.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/panel-exit.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/phone-chrome.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/preview-fullscreen.ts": [
+    "@deepseek-ai/dsh-client-ui-slots"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/question-fullscreen.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/reconciler-adapter.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/right-drawer-marker.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/selection-chrome.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/shortcut-modal-keyboard-guard.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/effects/sidebar-swipe.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/index.tsx": [
+    "@deepseek-ai/dsh-client-locale/client",
+    "@deepseek-ai/dsh-client-runtime/client",
+    "@deepseek-ai/dsh-client-ui-conversation/client",
+    "@deepseek-ai/dsh-client-ui-layout/client",
+    "@deepseek-ai/dsh-client-ui-slots"
+  ],
+  "tavern-plugin/packages/dsh-web-mobile/src/client/platform/breakpoints.ts": [
+    "@deepseek-ai/dsh-client-runtime/client"
+  ],
   "tavern-plugin/src/client/features/story-external-client.js": [
     "@deepseek-ai/dsh-client-ui-conversation/client"
   ],
@@ -363,11 +518,5 @@
   ],
   "tavern-plugin/src/client/modules/story-external-history.js": [
     "@deepseek-ai/dsh-client-ui-conversation/client"
-  ],
-  "bin/repair-session-log.mjs": [
-    "@deepseek-ai/dsh-session-format-catalog"
-  ],
-  "tavern-plugin/lib/domain/session-log-repair.js": [
-    "@deepseek-ai/dsh-system-prompt"
   ]
 }

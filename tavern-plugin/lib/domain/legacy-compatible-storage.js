@@ -14,7 +14,7 @@ const pointer=parts=>parts.length?'/'+parts.map(part=>String(part).replace(/~/g,
  * their exact shape. An active target is never replaced by a stale backup.
  */
 export function createLegacyCompatibleStorage({dataRoot,onIO}){
- const promotion=createDurableFilePromotion({writeLockStaleMs:Number.MAX_SAFE_INTEGER})
+ const promotion=createDurableFilePromotion()
  function pages(id){marker(id);return createConversationPageStore({root:path.join(dataRoot,'compatible-conversations',id),onIO})}
  function marker(id){
   if(typeof id!=='string'||!id||id==='.'||id==='..'||/[\\/\0]/.test(id))throw Error('Invalid chat id')
@@ -32,9 +32,7 @@ export function createLegacyCompatibleStorage({dataRoot,onIO}){
  }
  async function lock(id,operation){
   marker(id)
-  let result
-  await promotion.update(path.join(dataRoot,'.conversation-locks',id),async()=>{result=await operation();return undefined})
-  return result
+  return promotion.withLock(path.join(dataRoot,'.conversation-locks',id),operation)
  }
  async function head(id,history=false){
   const active=await status(id)

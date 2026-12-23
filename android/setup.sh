@@ -13,7 +13,14 @@ TARBALL_URL="${DSH_TAVERN_TARBALL_URL:-${DEFAULT_TARBALL_URL}}"
 # 运行清单与 CDN 源：优先使用校验过的整包，清单支持时也可按文件增量下载。
 CDN_METADATA_URL="${DSH_TAVERN_CDN_METADATA_URL:-https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json}"
 CDN_ROOT_URL="${DSH_TAVERN_CDN_ROOT_URL:-https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern}"
+UPDATE_SOURCE="$(printf '%s' "${DSH_TAVERN_UPDATE_SOURCE:-auto}" | tr '[:upper:]' '[:lower:]')"
+case "${UPDATE_SOURCE}" in
+  auto|github|cdn) ;;
+  *) UPDATE_SOURCE="auto" ;;
+esac
+export DSH_TAVERN_UPDATE_SOURCE="${UPDATE_SOURCE}"
 SOURCE_CDN="${DSH_TAVERN_SOURCE_CDN:-1}"
+if [ "${UPDATE_SOURCE}" = "github" ]; then SOURCE_CDN=0; fi
 SOURCE_MARKER=".dsh-tavern-tarball-source"
 OFFLINE_TARBALL="/root/tavern-offline.tar"
 OFFLINE_DIR="${DSH_ROOT}/tavern-offline"
@@ -351,6 +358,23 @@ is_disposable_upgrade_residue() {
 }
 
 update_source() {
+  if [ -n "${DSH_TAVERN_OFFLINE_ARCHIVE:-}" ]; then
+    [ -f "${DSH_TAVERN_OFFLINE_ARCHIVE}" ] || fail "找不到离线安装包：${DSH_TAVERN_OFFLINE_ARCHIVE}"
+    [ -f "${APP_DIR}/bin/download.cjs" ] || fail "当前安装缺少离线解压模块（bin/download.cjs）。"
+    prepare_temp_root
+    local candidate="${TEMP_ROOT}/offline-source"
+    local manifest_out="${TEMP_ROOT}/offline-manifest.json"
+    stage "校验并解压离线安装包"
+    node "${APP_DIR}/bin/download.cjs" extract-offline "${DSH_TAVERN_OFFLINE_ARCHIVE}" "${manifest_out}" "${candidate}" || fail "离线安装包校验或解压失败。"
+    if [ ! -f "${candidate}/android/install.sh" ]; then
+      rm -rf -- "${candidate}/android"
+      cp -a "${APP_DIR}/android" "${candidate}/android" || fail "无法保留 Android 安装脚本。"
+    fi
+    printf '%s\n' "${TARBALL_URL}" >"${candidate}/${SOURCE_MARKER}"
+    replace_source "${candidate}"
+    info '已用离线安装包完成源码更新'
+    return
+  fi
   # APK 升级：新 APK 自带比已装源码更新的快照时，直接离线换源码 + 依赖。
   # 原生层已经确认“用户没在应用内更新过”，所以这里不需要再比较版本。
   if [ "${APK_BUNDLE_UPDATE}" = 1 ]; then
@@ -413,13 +437,16 @@ update_source() {
       TARBALL_URL="$(sed -n '1p' "${APP_DIR}/${SOURCE_MARKER}")"
       [ -n "${TARBALL_URL}" ] || TARBALL_URL="${DEFAULT_TARBALL_URL}"
     fi
-    # Keep custom sources opt-in to CDN; the official APK snapshot uses the default tarball marker.
-    if [ "${TARBALL_URL}" = "${DEFAULT_TARBALL_URL}" ] || [ -n "${DSH_TAVERN_CDN_METADATA_URL:-}" ]; then
+    # 仅在显式要求 cdn 模式或覆盖了自定义 CDN 清单时优先走 CDN；默认 auto 优先 GitHub 压缩包，失败再回退 CDN。
+    if [ "${UPDATE_SOURCE}" = "cdn" ] || [ -n "${DSH_TAVERN_CDN_METADATA_URL:-}" ]; then
       if install_from_cdn; then return; fi
       if install_from_tarball; then return; fi
     else
       if install_from_tarball; then return; fi
-      if install_from_cdn; then return; fi
+      if [ "${UPDATE_SOURCE}" != "github" ] && install_from_cdn; then return; fi
+    fi
+    if [ "${UPDATE_SOURCE}" = "github" ]; then
+      fail "GitHub 直连下载源码失败（已跳过 CDN）。请检查网络或代理设置，或切换更新源为 auto/cdn 后重试。"
     fi
     fail "GitHub 压缩包与 jsDelivr 均未能取到源码，请检查网络后重试。"
     return
@@ -440,13 +467,35 @@ fi
 
 require_command bash
 require_command node
+HOST_DSH_VERSION="${DSH_TAVERN_TARGET_DSH_VERSION:-}"
+if [ -z "${HOST_DSH_VERSION}" ] && command -v dsh >/dev/null 2>&1; then
+  HOST_DSH_VERSION="$(dsh --version 2>/dev/null | head -n 1 || true)"
+fi
 if ! node -e '
-  const current = process.versions.node.split(".").map(Number)
-  for (const [index, required] of process.argv[1].split(".").map(Number).entries()) {
-    if (current[index] !== required) process.exit(current[index] > required ? 0 : 1)
+  const parse = v => {
+    const m = String(v || "").match(/(\d+)\.(\d+)\.(\d+)/)
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
   }
-' "$MIN_NODE_VERSION" >/dev/null 2>&1; then
-  fail "Node.js 版本过低，安装需要 ${MIN_NODE_VERSION} 或更高版本（当前：$(node --version)）。"
+  const cmp = (a, b) => {
+    for (let i = 0; i < 3; i += 1) if (a[i] !== b[i]) return a[i] - b[i]
+    return 0
+  }
+  const current = parse(process.versions.node)
+  const minBase = parse(process.argv[1])
+  const hostDsh = parse(process.argv[2])
+  const needs023Node = hostDsh && (hostDsh[0] > 0 || hostDsh[1] > 2 || (hostDsh[1] === 2 && hostDsh[2] >= 3))
+  if (needs023Node) {
+    const ok24 = cmp(current, [24, 22, 3]) >= 0 && cmp(current, [25, 0, 0]) < 0
+    const ok26 = cmp(current, [26, 13, 1]) >= 0
+    if (!ok24 && !ok26) {
+      process.stderr.write(`DSH ${process.argv[2]} 需要 Node.js ^24.22.3 || >=26.13.1（当前：v${process.versions.node}）。\n`)
+      process.exit(2)
+    }
+    process.exit(0)
+  }
+  if (!current || cmp(current, minBase) < 0) process.exit(1)
+' "$MIN_NODE_VERSION" "$HOST_DSH_VERSION"; then
+  fail "Node.js 版本不满足安装要求：DSH 0.2.2 需要 ${MIN_NODE_VERSION} 或更高版本，DSH 0.2.3+/0.3.0+ 需要 ^24.22.3 || >=26.13.1（当前：$(node --version)）。"
 fi
 
 stage "准备酒馆源码"

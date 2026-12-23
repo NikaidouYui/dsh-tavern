@@ -41,9 +41,9 @@ export function createGameSaveResources({ resources, cardPreparation, cardArchiv
     const workspace = cardPreparation.create({ kind: 'import', payload })
     if (reuse) {
       const existing = await identicalCard(workspace)
-      if (existing) return existing
+      if (existing) return { path: existing, duplicate: true }
     }
-    return resources.importCard(payload, workspace, { unique: true })
+    return { path: await resources.importCard(payload, workspace, { unique: true }), duplicate: false }
   }
 
   async function prepare(save) {
@@ -65,10 +65,21 @@ export function createGameSaveResources({ resources, cardPreparation, cardArchiv
         cardPath = restored.path
         if (!restored.duplicate) { importedCard = cardPath; importedArchive = true }
       } else if (save.card?.payload) {
-        let local = null
-        try { local = await resources.originalCardPayload(cardPath) } catch {}
-        if (!local || JSON.stringify(local) !== JSON.stringify(save.card.payload)) {
-          cardPath = importedCard = await importCard(save.card.payload, !save.script)
+        let same = false
+        if (cardPath) {
+          try {
+            const current = await resources.readCard(cardPath)
+            if (current) {
+              const existing = cardPreparation.isWorkspace(current) ? current : cardPreparation.migrate({ working: current })
+              const incoming = cardPreparation.create({ kind: 'import', payload: save.card.payload })
+              same = cardFingerprint(existing) === cardFingerprint(incoming)
+            }
+          } catch {}
+        }
+        if (!same) {
+          const restored = await importCard(save.card.payload, !save.script)
+          cardPath = restored.path
+          if (!restored.duplicate) importedCard = cardPath
         }
       }
       if (save.script && (save.chat.mode || 'story') === 'script') {
@@ -80,14 +91,13 @@ export function createGameSaveResources({ resources, cardPreparation, cardArchiv
           // Changing a reused card's binding would also change its existing games.
           if (!importedCard) {
             let payload = save.card?.payload
-            if (!payload && cardPath) payload = await resources.originalCardPayload(cardPath)
             if (!payload) {
               const current = (cardPath && await resources.readCard(cardPath)) || save.chat.cardDefinitionSnapshot
               if (!current) throw new Error('存档缺少可恢复的人物卡')
               const raw = cardPreparation.isWorkspace(current) ? cardPreparation.present({ card: current, as: 'raw' }) : current
               payload = { kind: 'text', name: path.posix.basename(cardPath) || '存档人物卡.json', text: JSON.stringify(raw) }
             }
-            cardPath = importedCard = await importCard(payload)
+            cardPath = importedCard = (await importCard(payload, false)).path
           }
           // A script belongs to one card. Always create an independent material,
           // including when another material has the same name or same contents.

@@ -21,6 +21,115 @@ function numberOr(value, fallback) {
   return Number.isFinite(next) ? next : fallback
 }
 
+function explicitEntryId(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed === '') return null
+    const parsed = Number(trimmed)
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null
+  }
+  return null
+}
+
+function legacyStringId(entry) {
+  return typeof entry?.id === 'string' && entry.id.trim() !== '' && explicitEntryId(entry.id) === null
+}
+
+function resolveEmbeddedEntryUids(entries) {
+  const list = array(entries)
+  const reserved = new Set()
+  const assigned = new Array(list.length).fill(null)
+
+  for (let index = 0; index < list.length; index++) {
+    const explicit = explicitEntryId(list[index]?.id)
+    if (explicit !== null && !reserved.has(explicit)) {
+      assigned[index] = explicit
+      reserved.add(explicit)
+    }
+  }
+
+  // An external editor may have added a numeric ID since the fallback was saved.
+  // Author-provided IDs always win, regardless of entry order.
+  for (let index = 0; index < list.length; index++) {
+    if (assigned[index] !== null || !legacyStringId(list[index])) continue
+    const pinned = explicitEntryId(list[index].extensions?.dsh_tavern_uid)
+    if (pinned !== null && !reserved.has(pinned)) {
+      assigned[index] = pinned
+      reserved.add(pinned)
+    }
+  }
+
+  let nextFree = 0
+  for (let index = 0; index < list.length; index++) {
+    if (assigned[index] !== null) continue
+    let candidate
+    if (!reserved.has(index)) {
+      candidate = index
+    } else {
+      if (nextFree < index) nextFree = index
+      while (reserved.has(nextFree)) nextFree++
+      candidate = nextFree++
+    }
+    assigned[index] = candidate
+    reserved.add(candidate)
+  }
+
+  return assigned
+}
+
+// A deletion shifts indices and can promote a duplicate ID to the first occurrence.
+// Persist fallback UIDs before splicing, keeping legacy string IDs available to card scripts.
+function pinEmbeddedEntryUids(entries) {
+  const uids = resolveEmbeddedEntryUids(entries)
+  for (const [index, entry] of entries.entries()) {
+    const uid = uids[index]
+    if (explicitEntryId(entry?.id) === uid) continue
+    if (legacyStringId(entry)) {
+      if (entry.extensions?.dsh_tavern_uid === uid) continue
+      entries[index] = { ...entry, extensions: { ...entry.extensions, dsh_tavern_uid: uid } }
+    } else {
+      entries[index] = { ...entry, id: uid }
+    }
+  }
+}
+
+/** Allocate non-negative safe-integer UIDs without colliding with reserved ones, wrapping past MAX_SAFE_INTEGER to free low IDs. */
+export function createWorldBookUidAllocator(used = []) {
+  const reserved = new Set()
+  let next = 0
+  for (const value of used) {
+    const uid = explicitEntryId(value)
+    if (uid === null) continue
+    reserved.add(uid)
+    if (uid >= next) next = uid + 1
+  }
+  return function allocate(requested) {
+    if (requested === undefined) {
+      while (!Number.isSafeInteger(next) || reserved.has(next)) {
+        next = Number.isSafeInteger(next) ? next + 1 : 0
+      }
+      const id = next
+      reserved.add(id)
+      next = id + 1
+      return id
+    }
+    if (typeof requested !== 'number' || !Number.isSafeInteger(requested) || requested < 0 || reserved.has(requested)) {
+      throw new Error('世界书条目编号无效或重复')
+    }
+    reserved.add(requested)
+    if (requested >= next) next = requested + 1
+    return requested
+  }
+}
+
+// Reserve the same fallback UIDs that readers see, without rewriting legacy card IDs.
+function embeddedUidAllocator(entries) {
+  return createWorldBookUidAllocator(resolveEmbeddedEntryUids(entries))
+}
+
 function booleanOrNull(value) {
   return typeof value === 'boolean' ? value : null
 }
@@ -47,11 +156,11 @@ function identifyDocument(document) {
   throw new Error('无法识别世界书：需要 entries 对象、character_book，或 entries 数组')
 }
 
-function entryProjection(entry, sourceRef, format, index, bookChannel = 'auto', summaryOnly = false) {
+function entryProjection(entry, sourceRef, format, index, bookChannel = 'prefix', summaryOnly = false, resolvedUid = undefined) {
   const embedded = format !== 'sillytavern-worldbook'
-  // 整本默认通道会作用到所有未单独覆盖的条目；只有显式设置过通道的条目才算自有通道。
+  // 整本全局注入位置会作用到所有未单独覆盖的常驻条目；旧版 'auto' 或未设置均视为跟随当前世界书全局设置。
   const ownChannel = extensionValue(entry, ['tavern_channel'], null)
-  const inherited = ownChannel === null || ownChannel === undefined
+  const inherited = ownChannel === null || ownChannel === undefined || ownChannel === 'auto'
   const primaryKeys = array(embedded ? entry.keys : entry.key).map(str)
   const secondaryKeys = array(embedded ? entry.secondary_keys : entry.keysecondary).map(str)
   const enabled = embedded ? entry.enabled !== false : entry.disable !== true
@@ -59,7 +168,7 @@ function entryProjection(entry, sourceRef, format, index, bookChannel = 'auto', 
   const displayIndex = numberOr(embedded ? extensionValue(entry, ['display_index', 'displayIndex'], index) : entry.displayIndex, index)
   const projection = {
     ref: sourceRef,
-    sourceUid: embedded ? (entry.id ?? index) : (entry.uid ?? sourceRef.replace(/^entry:/, '')),
+    sourceUid: embedded ? (resolvedUid ?? index) : (entry.uid ?? sourceRef.replace(/^entry:/, '')),
     sourcePath: embedded ? 'entries/' + index : 'entries/' + sourceRef.replace(/^entry:/, ''),
     title: str(entry.comment || entry.name).trim() || (primaryKeys[0] || '世界书条目 ' + (index + 1)),
     comment: str(entry.comment || entry.name),
@@ -126,11 +235,13 @@ export function inspectWorldBookDocument(document, options = {}) {
   const identified = identifyDocument(document)
   const book = identified.book
   const summaryOnly = options && options.summaryOnly === true
+  const embedded = identified.format !== 'sillytavern-worldbook'
+  const embeddedUids = embedded ? resolveEmbeddedEntryUids(book.entries) : null
   const records = identified.format === 'sillytavern-worldbook'
-    ? Object.entries(book.entries).map(function ([key, entry], index) { return { ref: 'entry:' + key, entry: object(entry) || {}, index } })
-    : array(book.entries).map(function (entry, index) { return { ref: 'entry:' + index, entry: object(entry) || {}, index } })
+    ? Object.entries(book.entries).map(function ([key, entry], index) { return { ref: 'entry:' + key, entry: object(entry) || {}, index, uid: undefined } })
+    : array(book.entries).map(function (entry, index) { return { ref: 'entry:' + index, entry: object(entry) || {}, index, uid: embeddedUids[index] } })
   const channel = worldBookDefaultChannel(book)
-  const entries = records.map(function (record) { return entryProjection(record.entry, record.ref, identified.format, record.index, channel, summaryOnly) })
+  const entries = records.map(function (record) { return entryProjection(record.entry, record.ref, identified.format, record.index, channel, summaryOnly, record.uid) })
   const view = {
     format: identified.format,
     displayName: worldBookDisplayName(document, options),
@@ -193,10 +304,10 @@ export function worldBookViewForWire(view, options = {}) {
   return wire
 }
 
-function standaloneEntryFromEmbedded(value, index) {
+function standaloneEntryFromEmbedded(value, index, resolvedUid) {
   const entry = object(value) || {}
   const extensions = object(entry.extensions) || {}
-  const uid = numberOr(entry.id, index)
+  const uid = resolvedUid !== undefined ? resolvedUid : (explicitEntryId(entry.id) ?? index)
   const position = extensionValue(entry, ['position'], entry.position === 'after_char' ? 1 : 0)
   const exported = Object.assign({}, clone(entry), {
     uid,
@@ -204,7 +315,6 @@ function standaloneEntryFromEmbedded(value, index) {
     keysecondary: array(entry.secondary_keys).map(str),
     comment: str(entry.comment || entry.name),
     content: str(entry.content),
-    constant: entry.constant === true,
     selective: entry.selective === true,
     order: numberOr(entry.insertion_order, 100),
     position: numberOr(position, entry.position === 'after_char' ? 1 : 0),
@@ -243,8 +353,9 @@ function standaloneEntryFromEmbedded(value, index) {
     const name = names.find(function (candidate) { return hasOwn(extensions, candidate) })
     if (name !== undefined) exported[target] = clone(extensions[name])
   }
-  if (hasOwn(entry, 'case_sensitive')) exported.caseSensitive = booleanOrNull(entry.case_sensitive)
-  else if (hasOwn(extensions, 'case_sensitive')) exported.caseSensitive = extensions.case_sensitive === true
+  if (hasOwn(entry, 'case_sensitive') || hasOwn(extensions, 'case_sensitive')) {
+    exported.caseSensitive = booleanOrNull(entry.case_sensitive ?? extensions.case_sensitive)
+  }
   return exported
 }
 
@@ -256,19 +367,20 @@ export function exportSillyTavernWorldBook(document) {
   const exported = clone(book)
   exported.originalData = clone(book)
   exported.entries = {}
-  array(book.entries).forEach(function (entry, index) {
-    const converted = standaloneEntryFromEmbedded(entry, index)
+  const entries = array(book.entries)
+  const uids = resolveEmbeddedEntryUids(entries)
+  entries.forEach(function (entry, index) {
+    const converted = standaloneEntryFromEmbedded(entry, index, uids[index])
     exported.entries[String(converted.uid)] = converted
   })
   return exported
 }
 
-function embeddedEntryFromStandalone(value, index, original, replace = false) {
+function embeddedEntryFromStandalone(value, uid, original, replace = false) {
   const entry = object(value) || {}
   const previous = object(original) || {}
   const extensions = Object.assign({}, replace ? {} : object(previous.extensions) || {}, object(entry.extensions) || {})
   if (!hasOwn(object(entry.extensions) || {}, 'tavern_channel')) delete extensions.tavern_channel
-  const uid = numberOr(entry.uid, index)
   const position = numberOr(entry.position, 0)
   const exported = Object.assign({}, clone(replace ? entry : previous), {
     id: uid,
@@ -276,14 +388,20 @@ function embeddedEntryFromStandalone(value, index, original, replace = false) {
     secondary_keys: array(entry.keysecondary).map(str),
     comment: str(entry.comment || entry.name),
     content: str(entry.content),
-    constant: entry.constant === true,
     selective: entry.selective === true,
     insertion_order: numberOr(entry.order, 100),
     enabled: entry.disable !== true,
     position: position === 1 ? 'after_char' : 'before_char',
-    case_sensitive: entry.caseSensitive === true,
     extensions
   })
+  // Only an explicit false enables MVU keyword screening. Unset case sensitivity
+  // inherits from the book, including after an editor clears a previous override.
+  if (hasOwn(entry, 'constant')) exported.constant = entry.constant
+  else delete exported.constant
+  delete extensions.case_sensitive
+  delete extensions.match_whole_words
+  if (hasOwn(entry, 'caseSensitive')) exported.case_sensitive = booleanOrNull(entry.caseSensitive)
+  else delete exported.case_sensitive
   const optional = [
     ['displayIndex', 'display_index'],
     ['selectiveLogic', 'selective_logic'],
@@ -312,9 +430,6 @@ function embeddedEntryFromStandalone(value, index, original, replace = false) {
   }
   if (replace) {
     for (const key of ['uid', 'key', 'keysecondary', 'order', 'disable', 'caseSensitive']) delete exported[key]
-    delete extensions.case_sensitive
-    if (hasOwn(entry, 'caseSensitive')) exported.case_sensitive = booleanOrNull(entry.caseSensitive)
-    else delete exported.case_sensitive
   }
   return exported
 }
@@ -331,27 +446,26 @@ export function exportCharacterBook(document, options = {}) {
   if (hasOwn(book, 'description')) exported.description = str(book.description)
   for (const key of ['scan_depth', 'token_budget', 'recursive_scanning', 'case_sensitive', 'match_whole_words']) {
     if (hasOwn(book, key)) exported[key] = clone(book[key])
+    else if (key === 'case_sensitive' || key === 'match_whole_words') delete exported[key]
   }
   exported.extensions = Object.assign({}, object(original.extensions) || {}, object(book.extensions) || {})
   if (!hasOwn(object(book.extensions) || {}, 'tavern_channel') && !hasOwn(book, 'channel')) delete exported.extensions.tavern_channel
-  const originals = new Map(array(original.entries).map(function (entry, index) {
-    return [numberOr(entry && entry.id, index), entry]
+  const originalEntries = array(original.entries)
+  const originalUids = resolveEmbeddedEntryUids(originalEntries)
+  const originals = new Map(originalEntries.map(function (entry, index) {
+    return [originalUids[index], entry]
   }))
-  exported.entries = Object.values(book.entries).map(function (entry, index) {
-    const uid = numberOr(entry && entry.uid, index)
-    return embeddedEntryFromStandalone(entry, index, originals.get(uid), options.replace === true)
+  exported.entries = Object.entries(book.entries).map(function ([key, entry], index) {
+    const uid = numberOr(entry?.uid ?? key, index)
+    return embeddedEntryFromStandalone(entry, uid, originals.get(uid), options.replace === true)
   })
   return exported
-}
-
-function nextId(entries, field) {
-  return entries.reduce(function (maximum, entry) { return Math.max(maximum, numberOr(entry && entry[field], -1)) }, -1) + 1
 }
 
 // Field vocabulary accepted by entry patches; anything else would be dropped silently.
 export const WORLD_BOOK_PATCH_FIELDS = Object.freeze(['comment', 'content', 'enabled', 'primaryKeys', 'secondaryKeys', 'constant', 'channel', 'selective', 'order', 'caseSensitive', 'displayIndex', 'selectiveLogic', 'vectorized', 'position', 'depth', 'role', 'probabilityEnabled', 'probability', 'groupOverride', 'groupWeight', 'useGroupScoring', 'scanDepth', 'matchWholeWords', 'excludeRecursion', 'preventRecursion', 'group', 'delayUntilRecursion', 'sticky', 'cooldown', 'delay', 'helperExtra'])
 
-function assignKnownPatch(entry, patch, format, bookChannel = 'auto') {
+function assignKnownPatch(entry, patch, format, bookChannel = 'prefix') {
   const embedded = format !== 'sillytavern-worldbook'
   const extensions = Object.assign({}, object(entry.extensions) || {})
   function has(name) { return Object.prototype.hasOwnProperty.call(patch, name) }
@@ -363,7 +477,12 @@ function assignKnownPatch(entry, patch, format, bookChannel = 'auto') {
   if (has('constant')) entry.constant = patch.constant === true
   if (has('selective')) entry.selective = patch.selective === true
   if (has('order')) entry[embedded ? 'insertion_order' : 'order'] = numberOr(patch.order, 100)
-  if (has('caseSensitive')) { if (embedded) entry.case_sensitive = booleanOrNull(patch.caseSensitive); else entry.caseSensitive = booleanOrNull(patch.caseSensitive) }
+  if (has('caseSensitive')) {
+    if (embedded) {
+      entry.case_sensitive = booleanOrNull(patch.caseSensitive)
+      delete extensions.case_sensitive
+    } else entry.caseSensitive = booleanOrNull(patch.caseSensitive)
+  }
   if (has('displayIndex')) { if (embedded) extensions.display_index = numberOr(patch.displayIndex, 0); else entry.displayIndex = numberOr(patch.displayIndex, 0) }
   if (has('selectiveLogic')) { if (embedded) extensions.selective_logic = numberOr(patch.selectiveLogic, 0); else entry.selectiveLogic = numberOr(patch.selectiveLogic, 0) }
   if (has('vectorized')) { if (embedded) extensions.vectorized = patch.vectorized === true; else entry.vectorized = patch.vectorized === true }
@@ -384,15 +503,11 @@ function assignKnownPatch(entry, patch, format, bookChannel = 'auto') {
     if (has(field)) { if (embedded) extensions[embeddedField] = patch[field]; else entry[field] = patch[field] }
   }
   if (has('helperExtra')) extensions.dsh_tavern_helper_extra = clone(object(patch.helperExtra) || {})
-  // 传 null 或空串时清除条目覆盖以恢复跟随整本；
-  // 设回 auto 时仅当整本默认也是 auto 才移除键，否则显式写入 auto 以覆盖整本默认。
+  // 传 null、空串或旧版 'auto' 时清除条目覆盖以恢复跟随当前世界书全局设置；
+  // 显式设置 'prefix' / 'tail' 时始终写入键，确保修改整本全局设置时保留条目覆盖。
   if (has('channel')) {
-    if (patch.channel === null || patch.channel === '') delete extensions.tavern_channel
-    else {
-      const channel = worldBookChannelValue(patch.channel)
-      if (channel === 'auto' && worldBookChannelValue(bookChannel) === 'auto') delete extensions.tavern_channel
-      else extensions.tavern_channel = channel
-    }
+    if (patch.channel === null || patch.channel === '' || patch.channel === 'auto') delete extensions.tavern_channel
+    else extensions.tavern_channel = worldBookChannelValue(patch.channel)
   }
   if (embedded || has('helperExtra') || has('channel')) entry.extensions = extensions
   return entry
@@ -421,6 +536,24 @@ function editableDocument(document) {
   return Object.assign({}, raw, { entries: editableEntries(raw.entries) })
 }
 
+// Resolve references against the original list. A second splice at the same
+// position would otherwise delete the next entry, even with descending deletes.
+function checkedOperations(request, embedded) {
+  const list = Array.isArray(request) ? request : (request ? [request] : [])
+  const seen = new Map()
+  return list.map(operation => {
+    if (!object(operation)) throw new Error('世界书修改必须是对象')
+    const { op, ref } = operation
+    if (op === 'add') return operation
+    if (op !== 'update' && op !== 'delete') throw new Error('未知世界书操作: ' + str(op))
+    const key = typeof ref === 'string' ? ref.replace(/^entry:/, '') : (Number.isSafeInteger(ref) ? String(ref) : '')
+    if (!key.trim() || (embedded && !/^(0|[1-9]\d*)$/.test(key))) throw new Error('世界书条目编号无效或缺失')
+    if (seen.has(key) && (op === 'delete' || seen.get(key) === 'delete')) throw new Error('世界书条目删除重复或与修改冲突: ' + ref)
+    seen.set(key, op)
+    return { ...operation, key }
+  })
+}
+
 export function updateWorldBookDocument(document, request = {}) {
   const source = editableDocument(document)
   const identified = identifyDocument(source)
@@ -438,51 +571,49 @@ export function updateWorldBookDocument(document, request = {}) {
     book.token_budget = budget
   }
   if (Object.hasOwn(request, 'recursiveScanning')) book.recursive_scanning = request.recursiveScanning === true
-  // 整本默认通道保存在文档根，使未单独覆盖的条目统一跟随；设为 auto 时从文件清除该键。
+  // 整本全局注入位置保存在文档根，使未单独覆盖的常驻条目统一跟随；设为 prefix（默认注入头部）时从文件清除该键。
   if (Object.hasOwn(request, 'channel')) {
     const channel = worldBookChannelValue(request.channel)
     const extensions = Object.assign({}, object(book.extensions) || {})
     delete book.channel
-    if (channel === 'auto') delete extensions.tavern_channel
+    if (channel === 'prefix') delete extensions.tavern_channel
     else extensions.tavern_channel = channel
     if (Object.keys(extensions).length || Object.hasOwn(book, 'extensions')) book.extensions = extensions
   }
   const bookChannel = worldBookDefaultChannel(book)
-  let operations = Array.isArray(request.operations) ? request.operations : (request.operations ? [request.operations] : [])
+  const operations = checkedOperations(request.operations, identified.format !== 'sillytavern-worldbook')
+  let allocateEmbeddedUid
   if (identified.format !== 'sillytavern-worldbook') {
+    if (operations.some(operation => operation?.op === 'delete')) pinEmbeddedEntryUids(book.entries)
     const priority = { update: 0, delete: 1, add: 2 }
-    operations = operations.slice().sort(function (left, right) {
-      const order = (priority[str(left && left.op)] ?? 9) - (priority[str(right && right.op)] ?? 9)
-      if (order !== 0) return order
-      if (str(left && left.op) !== 'delete') return 0
-      return Number(str(right && right.ref).replace(/^entry:/, '')) - Number(str(left && left.ref).replace(/^entry:/, ''))
+    operations.sort(function (left, right) {
+      const order = priority[left.op] - priority[right.op]
+      return order || (left.op === 'delete' ? Number(right.key) - Number(left.key) : 0)
     })
   }
   for (const operation of operations) {
-    if (!object(operation)) throw new Error('世界书修改必须是对象')
-    const op = str(operation.op)
+    const { op, key } = operation
     if (identified.format === 'sillytavern-worldbook') {
       if (op === 'add') {
         const values = Object.values(book.entries).filter(object)
-        const uid = operation.uid === undefined ? nextId(values, 'uid') : operation.uid
-        if (!Number.isSafeInteger(uid) || uid < 0 || Object.hasOwn(book.entries, String(uid)) || values.some(entry => Number(entry.uid) === uid)) throw new Error('世界书条目编号无效或重复')
+        const uid = createWorldBookUidAllocator([...Object.keys(book.entries), ...values.map(entry => entry.uid)])(operation.uid)
         const entry = assignKnownPatch({ uid, key: [], keysecondary: [], comment: '', content: '', disable: false, constant: false, selective: true, order: 100, position: 0, extensions: {} }, object(operation.entry) || {}, identified.format, bookChannel)
         book.entries[String(uid)] = entry
         continue
       }
-      const key = str(operation.ref).replace(/^entry:/, '')
       if (!Object.prototype.hasOwnProperty.call(book.entries, key)) throw new Error('世界书条目不存在: ' + operation.ref)
       if (op === 'delete') { delete book.entries[key]; continue }
       if (op === 'update') { book.entries[key] = assignKnownPatch(clone(object(book.entries[key]) || {}), object(operation.patch) || {}, identified.format, bookChannel); continue }
     } else {
       if (op === 'add') {
-        const id = operation.uid === undefined ? nextId(book.entries, 'id') : operation.uid
-        if (!Number.isSafeInteger(id) || id < 0 || book.entries.some(entry => Number(entry.id) === id)) throw new Error('世界书条目编号无效或重复')
+        // All deletes have run by the time we reach the first add.
+        allocateEmbeddedUid ??= embeddedUidAllocator(book.entries)
+        const id = allocateEmbeddedUid(operation.uid)
         const entry = assignKnownPatch({ id, keys: [], secondary_keys: [], comment: '', content: '', enabled: true, constant: false, selective: false, insertion_order: 100, position: 'after_char', extensions: {} }, object(operation.entry) || {}, identified.format, bookChannel)
         book.entries.push(entry)
         continue
       }
-      const index = Number(str(operation.ref).replace(/^entry:/, ''))
+      const index = Number(key)
       if (!Number.isInteger(index) || index < 0 || index >= book.entries.length) throw new Error('世界书条目不存在: ' + operation.ref)
       if (op === 'delete') { book.entries.splice(index, 1); continue }
       if (op === 'update') { book.entries[index] = assignKnownPatch(clone(object(book.entries[index]) || {}), object(operation.patch) || {}, identified.format, bookChannel); continue }

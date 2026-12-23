@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import {
   PLOT_COMPASS_DEFAULT_MAX_ROUTES,
   normalizePlotCompassAttachPreset,
+  normalizePlotCompassGoalText,
   normalizePlotCompassMaxRoutes,
   normalizePlotCompassStrength,
   plotCompassBodyText,
@@ -421,13 +423,22 @@ export function apply(ctx, options = {}) {
     return await tavern.runTask({
       gameId, prompt, system, selection, temperature, maxToolCalls, stopToolsWhen, acceptWithoutText,
       tools: wrappedTools, signal,
-      ...(preset !== undefined ? { preset } : {}),
+      preset: preset ?? 'off',
       ...(Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0 ? { idleTimeoutMs: Number(idleTimeoutMs) } : {}),
       ...(typeof onProgress === 'function' ? { onProgress } : {})
     })
   }
 
-  async function callModel({ gameId, selection, temperature = 0.1, maxTokens = 512, system, messages, signal }) {
+  async function callModel({ gameId, selection, preset, temperature = 0.1, maxTokens = 512, system, messages, signal }) {
+    const rawGameId = str(gameId)
+    const scopedSessionId = rawGameId ? `dsh-plot-compass:${rawGameId}` : `dsh-plot-compass:${randomUUID()}`
+    // 开启附加预设时优先走 tavern.runTask，确保与推演/脑暴/拆书一致经过宿主三段预设构建与宏解析。
+    if (preset !== undefined && typeof tavern.runTask === 'function') {
+      const userPrompt = (Array.isArray(messages) ? messages : []).map(m => str(m.content)).join('\n\n')
+      return str((await tavern.runTask({
+        gameId, system, prompt: userPrompt, selection, temperature, signal, preset
+      }))?.text).trim()
+    }
     if (runtimeLlm && typeof runtimeLlm.prepareCall === 'function') {
       const cfg = {
         provider: selection.provider,
@@ -437,15 +448,17 @@ export function apply(ctx, options = {}) {
         ...(typeof maxTokens === 'number' ? { maxTokens } : {})
       }
       const prepared = await runtimeLlm.prepareCall(cfg, signal)
-      const optionsObj = { ...prepared.config, system, messages: formatModelMessages(messages), ...(signal ? { signal } : {}) }
+      const optionsObj = { ...prepared.config, sessionId: scopedSessionId, system, messages: formatModelMessages(messages), ...(signal ? { signal } : {}) }
       return await consumeLlmStream(prepared.stream(optionsObj), signal, { textDeltaOnly: true })
     }
     if (runtimeLlm && typeof runtimeLlm.stream === 'function') {
       const streamed = await runtimeLlm.stream({
+        sessionId: scopedSessionId,
         provider: selection.provider,
         model: selection.model,
         ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
         system, temperature, maxTokens,
+        ...(signal ? { signal } : {}),
         messages: formatModelMessages(messages)
       })
       if (typeof streamed === 'string') return streamed.trim()
@@ -456,7 +469,10 @@ export function apply(ctx, options = {}) {
     }
     if (typeof tavern.runTask === 'function') {
       const userPrompt = (Array.isArray(messages) ? messages : []).map(m => str(m.content)).join('\n\n')
-      return str((await tavern.runTask({ gameId, system, prompt: userPrompt, selection, temperature, signal }))?.text).trim()
+      return str((await tavern.runTask({
+        gameId, system, prompt: userPrompt, selection, temperature, signal,
+        preset: preset ?? 'off'
+      }))?.text).trim()
     }
     throw new Error('没有可用的语言模型服务')
   }
@@ -596,9 +612,26 @@ export function apply(ctx, options = {}) {
   handleCompass('plot-compass:toggle-step', ({ gameId, horizon, routeId, stepIndex }) =>
     service.toggleStep({ gameId, horizon, routeId, stepIndex }))
   handleCompass('plot-compass:set-archetypes', ({ gameId, archetypes }) => service.setArchetypes({ gameId, archetypes }))
-  handleCompass('plot-compass:set-goal', ({ gameId, text, horizon, enabled }) => service.setGoal({ gameId, text, horizon, enabled }))
-  handleCompass('plot-compass:set-preferences', ({ gameId, strength, pace, blindBox, attachPreset, customDirective, autoUpdateInterval, maxRoutes, goal }) =>
-    service.setPreferences({ gameId, strength, pace, blindBox, attachPreset, customDirective, autoUpdateInterval, maxRoutes, goal }))
+  const goalTruncationPayload = text => {
+    if (text === undefined) return {}
+    const meta = normalizePlotCompassGoalText(text)
+    return meta.truncated
+      ? { truncated: true, originalLength: meta.originalLength, savedLength: meta.savedLength, maxLength: meta.maxLength }
+      : { truncated: false }
+  }
+  handle('plot-compass:set-goal', async ({ gameId, text, horizon, enabled } = {}) => ({
+    ok: true,
+    plotCompass: await service.setGoal({ gameId, text, horizon, enabled }),
+    ...goalTruncationPayload(text)
+  }))
+  handle('plot-compass:set-preferences', async ({ gameId, strength, pace, blindBox, attachPreset, customDirective, autoUpdateInterval, maxRoutes, goal } = {}) => {
+    const goalText = goal === undefined ? undefined : (typeof goal === 'string' ? goal : (isPlainObject(goal) ? goal.text : undefined))
+    return {
+      ok: true,
+      plotCompass: await service.setPreferences({ gameId, strength, pace, blindBox, attachPreset, customDirective, autoUpdateInterval, maxRoutes, goal }),
+      ...(goal !== undefined ? goalTruncationPayload(goalText) : {})
+    }
+  })
   handleSpread('plot-compass:list-script-sources', () => service.listScriptSources())
   handleSpread('plot-compass:analyze-novel', ({ gameId, sourceKind, sourcePath, title, text, startChunk, batchChunks, maxBatches, force, wait, bindToGame }) =>
     service.analyzeNovel({

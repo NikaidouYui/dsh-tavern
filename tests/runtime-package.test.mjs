@@ -7,6 +7,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { parse } from 'yaml'
+import { buildRuntimeManifest } from './helpers/runtime-artifacts.mjs'
+import { ON_DEMAND_RUNTIME_ASSETS } from '../tavern-plugin/lib/domain/tavern-runtime-assets.js'
+
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const unix = await readFile(new URL('../install.sh', import.meta.url), 'utf8')
@@ -32,9 +35,10 @@ required.push(...['tavern-plugin/packages/dsh-tavern-stage/lib/domain/asset-pack
 // In the repository and the Git package, but never read by an installed copy (lib/client.js is the
 // built client; only settings.html and the licenses of the vendored upstream sources are loaded).
 const developmentOnly = ['tavern-plugin/src/client/main.js', 'tavern-plugin/lib/vendor/st-prompt-template/upstream/package.json', 'tavern-plugin/lib/vendor/magvarupdate/upstream/package.json']
-const packageBuildInputs = ['dsh-asset-library/src/index.js', 'dsh-tavern-tts/src/index.js', 'dsh-tavern-stage/src/client/views.cjs', 'dsh-tavern-plot-compass/src/client/main.js'].map(file => 'tavern-plugin/packages/' + file)
+const packageBuildInputs = ['dsh-asset-library/src/client.cjs', 'dsh-tavern-tts/src/client.js', 'dsh-tavern-stage/src/client/views.cjs', 'dsh-tavern-plot-compass/src/client/main.js'].map(file => 'tavern-plugin/packages/' + file)
 required.push(...['dsh-asset-library/lib/index.js', 'dsh-tavern-tts/lib/index.js', 'dsh-tavern-plot-compass/package.json', 'dsh-tavern-plot-compass/cordis.patch.yml', 'dsh-tavern-plot-compass/lib/index.js', 'dsh-tavern-plot-compass/client.js', 'dsh-presentation-protocol/src/asset-packs.js'].map(file => 'tavern-plugin/packages/' + file))
 const lazyFontBinaries = ['tavern-plugin/fonts', 'tavern-plugin/packages/dsh-dream-skin/fonts'].flatMap(root => ['woff2', 'ttf', 'otf'].map(ext => root + '/example/face.' + ext))
+const onDemandRuntimeAssets = Object.keys(ON_DEMAND_RUNTIME_ASSETS).map(relative => 'tavern-plugin/lib/vendor/runtime-assets/' + relative)
 const fontMetadata = ['tavern-plugin/fonts/example/index.json', 'tavern-plugin/fonts/example/OFL.txt', 'tavern-plugin/fonts/example/LICENSE']
 const keptUpstream = ['tavern-plugin/lib/vendor/st-prompt-template/upstream/settings.html', 'tavern-plugin/lib/vendor/st-prompt-template/upstream/LICENSE', 'tavern-plugin/lib/vendor/magvarupdate/upstream/LICENSE']
 
@@ -159,7 +163,7 @@ test('CDN 清单生成器包含全部依赖补丁及其校验值', async t => {
     await mkdir(path.dirname(path.join(fixture, file)), { recursive: true })
     await writeFile(path.join(fixture, file), await readFile(path.join(root, file)))
   }
-  for (const file of [...lazyFontBinaries, ...fontMetadata]) {
+  for (const file of [...lazyFontBinaries, ...fontMetadata, ...onDemandRuntimeAssets]) {
     await mkdir(path.dirname(path.join(fixture, file)), { recursive: true })
     await writeFile(path.join(fixture, file), 'fixture')
   }
@@ -168,8 +172,7 @@ test('CDN 清单生成器包含全部依赖补丁及其校验值', async t => {
     await writeFile(path.join(fixture, 'tavern-plugin', directory, 'unused.txt'), 'development only')
   }
   if (process.platform !== 'win32') await chmod(path.join(fixture, 'install.sh'), 0o755)
-  execFileSync(process.execPath, [path.join(root, '.github/scripts/write-runtime-manifest.mjs'), 'a'.repeat(40), '42'], { cwd: fixture })
-  const manifest = JSON.parse(await readFile(path.join(fixture, 'dsh-tavern-runtime.json'), 'utf8'))
+  const manifest = await buildRuntimeManifest(fixture, '42')
   assert.equal(manifest.schemaVersion, 2)
   if (process.platform !== 'win32') assert.deepEqual(manifest.executables, ['install.sh'])
   assert.ok(!manifest.files.some(file => file.path.endsWith('/unused.txt')), 'CDN 也不应下载嵌套的测试或文档')
@@ -177,6 +180,7 @@ test('CDN 清单生成器包含全部依赖补丁及其校验值', async t => {
   assert.equal(manifest.version, JSON.parse(await readFile(path.join(fixture, 'package.json'), 'utf8')).version)
   assert.ok(manifest.files.some(file => file.path === 'android/setup.sh'), 'CDN 清单需要 android/ 才能增量更新 APK 端的安装脚本')
   for (const file of lazyFontBinaries) assert.ok(!manifest.files.some(entry => entry.path === file), `Lazy font must not enter core: ${file}`)
+  for (const file of onDemandRuntimeAssets) assert.ok(!manifest.files.some(entry => entry.path === file), `按需运行库不能进入安装包：${file}`)
   for (const file of fontMetadata) assert.ok(manifest.files.some(entry => entry.path === file), `Font metadata/license must remain: ${file}`)
   for (const file of [...developmentOnly, ...packageBuildInputs]) assert.ok(!manifest.files.some(entry => entry.path === file), `CDN 清单不应下载开发用文件：${file}`)
   for (const file of [...required, ...keptUpstream]) {

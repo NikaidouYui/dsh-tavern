@@ -6,8 +6,8 @@ import { setAllFailedErrorVisibility, setFailedErrorVisibility } from '../domain
 import { sessionEvents } from '../domain/session-events.js'
 import { rollbackAvailability } from '../domain/rollback-surface.js'
 import { applyPolishEdits, composePolishEdits } from '../domain/polish-review.js'
+import { readSessionAttachmentContent } from '../tools/attachments.js'
 import { randomUUID } from 'node:crypto'
-import playFeatures from '../../shared/play-features.cjs'
 
 export const PLUGIN_REGENERATION_TARGET = Symbol('plugin regeneration target')
 
@@ -16,7 +16,7 @@ export const PLUGIN_REGENERATION_TARGET = Symbol('plugin regeneration target')
 export function createPlayHandlers(deps) {
   const { agentCompaction, agentRegistry, autoChoices, backgroundAgentRunner, backgroundCatalog, storyEvents, workflow, pluginApi, bodyEditor, branchOrigin, polishPrereview, polishRecords, polishReviewer, cardUpdates,
     candidateGenerator, candidateTasks, chatForSession, compactionAbort, conversationBackgroundSettings, conversationGuides, ctx,
-    ledgerEditor, manualLedger, messageDeletion, messageVisibility, notifyPluginTimeline,
+    messageDeletion, messageVisibility, notifyPluginTimeline,
     pluginSettlementProgress, readBackgroundSuppression, readTavernSettings,
     reconcileStory, reconcileWhenIdle, regenBody, removeCharacterDesign, requestPerformance, retrySettlement,
     rollbackTurn, rollbackToTurn, runtimeGeneration, sessionActivity, sessionOperation, sessionSignals,
@@ -59,6 +59,9 @@ export function createPlayHandlers(deps) {
     return work
   }
   return {
+    async submitPlayerAction(args) {
+      return deps.playerActions.submit(args)
+    },
     async appendPlayerInput(args) {
       return await turnOrchestrator.appendUser({ sessionId: str(args?.sessionId), requestId: str(args?.requestId),
         userText: str(args?.text ?? args?.userText), userContent: args?.userContent })
@@ -104,16 +107,28 @@ export function createPlayHandlers(deps) {
     async getStoryTranscript(args) {
       return sessionViews.response({ ...(args || {}), storyTranscript: 1 })
     },
+    async readSessionAttachment(args) {
+      const sessionId = str(args && args.sessionId).trim()
+      if (!sessionId) throw new Error('缺少会话 ID')
+      const chat = await chatForSession(sessionId)
+      const session = sessionStore.get(sessionId) || agentRegistry.get(sessionId)?.session || null
+      return await readSessionAttachmentContent({
+        chat,
+        session,
+        attachments: () => (typeof ctx?.get === 'function' ? ctx.get('attachments') : null),
+        attachmentId: args?.attachmentId,
+        name: args?.name,
+        path: args?.path,
+        offset: args?.offset,
+        limit: args?.limit
+      })
+    },
     async designCharacter() {
       throw new Error('人物设计已整合进侧边导演，请在侧边导演中使用「人物设计」。')
     },
     async removeCharacterDesign(args) {
       if (typeof removeCharacterDesign !== 'function') throw new Error('当前版本不支持删除人物档案')
       return await removeCharacterDesign(args?.sessionId, args?.name)
-    },
-    async consolidateLedger(args) {
-      if (!playFeatures.storyLedger) throw new Error('游玩台账已停用')
-      return await manualLedger.start(args || {})
     },
     async runCompaction(args) {
       const id = str(args && args.sessionId), chat = await chatForSession(id)
@@ -166,11 +181,6 @@ export function createPlayHandlers(deps) {
     async startChoices(args) {
       return await candidateTasks.startLegacy(args)
     },
-    async editLedger(args) {
-      if (!playFeatures.storyLedger) throw new Error('游玩台账已停用')
-      await ledgerEditor(args || {})
-      return { view: await sessionView(args.sessionId) }
-    },
     async saveGuideLibrary(args) {
       return { item: await conversationGuides.save(args?.sessionId, args?.name) }
     },
@@ -204,6 +214,26 @@ export function createPlayHandlers(deps) {
         messageIndex: result.messageIndex,
         messageUid: result.messageUid,
         revision: result.revision
+      }
+    },
+    async setMessagesHiddenRange(args) {
+      autoChoices.cancel(args && args.sessionId)
+      const result = await messageVisibility.setHiddenRange({
+        sessionId: args && args.sessionId,
+        rawInput: str(args && args.rawInput),
+        hidden: args?.hidden !== false,
+      })
+      if (result.changedCount > 0) notifyPluginTimeline(args && args.sessionId, 'edit', { settled: true })
+      return {
+        view: result.view,
+        hidden: result.hidden,
+        matchedCount: result.matchedCount,
+        changedCount: result.changedCount,
+        indices: result.indices,
+        start: result.start,
+        end: result.end,
+        revision: result.revision,
+        text: result.text,
       }
     },
     async getBodyEdit(args) {
@@ -243,7 +273,7 @@ export function createPlayHandlers(deps) {
     // text, a review now otherwise); with guidance, a second edit then follows only the guidance.
     // Both land as one body edit; the record keeps the original for the comparison and its undo.
     async polishBody(args) {
-      if (!(await readTavernSettings()).polishEnabled) throw new Error('请先在酒馆设置的「开局默认 → 功能」中开启精修')
+      if (args?.allowDisabled !== true && !(await readTavernSettings()).polishEnabled) throw new Error('请先在酒馆设置的「开局默认 → 功能」中开启精修')
       const sessionId = str(args?.sessionId), guidance = str(args?.guidance).trim(), started = Date.now()
       return withForegroundTaskAgent(sessionId, async () => {
         await reconcileStory(sessionId)
@@ -309,10 +339,7 @@ export function createPlayHandlers(deps) {
         const view = await regenBody(args && args.chatId, args && args.guidance, sessionId, {
           fresh: args?.fresh === true, ...(expectedReply ? { expectedReply } : {})
         })
-        if (!view?.aborted) {
-          notifyPluginTimeline(sessionId, 'regenerate')
-          void polishPrereview.start(sessionId).catch(() => {})
-        }
+        if (!view?.aborted) void polishPrereview.start(sessionId).catch(() => {})
         return agentRegistry?.get?.(sessionId)?.phase?.kind === 'running' ? { view, sessionRunning: true } : { view }
       } finally {
         announceRegenerating(sessionId, false)
@@ -401,10 +428,10 @@ export function createPlayHandlers(deps) {
     },
     async getBackgroundRuns(args) {
       const registered = (workflow?.catalog?.() || BACKGROUND_TASK_CATALOG)
-        .filter(item => playFeatures.storyLedger || item.task !== 'ledger')
+        .filter(item => item.task !== 'ledger')
       const names = Object.fromEntries(registered.map(item => [item.task, item.name]))
       const runs = backgroundAgentRunner.runs(args && args.sessionId)
-        .filter(run => playFeatures.storyLedger || run.task !== 'ledger')
+        .filter(run => run.task !== 'ledger')
         .map(run => ({ ...run, name: names[run.task] || run.task }))
       const catalog = describeTasks([...registered, ...(pluginApi?.taskCatalog?.() || [])], workflow?.table() || [], event => STORY_EVENTS[event] || event)
       const moments = storyEvents?.history(args && args.sessionId) || []

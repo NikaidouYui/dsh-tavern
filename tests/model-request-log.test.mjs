@@ -203,15 +203,19 @@ test('latestForSession 附带同会话上一条请求的 cacheDiff，并在状�
   assert.equal(runningView.cacheDiff.sectionStatus['field:system'], 'hit')
   assert.equal(runningView.cacheDiff.sectionStatus['msg:0'], 'hit')
   assert.equal(runningView.cacheDiff.sectionStatus['msg:1'], 'appended')
+  assert.equal(runningView.cacheDiff.usage, null)
 
   // 仍在 running 时传相同 id + status 返回 unchanged
   assert.deepEqual(await log.latestForSession('s1', r2.id, undefined, { knownStatus: 'running' }), { unchanged: true, id: r2.id })
 
   // 完成后传旧 status 会拿到带 usage 的最新记录
   await log.complete({ chatId: 'c1', id: r2.id, text: 'a2', finish: { kind: 'stop' }, usage: { inputTokens: 20, cacheReadTokens: 80, cacheWriteTokens: 0, outputTokens: 10 } })
+  const refreshStart = fixture.operations.length
   const completedView = await log.latestForSession('s1', r2.id, undefined, { knownStatus: 'running' })
   assert.equal(completedView.status, 'completed')
   assert.equal(completedView.cacheDiff.usage.hitRate, 0.8)
+  assert.deepEqual(completedView.cacheDiff.sectionStatus, runningView.cacheDiff.sectionStatus)
+  assert.equal(fixture.operations.slice(refreshStart).some(([, path]) => path === 'model-requests/c1/' + r1.id + '.json'), false)
 })
 
 test('latestForSession 忽略压缩请求、后台 scope 与历史零轮次杂项请求，不误报前台模型切换', async () => {
@@ -283,7 +287,15 @@ test('runPlanner 对游戏 sessionId 加命名空间，不与前台会话串用�
   }
   await runPlanner(fakeLlm, { provider: 'p', model: 'bg-model', system: 's', text: 't', sessionId: 'game-session-1' })
   await runPlanner(fakeLlm, { provider: 'p', model: 'bg-model', system: 's', text: 't', sessionId: 'dsh-image-workbench' })
-  assert.deepEqual(seen, ['dsh-image-planner:game-session-1', 'dsh-image-workbench'])
+  const anonymous = { provider: 'p', model: 'bg-model', system: 's', text: 't' }
+  await runPlanner(fakeLlm, anonymous)
+  await runPlanner(fakeLlm, anonymous)
+  assert.equal(seen[0], 'dsh-image-planner:game-session-1')
+  assert.equal(seen[1], 'dsh-image-workbench')
+  const scopedUuid = /^dsh-image-planner:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+  assert.match(seen[2], scopedUuid)
+  assert.match(seen[3], scopedUuid)
+  assert.notEqual(seen[2], seen[3])
 })
 
 test('recentSeries 仅读 .result.json 统计近期轮次趋势，过滤 compaction 并支持后台 scope 跨子会话查询', async () => {

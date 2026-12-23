@@ -1,6 +1,6 @@
 // null requests a read-only snapshot; an obsolete receipt cannot roll state back.
 // Untouched history remains shared. This function also runs inside script iframes.
-function applyTavernVariableReceipt(previous, delta) {
+function applyTavernVariableReceipt(previous, delta, updateMessages) {
     if (previous && delta && delta.version === 2) {
         if (delta.chatId !== previous.chatId || delta.lifecycleRevision < Number(previous.lifecycleRevision || 0)) return previous;
         if (delta.lifecycleRevision !== Number(previous.lifecycleRevision || 0)) return null;
@@ -40,8 +40,10 @@ function applyTavernVariableReceipt(previous, delta) {
         }
         context.messages = api.update(previous.messages || [], entries, length);
         const information=api.info(context.messages);
-        if (!information.complete && !(previous.historyAccess && information.count===length
+        if (!information.complete && !(context.historyAccess?.revision === context.stateRevision
+            && context.historyAccess.messageCount === length
             && entries.every(([,row])=>!row.stub))) return null;
+        if (context.historyAccess?.revision !== context.stateRevision) delete context.historyAccess;
         if (delta.turnMessageIdChanges?.length) {
             const fields = applyTavernVariableReceipt.turnFields;
             if (delta.kind !== 'dispatch' || !fields) return null;
@@ -59,15 +61,24 @@ function applyTavernVariableReceipt(previous, delta) {
     if (delta.lifecycleRevision !== Number(previous.lifecycleRevision || 0)) return null;
     if (delta.stateRevision <= Number(previous.stateRevision || 0)) return previous;
     if (delta.baseRevision !== previous.stateRevision) return null;
+    if (previous.historyAccess && (delta.historyAccess?.revision !== delta.stateRevision
+        || delta.historyAccess?.messageCount !== previous.messages?.length)) return null;
     function copy(value) { return JSON.parse(JSON.stringify(value)); }
     const context = Object.assign({}, previous, { stateRevision: delta.stateRevision });
+    if (delta.historyAccess) context.historyAccess = delta.historyAccess;
     if (delta.message) {
-        if (!Number.isInteger(delta.messageId) || !previous.messages || !previous.messages[delta.messageId]) return null;
+        if (!Number.isInteger(delta.messageId) || delta.messageId < 0 || delta.messageId >= (previous.messages?.length ?? 0)) return null;
+        const previousRow = previous.messages[delta.messageId];
+        // An edit to an old floor advances its read capability without adding
+        // that floor to the resident opening window.
+        if (!previousRow && previous.historyAccess) return context;
+        if (!previousRow) return null;
 
-        const message = Object.assign({}, previous.messages[delta.messageId], copy(delta.message));
+        const message = Object.assign({}, previousRow, copy(delta.message));
         // Retain the parent runtime's compatibility aliases without copying history.
         if (Object.prototype.hasOwnProperty.call(message, 'mes')) message.mes = message.message;
-        context.messages = applyTavernVariableReceipt.indexApi.update(previous.messages, [[delta.messageId, message]]);
+        context.messages = updateMessages ? updateMessages(previous.messages, delta.messageId, message)
+            : applyTavernVariableReceipt.indexApi.update(previous.messages, [[delta.messageId, message]]);
     } else if (delta.chatVariables) context.chatVariables = copy(delta.chatVariables);
     else if (delta.scriptVariables) context.scriptVariables = copy(delta.scriptVariables);
     else return null;

@@ -1,6 +1,6 @@
 # Tavern 插件接口总览
 
-接口版本：**8**（宿主侧；浏览器侧 `tavernUi.apiVersion` 为 **8**）
+接口版本：**8**（宿主侧；浏览器侧 `tavernUi.apiVersion` 为 **13**）
 
 DSH Tavern 把扩展功能交给第三方 **DSH 插件**：文生图、文生视频、配音，以及记忆、叙事锚点这类需要参与提示词和后台结算的功能。Tavern 提供一层稳定的接口：让插件知道「这一轮写完了、写了什么」，把图片或别的内容「挂回这一轮」，并往正文请求和后台结算里**添加**内容。v4 另提供仅对当前人物卡卡内插件开放的官方 MVU 变量结算 provider。多数是添加类接口，插件出错只会丢掉它自己那一份，游戏照常进行；少数替换类接口（如 `replaceSettlement`）让插件接管某个流程，插件失败时自动退回 Tavern 自己的做法。
 
@@ -8,7 +8,7 @@ DSH Tavern 把扩展功能交给第三方 **DSH 插件**：文生图、文生视
 
 生图扩展另提供 `imageModels: 1`（查询已配置模型、指定来源和模型生成）、`imageLibrary: 1`（提供与查询人物、服装库），用法与数据契约见[生图模型与人物、服装库](plugin-api-data.md)。
 
-独立桌游或多角色玩法使用 `capabilities.gameMode === 1`：通过 `gameMode` 管理状态、行动和玩家投影，通过 `registerGameModeView` 提供大厅与整页界面，并可复用已注册成员的持久子代理。需要复用的轻量级快判（例如难度分级、门槛裁定或状态评估）时可探测 `capabilities.decisionJudge === 1`，直接调用宿主配置的决策模型接口 `decisionJudgeStatus()` 与 `judgeDecision(...)`。以上均见[玩法 API](plugin-api-game.md)和[浏览器 API](plugin-api-ui.md)。
+独立桌游或多角色玩法使用 `capabilities.gameMode === 1`：通过 `gameMode` 管理状态、行动和玩家投影，通过 `registerGameModeView` 提供大厅与整页界面，并可复用已注册成员的持久子代理。需要由外部 Opening 插件向目标卡 GameMode 交接冻结起始包并读回证明时，可探测 `capabilities.gameModeHandoff === 1`，由目标 `gameMode` 声明 `handoff` 适配器并通过 `ctx.tavern.gameModeHandoff` 完成首次初始化与只读读回。需要复用的轻量级快判（例如难度分级、门槛裁定或状态评估）时可探测 `capabilities.decisionJudge === 1`，直接调用宿主配置的决策模型接口 `decisionJudgeStatus()` 与 `judgeDecision(...)`。以上均见[玩法 API](plugin-api-game.md)和[浏览器 API](plugin-api-ui.md)。
 
 卡片工作台的起始任务使用 `capabilities.workbenchTask === 1`，可以预填开场、追加系统段并筛选前台工具；配合 `capabilities.workbenchModeTab === 1` 还可传入 `modeTab`，在左侧栏「游玩」「卡片」之外插入独立的顶层模式标签页并联动打开插件侧栏面板。见[人物卡与 Skill](plugin-api-cards.md)。
 
@@ -34,6 +34,8 @@ DSH Tavern 把扩展功能交给第三方 **DSH 插件**：文生图、文生视
    ├─ client.js      浏览器侧（可选）：用 ctx.tavernUi
    └─ assets/        图片、地图、音效等静态资源（可选），用 tavernUi.assetUrl() 取地址
 ```
+
+人物卡自带的插件图片多、体积大时，把图（连同插件自己的 JSON）放进卡绑定的素材包里的一个「其他」条目（一个条目装一个文件夹），插件用 `tavernUi.packAssetUrl({ packId, assetId, path })` 按文件夹里的相对路径取地址，见[浏览器 API](plugin-api-ui.md)。
 
 设置了 `DSH_HOME` 时，数据目录在 `$DSH_HOME/profile-data/tavern/data/`。宿主侧可以通过媒体接口在本轮段落后挂图，先显示生成状态，再显示图片；实际生成服务由插件提供并遵守当次付费授权。舞台演出使用导演命令，不为这些效果添加正文协议。
 
@@ -97,7 +99,7 @@ Tavern 把 `plugins/` 下的插件登记在 DSH 的 Tavern 配置（`~/.dsh/prof
 
 插件也可以放进 DSH 人物卡（`.dshcard`）的 `plugins/<文件夹>/` 随卡分发，写法和上面的插件文件夹完全一样，并在卡的 `dsh.json` 里登记（见[格式设计](https://github.com/flizzywine/dsh-tavern/wiki/%E8%AE%BE%E8%AE%A1%EF%BC%9Adsh-card-format)）：
 
-- 导入卡时插件随卡启用：Tavern 把它放进 `plugins/` 加载（宿主侧几秒内生效，浏览器侧刷新页面后生效）。人物卡库的卡片详情里可以随时停用、再启用。
+- 导入卡时插件随卡启用：Tavern 把它放进 `plugins/` 加载（宿主侧几秒内生效）。人物卡库的卡片详情里可以随时停用、再启用。在哪个页面里导入或删除这张卡、开关它的插件，那个页面随后自动载入或卸下插件的浏览器侧，不用刷新。
 - **只在这张卡的局里生效**：别的局里，它注册的回调不触发、提示词与结算内容不加入、界面（面板、舞台画面、正文标记、按钮）不出现；带别的局的 `gameId` 或别的卡的 `card` 调用接口会被拒绝；`listCards` 只看得到本卡。
 - `package.json` 的 `name` 就是插件名，模块导出的 `name` 要与它一致；同名插件同时只能启用一个（同一张卡导入了两份时，只能启用其中一份的插件）。
 - 删除人物卡时，卡内插件一起删除。
@@ -110,7 +112,7 @@ Tavern 向 DSH 注册了两个服务，插件用 DSH 自带的 `inject` 拿：
 | 服务名 | 在哪边 | 用来做什么 |
 |---|---|---|
 | `tavern` | 宿主（Node） | 监听轮次、读正文与设定、挂媒体、往正文请求和后台结算里加内容、读写人物卡库与 Skill |
-| `tavernUi` | 浏览器 | 自定义媒体的显示方式、正文标记、消息按钮、输入框按钮、侧栏面板、全屏界面、替玩家输入、人物卡列表的显示方式、舞台画面、整轮正文的显示方式、酒馆状态里的插件分节、朗读、读最新一条回复（含卡片工作台）、折叠工作台提问、输入框上方的停靠区 |
+| `tavernUi` | 浏览器 | 自定义媒体的显示方式、正文标记、消息按钮、输入框按钮/工具、侧栏面板、全屏界面、大图查看、替玩家输入、舞台画面、整轮正文的显示方式、酒馆状态里的插件分节、朗读、读最新一条回复（含卡片工作台）、折叠工作台提问、输入框上方的停靠区 |
 
 ```js
 export const name = 'my-image-plugin'
@@ -158,7 +160,7 @@ Tavern 只给顶层会话（玩家的游戏会话）加回合上下文和「【�
 
 ## 注册世界书召回策略
 
-`ctx.tavern.worldbookStrategy({ name, label, description, enabled, select })` 注册静态非常驻世界书的自动注入策略。启用条件由插件代码决定。`enabled: true` 用于插件有权限的全部对局，也可以传 `enabled({ gameId })` 按局判断，默认关闭。函数可异步，Tavern 每次准备正文时检查，等待上限为 5 秒。宿主为 `name` 添加插件命名空间，返回取消注册的函数。用 `ctx.tavern.capabilities?.worldbookStrategyControl === 1` 检查是否支持插件控制。
+`ctx.tavern.worldbookStrategy({ name, label, description, enabled, select })` 注册静态非常驻世界书的自动注入策略。启用条件由插件代码决定。`enabled: true` 用于插件有权限的全部对局，也可以传 `enabled({ gameId })` 按局判断，默认关闭。函数可异步，Tavern 每次准备正文时检查，等待上限为 5 秒。宿主为 `name` 添加插件命名空间，返回取消注册的函数。用 `ctx.tavern.capabilities?.worldbookStrategy === 1`、`worldbookStaticSelection === 1` 与 `worldbookStrategyControl === 1` 检查策略注册、静态选择与插件控制支持。
 
 ```js
 ctx.tavern.worldbookStrategy({
@@ -176,7 +178,7 @@ ctx.tavern.worldbookStrategy({
 
 `select` 在准备游玩正文时执行，可异步，等待上限为 5 秒。输入是独立副本，含 `gameId`、`purpose: 'generation'`、`userText`、`history`、`scanText`、`entries`。历史按时间正序提供最多 20 条近期可用的玩家或助手消息，跳过开场白和占位消息。每条消息含 `role`、`text`，有保存编号时还含 `turn`。脚本或插件显式提供的扫描文本在 `scanText` 中。
 
-`entries` 包含本局可见、启用、使用自动通道的静态非常驻条目。字段为 `ref`、`sourceUid`、`sourcePath`、`title`、`content`、`constant`、`primaryKeys`、`secondaryKeys`、`order`、`position`、`depth`、`role`、`coolingDown`。返回其中的 `ref` 数组，按想要的顺序排列。空数组表示本轮跳过自动注入。Tavern 负责原文注入、去重、每轮 5 条上限、Token 预算和 10 回合冷却，成功压缩后重置。常驻、固定通道、动态模板、MVU 和 Agent 主动读取继续各自运行。
+`entries` 包含本局可见、启用、使用自动通道的静态非常驻条目。字段为 `ref`、`sourceUid`、`sourcePath`、`title`、`content`、`constant`、`primaryKeys`、`secondaryKeys`、`order`、`position`、`depth`、`role`、`coolingDown`。返回其中的 `ref` 数组，按想要的顺序排列。空数组表示本轮跳过自动注入。Tavern 负责原文注入、去重、每轮 5 条上限、Token 预算，以及基于未压缩权威历史的冷却与持久化：本轮选中的条目随助手消息写入 `worldbookEntries` 并在历史前缀中只读保留，同版本条目在未压缩历史中视为冷却中，所在楼层被压缩/隐藏/删除/回退重生成或条目停用/改写/世界书 epoch 变化后解除冷却。常驻、固定通道、动态模板、MVU 和 Agent 主动读取继续各自运行。
 
 卡内插件只参与所属人物卡的游戏。只有一个策略启用时才调用它的 `select`。无人启用、多个策略同时启用，或选择回调异常、超时、返回非法引用时，Tavern 当轮采用内置策略。插件卸载后，服务会移除其策略。旧版对局设置中的策略值会被忽略。
 

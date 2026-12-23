@@ -11,10 +11,36 @@ export pnpm_config_update_notifier=false
 
 INSTALL_HOST=${DSH_TAVERN_HOST:-desktop}
 LAUNCHER_ONLY=0
-if [ "${1:-}" = "--launcher-only" ]; then
-  LAUNCHER_ONLY=1
-  [ "$INSTALL_HOST" != cli ] || { echo '安装失败：--launcher-only 需要桌面宿主。' >&2; exit 1; }
-fi
+UPDATE_SOURCE=${DSH_TAVERN_UPDATE_SOURCE:-auto}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --launcher-only)
+      LAUNCHER_ONLY=1
+      [ "$INSTALL_HOST" != cli ] || { echo '安装失败：--launcher-only 需要桌面宿主。' >&2; exit 1; }
+      shift
+      ;;
+    --source)
+      [ "$#" -ge 2 ] || { echo '安装失败：--source 缺少参数值（可选：auto、github、cdn）。' >&2; exit 1; }
+      UPDATE_SOURCE=$2
+      shift 2
+      ;;
+    --source=*)
+      UPDATE_SOURCE=${1#--source=}
+      shift
+      ;;
+    *)
+      echo "安装失败：不支持的参数 $1" >&2
+      exit 1
+      ;;
+  esac
+done
+UPDATE_SOURCE=$(printf '%s' "$UPDATE_SOURCE" | tr '[:upper:]' '[:lower:]')
+case "${UPDATE_SOURCE}" in
+  auto|github|cdn) ;;
+  *) echo "安装失败：不支持的更新源 ${UPDATE_SOURCE}（可选：auto、github、cdn）" >&2; exit 1 ;;
+esac
+DSH_TAVERN_UPDATE_SOURCE=${UPDATE_SOURCE}
+export DSH_TAVERN_UPDATE_SOURCE
 case ${INSTALL_HOST} in
   desktop|next|cli) ;;
   *) echo "安装失败：不支持宿主 ${INSTALL_HOST}" >&2; exit 1 ;;
@@ -25,7 +51,7 @@ REPOSITORY_URL=${DSH_TAVERN_GIT_URL:-https://github.com/${REPOSITORY}.git}
 CDN_METADATA_URL=${DSH_TAVERN_CDN_METADATA_URL:-https://cdn.jsdelivr.net/gh/${REPOSITORY}@runtime-archive-main/dsh-tavern-runtime.json}
 CDN_ROOT_URL=${DSH_TAVERN_CDN_ROOT_URL:-https://cdn.jsdelivr.net/gh/${REPOSITORY}}
 # This installer's release (package.json, written by bin/build-installer-scripts.mjs): never install older code.
-INSTALLER_VERSION='3.5.0'
+INSTALLER_VERSION='3.7.0'
 MIN_NODE_VERSION='24.9.0'
 LEGACY_DSH_ROOT=${DSH_TAVERN_LEGACY_DSH_HOME:-${DSH_HOME:-${HOME}/.dsh}}
 DSH_ROOT=${DSH_HOME:-${HOME}/.dsh}
@@ -89,10 +115,33 @@ TARGET_COMMIT=${DSH_TAVERN_TARGET_COMMIT:-}
 INSTALL_COMPLETED=0
 STAGED_INSTALL=0
 APP_SWAPPED=0
-PREVIOUS_APP=0
+STOPPED_PREVIOUS_CLI=0
 STAGER=
 INSTALL_LOCK_CREATED=0
 INSTALL_INTERRUPTED=0
+stop_previous_cli() {
+  cli_stop_entry="${SOURCE_DIR}/bin/stop-recorded-cli.mjs"
+  if [ ! -f "$cli_stop_entry" ]; then
+    # A published 3.7.0 archive may predate the dependency-free stop entry.
+    mkdir -p "${TEMP_DIR}/cli-stop" || return 1
+    cli_stop_entry="${TEMP_DIR}/cli-stop/bootstrap.cjs"
+    cat >"$cli_stop_entry" <<'DSH_CLI_STOP_MODULE'
+const { writeFileSync } = require('node:fs')
+const { join } = require('node:path')
+const modules = {
+  "service-address.mjs": "import { isIP } from 'node:net'\n\nexport const DEFAULT_BIND_HOST = '127.0.0.1'\n\n// Accept only literal, concrete addresses: no DNS, URL syntax, wildcard or scope IDs.\n// WHATWG URLs do not support scoped IPv6, so accepting one would break access links.\nexport function resolveBindHost(value) {\n  const host = String(value ?? '').trim() || DEFAULT_BIND_HOST\n  const version = host.includes('%') ? 0 : isIP(host)\n  if (!version) throw new Error('DSH_TAVERN_BIND 必须是具体 IPv4 或 IPv6 地址（不含方括号、端口或作用域 ID）。')\n  const normalized = version === 6 ? new URL(`http://[${host}]/`).hostname.slice(1, -1) : host\n  if (['0.0.0.0', '::', '::ffff:0:0'].includes(normalized)) {\n    throw new Error('DSH_TAVERN_BIND 不支持通配地址；监听所有网卡会暴露远程代码执行能力，请指定一个可信内网或 VPN 的具体地址。')\n  }\n  return normalized\n}\n\nexport function serviceOrigin(host, port) {\n  const address = resolveBindHost(host)\n  return new URL(`http://${isIP(address) === 6 ? `[${address}]` : address}:${port}`).origin\n}\n\nexport function isLoopbackHost(host) {\n  const address = resolveBindHost(host)\n  return address.startsWith('127.') || address === '::1' || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]+$/.test(address)\n}\n\nexport function resolveServicePort(value, fallback = 3081) {\n  if (value === undefined || value === null || String(value).trim() === '') return fallback\n  const port = Number(value)\n  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {\n    throw new Error(`DSH_TAVERN_PORT 必须是 1 到 65535 之间的整数，当前值：${value}`)\n  }\n  return port\n}\n",
+  "service-process-identity.mjs": "import { isLoopbackHost, resolveBindHost, serviceOrigin } from './service-address.mjs'\nimport { readFileSync } from 'node:fs'\n\nimport { spawnSync } from 'node:child_process'\nimport path from 'node:path'\nimport desktopRuntime from './official-desktop-runtime.cjs'\n\nconst probeOptions = { encoding: 'utf8', windowsHide: true, timeout: 3000, maxBuffer: 16 * 1024 }\n\nexport function windowsProcessProbe(pid) {\n  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0xffffffff) throw new TypeError('Invalid process ID')\n  const script = `\n    $ErrorActionPreference = 'Stop'\n    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n    $row = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${pid}'\n    if ($null -ne $row) {\n      $created = ([DateTime]$row.CreationDate).ToUniversalTime().ToString('o')\n      [pscustomobject]@{pid = $row.ProcessId; command = $row.CommandLine; created = $created} | ConvertTo-Json -Compress\n    }\n  `\n  return ['powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], probeOptions]\n}\n\nexport function windowsCommandArgs(command) {\n  if (typeof command !== 'string') return []\n  const text = command.trim()\n  const tokens = [...text.matchAll(/(?:^|\\s+)(?:\"([^\"]+)\"|([^\"\\s]+))(?=\\s|$)/g)]\n  return tokens.map(token => token[0]).join('') === text ? tokens.map(token => token[1] ?? token[2]) : []\n}\n\nfunction desktopProcess(pid, platform, run) {\n  try {\n    if (platform === 'win32') {\n      const { stdout, status } = run(...windowsProcessProbe(pid))\n      if (status !== 0) return null\n      if (!stdout.trim()) return { exited: true }\n      const value = JSON.parse(stdout)\n      if (value.pid !== pid || !Number.isFinite(Date.parse(value.created)) || typeof value.command !== 'string' || !value.command) return null\n      return value\n    }\n    // -ww keeps the command intact even when its installation path is long.\n    const { stdout, status } = run('/bin/ps', ['-ww', '-p', String(pid), '-o', 'state=', '-o', 'lstart=', '-o', 'command='],\n      { ...probeOptions, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } })\n    if (status !== 0) return null\n    if (/^Z\\S*\\s/.test(stdout.trim())) return { exited: true }\n    const match = stdout.trim().match(/^\\S+\\s+([A-Za-z]{3} [A-Za-z]{3} +\\d+ \\d{2}:\\d{2}:\\d{2} \\d{4}) +(.+)$/)\n    if (!match || !Number.isFinite(Date.parse(match[1] + ' UTC'))) return null\n    return { created: new Date(match[1] + ' UTC').toISOString(), command: match[2] }\n  } catch { return null }\n}\n\nexport function serviceProcessStartToken(pid, { platform = process.platform, run = spawnSync } = {}) {\n  if (platform === 'win32' || platform === 'darwin') return desktopProcess(pid, platform, run)?.created ?? null\n  return processStartToken(pid)\n}\n\nfunction matchesDesktopService(command, record, { platform, host, home }) {\n  const profile = record.profile || 'tavern'\n  if (profile !== 'tavern' || !Number.isSafeInteger(record.port) || record.port < 1 || record.port > 65535) return false\n  let bindHost\n  try { bindHost = resolveBindHost(record.bindHost) } catch { return false }\n  const suffix = ['--profile', profile, '--host', bindHost, '--port', String(record.port), '--no-open']\n  if (!isLoopbackHost(bindHost)) suffix.push('--trusted-host', `${new URL(serviceOrigin(bindHost, record.port)).hostname}:${record.port}`)\n  const windows = platform === 'win32'\n  const paths = windows ? path.win32 : path.posix\n  const normalize = file => windows ? paths.normalize(file).toLowerCase() : paths.normalize(file)\n  const args = windows ? windowsCommandArgs(command) : null\n  const expectedSuffix = windows ? suffix.every((arg, i) => args.at(i - suffix.length) === arg) : command.endsWith(' ' + suffix.join(' '))\n  if (!expectedSuffix) return false\n  const prefix = windows ? args.slice(0, -suffix.length) : command.slice(0, -suffix.join(' ').length - 1)\n  if (host === 'desktop') {\n    const parts = windows ? prefix : prefix.split(' --expose-internals ')\n    const [executable, entry] = windows ? [parts[0], parts[2]] : parts\n    if (parts.length !== (windows ? 3 : 2) || (windows && parts[1] !== '--expose-internals') ||\n        !paths.isAbsolute(executable || '') || !paths.isAbsolute(entry || '')) return false\n    // Accept both packed and unpacked installs, even when an old executable has since moved.\n    const resources = windows ? paths.join(paths.dirname(executable), 'resources') : paths.resolve(paths.dirname(executable), '../Resources')\n    const bundled = ['app.asar', 'app'].some(app => normalize(entry) === normalize(paths.join(resources, app, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')))\n    if (!bundled) return false\n    // Portable copies can rename the executable. Verify the adjoining host package in that case.\n    return paths.basename(executable).toLowerCase() === (windows ? 'deepseek harness.exe' : 'deepseek harness') ||\n      desktopRuntime.isOfficialDesktop(executable, platform)\n  }\n  if (host !== 'cli' || !home) return false\n  const runtime = paths.join(home, 'runtime')\n  if (windows) {\n    return /^node(?:\\.exe)?$/i.test(paths.basename(prefix[0] || '')) &&\n      normalize(prefix.at(-1) || '') === normalize(paths.join(runtime, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))\n  }\n  // ps prints argv as a flat string, so match the full runtime path (including spaces).\n  return [paths.join(runtime, 'bin', 'dsh'), paths.join(runtime, 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')]\n    .some(entry => prefix === entry || (prefix.endsWith(' ' + entry) && /(?:^|\\/)node(?: |$)/.test(prefix.slice(0, -entry.length))))\n}\n\nexport function processStartToken(pid, read = readFileSync) {\n  try {\n    const stat = read(`/proc/${pid}/stat`, 'utf8')\n    // comm may contain spaces and parentheses; starttime is field 22.\n    return stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\\s+/)[19] || null\n  } catch { return null }\n}\n\n/**\n * A PID record is only usable while the PID still names the process this\n * installation started. `kill(pid, 0)` alone cannot prove that: it also succeeds\n * for a same-user process that reused the PID, and fails with EPERM for a foreign\n * one. A record written inside a sandbox's temporary PID namespace becomes that\n * second case once the sandbox is gone: the PID then belongs to an unrelated\n * process outside it, often a root-owned one.\n *\n * Linux /proc carries the command line, startup environment and start token.\n * Windows and macOS use the process command and creation time available from\n * the operating system. A failed identity probe is inconclusive.\n */\nexport function inspectRecordedProcess(record, { platform = process.platform, host, home,\n  kill = process.kill.bind(process), read = readFileSync, run = spawnSync } = {}) {\n  if (!Number.isSafeInteger(record.pid) || record.pid <= 1) return 'unknown'\n  let denied = false\n  try { kill(record.pid, 0) } catch (error) {\n    if (error?.code === 'ESRCH') return 'gone'\n    if (error?.code !== 'EPERM') return 'unknown'\n    denied = true\n  }\n  if (platform === 'win32' || platform === 'darwin') {\n    const current = desktopProcess(record.pid, platform, run)\n    if (!current) return 'unknown'\n    if (current.exited) return 'gone'\n    if (!matchesDesktopService(current.command, record, { platform, host, home })) return 'foreign'\n    if (record.startToken) return record.startToken === current.created ? 'owned' : 'foreign'\n    // Older records only timestamped the write just after spawning the child.\n    // macOS ps reports whole seconds, so allow its rounding on top of that delay.\n    const age = Date.parse(record.startedAt) - Date.parse(current.created)\n    const grace = platform === 'darwin' ? 3000 : 2000\n    if (!Number.isFinite(age)) return 'unknown'\n    return age >= -1 && age <= grace ? 'owned' : 'foreign'\n  }\n  if (platform !== 'linux') return 'owned'\n  // Android/proot can hand out an unrelated, accessible PID after reuse, so it always\n  // compares /proc. Other Linux hosts only need a second opinion when the probe is\n  // denied: that is where the PID belongs to another user or to a record left behind\n  // by a process that ran in its own PID namespace (a sandbox).\n  if (!denied && host !== 'android') return 'owned'\n  try {\n    const args = read(`/proc/${record.pid}/cmdline`, 'utf8').split('\\0').filter(Boolean)\n    const option = name => {\n      const index = args.indexOf(name)\n      return index >= 0 ? args[index + 1] : args.find(arg => arg.startsWith(name + '='))?.slice(name.length + 1)\n    }\n    if (option('--profile') !== (record.profile || 'tavern')) return 'foreign'\n    if (record.port && option('--port') !== String(record.port)) return 'foreign'\n    if (record.bindHost) {\n      try { if (resolveBindHost(option('--host')) !== resolveBindHost(record.bindHost)) return 'foreign' } catch { return 'foreign' }\n    }\n    const env = read(`/proc/${record.pid}/environ`, 'utf8').split('\\0')\n    const dshHome = env.find(entry => entry.startsWith('DSH_HOME='))?.slice(9)\n    if (!dshHome) return 'unknown'\n    if (dshHome !== home) return 'foreign'\n    if (record.startToken) {\n      const current = processStartToken(record.pid, read)\n      if (!current) return 'unknown'\n      if (current !== record.startToken) return 'foreign'\n    }\n    return 'owned'\n  } catch (error) {\n    // A process can exit between kill(0) and reading proc; permission failures\n    // are unknown, not proof that the process has exited.\n    return error?.code === 'ENOENT' && !denied ? 'gone' : 'unknown'\n  }\n}\n",
+  "official-desktop-runtime.cjs": "// Bootstrap for official DeepSeek Harness only. Electron reads packaged app.asar files.\nconst fs = require('node:fs');\nconst path = require('node:path');\nconst { spawnSync } = require('node:child_process');\nconst OFFICIAL = '@deepseek-ai/dsh-desktop';\nconst NEXT = 'dsh-desktop-next';\nconst APP_NAMES = ['DeepSeek Harness'];\n// Read archive metadata under plain Node as well, so unsupported hosts fail before mutation.\nfunction withoutAsar(fn) { const prev = process.noAsar; process.noAsar = true; try { return fn(); } finally { process.noAsar = prev; } }\nconst asarHeaderCache = new Map();\nfunction readAsarHeader(archive) {\n  const st = fs.statSync(archive);\n  const stamp = `${st.size}:${st.mtimeMs}`;\n  const cached = asarHeaderCache.get(archive);\n  if (cached && cached.stamp === stamp) return cached;\n  const fd = fs.openSync(archive, 'r');\n  try {\n    const sizes = Buffer.alloc(16);\n    fs.readSync(fd, sizes, 0, 16, 0);\n    const headerSize = sizes.readUInt32LE(4), jsonSize = sizes.readUInt32LE(12);\n    const json = Buffer.alloc(jsonSize);\n    fs.readSync(fd, json, 0, jsonSize, 16);\n    const parsed = { stamp, headerSize, header: JSON.parse(json.toString('utf8')) };\n    asarHeaderCache.set(archive, parsed);\n    return parsed;\n  } finally { fs.closeSync(fd); }\n}\nfunction asarRead(archive, relative, contents) { return withoutAsar(() => {\n  try {\n    const { headerSize, header } = readAsarHeader(archive);\n    let entry = header;\n    for (const part of relative.split(/[\\\\/]/).filter(Boolean)) entry = entry?.files?.[part];\n    if (!entry || entry.files) return null;\n    if (!contents) return '';\n    if (entry.unpacked || !Number.isSafeInteger(Number(entry.offset))) return null;\n    const fd = fs.openSync(archive, 'r');\n    try {\n      const data = Buffer.alloc(entry.size);\n      fs.readSync(fd, data, 0, entry.size, 8 + headerSize + Number(entry.offset));\n      return data.toString('utf8');\n    } finally { fs.closeSync(fd); }\n  } catch { return null; } });\n}\n// Split a path at the archive that contains it; null when it is not inside one. A directory named\n// *.asar is not told apart here: exists() finds its files directly, and asarRead fails on it.\n// (A trailing-separator check does not work: on Windows \"app.asar\\\\\" exists for the file too.)\nfunction inAsar(file) {\n  const match = /^(.*?\\.asar)[\\\\/](.+)$/.exec(file);\n  return match ? { archive: match[1], relative: match[2] } : null;\n}\n// A file the runner can load: on disk, or inside app.asar (readable under Electron only).\nfunction exists(file) {\n\n  const packed = inAsar(file);\n  if (packed !== null) return withoutAsar(() => fs.existsSync(packed.archive)) && asarRead(packed.archive, packed.relative, false) !== null;\n  return withoutAsar(() => fs.existsSync(file));\n\n\n}\nfunction packageName(app) {\n  try { if (app.endsWith('.asar')) return String(JSON.parse(asarRead(app, 'package.json', true) || '{}').name || ''); } catch { return ''; }\n  try { return withoutAsar(() => JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8')).name || ''); } catch { return ''; }\n\n}\nfunction layout(executable, platform = process.platform) {\n  const resources = platform === 'darwin' ? path.resolve(path.dirname(executable), '../Resources') : path.join(path.dirname(executable), 'resources');\n  const unpacked = path.join(resources, 'app'), packed = path.join(resources, 'app.asar');\n  const app = fs.existsSync(path.join(unpacked, 'package.json')) ? unpacked : packed;\n  const name = packageName(app);\n  if (name === NEXT) {\n    const arch = process.arch === 'arm64' ? 'arm64' : 'x64';\n    const runtime = path.join(resources, 'runtime', arch, 'primary-runtime');\n    return { resources, app, name, host: app, bootstrap: path.join(app, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'), pnpm: path.join(runtime, 'dependencies', 'pnpm', 'bin', 'pnpm.mjs') };\n  }\n  const host = path.join(app, 'dsh');\n  return { resources, app, name, host, bootstrap: path.join(host, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js'), pnpm: path.join(resources, 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs') };\n}\nfunction prepare({ executable, home, env = process.env, platform = process.platform, host = 'desktop' }) {\n  if (!executable || !home) throw Error('请先安装官方 DeepSeek Harness，并指定安装目录');\n  const paths = layout(executable, platform);\n  if (paths.name !== (host === 'next' ? NEXT : OFFICIAL)) throw Error((host === 'next' ? 'Next 安装需要 DSH NEXT：' : '桌面版仅支持官方 DeepSeek Harness：') + executable\n    + '（读到的应用包名：' + (paths.name || '无法读取') + '，应用目录：' + paths.app + '）');\n  const bootstrap = paths.bootstrap;\n  for (const file of [bootstrap, paths.pnpm]) if (!exists(file)) throw Error('桌面运行时不完整：' + file);\n  const runner = executable;\n  const dshRunner = runner, pnpmRunner = runner;\n  const runnerOf = name => name === 'dsh' ? dshRunner : name === 'pnpm' ? pnpmRunner : runner;\n  const variableOf = name => name === 'dsh' ? 'DSH_DESKTOP_DSH_RUNNER' : name === 'pnpm' ? 'DSH_DESKTOP_PNPM_RUNNER' : 'DSH_DESKTOP_NODE_EXECUTABLE';\n  const bin = path.join(home, 'tools', host === 'next' ? 'desktop-next' : 'official-desktop', 'bin');\n  fs.mkdirSync(bin, { recursive: true });\n  const quote = value => \"'\" + value.replaceAll(\"'\", \"'\\\\''\") + \"'\";\n  for (const [name, entry] of [['node', null], ['pnpm', paths.pnpm], ['dsh', bootstrap]]) {\n    const file = path.join(bin, name + (platform === 'win32' ? '.cmd' : ''));\n    const text = platform === 'win32'\n      ? '@echo off\\r\\nsetlocal DisableDelayedExpansion\\r\\nset \"ELECTRON_RUN_AS_NODE=1\"\\r\\n\"%' + variableOf(name) + '%\" --expose-internals ' + (entry ? '\"%' + (name === 'dsh' ? 'DSH_DESKTOP_DSH_BOOTSTRAP' : 'DSH_DESKTOP_PNPM_ENTRY') + '%\" ' : '') + '%*\\r\\nexit /b %errorlevel%\\r\\n'\n      : '#!/bin/sh\\nexport ELECTRON_RUN_AS_NODE=1\\nexec ' + quote(runnerOf(name)) + ' --expose-internals ' + (entry ? quote(entry) + ' ' : '') + '\"$@\"\\n';\n    let existing = null;\n    try { existing = fs.readFileSync(file, 'utf8'); } catch {}\n    if (existing !== text) fs.writeFileSync(file, text, { mode: 0o755 });\n  }\n  const key = Object.keys(env).find(key => key.toUpperCase() === 'PATH') || 'PATH';\n  // NODE_EXECUTABLE runs installer code and `node`; PNPM_RUNNER runs pnpm; DSH_RUNNER runs the DSH entry.\n  return { DSH_HOME: path.resolve(home), DSH_DESKTOP_NODE_EXECUTABLE: runner, DSH_DESKTOP_APP_EXECUTABLE: executable,\n    DSH_DESKTOP_PNPM_RUNNER: pnpmRunner, DSH_DESKTOP_DSH_RUNNER: dshRunner, DSH_DESKTOP_DSH_BOOTSTRAP: bootstrap, DSH_DESKTOP_PNPM_ENTRY: paths.pnpm,\n    DSH_TAVERN_HOST_DEPENDENCY_ANCHOR: path.join(paths.host, 'package.json'),\n    [key]: bin + (platform === 'win32' ? ';' : ':') + (env[key] || '') };\n}\nfunction discoverNext(env = process.env) {\n  const executable = env.DSH_TAVERN_NEXT_EXECUTABLE || (process.versions.electron ? process.execPath : undefined);\n  if (!executable || !path.isAbsolute(executable) || !fs.existsSync(executable) || layout(executable).name !== NEXT) {\n    throw Error('请用 DSH_TAVERN_NEXT_EXECUTABLE 指定已安装的 DSH NEXT 程序绝对路径');\n  }\n  return executable;\n}\nfunction isOfficialDesktop(executable, platform) { return layout(executable, platform).name === OFFICIAL; }\nfunction discover(env = process.env, platform = process.platform, configuredExecutable) {\n  // A standalone node executable is not a desktop host.\n  const node = env.DSH_DESKTOP_NODE_EXECUTABLE && !/^node(\\.exe)?$/i.test(path.basename(env.DSH_DESKTOP_NODE_EXECUTABLE)) ? env.DSH_DESKTOP_NODE_EXECUTABLE : undefined;\n  const candidates = [env.DSH_DESKTOP_APP_EXECUTABLE, node, env === process.env && process.versions.electron ? process.execPath : undefined];\n  if (typeof configuredExecutable === 'string' && path.isAbsolute(configuredExecutable)) candidates.push(configuredExecutable);\n  for (const app of APP_NAMES) {\n    if (platform === 'darwin') candidates.push(`/Applications/${app}.app/Contents/MacOS/${app}`, path.join(require('node:os').homedir(), `Applications/${app}.app/Contents/MacOS/${app}`));\n    if (platform === 'win32' && process.platform !== 'win32') for (const root of [env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs'), env.ProgramFiles]) if (root) candidates.push(path.join(root, app, app + '.exe'));\n  }\n  const isFile = file => { try { return typeof file === 'string' && fs.statSync(file).isFile(); } catch { return false; } };\n  let executable = candidates.find(isFile);\n  if (!executable && platform === 'win32' && process.platform === 'win32') {\n    // Share registry and portable discovery with the standalone Windows installer.\n    const script = fs.readFileSync(path.join(__dirname, 'windows-desktop-discovery.ps1'), 'utf8')\n      + \"\\n[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Find-DesktopExecutable @('DeepSeek Harness') @() @(Get-DesktopUninstallRegistryEntries)\";\n    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],\n      { encoding: 'utf8', windowsHide: true, timeout: 5000, env });\n    const found = result.status === 0 && result.stdout.trim();\n    if (isFile(found)) executable = found;\n  }\n  if (!executable) throw Error('找不到官方 DeepSeek Harness；请先安装，或用 DSH_DESKTOP_APP_EXECUTABLE 指定程序路径');\n  return executable;\n}\n// Installer code always runs under the official app's Electron.\nfunction runner(executable) { return executable; }\nmodule.exports = { layout, prepare, discover, discoverNext, isOfficialDesktop, runner, APP_NAMES };\nif (require.main === module) {\n  try {\n    const host = process.argv.includes('--next') ? 'next' : 'desktop';\n    const result = prepare({ executable: process.versions.electron ? process.execPath : host === 'next' ? discoverNext() : discover(), home: process.argv[2], host });\n    if (process.argv.includes('--shell')) for (const [key, value] of Object.entries(result)) console.log('export ' + key + \"='\" + value.replaceAll(\"'\", \"'\\\\''\") + \"'\");\n    else console.log(JSON.stringify(result));\n  } catch (error) { console.error(error.message); process.exitCode = 1; }\n}\n",
+  "service-stop.mjs": "import { spawnSync } from 'node:child_process'\nimport { readFileSync, unlinkSync } from 'node:fs'\nimport net from 'node:net'\nimport path from 'node:path'\nimport { setTimeout as sleep } from 'node:timers/promises'\nimport { DEFAULT_BIND_HOST, resolveBindHost, resolveServicePort } from './service-address.mjs'\nimport { inspectRecordedProcess } from './service-process-identity.mjs'\n\n// Installers also run this module from a freshly unpacked runtime, before pnpm.\nexport const servicePidFile = home => path.join(home, 'logs', 'tavern.pid.json')\n\nexport function readPidRecord(pidFile) {\n  try {\n    const record = JSON.parse(readFileSync(pidFile, 'utf8'))\n    return Number.isInteger(record.pid) && record.pid > 0 ? record : null\n  } catch {\n    return null\n  }\n}\n\nexport function removePidRecord(pidFile, expected) {\n  const current = readPidRecord(pidFile)\n  if (!current || current.pid !== expected.pid || current.startedAt !== expected.startedAt ||\n      current.startToken !== expected.startToken) return\n  try { unlinkSync(pidFile) } catch (error) { if (error.code !== 'ENOENT') throw error }\n}\n\nexport function isProcessAlive(pid) {\n  try {\n    process.kill(pid, 0)\n    return true\n  } catch (error) {\n    return error?.code === 'EPERM'\n  }\n}\n\nexport function isPortOpen(port, host = DEFAULT_BIND_HOST, timeout = 300) {\n  return new Promise((resolve) => {\n    const socket = net.createConnection({ port, host })\n    const finish = (open) => {\n      socket.removeAllListeners()\n      socket.destroy()\n      resolve(open)\n    }\n    socket.setTimeout(timeout)\n    socket.once('connect', () => finish(true))\n    socket.once('timeout', () => finish(false))\n    socket.once('error', () => finish(false))\n  })\n}\n\n// A PID from outside this process's own namespace (or one owned by another user)\n// cannot be signalled; say so instead of leaking the raw `kill EPERM`.\nfunction stopPermissionMessage(pid, host, pidFile) {\n  if (host === 'android' && process.platform === 'linux') {\n    return `无法停止 DSH Tavern：PID ${pid} 权限不足；请从 Android 宿主停止服务后重试。`\n  }\n  return `无法停止 DSH Tavern：PID ${pid} 权限不足。该 PID 可能已被其他进程复用（例如在沙箱的临时 PID 命名空间里启动后留下的记录），请手动确认；确认不是酒馆服务时可删除 ${pidFile} 后重试。`\n}\n\nexport function unverifiedService(pid, pidFile) {\n  return new Error(`无法核实 PID ${pid} 是否为 DSH Tavern。请检查进程权限及 ${pidFile} 后重试。`)\n}\n\nexport async function stopRecordedService({ home, host, fallbackPort = resolveServicePort(process.env.DSH_TAVERN_PORT),\n  pidFile = servicePidFile(home) }) {\n  const record = readPidRecord(pidFile)\n  if (!record) return false\n  const identity = inspectRecordedProcess(record, { host, home })\n  if (identity === 'unknown') throw unverifiedService(record.pid, pidFile)\n  if (identity !== 'owned') {\n    removePidRecord(pidFile, record)\n    console.log(`已清理不可用的服务记录：PID ${record.pid}（该 PID 不再指向本酒馆服务）。`)\n    return false\n  }\n  const port = Number.isSafeInteger(record.port) ? record.port : fallbackPort\n  const bindHost = resolveBindHost(record.bindHost ?? DEFAULT_BIND_HOST)\n  return stopOwnedService({ port, bindHost, record }, { home, host, pidFile })\n}\n\nexport async function stopOwnedService(state, { home, host, pidFile }) {\n  // Recheck after any port probes and immediately before requesting termination.\n  const identity = inspectRecordedProcess(state.record, { host, home })\n  if (identity === 'unknown') throw unverifiedService(state.record.pid, pidFile)\n  if (identity !== 'owned') return false\n  if (process.platform === 'win32') {\n    const result = spawnSync('taskkill', ['/PID', String(state.record.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })\n    if (result.status !== 0 && isProcessAlive(state.record.pid)) {\n      throw new Error(`无法停止 DSH Tavern 进程：PID ${state.record.pid}。`)\n    }\n  } else {\n    try {\n      process.kill(state.record.pid, 'SIGTERM')\n    } catch (error) {\n      if (error?.code === 'EPERM') {\n        const current = inspectRecordedProcess(state.record, { host, home })\n        if (current === 'owned' || current === 'unknown' || await isPortOpen(state.port, state.bindHost)) throw new Error(stopPermissionMessage(state.record.pid, host, pidFile))\n      } else if (error?.code !== 'ESRCH') {\n        throw error\n      }\n    }\n  }\n\n  let lastIdentity = 'owned'\n  const deadline = Date.now() + 10_000\n  while (Date.now() < deadline) {\n    if (!(await isPortOpen(state.port, state.bindHost))) {\n      lastIdentity = inspectRecordedProcess(state.record, { host, home })\n      if (lastIdentity === 'gone' || lastIdentity === 'foreign') {\n        removePidRecord(pidFile, state.record)\n        console.log('DSH Tavern 已停止。')\n        return true\n      }\n    }\n    await sleep(100)\n  }\n  if (lastIdentity === 'unknown') throw unverifiedService(state.record.pid, pidFile)\n  throw new Error(`服务未能在 10 秒内停止；没有强制结束进程，请手动检查 PID ${state.record.pid}。`)\n}\n",
+  "stop-recorded-cli.mjs": "// Entry point for bootstraps running before the downloaded app has dependencies.\nimport path from 'node:path'\nimport { stopRecordedService } from './service-stop.mjs'\n\ntry {\n  if (process.argv.length !== 3 || !process.argv[2].trim()) throw new Error('缺少 CLI 安装目录。')\n  await stopRecordedService({ home: path.resolve(process.argv[2]), host: 'cli' })\n} catch (error) {\n  console.error(error.message)\n  process.exitCode = 1\n}\n"
+}
+for (const [file, source] of Object.entries(modules)) writeFileSync(join(__dirname, file), source, { mode: 0o600 })
+import('./stop-recorded-cli.mjs')
+DSH_CLI_STOP_MODULE
+  fi
+  node "$cli_stop_entry" "${DSH_ROOT}"
+}
+
 cleanup() {
   install_exit=$1
   # Older macOS sh can report zero after a nounset error inside a conditional.
@@ -103,7 +152,8 @@ cleanup() {
     if [ "${APP_SWAPPED:-0}" -eq 1 ]; then
       echo "安装未完成，正在恢复原版本……" >&2
       # UI updates restart the service from the updater after this job has ended.
-      if node "${STAGER}" rollback --app "${APP_DIR}" >&2 && [ "${PREVIOUS_APP:-0}" -eq 1 ] && [ "${DSH_TAVERN_DEFER_SERVICE_START:-0}" != "1" ]; then
+      if node "${STAGER}" rollback --app "${APP_DIR}" >&2 && [ "${INSTALL_HOST}" = cli ] && [ "${STOPPED_PREVIOUS_CLI:-0}" -eq 1 ] && [ "${DSH_TAVERN_DEFER_SERVICE_START:-0}" != "1" ]; then
+        for proxy_key in ${ADDED_PROXY_VARS:-}; do unset "$proxy_key" || true; done
         DSH_HOME=${DSH_ROOT} node "${APP_DIR}/bin/dsh-tavern.mjs" start >&2 || echo "原版本已恢复，但服务启动失败，请运行 dsh-tavern start。" >&2
       fi
     else
@@ -169,12 +219,18 @@ if [ "${INSTALL_HOST}" != "cli" ]; then
 // Bootstrap for official DeepSeek Harness only. Electron reads packaged app.asar files.
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const OFFICIAL = '@deepseek-ai/dsh-desktop';
 const NEXT = 'dsh-desktop-next';
 const APP_NAMES = ['DeepSeek Harness'];
 // Read archive metadata under plain Node as well, so unsupported hosts fail before mutation.
 function withoutAsar(fn) { const prev = process.noAsar; process.noAsar = true; try { return fn(); } finally { process.noAsar = prev; } }
-function asarRead(archive, relative, contents) { return withoutAsar(() => {
+const asarHeaderCache = new Map();
+function readAsarHeader(archive) {
+  const st = fs.statSync(archive);
+  const stamp = `${st.size}:${st.mtimeMs}`;
+  const cached = asarHeaderCache.get(archive);
+  if (cached && cached.stamp === stamp) return cached;
   const fd = fs.openSync(archive, 'r');
   try {
     const sizes = Buffer.alloc(16);
@@ -182,15 +238,26 @@ function asarRead(archive, relative, contents) { return withoutAsar(() => {
     const headerSize = sizes.readUInt32LE(4), jsonSize = sizes.readUInt32LE(12);
     const json = Buffer.alloc(jsonSize);
     fs.readSync(fd, json, 0, jsonSize, 16);
-    let entry = JSON.parse(json.toString('utf8'));
+    const parsed = { stamp, headerSize, header: JSON.parse(json.toString('utf8')) };
+    asarHeaderCache.set(archive, parsed);
+    return parsed;
+  } finally { fs.closeSync(fd); }
+}
+function asarRead(archive, relative, contents) { return withoutAsar(() => {
+  try {
+    const { headerSize, header } = readAsarHeader(archive);
+    let entry = header;
     for (const part of relative.split(/[\\/]/).filter(Boolean)) entry = entry?.files?.[part];
     if (!entry || entry.files) return null;
     if (!contents) return '';
     if (entry.unpacked || !Number.isSafeInteger(Number(entry.offset))) return null;
-    const data = Buffer.alloc(entry.size);
-    fs.readSync(fd, data, 0, entry.size, 8 + headerSize + Number(entry.offset));
-    return data.toString('utf8');
-  } catch { return null; } finally { fs.closeSync(fd); } });
+    const fd = fs.openSync(archive, 'r');
+    try {
+      const data = Buffer.alloc(entry.size);
+      fs.readSync(fd, data, 0, entry.size, 8 + headerSize + Number(entry.offset));
+      return data.toString('utf8');
+    } finally { fs.closeSync(fd); }
+  } catch { return null; } });
 }
 // Split a path at the archive that contains it; null when it is not inside one. A directory named
 // *.asar is not told apart here: exists() finds its files directly, and asarRead fails on it.
@@ -245,7 +312,9 @@ function prepare({ executable, home, env = process.env, platform = process.platf
     const text = platform === 'win32'
       ? '@echo off\r\nsetlocal DisableDelayedExpansion\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"%' + variableOf(name) + '%" --expose-internals ' + (entry ? '"%' + (name === 'dsh' ? 'DSH_DESKTOP_DSH_BOOTSTRAP' : 'DSH_DESKTOP_PNPM_ENTRY') + '%" ' : '') + '%*\r\nexit /b %errorlevel%\r\n'
       : '#!/bin/sh\nexport ELECTRON_RUN_AS_NODE=1\nexec ' + quote(runnerOf(name)) + ' --expose-internals ' + (entry ? quote(entry) + ' ' : '') + '"$@"\n';
-    fs.writeFileSync(file, text, { mode: 0o755 });
+    let existing = null;
+    try { existing = fs.readFileSync(file, 'utf8'); } catch {}
+    if (existing !== text) fs.writeFileSync(file, text, { mode: 0o755 });
   }
   const key = Object.keys(env).find(key => key.toUpperCase() === 'PATH') || 'PATH';
   // NODE_EXECUTABLE runs installer code and `node`; PNPM_RUNNER runs pnpm; DSH_RUNNER runs the DSH entry.
@@ -261,21 +330,33 @@ function discoverNext(env = process.env) {
   }
   return executable;
 }
-function discover(env = process.env, platform = process.platform) {
+function isOfficialDesktop(executable, platform) { return layout(executable, platform).name === OFFICIAL; }
+function discover(env = process.env, platform = process.platform, configuredExecutable) {
   // A standalone node executable is not a desktop host.
   const node = env.DSH_DESKTOP_NODE_EXECUTABLE && !/^node(\.exe)?$/i.test(path.basename(env.DSH_DESKTOP_NODE_EXECUTABLE)) ? env.DSH_DESKTOP_NODE_EXECUTABLE : undefined;
   const candidates = [env.DSH_DESKTOP_APP_EXECUTABLE, node, env === process.env && process.versions.electron ? process.execPath : undefined];
+  if (typeof configuredExecutable === 'string' && path.isAbsolute(configuredExecutable)) candidates.push(configuredExecutable);
   for (const app of APP_NAMES) {
     if (platform === 'darwin') candidates.push(`/Applications/${app}.app/Contents/MacOS/${app}`, path.join(require('node:os').homedir(), `Applications/${app}.app/Contents/MacOS/${app}`));
-    if (platform === 'win32') for (const root of [env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs'), env.ProgramFiles]) if (root) candidates.push(path.join(root, app, app + '.exe'));
+    if (platform === 'win32' && process.platform !== 'win32') for (const root of [env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs'), env.ProgramFiles]) if (root) candidates.push(path.join(root, app, app + '.exe'));
   }
-  const executable = candidates.find(file => file && fs.existsSync(file));
+  const isFile = file => { try { return typeof file === 'string' && fs.statSync(file).isFile(); } catch { return false; } };
+  let executable = candidates.find(isFile);
+  if (!executable && platform === 'win32' && process.platform === 'win32') {
+    // Share registry and portable discovery with the standalone Windows installer.
+    const script = fs.readFileSync(path.join(__dirname, 'windows-desktop-discovery.ps1'), 'utf8')
+      + "\n[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Find-DesktopExecutable @('DeepSeek Harness') @() @(Get-DesktopUninstallRegistryEntries)";
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+      { encoding: 'utf8', windowsHide: true, timeout: 5000, env });
+    const found = result.status === 0 && result.stdout.trim();
+    if (isFile(found)) executable = found;
+  }
   if (!executable) throw Error('找不到官方 DeepSeek Harness；请先安装，或用 DSH_DESKTOP_APP_EXECUTABLE 指定程序路径');
   return executable;
 }
 // Installer code always runs under the official app's Electron.
 function runner(executable) { return executable; }
-module.exports = { layout, prepare, discover, discoverNext, runner, APP_NAMES };
+module.exports = { layout, prepare, discover, discoverNext, isOfficialDesktop, runner, APP_NAMES };
 if (require.main === module) {
   try {
     const host = process.argv.includes('--next') ? 'next' : 'desktop';
@@ -350,8 +431,7 @@ cat >"${TEMP_DIR}/installation-state.cjs" <<'DSH_INSTALLATION_STATE_MODULE'
 'use strict'
 // Dependency-free installation ownership, also embedded in standalone bootstraps.
 // An abandoned lock is reclaimed only when every recorded writer (owner and
-// registered stage processes) is gone, or after an idle period longer than any
-// supervised stage may run. Otherwise a closed window locks the user out forever.
+// registered stage processes) is gone. An idle lock can still have a live writer.
 const fs = require('node:fs')
 const path = require('node:path')
 const { randomUUID } = require('node:crypto')
@@ -362,17 +442,17 @@ const failure = (code, message, extra = {}) => Object.assign(new Error(message),
 const lockPath = dshHome => path.join(path.resolve(dshHome), LOCK_NAME)
 const desktopPublishGate = lockDir => path.join(lockDir, 'desktop-publish')
 const uncertain = lockDir => ({ lockDir, state: 'uncertain', unsafeToRetry: true })
-// Longer than the whole supervised update (30 minutes), which refreshes progress per stage.
-const STALE_IDLE_MS = 60 * 60 * 1000
 // A dead owner may have just spawned descendants that registered nothing yet.
 const DEAD_OWNER_GRACE_MS = 60 * 1000
+// The launch helper may take time to report the detached updater's PID.
+const RESERVATION_GRACE_MS = 2 * 60 * 1000
 
 function readInstallation(dshHome) {
   const lockDir = lockPath(dshHome)
   try {
     if (!fs.lstatSync(lockDir).isDirectory()) return uncertain(lockDir)
     const owner = JSON.parse(fs.readFileSync(path.join(lockDir, 'owner.json'), 'utf8'))
-    if (!owner || typeof owner.attemptId !== 'string' || !owner.attemptId || typeof owner.generation !== 'string') return uncertain(lockDir)
+    if (!owner || typeof owner.attemptId !== 'string' || !owner.attemptId || typeof owner.generation !== 'string' || !owner.generation) return uncertain(lockDir)
     return { ...owner, lockDir }
   } catch (error) {
     if (error.code === 'ENOENT') {
@@ -392,10 +472,10 @@ function assertOwner(dshHome, attemptId, generation) {
 
 // Serialize all metadata changes, cancellation, final file promotions and release.
 // A crashed mutation also fails closed; there is no lease timeout/automatic eviction.
-function withMutation(dshHome, attemptId, generation, callback) {
+function withMutation(dshHome, attemptId, generation, callback, waitMs = 5000) {
   const lockDir = lockPath(dshHome)
   const gate = path.join(lockDir, '.mutation')
-  const deadline = Date.now() + 5000
+  const deadline = Date.now() + waitMs
   const gateToken = randomUUID()
   for (;;) {
     assertOwner(dshHome, attemptId, generation)
@@ -446,12 +526,7 @@ function writeRecord(lockDir, basename, value) {
     fs.closeSync(fd); fd = undefined
     // Do not unlink the destination as an overwrite fallback: preserve the last
     // complete owner if antivirus/sharing violations prevent atomic replacement.
-    for (let retry = 0; ; retry++) {
-      try { fs.renameSync(temporary, filename); break } catch (error) {
-        if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || retry >= 5) throw error
-        sleep(10 * (retry + 1))
-      }
-    }
+    renameWithRetry(temporary, filename)
   } finally {
     if (fd !== undefined) fs.closeSync(fd)
     try { fs.unlinkSync(temporary) } catch (error) { if (error.code !== 'ENOENT') throw error }
@@ -460,17 +535,32 @@ function writeRecord(lockDir, basename, value) {
 
 const writeOwner = (lockDir, owner) => writeRecord(lockDir, 'owner.json', owner)
 
+function renameWithRetry(source, destination, check = () => {}) {
+  for (let retry = 0; ; retry++) {
+    check()
+    try { fs.renameSync(source, destination); return } catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || retry >= 8) throw error
+      sleep(25 * (retry + 1))
+    }
+  }
+}
+
+function detachLock(lockDir, label, check) {
+  const removed = `${lockDir}.${label}-${randomUUID()}`
+  renameWithRetry(lockDir, removed, check)
+  // The shared path was released at rename. A transient DLL or antivirus handle
+  // on this unique tombstone cannot keep the install locked or affect a successor.
+  try { fs.rmSync(removed, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) } catch (error) {
+    process.stderr.write(`无法清理已释放的安装锁目录 ${removed}（${error.code || '未知错误'}）\n`)
+  }
+  return true
+}
+
 function releaseOwner(dshHome, attemptId, generation, pid) {
   return withMutation(dshHome, attemptId, generation, owner => {
     if (pid !== undefined && owner.pid !== pid) throw failure('INSTALLATION_OWNERSHIP_LOST', '仅安装任务的所有者可以释放安装锁。')
     if (owner.unsafeToRetry || owner.state === 'blocked') throw failure('INSTALLATION_UNSAFE', '安装子进程尚未确认停止，已保留安装锁，禁止再次写入。', { owner, unsafeToRetry: true })
-    const lockDir = lockPath(dshHome)
-    const removed = `${lockDir}.released-${randomUUID()}`
-    fs.renameSync(lockDir, removed)
-    // This unique, just-renamed directory is ours. No user installation files or
-    // a successor's lock can be removed by delayed cleanup.
-    fs.rmSync(removed, { recursive: true, force: true })
-    return true
+    return detachLock(lockPath(dshHome), 'released', () => assertOwner(dshHome, attemptId, generation))
   })
 }
 
@@ -514,71 +604,106 @@ function alive(pid) {
   try { process.kill(pid, 0); return true } catch (error) { return error.code !== 'ESRCH' }
 }
 
-// Owner plus every PID recorded under processes/<stage>/ (registrations and supervisors).
-function recordedPids(lockDir, owner) {
+// Older registries only recorded PIDs. A supervised stage records its launch
+// gate and process tree; a dead wrapper alone cannot prove that tree stopped.
+function installationProcessEvidence(lockDir, owner) {
   const pids = new Set(!owner?.ownerDone && Number.isSafeInteger(owner?.pid) && owner.pid > 1 ? [owner.pid] : [])
+  const legacyPids = new Set(pids)
+  const registries = []
+  const completed = new Map()
   const base = path.join(lockDir, 'processes')
-  let stages = []
-  try { stages = fs.readdirSync(base) } catch (error) { if (error.code !== 'ENOENT') return null }
-  for (const stage of stages) {
-    let names
-    try { names = fs.readdirSync(path.join(base, stage)) } catch { continue }
-    for (const name of names.filter(name => /^(\d+|supervisor)\.json$/.test(name))) {
-      try {
-        const pid = JSON.parse(fs.readFileSync(path.join(base, stage, name), 'utf8')).pid
-        if (Number.isSafeInteger(pid) && pid > 1) pids.add(pid)
-      } catch (error) { if (error.code !== 'ENOENT') return null }
+  const readDirectory = directory => {
+    let entries
+    try { entries = fs.readdirSync(directory) } catch (error) { return error.code === 'ENOENT' ? [] : null }
+    const recorded = []
+    let supervised = entries.some(name => /^(?:supervisor\.json|stopping(?:-\d+)?|stopped-\d+|windows-(?:job|stopped)-\d+(?:\.json)?)$/.test(name))
+    for (const name of entries) {
+      if (/^(\d+|supervisor)\.json$/.test(name)) {
+        try {
+          const { pid, ancestors } = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))
+          if (!Number.isSafeInteger(pid) || pid <= 1) return null
+          supervised ||= ancestors !== undefined
+          pids.add(pid)
+          recorded.push(pid)
+        } catch (error) { if (error.code !== 'ENOENT') return null }
+      }
     }
+    if (supervised) {
+      registries.push(directory)
+      // A closed registry emptied by cleanTree has already passed the native
+      // checks. Its stopped markers are written before registrations are removed.
+      const receipts = entries.flatMap(name => /^stopped-(\d+)$/.exec(name)?.slice(1) ?? [])
+      const jobs = entries.flatMap(name => /^windows-job-(\d+)\.json$/.exec(name)?.slice(1) ?? [])
+      if (entries.includes('supervisor.json') && entries.includes('stopping') && receipts.length &&
+          !entries.some(name => /^\d+\.json(?:\.tmp)?$/.test(name)) && jobs.every(pid => receipts.includes(pid))) {
+        completed.set(directory, receipts)
+      }
+    } else for (const pid of recorded) legacyPids.add(pid)
+    return entries
   }
-  return pids
+  const topEntries = readDirectory(base)
+  if (topEntries === null) return null
+  for (const stage of topEntries) {
+    if (/^(\d+|supervisor)\.json$/.test(stage)) continue
+    let info
+    try { info = fs.lstatSync(path.join(base, stage)) } catch (error) {
+      if (error.code === 'ENOENT') continue
+      return null
+    }
+    if (!info.isDirectory()) continue
+    if (readDirectory(path.join(base, stage)) === null) return null
+  }
+  const updaterRoot = !!owner?.supervised || owner?.childPid > 1
+  const rootReceipts = completed.get(base)
+  const treesCompleted = completed.size === registries.length && (!updaterRoot ||
+    (rootReceipts !== undefined && (!(owner.childPid > 1) || rootReceipts.includes(String(owner.childPid)))))
+  return { pids, legacyPids, registries, treesCompleted }
 }
+
+const recordedPids = (lockDir, owner) => installationProcessEvidence(lockDir, owner)?.pids ?? null
 
 function lastActivity(lockDir, owner) {
   let latest = Math.max(0, ...[owner?.updatedAt, owner?.progressAt, owner?.startedAt].filter(Number.isFinite))
-  for (const name of ['.', 'owner.json']) {
-    try { latest = Math.max(latest, fs.statSync(path.join(lockDir, name)).mtimeMs) } catch {}
-  }
+  try { latest = Math.max(latest, fs.statSync(path.join(lockDir, 'owner.json')).mtimeMs) } catch {}
   return latest
 }
 
 function staleReason(lockDir, owner, now = Date.now()) {
   const idle = now - lastActivity(lockDir, owner)
-  if (idle > STALE_IDLE_MS) return 'idle'
-  if (owner?.state === 'uncertain') return ''
+  if (!owner?.generation || owner.state === 'uncertain') return ''
   // The launched updater adopts its reservation before writing anything. If that
   // process is gone and the reservation is still unadopted, nobody can be writing.
-  if (owner?.state === 'reserved') return Number.isSafeInteger(owner.launcherPid) && owner.launcherPid > 1 && !alive(owner.launcherPid) ? 'launcher-exited' : ''
+  if (owner.state === 'reserved') {
+    if (Number.isSafeInteger(owner.launcherPid) && owner.launcherPid > 1) return alive(owner.launcherPid) ? '' : 'launcher-exited'
+    return idle >= RESERVATION_GRACE_MS ? 'launcher-unrecorded' : ''
+  }
   // A finished owner spawns nothing more; its stage processes register before running.
-  if (!owner?.ownerDone && idle < DEAD_OWNER_GRACE_MS) return ''
-  const pids = recordedPids(lockDir, owner)
-  return pids && (pids.size > 0 || owner?.ownerDone) && [...pids].every(pid => !alive(pid)) ? 'writers-exited' : ''
+  if (!owner.ownerDone && (!Number.isSafeInteger(owner.pid) || owner.pid <= 1 || idle < DEAD_OWNER_GRACE_MS)) return ''
+  const evidence = installationProcessEvidence(lockDir, owner)
+  return evidence?.treesCompleted && (evidence.pids.size > 0 || owner.ownerDone) &&
+    [...evidence.pids].every(pid => !alive(pid)) ? 'writers-exited' : ''
 }
 
-// Move a stale lock aside atomically, then confirm it was the one judged stale.
+// Recheck under the same mutation gate used by adoption and release. An
+// unreadable owner cannot fence a rename, even when the directory looks old.
 function reclaimStale(dshHome, owner) {
   const lockDir = lockPath(dshHome)
-  const reason = staleReason(lockDir, owner)
-  if (!reason) return false
-  const removed = `${lockDir}.stale-${randomUUID()}`
-  try { fs.renameSync(lockDir, removed) } catch (error) {
-    if (error.code === 'ENOENT') return true
-    return false
-  }
-  let moved = null
-  try { moved = JSON.parse(fs.readFileSync(path.join(removed, 'owner.json'), 'utf8')) } catch {}
-  if ((moved?.generation || '') !== (owner?.generation || '')) {
-    // A successor took the path between our read and rename; give it back.
-    try { fs.renameSync(removed, lockDir) } catch {}
-    return false
-  }
-  try { fs.rmSync(removed, { recursive: true, force: true }) } catch {}
-  process.stderr.write(`已清理残留的安装锁（${{ idle: '超过 1 小时无进展', 'launcher-exited': '更新进程未开始安装就已退出' }[reason] || '原安装进程均已退出'}）：${lockDir}\n`)
-  return true
+  if (!staleReason(lockDir, owner)) return false
+  try {
+    return withMutation(dshHome, owner.attemptId, owner.generation, current => {
+      const reason = staleReason(lockDir, current)
+      if (!reason) return false
+      detachLock(lockDir, 'stale', () => assertOwner(dshHome, owner.attemptId, owner.generation))
+      const detail = { 'launcher-exited': '更新进程未开始安装就已退出', 'launcher-unrecorded': '更新进程未开始安装且未登记 PID' }
+      process.stderr.write(`已清理残留的安装锁（${detail[reason] || '原安装进程均已退出'}）：${lockDir}\n`)
+      return true
+    }, 0)
+  } catch { return false }
 }
 
 function busy(owner, lockDir) {
   const since = Number.isFinite(owner?.startedAt) ? `（开始于 ${new Date(owner.startedAt).toLocaleString()}）` : ''
-  return failure('INSTALLATION_BUSY', `已有安装或更新任务占用此目录${since}，请等待其结束。若确认没有安装在运行，可删除 ${lockDir} 后重试；1 小时无进展也会自动解除。`, { owner, lockDir })
+  return failure('INSTALLATION_BUSY', `已有安装或更新任务占用此目录${since}，请等待其结束。若确认没有安装在运行，可删除 ${lockDir} 后重试。`, { owner, lockDir })
 }
 
 function acquireInstallation(options = {}) {
@@ -653,25 +778,30 @@ function cancellationRequested(dshHome, attemptId) {
 
 // Explicit recovery only. The caller must first close and verify the complete
 // durable process registry, including descendants; owner PID death is NOT proof.
-function releaseStoppedInstallation({ dshHome, attemptId, generation, processesVerifiedStopped } = {}) {
+function withRecoveryOwnership(dshHome, owner, closeGate) {
+  return withMutation(dshHome, owner.attemptId, owner.generation, closeGate, 0)
+}
+
+function releaseStoppedInstallation({ dshHome, attemptId, generation, processesVerifiedStopped, verifiedRegistries } = {}) {
   if (processesVerifiedStopped !== true || !generation) throw failure('INSTALLATION_UNSAFE', '释放安装锁前必须确认所有安装子进程均已停止。', { unsafeToRetry: true })
   return withMutation(dshHome, attemptId, generation, owner => {
-    if (owner.pid) {
+    if (verifiedRegistries) {
+      const evidence = installationProcessEvidence(lockPath(dshHome), owner)
+      if (!evidence || evidence.registries.length !== verifiedRegistries.length ||
+          !evidence.registries.every(directory => verifiedRegistries.includes(directory)) || [...evidence.legacyPids].some(alive)) {
+        throw failure('INSTALLATION_UNSAFE', '安装进程登记已变化，尚未确认所有执行链停止。', { unsafeToRetry: true })
+      }
+    }
+    if (owner.pid && !owner.ownerDone) {
       try { process.kill(owner.pid, 0) } catch (error) {
         if (error.code === 'ESRCH') {
-          const removed = `${lockPath(dshHome)}.released-${randomUUID()}`
-          fs.renameSync(lockPath(dshHome), removed)
-          fs.rmSync(removed, { recursive: true, force: true })
-          return true
+          return detachLock(lockPath(dshHome), 'released', () => assertOwner(dshHome, attemptId, generation))
         }
         throw failure('INSTALLATION_UNSAFE', '无法确认安装所有者已经停止。', { unsafeToRetry: true })
       }
       throw failure('INSTALLATION_BUSY', '安装所有者仍在运行，不能释放安装锁。', { owner })
     }
-    const removed = `${lockPath(dshHome)}.released-${randomUUID()}`
-    fs.renameSync(lockPath(dshHome), removed)
-    fs.rmSync(removed, { recursive: true, force: true })
-    return true
+    return detachLock(lockPath(dshHome), 'released', () => assertOwner(dshHome, attemptId, generation))
   })
 }
 
@@ -702,7 +832,7 @@ function main(argv) {
   throw new Error(`Unknown installation-state command: ${command}`)
 }
 
-module.exports = { acquireInstallation, readInstallation, reclaimStaleInstallation: reclaimStale, requestCancellation, cancellationRequested, releaseStoppedInstallation, desktopPublishGate, LOCK_NAME }
+module.exports = { acquireInstallation, readInstallation, reclaimStaleInstallation: reclaimStale, requestCancellation, cancellationRequested, releaseStoppedInstallation, withRecoveryOwnership, installationProcessEvidence, desktopPublishGate, recordedPids, LOCK_NAME }
 if (require.main === module) {
   try { main(process.argv.slice(2)) } catch (error) { console.error(`${error.code || 'INSTALLATION_ERROR'}: ${error.message}`); process.exitCode = 1 }
 }
@@ -1118,6 +1248,12 @@ function runtimeFiles(metadata) {
 const JSDELIVR_NODES = ['cdn.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net']
 const RAW_HOST = 'raw.githubusercontent.com'
 const RAW_ORIGIN = `https://${RAW_HOST}`
+const UPDATE_SOURCES = new Set(['auto', 'github', 'cdn'])
+
+function normalizeUpdateSource(value = process.env.DSH_TAVERN_UPDATE_SOURCE) {
+  const normalized = String(value || '').trim().toLowerCase()
+  return UPDATE_SOURCES.has(normalized) ? normalized : 'auto'
+}
 
 // <cdn.jsdelivr.net/gh/OWNER/REPO@ref/PATH> -> <raw.githubusercontent.com/OWNER/REPO/ref/PATH>.
 // Keep `runtime-archive-<branch>` intact so raw reads the distribution branch manifest published atomically with runtime.zip.
@@ -1137,12 +1273,63 @@ function rawMirror(url) {
   return `${RAW_ORIGIN}/${owner}/${repo}/${ref}/${rest}`
 }
 
-function manifestCandidates(metadataUrl, exact) {
+function distPointerUrl(metadataUrl, override = process.env.DSH_TAVERN_DIST_POINTER_URL) {
+  if (override !== undefined && String(override).trim() !== '') {
+    const val = String(override).trim()
+    return /^(0|false|off|none)$/i.test(val) ? '' : val
+  }
+  let parsed
+  try { parsed = new URL(metadataUrl) } catch { return '' }
+  if (parsed.hostname !== JSDELIVR_NODES[0]) return ''
+  const match = /^\/gh\/([^/]+)\/([^/@]+)@runtime-archive-main\/dsh-tavern-runtime\.json$/.exec(parsed.pathname)
+  if (!match) return ''
+  return `https://${match[1]}.github.io/${match[2]}/dist-latest.json`
+}
+
+async function fetchDistPointer(pointerUrl, { fetch: request = fetch, signal, timeoutMs = 2500 } = {}) {
+  if (!pointerUrl) return null
+  try {
+    const timeout = AbortSignal.timeout(timeoutMs)
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+    const response = await request(pointerUrl, { cache: 'no-store', signal: combined, headers: { Accept: 'application/json' } })
+    if (!response.ok) return null
+    const data = await response.json()
+    const distCommit = String(data?.distCommit || '').trim()
+    if (!/^[0-9a-f]{40}$/i.test(distCommit)) return null
+    const releaseSequence = Number(data?.releaseSequence)
+    return {
+      distCommit,
+      revision: /^[0-9a-f]{40}$/i.test(String(data?.revision || '')) ? String(data.revision) : '',
+      releaseSequence: Number.isSafeInteger(releaseSequence) && releaseSequence > 0 ? releaseSequence : 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+function pinnedManifestUrls(metadataUrl, distCommit) {
+  if (!/^[0-9a-f]{40}$/i.test(String(distCommit || ''))) return []
+  let parsed
+  try { parsed = new URL(metadataUrl) } catch { return [] }
+  const replaced = parsed.pathname.replace(/@[^/]+(\/dsh-tavern-runtime\.json)$/, `@${distCommit}$1`)
+  if (replaced === parsed.pathname) return []
+  return JSDELIVR_NODES.map(host => {
+    const each = new URL(parsed)
+    each.hostname = host
+    each.pathname = replaced
+    return each.href
+  })
+}
+
+function manifestCandidates(metadataUrl, exact, { updateSource = normalizeUpdateSource(), distCommit = '' } = {}) {
   const url = new URL(metadataUrl)
   if (exact || url.hostname !== JSDELIVR_NODES[0] || !/@[^/]+\/dsh-tavern-runtime\.json$/.test(url.pathname)) return [metadataUrl]
   const raw = rawMirror(metadataUrl)
+  if (updateSource === 'github') return raw ? [raw] : [metadataUrl]
+  const pinned = pinnedManifestUrls(metadataUrl, distCommit)
   const nodes = JSDELIVR_NODES.map(host => { const each = new URL(url); each.hostname = host; return each.href })
-  return raw ? [raw, ...nodes] : nodes
+  if (updateSource === 'cdn') return [...pinned, ...nodes]
+  return raw ? [raw, ...pinned, ...nodes] : [...pinned, ...nodes]
 }
 function compareVersions(left, right) {
   const parts = value => String(value || '').split(/[-+]/)[0].split('.').map(part => Number(part) || 0)
@@ -1150,14 +1337,25 @@ function compareVersions(left, right) {
   for (let index = 0; index < 3; index++) if ((a[index] || 0) !== (b[index] || 0)) return (a[index] || 0) - (b[index] || 0)
   return 0
 }
-async function readManifest({ metadataUrl, exact, minVersion, targetCommit = '', stallMs = 30000, attempts = 2, fetch: request, status = () => {} }) {
-  const urls = manifestCandidates(metadataUrl, exact)
+async function readManifest({ metadataUrl, exact, minVersion, targetCommit = '', minSequence = 0, stallMs = 30000, attempts = 2, fetch: request, status = () => {}, updateSource = normalizeUpdateSource(), pointerUrl } = {}) {
+  const source = normalizeUpdateSource(updateSource)
+  let distCommit = ''
+  if (!exact && source !== 'github') {
+    const resolvedPointerUrl = pointerUrl !== undefined ? pointerUrl : distPointerUrl(metadataUrl)
+    if (resolvedPointerUrl) {
+      const pointer = await fetchDistPointer(resolvedPointerUrl, { fetch: request || fetch })
+      if (pointer?.distCommit) distCommit = pointer.distCommit
+    }
+  }
+  const urls = manifestCandidates(metadataUrl, exact, { updateSource: source, distCommit })
   const controller = new AbortController()
   const requests = urls.map(async url => {
-    // raw 在受限网络里可能完全不通：给它更短的等待，别让主源拖慢整次安装。
+    // raw 在受限网络里可能完全不通：auto 模式下给它更短的等待，别让主源拖慢整次安装；
+    // github 模式下只走 raw，给足超时和重试，失败时给出明确提示。
     const rawHost = hostOf(url) === RAW_HOST
-    const { bytes } = await download([url], { label: '运行清单', stallMs: Math.min(stallMs, rawHost ? 4000 : 15000),
-      attempts: rawHost ? 1 : attempts, signal: controller.signal, fetch: request,
+    const { bytes } = await download([url], { label: '运行清单',
+      stallMs: Math.min(stallMs, rawHost && source !== 'github' ? 4000 : 15000),
+      attempts: rawHost && source !== 'github' ? 1 : attempts, signal: controller.signal, fetch: request,
       headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } })
     const metadata = JSON.parse(bytes.toString('utf8'))
     runtimeFiles(metadata)
@@ -1182,10 +1380,28 @@ async function readManifest({ metadataUrl, exact, minVersion, targetCommit = '',
   }
   const results = await Promise.allSettled(requests)
   const found = results.filter(result => result.status === 'fulfilled').map(result => result.value)
-  if (!found.length) throw results[0].reason
-  if (targetCommit) throw new Error(`运行清单不再提供目标提交 ${targetCommit.slice(0, 12)}，请重新检查更新。`)
+  if (!found.length) {
+    if (source === 'github') {
+      throw new Error(`GitHub 直连获取运行清单失败（${describeFailure(results[0].reason)}）。请检查网络或代理设置，或在更新源中切换为「自动」或「CDN 加速」。`, { cause: results[0].reason })
+    }
+    throw results[0].reason
+  }
   const sequence = item => Number(item.metadata.releaseSequence) || 0
   const best = found.reduce((newest, item) => sequence(item) > sequence(newest) ? item : newest)
+  const minSeq = Number(minSequence) || 0
+  if (targetCommit) {
+    // If CI published an even newer build after the user clicked "Check for updates",
+    // advance cleanly instead of failing with a stale target commit error.
+    if (minSeq > 0 && sequence(best) > minSeq) {
+      assertManifestVersion(best.metadata, minVersion)
+      status(`已发布更新版本（${best.metadata.revision.slice(0, 12)}），直接使用最新版`)
+      return best.metadata
+    }
+    throw new Error(`运行清单不再提供目标提交 ${targetCommit.slice(0, 12)}，请重新检查更新。`)
+  }
+  if (minSeq > 0 && sequence(best) > 0 && sequence(best) < minSeq) {
+    throw Object.assign(new Error(`运行清单缓存滞后（当前序号 ${sequence(best)}，需要至少 ${minSeq}），请稍后重试。`), { code: 'DSH_TAVERN_CDN_STALE' })
+  }
   if (found.length > 1 && found.some(item => item.metadata.revision !== best.metadata.revision)) status(`下载源各节点版本不一，使用最新的 ${hostOf(best.url)}（v${best.metadata.version || '?'}）`)
   assertManifestVersion(best.metadata, minVersion)
   return best.metadata
@@ -1243,9 +1459,10 @@ function runtimeArchive(metadata) {
 }
 
 // Every jsDelivr node, starting with the one the installer named, for the immutable archive URL.
-function archiveUrls(rootUrl, archive) {
+function archiveUrls(rootUrl, archive, { updateSource = normalizeUpdateSource() } = {}) {
   const first = new URL(`${rootUrl}@${archive.commit}/${archive.path}`)
   const raw = rawMirror(first.href)
+  if (updateSource === 'github') return raw ? [raw] : []
   if (!JSDELIVR_NODES.includes(first.hostname)) return raw ? [first.href, raw] : [first.href]
   const urls = [first.hostname, ...JSDELIVR_NODES.filter(host => host !== first.hostname)].map(host => { const each = new URL(first); each.hostname = host; return each.href })
   // 孤儿归档提交可能还没被 CDN 抓到；raw 按提交直读，放在最后兜底。
@@ -1253,7 +1470,8 @@ function archiveUrls(rootUrl, archive) {
   return urls
 }
 
-async function probeArchives(metadata, rootUrl, githubUrl, { fetch: request = fetch, timeoutMs = 5000 } = {}) {
+async function probeArchives(metadata, rootUrl, githubUrl, { fetch: request = fetch, timeoutMs = 5000, updateSource = normalizeUpdateSource() } = {}) {
+  const source = normalizeUpdateSource(updateSource)
   const controller = new AbortController()
   const zipMagic = Buffer.from([0x50, 0x4b, 0x03, 0x04])
   async function transfersBytes(url, magic) {
@@ -1277,12 +1495,14 @@ async function probeArchives(metadata, rootUrl, githubUrl, { fetch: request = fe
   const githubMagic = /\/zip\/|\.zip$/i.test(new URL(githubUrl).pathname) ? zipMagic : Buffer.from([0x1f, 0x8b])
   let fallback = 'git'
   const github = transfersBytes(githubUrl, githubMagic).then(() => { fallback = 'github' }, () => {})
-  const archive = runtimeArchive(metadata)
-  const cdn = archive && Promise.any(archiveUrls(rootUrl, archive).map(url => transfersBytes(url, zipMagic))).catch(() => undefined)
+  const archive = source === 'github' ? null : runtimeArchive(metadata)
+  const cdn = archive && Promise.any(archiveUrls(rootUrl, archive, { updateSource: source }).map(url => transfersBytes(url, zipMagic))).catch(() => undefined)
   let timer
   const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(fallback), timeoutMs) })
   try {
-    const selected = Promise.resolve(cdn).then(url => url || github.then(() => fallback))
+    const selected = source === 'github'
+      ? github.then(() => fallback)
+      : Promise.resolve(cdn).then(url => url || github.then(() => fallback))
     return await Promise.race([selected, deadline])
   } finally {
     clearTimeout(timer)
@@ -1328,24 +1548,27 @@ async function runGit(command, args, timeoutMs) {
 // Other installers can use auto to let this module also handle those fallbacks.
 async function downloadRuntime({ manifest: preloadedManifest, metadataUrl, rootUrl, destination, installed, concurrency = 16, stallMs = 30000,
   budgetMs = 300000, attempts = 2, status = () => {}, fetch: request, targetCommit = '', minVersion = '', exactManifest = false,
-  mode = 'full', archiveUrl } = {}) {
+  mode = 'full', archiveUrl, updateSource = normalizeUpdateSource() } = {}) {
   if (!['full', 'incremental', 'auto', 'archive'].includes(mode)) throw new Error(`未知的运行文件下载模式：${mode}`)
-  const metadata = preloadedManifest || await readManifest({ metadataUrl, exact: exactManifest, minVersion, targetCommit, stallMs, attempts, fetch: request, status })
+  const source = normalizeUpdateSource(updateSource)
+  const metadata = preloadedManifest || await readManifest({ metadataUrl, exact: exactManifest, minVersion, targetCommit, stallMs, attempts, fetch: request, status, updateSource: source })
   const files = runtimeFiles(metadata)
   // The @main manifest can lag (CDN cache, or CI not yet published). When the app
   // asked for a specific commit, refuse a different one rather than silently
   // installing an older build; the caller falls back to another source.
   const target = String(targetCommit || '').trim().toLowerCase()
-  if (/^[0-9a-f]{40}$/.test(target) && String(metadata.revision).toLowerCase() !== target) {
+  const minSeq = Number(process.env.DSH_TAVERN_MIN_RELEASE_SEQUENCE || 0) || 0
+  const advancedBeyondChecked = minSeq > 0 && Number(metadata.releaseSequence) > minSeq
+  if (/^[0-9a-f]{40}$/.test(target) && String(metadata.revision).toLowerCase() !== target && !advancedBeyondChecked) {
     throw new Error(`jsDelivr 运行清单（${String(metadata.revision).slice(0, 12)}）与目标版本（${target.slice(0, 12)}）不一致，可能尚未同步`)
   }
   const budget = AbortSignal.timeout(budgetMs)
   const write = runtimeWriter(destination, metadata.executables)
-  const options = { files, revision: metadata.revision, rootUrl, installed, concurrency, stallMs, attempts, status, fetch: request, write }
+  const options = { files, revision: metadata.revision, rootUrl, installed, concurrency, stallMs, attempts, status, fetch: request, write, updateSource: source }
   try {
     if (mode === 'archive') {
       const archive = runtimeArchive(metadata)
-      if (!archive || !archiveUrls(rootUrl, archive).includes(archiveUrl)) throw new Error('缺少可用的发布压缩包地址。')
+      if (!archive || !archiveUrls(rootUrl, archive, { updateSource: source }).includes(archiveUrl)) throw new Error('缺少可用的发布压缩包地址。')
       await extractRuntimeArchive({ ...options, archive, archiveUrl, signal: budget })
     } else {
       await retrieveRuntimeFiles(options, { metadata, mode, budget })
@@ -1394,9 +1617,9 @@ async function retrieveRuntimeFiles(options, { metadata, mode, budget }) {
   if (mode === 'incremental' && !incrementalSupported) throw new Error('缺少本地安装或发布清单未记录执行权限，改用完整下载。')
   if (mode !== 'full' && incrementalSupported) {
     try {
-      const signal = AbortSignal.any([budget, AbortSignal.timeout(16000)])
+      const signal = AbortSignal.any([budget, AbortSignal.timeout(45000)])
       await checkInstalledManifest(installed, files)
-      await downloadRuntimeFiles({ ...options, stallMs: Math.min(stallMs, 6500), signal, incremental: true })
+      await downloadRuntimeFiles({ ...options, stallMs: Math.min(stallMs, 8000), signal, incremental: true })
       signal.throwIfAborted()
       return
     } catch (error) {
@@ -1417,12 +1640,40 @@ async function retrieveRuntimeFiles(options, { metadata, mode, budget }) {
   await downloadRuntimeFiles({ ...options, signal: budget })
 }
 
-async function downloadRuntimeFiles({ files, revision, rootUrl, installed, concurrency, stallMs, attempts, status, fetch: request, write, signal: budget, incremental = false }) {
+function fileMirrors(url, incremental, { updateSource = normalizeUpdateSource() } = {}) {
+  let parsed
+  try { parsed = new URL(url) } catch { return [url] }
+  const raw = rawMirror(url)
+  if (updateSource === 'github') return raw ? [raw] : [url]
+  if (!JSDELIVR_NODES.includes(parsed.hostname)) return raw ? (updateSource === 'cdn' ? [url, raw] : [raw, url]) : [url]
+  const cdnNodes = [parsed.hostname, ...JSDELIVR_NODES.filter(host => host !== parsed.hostname)].map(host => {
+    const each = new URL(parsed)
+    each.hostname = host
+    return each.href
+  })
+  if (updateSource === 'cdn') return [...cdnNodes, raw].filter(Boolean)
+  return (incremental ? [raw, ...cdnNodes] : [raw, ...cdnNodes]).filter(Boolean)
+}
+
+async function downloadRuntimeFiles({ files, revision, rootUrl, installed, concurrency, stallMs, attempts, status, fetch: request, write, signal: budget, incremental = false, updateSource = normalizeUpdateSource() }) {
   const source = hostOf(rootUrl)
   const controller = new AbortController()
   const signal = AbortSignal.any([controller.signal, budget])
   let next = 0, done = 0, reused = 0, received = 0, reportedAt = 0
   let requestedFiles = 0, requestedBytes = 0
+  // Remember failing/working mirrors across files so a blocked host only slows down once.
+  const hostFailures = new Map()
+  const hostSuccesses = new Map()
+  const rankMirrors = list => {
+    if (list.length <= 1) return list
+    return list.map((href, index) => ({ href, index, host: hostOf(href) }))
+      .sort((a, b) => {
+        const scoreA = (hostFailures.get(a.host) || 0) - (hostSuccesses.get(a.host) || 0)
+        const scoreB = (hostFailures.get(b.host) || 0) - (hostSuccesses.get(b.host) || 0)
+        return scoreA !== scoreB ? scoreA - scoreB : a.index - b.index
+      })
+      .map(entry => entry.href)
+  }
   // A progress line every five seconds at most: the Windows installer appends each line to its log
   // and echoes it, and a pipe it reads slower than we write stalls this process (and the download).
   const report = (force = false) => {
@@ -1451,10 +1702,17 @@ async function downloadRuntimeFiles({ files, revision, rootUrl, installed, concu
           assertIncrementalSize(requestedFiles, requestedBytes)
         }
         const url = `${rootUrl}@${revision}/${parts.map(encodeURIComponent).join('/')}`
-        const mirrors = (incremental ? [rawMirror(url), url] : [url, rawMirror(url)]).filter(Boolean)
-        content = (await download(mirrors, { label: file.path, sha256: file.sha256, size: incremental ? file.size : undefined, stallMs, attempts, signal, fetch: request,
-          onRetry: ({ host, attempt, attempts: total, reason, willRetry }) => status(`下载失败（${host}）：${file.path}，${reason}；尝试 ${attempt}/${total}${willRetry ? '，正在重试' : '，将切换备用方案'}。`),
-        })).bytes
+        const mirrors = rankMirrors(fileMirrors(url, incremental, { updateSource }))
+        const result = await download(mirrors, { label: file.path, sha256: file.sha256, size: incremental ? file.size : undefined,
+          stallMs, attempts: Math.max(attempts, mirrors.length), signal, fetch: request,
+          onRetry: ({ host, attempt, attempts: total, reason, willRetry }) => {
+            hostFailures.set(host, (hostFailures.get(host) || 0) + 1)
+            status(`下载失败（${host}）：${file.path}，${reason}；尝试 ${attempt}/${total}${willRetry ? '，正在重试' : '，将切换备用方案'}。`)
+          },
+        })
+        const okHost = hostOf(result.url)
+        hostSuccesses.set(okHost, (hostSuccesses.get(okHost) || 0) + 1)
+        content = result.bytes
         received += content.length
       }
       signal.throwIfAborted()
@@ -1475,13 +1733,18 @@ async function downloadRuntimeFiles({ files, revision, rootUrl, installed, concu
 }
 
 // One zip, verified as a whole and then file by file against the manifest, before anything is written.
-async function extractRuntimeArchive({ archive, files, rootUrl, archiveUrl, stallMs, signal, fetch: request, status, write }) {
-  const urls = archiveUrl ? [archiveUrl] : archiveUrls(rootUrl, archive)
+async function extractRuntimeArchive({ archive, files, rootUrl, archiveUrl, stallMs, signal, fetch: request, status, write, updateSource = normalizeUpdateSource() }) {
+  const allUrls = archiveUrls(rootUrl, archive, { updateSource })
+  if (!allUrls.length) throw failure('ARCHIVE', '当前更新源模式没有可用的压缩包地址')
+  const urls = archiveUrl ? [archiveUrl, ...allUrls.filter(candidate => candidate !== archiveUrl)] : allUrls
   let reportedAt = 0
   const megabytes = bytes => (bytes / 1048576).toFixed(1)
   status(`下载代码压缩包（${hostOf(urls[0])}）：0/${megabytes(archive.size)} MB`)
   const { bytes, url } = await download(urls, { label: '代码压缩包', sha256: archive.sha256, size: archive.size, stallMs, signal, fetch: request,
-    ...(archiveUrl && { attempts: 1 }),
+    ...(archiveUrl && { attempts: urls.length }),
+    onRetry: ({ host, attempt, attempts: total, reason, willRetry }) => {
+      if (willRetry) status(`压缩包下载失败（${host}）：${reason}；正在切换备用节点（${attempt}/${total}）…`)
+    },
     onProgress: ({ host, received }) => {
       const now = Date.now()
       if (now - reportedAt < 5000) return
@@ -1502,6 +1765,100 @@ async function extractRuntimeArchive({ archive, files, rootUrl, archiveUrl, stal
   status(`代码已就绪：${files.length} 个文件`)
 }
 
+async function readOfflineArchive(archivePath) {
+  const bytes = await fs.readFile(archivePath)
+  if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
+    throw failure('OFFLINE_ARCHIVE', '文件不是有效的 ZIP 离线安装包（请从 GitHub Release 下载 dsh-tavern-vX.Y.Z-offline.zip）。')
+  }
+  const entries = unzipEntries(bytes)
+  const manifestBytes = entries.get('dsh-tavern-runtime.json')
+  if (!manifestBytes) {
+    const names = [...entries.keys()]
+    const roots = new Set(names.map(name => name.split('/')[0]))
+    if (names.length > 0 && roots.size === 1 && names.every(name => name.includes('/'))) {
+      throw failure('OFFLINE_SOURCE_ZIP', '这不是酒馆离线升级包（检测到 GitHub 自动生成的源码压缩包）。请从 Release 资产列表下载 dsh-tavern-vX.Y.Z-offline.zip。')
+    }
+    throw failure('OFFLINE_ARCHIVE', '离线安装包缺少 dsh-tavern-runtime.json 运行清单，请确认下载的是官方发布的离线升级包。')
+  }
+  let metadata
+  try { metadata = JSON.parse(manifestBytes.toString('utf8')) }
+  catch { throw failure('OFFLINE_ARCHIVE', '离线安装包内的 dsh-tavern-runtime.json 格式损坏。') }
+  if (metadata?.schemaVersion !== 2) {
+    throw failure('OFFLINE_ARCHIVE', `不支持的离线安装包清单版本（schemaVersion=${String(metadata?.schemaVersion ?? '未知')}）。`)
+  }
+  if (!/^[0-9a-f]{40}$/i.test(String(metadata?.revision || ''))) {
+    throw failure('OFFLINE_ARCHIVE', '离线安装包运行清单缺少有效的提交号。')
+  }
+  if (!/^\d+\.\d+\.\d+(?:[-+].+)?$/.test(String(metadata?.version || ''))) {
+    throw failure('OFFLINE_ARCHIVE', '离线安装包运行清单缺少有效的版本号。')
+  }
+  const files = runtimeFiles(metadata)
+  for (const name of entries.keys()) {
+    if (name === 'dsh-tavern-runtime.json') continue
+    if (name.includes('\\') || name.startsWith('/') || name.split('/').some(part => EXCLUDED_PART.has(part)) || !RUNTIME_PATH.test(name)) {
+      throw failure('OFFLINE_ARCHIVE', `离线安装包包含不允许的路径：${name}`)
+    }
+  }
+  const verified = files.map(file => {
+    const content = entries.get(file.path)
+    if (!content || content.length !== file.size || createHash('sha256').update(content).digest('hex') !== file.sha256.toLowerCase()) {
+      throw failure('OFFLINE_CHECKSUM', `离线安装包文件校验失败（可能已损坏或被篡改）：${file.path}`)
+    }
+    return { file, content }
+  })
+  let compatibility = null
+  const compatBytes = entries.get('config/dsh-compatibility.json')
+  if (compatBytes) {
+    try { compatibility = JSON.parse(compatBytes.toString('utf8')) } catch {}
+  }
+  const releaseSequence = Number(metadata?.releaseSequence)
+  return {
+    metadata: {
+      schemaVersion: 2,
+      revision: metadata.revision,
+      ...(Number.isSafeInteger(releaseSequence) && releaseSequence > 0 ? { releaseSequence } : {}),
+      version: metadata.version,
+      files: metadata.files,
+      ...(Array.isArray(metadata.executables) ? { executables: metadata.executables } : {}),
+    },
+    files,
+    verified,
+    entries,
+    compatibility,
+  }
+}
+
+async function inspectOfflineArchive(archivePath) {
+  const { metadata, files, entries, compatibility } = await readOfflineArchive(archivePath)
+  return {
+    version: metadata.version,
+    revision: metadata.revision,
+    releaseSequence: metadata.releaseSequence ?? null,
+    fileCount: files.length,
+    compatibility,
+    entries,
+    metadata,
+  }
+}
+
+async function extractOfflineArchive(archivePath, manifestOutPath, destination, { status = () => {} } = {}) {
+  status('离线安装：正在校验离线安装包完整性…')
+  const { metadata, files, verified } = await readOfflineArchive(archivePath)
+  status(`离线安装：正在解压 v${metadata.version}（${files.length} 个文件）…`)
+  const write = runtimeWriter(destination, metadata.executables)
+  for (const { file, content } of verified) {
+    await write(file.path, content)
+  }
+  const serialized = `${JSON.stringify(metadata, null, 2)}\n`
+  await fs.writeFile(path.join(destination, 'dsh-tavern-runtime.json'), serialized)
+  if (manifestOutPath) {
+    await fs.mkdir(path.dirname(manifestOutPath), { recursive: true })
+    await fs.writeFile(manifestOutPath, serialized)
+  }
+  status(`离线代码已就绪：v${metadata.version}（${metadata.revision.slice(0, 12)}）`)
+  return metadata
+}
+
 const PROXY_KEYS = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY']
 const INTERNET_SETTINGS = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
 const envValue = (env, name) => Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1]
@@ -1516,19 +1873,67 @@ function readInternetSettings() {
   return values
 }
 
+const validProxyHost = value => /^[A-Za-z0-9._-]+$/.test(String(value || ''))
+const validProxyPort = value => /^\d{1,5}$/.test(String(value || '')) && Number(value) > 0 && Number(value) < 65536
+const unquoteProxy = value => String(value ?? '').trim().replace(/^'(.*)'$/s, '$1')
+
+function readMacProxySettings() {
+  const output = execFileSync('scutil', ['--proxy'], { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] })
+  const settings = Object.fromEntries([...output.matchAll(/^\s+(\w+)\s*:\s*([^\r\n{}]+)$/gm)].map(match => [match[1], match[2].trim()]))
+  const address = scheme => Number(settings[`${scheme}Enable`]) === 1 && validProxyHost(settings[`${scheme}Proxy`]) && validProxyPort(settings[`${scheme}Port`])
+    ? `${settings[`${scheme}Proxy`]}:${settings[`${scheme}Port`]}` : ''
+  const http = address('HTTP')
+  const https = address('HTTPS') || http
+  if (http || https) {
+    const exceptions = output.match(/ExceptionsList\s*:\s*<array>\s*\{([^}]+)\}/)?.[1] || ''
+    const bypass = [...exceptions.matchAll(/^\s*\d+\s*:\s*(\S+)/gm)].map(match => match[1])
+      .filter(item => !item.includes('/') && !item.slice(1).includes('*')).map(item => item.replace(/^\*/, ''))
+    return { http, https, bypass, source: 'system' }
+  }
+  if (Number(settings.ProxyAutoConfigEnable) === 1 || Number(settings.ProxyAutoDiscoveryEnable) === 1) return { source: 'pac', summary: '系统代理使用 PAC 自动配置脚本，安装程序无法读取；如下载失败，请在代理软件中开启 TUN 模式或设置 HTTPS_PROXY' }
+  if (Number(settings.SOCKSEnable) === 1) return { source: 'unsupported', summary: '系统代理只提供 SOCKS，安装程序无法使用；请在代理软件中开启 HTTP 代理或 TUN 模式' }
+  return null
+}
+
+function readGnomeProxySettings() {
+  const run = args => unquoteProxy(execFileSync('gsettings', args, { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }))
+  if (run(['get', 'org.gnome.system.proxy', 'mode']) !== 'manual') return null
+  const host = run(['get', 'org.gnome.system.proxy.https', 'host'])
+  const port = run(['get', 'org.gnome.system.proxy.https', 'port'])
+  if (!validProxyHost(host) || !validProxyPort(port)) return null
+  return { http: `${host}:${port}`, https: `${host}:${port}`, bypass: [], source: 'system' }
+}
+
 function proxyUrl(value) {
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `http://${value}`
 }
 
-// Windows "system proxy" (WinINET) is invisible to Node fetch, curl, git and pnpm,
+// OS "system proxy" (WinINET / macOS scutil / GNOME) is invisible to Node fetch, curl, git and pnpm,
 // which only read HTTP(S)_PROXY. Translate it into those variables when none is set.
 // Returns the variables to add plus a display summary without credentials.
-function proxyEnvironment(env = process.env, { platform = process.platform, readSettings = readInternetSettings } = {}) {
+function proxyEnvironment(env = process.env, { platform = process.platform, readSettings = readInternetSettings, readMacProxy, readGnomeProxy } = {}) {
   const added = {}
   const useEnvProxy = () => { if (envValue(env, 'NODE_USE_ENV_PROXY') === undefined) added.NODE_USE_ENV_PROXY = '1' }
   if (PROXY_KEYS.some(key => envValue(env, key))) {
     useEnvProxy()
     return { added, source: 'environment' }
+  }
+  if (platform === 'darwin' || platform === 'linux') {
+    const reader = platform === 'darwin'
+      ? (readMacProxy || (readSettings === readInternetSettings ? readMacProxySettings : null))
+      : (readGnomeProxy || (readSettings === readInternetSettings ? readGnomeProxySettings : null))
+    if (!reader) return { added, source: null }
+    let detected
+    try { detected = reader() } catch { return { added, source: null } }
+    if (!detected) return { added, source: null }
+    if (detected.source === 'unsupported' || detected.source === 'pac') return { added, source: detected.source, summary: detected.summary }
+    if (detected.http) added.HTTP_PROXY = proxyUrl(detected.http)
+    if (detected.https) added.HTTPS_PROXY = proxyUrl(detected.https)
+    if (envValue(env, 'NO_PROXY') === undefined) {
+      added.NO_PROXY = [...new Set(['localhost', '127.0.0.1', '::1', ...(detected.bypass || [])])].join(',')
+    }
+    useEnvProxy()
+    return { added, source: 'system', summary: new URL(added.HTTPS_PROXY || added.HTTP_PROXY).host }
   }
   if (platform !== 'win32') return { added, source: null }
   let settings
@@ -1612,9 +2017,11 @@ async function main(argv) {
     const [metadataUrl, destination] = rest
     if (!metadataUrl || !destination) throw new Error('用法：download.cjs manifest <清单 URL> <目标文件>')
     const targetCommit = process.env.DSH_TAVERN_TARGET_COMMIT || ''
+    const minSequence = Number(options['min-sequence'] || process.env.DSH_TAVERN_MIN_RELEASE_SEQUENCE || 0) || 0
+    const updateSource = normalizeUpdateSource(options.source)
     const checkedFile = targetCommit && process.env.DSH_TAVERN_INSTALL_MANIFEST
     const manifest = checkedFile ? JSON.parse(await fs.readFile(checkedFile, 'utf8')) : await readManifest({ metadataUrl, targetCommit,
-      minVersion: options['min-version'], exact: Boolean(process.env.DSH_TAVERN_CDN_METADATA_URL) })
+      minSequence, minVersion: options['min-version'], exact: Boolean(process.env.DSH_TAVERN_CDN_METADATA_URL), status, updateSource })
     if (checkedFile) {
       runtimeFiles(manifest)
       if (manifest.revision.toLowerCase() !== targetCommit.toLowerCase()) throw new Error('已检查的运行清单与目标提交不符，请重新检查更新。')
@@ -1644,7 +2051,7 @@ async function main(argv) {
   if (command === 'probe-archives') {
     const [manifestFile, rootUrl, githubUrl] = rest
     const metadata = JSON.parse(await fs.readFile(manifestFile, 'utf8'))
-    console.log(await probeArchives(metadata, rootUrl.replace(/\/+$/, ''), githubUrl))
+    console.log(await probeArchives(metadata, rootUrl.replace(/\/+$/, ''), githubUrl, { updateSource: normalizeUpdateSource(options.source) }))
     return
   }
   if (command === 'runtime') {
@@ -1654,8 +2061,28 @@ async function main(argv) {
     const metadata = await downloadRuntime({ manifest, metadataUrl, rootUrl: rootUrl.replace(/\/+$/, ''), destination, installed,
       stallMs: seconds(options.stall, 30000), budgetMs: seconds(options.budget, 300000), status,
       targetCommit: process.env.DSH_TAVERN_TARGET_COMMIT, minVersion: options['min-version'] || '',
-      exactManifest: Boolean(process.env.DSH_TAVERN_CDN_METADATA_URL), mode: options.mode, archiveUrl: options['archive-url'] })
+      exactManifest: Boolean(process.env.DSH_TAVERN_CDN_METADATA_URL), mode: options.mode, archiveUrl: options['archive-url'],
+      updateSource: normalizeUpdateSource(options.source) })
     status(`下载代码完成：${metadata.revision.slice(0, 12)}`)
+    return
+  }
+  if (command === 'inspect-offline') {
+    const [archivePath] = rest
+    if (!archivePath) throw new Error('用法：download.cjs inspect-offline <离线包.zip>')
+    const info = await inspectOfflineArchive(archivePath)
+    console.log(JSON.stringify({
+      version: info.version,
+      revision: info.revision,
+      releaseSequence: info.releaseSequence,
+      fileCount: info.fileCount,
+      compatibility: info.compatibility,
+    }))
+    return
+  }
+  if (command === 'extract-offline') {
+    const [archivePath, manifestOutPath, destination] = rest
+    if (!archivePath || !manifestOutPath || !destination) throw new Error('用法：download.cjs extract-offline <离线包.zip> <清单输出文件> <目标目录>')
+    await extractOfflineArchive(archivePath, manifestOutPath, destination, { status })
     return
   }
   if (command === 'proxy-env') {
@@ -1667,7 +2094,7 @@ async function main(argv) {
   throw new Error(`未知命令：${command || '(空)'}`)
 }
 
-module.exports = { download, downloadFile, downloadRuntime, unzipEntries, readManifest, manifestCandidates, archiveUrls, probeArchives, rawMirror, compareVersions, describeFailure, runtimeFiles, proxyEnvironment, applyProxyEnvironment, DownloadError, RUNTIME_PATH }
+module.exports = { download, downloadFile, downloadRuntime, unzipEntries, readManifest, manifestCandidates, archiveUrls, probeArchives, rawMirror, compareVersions, describeFailure, runtimeFiles, proxyEnvironment, applyProxyEnvironment, DownloadError, RUNTIME_PATH, inspectOfflineArchive, extractOfflineArchive, normalizeUpdateSource, distPointerUrl, fetchDistPointer, pinnedManifestUrls }
 
 if (require.main === module) {
   main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1 }).then(async () => {
@@ -1699,17 +2126,65 @@ download_github_archive() {
   return 1
 }
 
-echo "正在确认已发布的酒馆版本……"
-PUBLISHED_MANIFEST=${TEMP_DIR}/published-runtime.json
-node "${TEMP_DIR}/download.cjs" manifest "${CDN_METADATA_URL}" "${PUBLISHED_MANIFEST}" --min-version "${INSTALLER_VERSION}"
-TARGET_COMMIT=$(node -p 'require(process.argv[1]).revision' "${PUBLISHED_MANIFEST}")
-ARCHIVE_URL=${DSH_TAVERN_ARCHIVE_URL:-https://codeload.github.com/${REPOSITORY}/tar.gz/${TARGET_COMMIT}}
+write_publish_progress() {
+  if [ -n "${DSH_TAVERN_PUBLISH_GATE:-}" ]; then
+    printf '%s' "$1" >"${DSH_TAVERN_PUBLISH_GATE}.progress"
+  fi
+}
 
+ADDED_PROXY_VARS=''
+while IFS= read -r proxy_line; do
+  case "$proxy_line" in
+    DSH_STATUS\ *)
+      echo "$proxy_line"
+      write_publish_progress "${proxy_line#DSH_STATUS }"
+      ;;
+    *=*)
+      proxy_key=${proxy_line%%=*}
+      proxy_val=${proxy_line#*=}
+      case "$proxy_key" in
+        HTTP_PROXY|HTTPS_PROXY|NO_PROXY|NODE_USE_ENV_PROXY)
+          export "$proxy_key=$proxy_val"
+          ADDED_PROXY_VARS="$ADDED_PROXY_VARS $proxy_key"
+          ;;
+      esac
+      ;;
+  esac
+done <<EOF
+$(node "${TEMP_DIR}/download.cjs" proxy-env 2>/dev/null || true)
+EOF
+
+PUBLISHED_MANIFEST=${TEMP_DIR}/published-runtime.json
 USED_GIT=0
 USED_ARCHIVE=0
 USED_CDN=0
 CDN_SOURCE=${TEMP_DIR}/cdn-source
-if [ -z "${DSH_TAVERN_ARCHIVE_URL:-}" ] && [ -f "${APP_DIR}/package.json" ]; then
+if [ -n "${DSH_TAVERN_OFFLINE_ARCHIVE:-}" ]; then
+  [ -f "${DSH_TAVERN_OFFLINE_ARCHIVE}" ] || fail "找不到离线安装包：${DSH_TAVERN_OFFLINE_ARCHIVE}"
+  echo "正在校验并解压离线安装包……"
+  write_publish_progress '离线安装：正在校验并解压离线安装包…'
+  update_log installer.stage.started source.offline '' '' ''
+  OFFLINE_SOURCE=${TEMP_DIR}/offline-source
+  if node "${TEMP_DIR}/download.cjs" extract-offline "${DSH_TAVERN_OFFLINE_ARCHIVE}" "${PUBLISHED_MANIFEST}" "${OFFLINE_SOURCE}"; then
+    update_log installer.stage.succeeded source.offline 0 '' ''
+    TARGET_COMMIT=$(node -p 'require(process.argv[1]).revision' "${PUBLISHED_MANIFEST}")
+    export DSH_TAVERN_TARGET_COMMIT="${TARGET_COMMIT}"
+    CDN_SOURCE=${OFFLINE_SOURCE}
+    USED_CDN=1
+  else
+    update_log installer.stage.failed source.offline 1 '' ''
+    fail "离线安装包校验或解压失败，请确认文件完整后重试。"
+  fi
+else
+  echo "正在确认已发布的酒馆版本……"
+  write_publish_progress '正在确认已发布的酒馆版本…'
+  node "${TEMP_DIR}/download.cjs" manifest "${CDN_METADATA_URL}" "${PUBLISHED_MANIFEST}" --min-version "${INSTALLER_VERSION}"
+  TARGET_COMMIT=$(node -p 'require(process.argv[1]).revision' "${PUBLISHED_MANIFEST}")
+  export DSH_TAVERN_TARGET_COMMIT="${TARGET_COMMIT}"
+  ARCHIVE_URL=${DSH_TAVERN_ARCHIVE_URL:-https://codeload.github.com/${REPOSITORY}/tar.gz/${TARGET_COMMIT}}
+fi
+
+if [ "${USED_CDN}" -eq 0 ] && [ -z "${DSH_TAVERN_ARCHIVE_URL:-}" ] && [ -f "${APP_DIR}/package.json" ]; then
   update_log installer.stage.started source.incremental '' '' ''
   if node "${TEMP_DIR}/download.cjs" runtime "${CDN_METADATA_URL}" "${CDN_ROOT_URL}" "${TEMP_DIR}/incremental-source" "${APP_DIR}" --manifest-file "${PUBLISHED_MANIFEST}" --mode incremental 2>"${TEMP_DIR}/incremental.stderr"; then
     update_log installer.stage.succeeded source.incremental 0 '' ''
@@ -1762,7 +2237,7 @@ if [ "${USED_CDN}" -eq 0 ] && [ "${USED_GIT}" -eq 0 ] && [ "${PREFER_ARCHIVE}" -
   USED_ARCHIVE=1
 fi
 
-if [ "${USED_CDN}" -eq 0 ] && [ "${USED_GIT}" -eq 0 ] && [ "${USED_ARCHIVE}" -eq 0 ]; then
+if [ "${USED_CDN}" -eq 0 ] && [ "${USED_GIT}" -eq 0 ] && [ "${USED_ARCHIVE}" -eq 0 ] && [ "${UPDATE_SOURCE}" != "github" ]; then
   echo "正在通过 jsDelivr 备用源下载运行代码……"
   update_log installer.stage.started source.jsdelivr '' '' ''
   mkdir -p "${CDN_SOURCE}"
@@ -1778,6 +2253,9 @@ if [ "${USED_CDN}" -eq 0 ] && [ "${USED_GIT}" -eq 0 ] && [ "${USED_ARCHIVE}" -eq
 fi
 
 if [ "${USED_GIT}" -eq 0 ] && [ "${USED_ARCHIVE}" -eq 0 ] && [ "${USED_CDN}" -eq 0 ]; then
+  if [ "${UPDATE_SOURCE}" = "github" ]; then
+    fail "GitHub 直连（Git 与压缩包）未能取到源码（已跳过 CDN）。请检查网络或代理设置，或切换更新源为 auto/cdn 后重试。"
+  fi
   fail "Git、GitHub 压缩包与 jsDelivr 均未能取到源码，请检查网络后重试。"
 fi
 mkdir -p "${TEMP_DIR}/extract"
@@ -1822,6 +2300,30 @@ run_install() {
   fi
 }
 
+run_pnpm_install() {
+  pnpm_step=$1
+  pnpm_timeout=$2
+  shift 2
+  pnpm_rc=0
+  if run_install "$pnpm_step" "$pnpm_timeout" pnpm "$@"; then
+    return 0
+  else
+    pnpm_rc=$?
+  fi
+  assert_installation_active
+  if [ -z "${DSH_TAVERN_NPM_REGISTRY:-}" ] && [ "${npm_config_registry:-}" != "https://registry.npmjs.org" ]; then
+    echo "默认镜像源安装依赖失败，正在切换到官方源 https://registry.npmjs.org 重试……" >&2
+    write_publish_progress '安装依赖：默认镜像源失败，正在切换官方源重试…'
+    if npm_config_registry="https://registry.npmjs.org" pnpm_config_registry="https://registry.npmjs.org" \
+      run_install "${pnpm_step}.fallback" "$pnpm_timeout" pnpm "$@"; then
+      return 0
+    else
+      pnpm_rc=$?
+    fi
+  fi
+  return "$pnpm_rc"
+}
+
 # Read the downloaded release's version, not the bootstrap script's or npm's latest.
 ADAPTED_DSH_VERSION=$(node "${SOURCE_DIR}/bin/dsh-compatibility.mjs" --version)
 node "${SOURCE_DIR}/bin/dsh-compatibility.mjs" --notice "${INSTALL_HOST}"
@@ -1849,19 +2351,31 @@ if [ "${INSTALL_HOST}" != "cli" ]; then
 fi
 
 STAGER=${SOURCE_DIR}/bin/staged-app-install.mjs
-if [ -n "${DSH_TAVERN_PUBLISH_GATE:-}" ] || { [ "${INSTALL_HOST}" != "desktop" ] && [ -f "${STAGER}" ]; }; then
+if [ -n "${DSH_TAVERN_PUBLISH_GATE:-}" ] || [ -f "${STAGER}" ]; then
   # Prepare beside the running app; only the final switch stops the service, and a
   # failure after it restores the previous directory (see bin/staged-app-install.mjs).
   echo "正在准备新版本（当前版本继续运行）……"
-  if [ -n "${DSH_TAVERN_PUBLISH_GATE:-}" ]; then printf '%s' '正在准备程序与安装依赖…' >"${DSH_TAVERN_PUBLISH_GATE}.progress"; fi
+  write_publish_progress '正在准备程序与检查依赖…'
   STAGED_INSTALL=1
   node "${STAGER}" prepare --app "${APP_DIR}" --source "${SOURCE_DIR}" --commit "${TARGET_COMMIT}" >/dev/null
 
-  echo "正在安装程序依赖……"
-  run_install dependencies.install 600000 pnpm --dir "${APP_DIR}.staging" install --frozen-lockfile --prefer-offline --config.minimum-release-age=0
-
+  IS_PREPARE_NEXT=0
   if [ "${INSTALL_HOST}" = "next" ] && [ -n "${DSH_TAVERN_PUBLISH_GATE:-}" ] && [ ! -f "${DSH_TAVERN_PUBLISH_GATE}" ]; then
-    printf '%s' '本地配置：正在准备并验证新版 Tavern Profile…' >"${DSH_TAVERN_PUBLISH_GATE}.progress"
+    IS_PREPARE_NEXT=1
+  fi
+  REUSE_APP_DEPS=0
+  if [ "${IS_PREPARE_NEXT}" -eq 0 ] && node "${STAGER}" can-reuse-dependencies --app "${APP_DIR}" >/dev/null 2>&1; then
+    REUSE_APP_DEPS=1
+    echo "依赖未变化，复用已有程序依赖……"
+    write_publish_progress '安装依赖：依赖未变化，复用本地程序依赖…'
+  else
+    echo "正在安装程序依赖……"
+    write_publish_progress '安装依赖：正在安装程序依赖…'
+    run_pnpm_install dependencies.install 600000 --dir "${APP_DIR}.staging" install --frozen-lockfile --prefer-offline --config.minimum-release-age=0
+  fi
+
+  if [ "${IS_PREPARE_NEXT}" -eq 1 ]; then
+    write_publish_progress '本地配置：正在准备并验证新版 Tavern Profile…'
     [ -f "${APP_DIR}.staging/bin/prepared-next-profile.mjs" ] || fail '下载源尚未同步 NEXT 重启前准备支持，请稍后重试。'
     # The staged installer owns publication; discard the downloaded copy before readiness.
     SOURCE_DIR=${APP_DIR}.staging
@@ -1870,8 +2384,11 @@ if [ -n "${DSH_TAVERN_PUBLISH_GATE:-}" ] || { [ "${INSTALL_HOST}" != "desktop" ]
     (cd "${TEMP_DIR}" && DSH_HOME=${DSH_ROOT} DSH_TAVERN_PREPARE_NEXT_APP=${APP_DIR} run_install profile.prepare-next 1800000 node "${APP_DIR}.staging/bin/dsh-tavern.mjs" install --host next)
   else
     DEPENDENCIES_RELOCATED=0
-    if [ -f "${SOURCE_DIR}/bin/relocate-pnpm-install.mjs" ]; then
+    if [ "${REUSE_APP_DEPS}" -eq 1 ]; then
+      DEPENDENCIES_RELOCATED=1
+    elif [ -f "${SOURCE_DIR}/bin/relocate-pnpm-install.mjs" ]; then
       echo 'DSH_STATUS 本地处理：正在准备新版的依赖链接…'
+      write_publish_progress '本地处理：正在准备新版的依赖链接…'
       if run_install dependencies.prepare-links 60000 node "${STAGER}" relocate-dependencies --app "${APP_DIR}"; then
         DEPENDENCIES_RELOCATED=1
       else
@@ -1879,10 +2396,8 @@ if [ -n "${DSH_TAVERN_PUBLISH_GATE:-}" ] || { [ "${INSTALL_HOST}" != "desktop" ]
         echo 'DSH_STATUS 将在切换后由 pnpm 重建依赖链接。'
       fi
     fi
-    if [ "${DSH_TAVERN_LATE_PUBLISH:-0}" = "1" ]; then
-      if [ -f "${APP_DIR}/bin/dsh-tavern.mjs" ]; then PREVIOUS_APP=1; fi
-    elif [ -n "${DSH_TAVERN_PUBLISH_GATE:-}" ]; then
-      printf '%s' '准备完成，等待确认重启…' >"${DSH_TAVERN_PUBLISH_GATE}.progress"
+    if [ "${DSH_TAVERN_LATE_PUBLISH:-0}" != "1" ] && [ -n "${DSH_TAVERN_PUBLISH_GATE:-}" ]; then
+      write_publish_progress '准备完成，等待确认重启…'
       : >"${DSH_TAVERN_PUBLISH_GATE}.ready"
       deadline=$(( $(date +%s) + 900 ))
       while [ ! -f "${DSH_TAVERN_PUBLISH_GATE}" ]; do
@@ -1890,25 +2405,31 @@ if [ -n "${DSH_TAVERN_PUBLISH_GATE:-}" ] || { [ "${INSTALL_HOST}" != "desktop" ]
         sleep 1
       done
       [ "$(cat "${DSH_TAVERN_PUBLISH_GATE}")" = publish ] || fail "桌面未能退出，尚未切换 Profile。"
-      if [ -f "${APP_DIR}/bin/dsh-tavern.mjs" ]; then PREVIOUS_APP=1; fi
-    elif [ -f "${APP_DIR}/bin/dsh-tavern.mjs" ]; then
-      PREVIOUS_APP=1
-      if [ "${INSTALL_HOST}" = "cli" ]; then DSH_HOME=${DSH_ROOT} node "${APP_DIR}/bin/dsh-tavern.mjs" stop >/dev/null 2>&1 || true; fi
+    elif [ "${DSH_TAVERN_LATE_PUBLISH:-0}" != "1" ] && [ -f "${APP_DIR}/bin/dsh-tavern.mjs" ]; then
+      if [ "${INSTALL_HOST}" = cli ]; then
+        stop_output=$(stop_previous_cli) || fail '无法安全停止现有 Tavern CLI 服务，尚未切换版本。'
+        if printf '%s\n' "$stop_output" | grep -Fxq 'DSH Tavern 已停止。'; then STOPPED_PREVIOUS_CLI=1; fi
+      fi
     fi
     APP_SWAPPED=1
-    node "${STAGER}" swap --app "${APP_DIR}"
+    if [ "${REUSE_APP_DEPS}" -eq 1 ]; then
+      node "${STAGER}" swap --app "${APP_DIR}" --carry-node-modules
+    else
+      node "${STAGER}" swap --app "${APP_DIR}"
+    fi
     if [ "${DEPENDENCIES_RELOCATED}" -eq 0 ]; then
       run_install dependencies.relink 300000 pnpm --dir "${APP_DIR}" install --frozen-lockfile --offline --config.minimum-release-age=0
     fi
 
     echo "正在配置 Tavern……"
-    DSH_HOME=${DSH_ROOT} run_install profile.install 1200000 node "${APP_DIR}/bin/dsh-tavern.mjs" install --host "${INSTALL_HOST}"
+    write_publish_progress '本地配置：正在注册 Tavern 并检查兼容性…'
+    DSH_HOME=${DSH_ROOT} DSH_TAVERN_REUSED_APP_DEPS=${REUSE_APP_DEPS} run_install profile.install 1200000 node "${APP_DIR}/bin/dsh-tavern.mjs" install --host "${INSTALL_HOST}"
     node "${STAGER}" commit --app "${APP_DIR}"
     APP_SWAPPED=0
   fi
 else
   if [ "${INSTALL_HOST}" = "cli" ] && [ -f "${APP_DIR}/bin/dsh-tavern.mjs" ]; then
-    DSH_HOME=${DSH_ROOT} node "${APP_DIR}/bin/dsh-tavern.mjs" stop >/dev/null 2>&1 || true
+    stop_previous_cli || fail '无法安全停止现有 Tavern CLI 服务。'
   fi
 
   mkdir -p "${APP_DIR}"
@@ -1929,7 +2450,7 @@ else
   esac
 
   echo "正在安装程序依赖……"
-  run_install dependencies.install 600000 pnpm --dir "${APP_DIR}" install --frozen-lockfile --prefer-offline --config.minimum-release-age=0
+  run_pnpm_install dependencies.install 600000 --dir "${APP_DIR}" install --frozen-lockfile --prefer-offline --config.minimum-release-age=0
 
   echo "正在配置 Tavern……"
   DSH_HOME=${DSH_ROOT} run_install profile.install 1200000 node "${APP_DIR}/bin/dsh-tavern.mjs" install --host "${INSTALL_HOST}"
@@ -1942,6 +2463,7 @@ elif [ "${INSTALL_HOST}" = "next" ]; then
   echo 'DSH Tavern 安装完成。请打开 DSH NEXT，进入「设置 → 酒馆启动器」切换到酒馆。'
 else
   if [ "${DSH_TAVERN_DEFER_SERVICE_START:-0}" != "1" ]; then
+    for proxy_key in $ADDED_PROXY_VARS; do unset "$proxy_key" || true; done
     DSH_HOME=${DSH_ROOT} node "${APP_DIR}/bin/dsh-tavern.mjs" start
   fi
   case ${SHELL:-} in

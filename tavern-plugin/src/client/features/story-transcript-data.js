@@ -39,8 +39,12 @@ function tavernStoryTranscriptHistoryFrom(value) {
 // 自己的 prefetch 挂在这里，侧栏点击会话时调用它，切换瞬间就把正文读起来。
 // 未注册、模块未包含或预取失败时一律静默返回 null，侧栏行为不受影响。
 let TAVERN_STORY_TRANSCRIPT_PREFETCH = null
+let TAVERN_STORY_TRANSCRIPT_PEEK = null
 function registerTavernStoryTranscriptPrefetch(fn) {
 	TAVERN_STORY_TRANSCRIPT_PREFETCH = typeof fn === 'function' ? fn : null
+}
+function registerTavernStoryTranscriptPeek(fn) {
+	TAVERN_STORY_TRANSCRIPT_PEEK = typeof fn === 'function' ? fn : null
 }
 function prefetchTavernStoryTranscript(sessionId, options) {
 	if (typeof TAVERN_STORY_TRANSCRIPT_PREFETCH !== 'function') return null
@@ -48,6 +52,11 @@ function prefetchTavernStoryTranscript(sessionId, options) {
 		const result = TAVERN_STORY_TRANSCRIPT_PREFETCH(String(sessionId || ''), options)
 		return result && typeof result.then === 'function' ? result.catch(function () { return null }) : result
 	} catch (_) { return null }
+}
+function peekTavernStoryTranscript(sessionId) {
+	if (typeof TAVERN_STORY_TRANSCRIPT_PEEK !== 'function') return null
+	try { return TAVERN_STORY_TRANSCRIPT_PEEK(String(sessionId || '')) || null }
+	catch (_) { return null }
 }
 
 const TAVERN_HIDDEN_PROTOCOL_TAGS = new Set([
@@ -61,38 +70,98 @@ const TAVERN_HIDDEN_PROTOCOL_TAGS = new Set([
 	'ta_hub', 'tw_hub'
 ])
 
+const TAVERN_HIDDEN_RAW_END_RE = Object.freeze({
+	script: /<\/script\s*>/gi,
+	style: /<\/style\s*>/gi,
+	textarea: /<\/textarea\s*>/gi,
+	template: /<\/template\s*>/gi
+})
+const TAVERN_HIDDEN_BOUNDARY_RE = new Map(
+	Array.from(TAVERN_HIDDEN_PROTOCOL_TAGS, function (tag) {
+		return [tag, new RegExp('<\\/?' + tag + '\\b[^>]*>', 'gi')]
+	})
+)
+const TAVERN_HIDDEN_TOKENS_RE = /^[ \t]{0,3}(`{3,}|~{3,})[^\r\n]*(?:\r?\n[\s\S]*?(?:\r?\n[ \t]{0,3}\1[ \t]*(?=\r?\n|$)|(?![\s\S])))?|(`+)[\s\S]*?\2|<\/?([a-z][\w:-]*)\b(?:"[^"]*"|'[^']*'|[^'">])*?>/gim
+const TAVERN_HIDDEN_STRIP_CACHE = []
+
 function tavernStripHiddenProtocolBlocks(value) {
 	const source = typeof value === 'string' ? stripStyleReferenceMarkup(value) : ''
-	if (!source || source.indexOf('<') < 0) return source
+	if (!source) return ''
+	for (let i = 0; i < TAVERN_HIDDEN_STRIP_CACHE.length; i++) {
+		if (TAVERN_HIDDEN_STRIP_CACHE[i].source === source) return TAVERN_HIDDEN_STRIP_CACHE[i].result
+	}
+	if (source.indexOf('<') < 0) return source
 	let out = ''
 	let cursor = 0
-	const tokens = /^[ \t]{0,3}(`{3,}|~{3,})[^\r\n]*(?:\r?\n[\s\S]*?(?:\r?\n[ \t]{0,3}\1[ \t]*(?=\r?\n|$)|(?![\s\S])))?|(`+)[\s\S]*?\2|<\/?([a-z][\w:-]*)\b(?:"[^"]*"|'[^']*'|[^'">])*?>/gim
+	let startOffset = 0
+	for (let i = 0; i < TAVERN_HIDDEN_STRIP_CACHE.length; i++) {
+		const cached = TAVERN_HIDDEN_STRIP_CACHE[i]
+		if (cached.safeLen > 0 && source.length >= cached.safeLen && source.startsWith(cached.safePrefix)) {
+			startOffset = cached.safeLen
+			cursor = cached.safeLen
+			out = cached.safeOut
+			break
+		}
+	}
+	const tokens = TAVERN_HIDDEN_TOKENS_RE
+	tokens.lastIndex = startOffset
 	let match
+	let unclosedAtEof = false
 	while ((match = tokens.exec(source))) {
+		if (match[1] && tokens.lastIndex === source.length) {
+			unclosedAtEof = true
+			continue
+		}
 		if (!match[3]) continue
 		const tag = match[3].toLowerCase()
 		if ((tag === 'script' || tag === 'style' || tag === 'textarea' || tag === 'template') && !/^<\//.test(match[0]) && !/\/\s*>$/.test(match[0])) {
-			const end = new RegExp('<\\/' + tag + '\\s*>', 'gi')
+			const end = TAVERN_HIDDEN_RAW_END_RE[tag]
 			end.lastIndex = tokens.lastIndex
 			const found = end.exec(source)
+			if (!found) unclosedAtEof = true
 			tokens.lastIndex = found ? end.lastIndex : source.length
 			continue
 		}
 		if (!TAVERN_HIDDEN_PROTOCOL_TAGS.has(tag)) continue
 		out += source.slice(cursor, match.index)
 		if (!/^<\//.test(match[0]) && !/\/\s*>$/.test(match[0])) {
-			const boundary = new RegExp('<\\/?' + tag + '\\b[^>]*>', 'gi')
+			const boundary = TAVERN_HIDDEN_BOUNDARY_RE.get(tag)
 			boundary.lastIndex = tokens.lastIndex
 			let depth = 1, next
 			while (depth && (next = boundary.exec(source))) {
 				if (/^<\//.test(next[0])) depth--
 				else if (!/\/\s*>$/.test(next[0])) depth++
 			}
+			if (depth) unclosedAtEof = true
 			tokens.lastIndex = depth ? source.length : boundary.lastIndex
 		}
 		cursor = tokens.lastIndex
 	}
-	return cursor === 0 ? source : out + source.slice(cursor)
+	const result = cursor === 0 ? source : out + source.slice(cursor)
+	if (source.length >= 256) {
+		let safeLen = startOffset
+		let safeOut = startOffset > 0 ? out.slice(0, out.length) : ''
+		if (!unclosedAtEof) {
+			const tail = source.slice(cursor)
+			const hazard = tail.search(/[<`~]/)
+			const cleanTail = hazard < 0 ? tail : tail.slice(0, hazard)
+			const nl = cleanTail.lastIndexOf('\n')
+			if (nl >= 0) {
+				safeLen = cursor + nl + 1
+				safeOut = (cursor === 0 ? '' : out) + tail.slice(0, nl + 1)
+			}
+		}
+		const entry = {
+			source,
+			result,
+			safeLen,
+			safePrefix: safeLen > 0 ? source.slice(0, safeLen) : '',
+			safeOut
+		}
+		TAVERN_HIDDEN_STRIP_CACHE.unshift(entry)
+		if (TAVERN_HIDDEN_STRIP_CACHE.length > 4) TAVERN_HIDDEN_STRIP_CACHE.length = 4
+	}
+	return result
 }
 
 // A transcript object is immutable while one stream is being published. Reuse
@@ -133,6 +202,11 @@ function tavernStoryTranscriptRows(transcript) {
 		const nextMessage = nextEntry && nextEntry.message && typeof nextEntry.message === 'object' ? nextEntry.message : null
 		const nextReplyTurn = role === 'user' && nextMessage && nextMessage.role === 'assistant' && Number.isSafeInteger(nextMessage.turn) && nextMessage.turn > 0
 			? String(nextMessage.turn) : null
+		const rawAttachments = role === 'user'
+			? (Array.isArray(message.inputAttachments) && message.inputAttachments.length > 0
+				? message.inputAttachments
+				: (Array.isArray(message.content) ? message.content.filter(function (block) { return block && block.type !== 'text' }) : []))
+			: []
 		// 旧存档里同一条提交（同一个请求号）可能被写了两行：一次准备、一次补写。
 		// 视图只画第一行，否则玩家看到两个一模一样的输入气泡。
 		if (role === 'user' && requestId !== null && previousUser !== null
@@ -154,6 +228,7 @@ function tavernStoryTranscriptRows(transcript) {
 				: (typeof message.messageUid === 'string' && message.messageUid ? message.messageUid : null),
 			requestId: requestId,
 			text: text,
+			attachments: rawAttachments.length > 0 ? rawAttachments : null,
 			streaming: streaming,
 			tool: null,
 			toolCalls: entry.toolCalls,
@@ -289,6 +364,14 @@ function tavernStoryTranscriptStreamText(partial) {
 	return texts.join('\n')
 }
 
+// Preserve the distinction between a reasoning-only chunk and one whose
+// entire text is hidden protocol markup. Only the former keeps the old body.
+function tavernStoryStreamContent(partial) {
+	const raw = tavernStoryTranscriptStreamText(partial)
+	const text = raw === '' ? '' : tavernStripHiddenProtocolBlocks(raw)
+	return { hasText: raw !== '', text, visible: text.trim() !== '' }
+}
+
 function tavernStoryTranscriptReasoningState(blocks, streaming) {
 	const list = Array.isArray(blocks) ? blocks : []
 	const parts = []
@@ -353,7 +436,7 @@ function tavernStoryTranscriptSummarizeSteps(stepsMap, activeStep, active) {
 // regeneratedDshTurns, so the native partial turn cannot identify the row. When
 // messageUid is given only that exact row may be overlaid — rows sharing the
 // story turn, and the turn hint itself, stay untouched.
-function tavernStoryTranscriptStreamRows(rows, partial, runningCalls, storyTurn, allowCommitted, messageUid, reasoningOverride) {
+function tavernStoryTranscriptStreamRows(rows, partial, runningCalls, storyTurn, allowCommitted, messageUid, reasoningOverride, content) {
 	if (!partial) return rows
 	const source = Array.isArray(rows) ? rows : []
 	const streamUid = typeof messageUid === 'string' && messageUid !== '' ? messageUid : null
@@ -370,13 +453,12 @@ function tavernStoryTranscriptStreamRows(rows, partial, runningCalls, storyTurn,
 	if (index < 0 || (!allowCommitted && source[index].streaming !== true)) return rows
 	const calls = Array.isArray(runningCalls) ? runningCalls : []
 	const latestCall = calls.length ? calls[calls.length - 1] : null
-	const rawStreamed = tavernStoryTranscriptStreamText(partial)
-	const streamed = rawStreamed !== '' ? tavernStripHiddenProtocolBlocks(rawStreamed) : ''
+	const streamed = content || tavernStoryStreamContent(partial)
 	const streamedReasoning = reasoningOverride && typeof reasoningOverride === 'object'
 		? { text: typeof reasoningOverride.text === 'string' ? reasoningOverride.text : '', live: reasoningOverride.live === true }
 		: tavernStoryTranscriptReasoningState(partial && partial.blocks, Boolean(partial))
 	const row = source[index]
-	const text = rawStreamed !== '' ? streamed : row.text
+	const text = streamed.hasText ? streamed.text : row.text
 	const reasoningText = streamedReasoning.text !== '' ? streamedReasoning.text : (row.reasoningText || '')
 	const reasoningLive = streamedReasoning.text !== '' ? streamedReasoning.live : false
 	const streamingNativeTurn = reasoningOverride && Number.isInteger(reasoningOverride.nativeTurn) && reasoningOverride.nativeTurn > 0
@@ -417,7 +499,25 @@ function tavernStoryTranscriptPendingRows(rows, pendingInputs) {
 		if (!input || typeof input !== 'object') continue
 		const requestId = typeof input.requestId === 'string' ? input.requestId : ''
 		const text = typeof input.text === 'string' ? input.text : ''
-		if (requestId === '' || text.trim() === '' || represented.has(requestId) || seen.has(requestId)) continue
+		const pendingAttachments = Array.isArray(input.attachments) ? input.attachments.map(function (item) {
+			if (!item || typeof item !== 'object') return null
+			if (item.type === 'image' && item.value && typeof item.value === 'object') {
+				return {
+					type: 'image',
+					preview: {
+						url: item.value.previewUrl,
+						...(item.value.name === undefined ? {} : { name: item.value.name }),
+						...(item.value.width === undefined ? {} : { width: item.value.width }),
+						...(item.value.height === undefined ? {} : { height: item.value.height })
+					}
+				}
+			}
+			if (item.type === 'file' && item.value && typeof item.value === 'object') {
+				return { type: 'file', attachment: item.value }
+			}
+			return null
+		}).filter(Boolean) : []
+		if (requestId === '' || (text.trim() === '' && pendingAttachments.length === 0) || represented.has(requestId) || seen.has(requestId)) continue
 		seen.add(requestId)
 		if (next === source) next = source.slice()
 		next.push({
@@ -431,10 +531,11 @@ function tavernStoryTranscriptPendingRows(rows, pendingInputs) {
 			messageUid: null,
 			requestId: requestId,
 			text: text,
+			attachments: pendingAttachments.length > 0 ? pendingAttachments : null,
 			streaming: false,
 			tool: null,
 			projection: null,
-			message: { role: 'user', text: text, placeholder: true, source: { kind: 'user', rpcId: requestId } }
+			message: { role: 'user', text: text, placeholder: true, source: { kind: 'user', rpcId: requestId }, ...(pendingAttachments.length > 0 ? { inputAttachments: pendingAttachments } : {}) }
 		})
 	}
 	return next
@@ -495,11 +596,13 @@ function useTavernStoryLiveDamper(sessionId) {
 	return damper
 }
 
+const TAVERN_STORY_REVISION_PATHS = Object.freeze([["storageRevision"], ["tavernHelper", "stateRevision"]]);
+
 function useTavernStoryProjectionRefresh(store, sessionId, {
 	historyFrom, enabled, active, running, partial, transcript, view, externalHistory
 }) {
 	const live = typeof useLiveTavernView === 'function'
-		? useLiveTavernView(sessionId, 'story-transcript-revision', undefined, { deferLoad: !view }) : null
+		? useLiveTavernView(sessionId, 'story-transcript-revision', TAVERN_STORY_REVISION_PATHS, { deferLoad: !view }) : null
 	const liveRevision = Number(
 		live?.view?.storageRevision ?? live?.view?.tavernHelper?.stateRevision
 		?? view?.storageRevision ?? view?.tavernHelper?.stateRevision
@@ -1002,6 +1105,15 @@ function createTavernStoryTranscriptDataModule(deps) {
 		// 侧栏点会话时用它预热：只写缓存，不改可见槽位，失败静默。
 		if (!TAVERN_STORY_TRANSCRIPT_PREFETCH) {
 			registerTavernStoryTranscriptPrefetch(function (sessionId) { return prefetch(sessionId) })
+		}
+		if (!TAVERN_STORY_TRANSCRIPT_PEEK) {
+			registerTavernStoryTranscriptPeek(function (sessionId) {
+				const id = String(sessionId || '')
+				if (!id) return null
+				if (state.sessionId === id && state.transcript) return state.transcript
+				const hit = peek(id)
+				return hit && hit.transcript ? hit.transcript : null
+			})
 		}
 
 		return Object.freeze({ subscribe: subscribe, getSnapshot: getSnapshot, snapshotFor: snapshotFor, peek: peek, read: read,

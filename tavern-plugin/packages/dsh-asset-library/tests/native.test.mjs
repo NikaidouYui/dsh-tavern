@@ -32,9 +32,9 @@ test('package root mounts only v2; native settings and Connection can arrive lat
   assert.equal(defaults.writable, false)
   assert.equal((await route.fetch(req('saveSettings', {...defaults.values, expectedRevision:defaults.revision}))).status, 503)
   await profile.setEnabled('settings',true)
-  // The native form migration must settle before a competing settings write.
+  // The native form must be listed before a competing settings write.
   const deadline=Date.now()+3000
-  while(profile.value('asset-library','forkSettingsImported')!==1){if(Date.now()>=deadline)assert.fail('Native asset settings migration did not settle');await tick()}
+  while(!ctx.get('settings').describe().some(row=>row.ns==='asset-library')){if(Date.now()>=deadline)assert.fail('Native asset settings form did not appear');await tick()}
   const forms=ctx.get('settings').describe()
   assert.deepEqual(forms.map(item=>item.ns),['asset-library'])
   for(const section of ['asset-library-packs','asset-library-catalogues'])assert.ok(JSON.stringify(forms[0].schema).includes(section))
@@ -55,11 +55,24 @@ test('package root mounts only v2; native settings and Connection can arrive lat
 test('actual Connection rejects unauthenticated requests before a plugin handler', t => {
   const ctx=new Context();t.after(()=>ctx.fiber.dispose())
   const check = HostConnectionService.prototype.requestRejection
+  if (typeof check === 'function') {
+    let authenticated = false
+    const connection = new HostConnectionService(ctx,[],{isAuthenticated:() => authenticated,authenticateApi:()=>undefined})
+    const request = {headers:{host:'localhost:123', origin:'http://localhost:123', 'sec-fetch-site':'same-origin'}}
+    assert.equal(check.call(connection, request), 401)
+    authenticated = true
+    assert.equal(check.call(connection, request), undefined)
+    assert.equal(check.call(connection, {headers:{...request.headers, origin:'https://evil.invalid'}}), 403)
+    return
+  }
   let authenticated = false
-  const connection = new HostConnectionService(ctx,[],{isAuthenticated:() => authenticated,authenticateApi:()=>undefined})
+  ctx.provide('connection.authentication', {
+    authenticate: () => authenticated ? { peer: { principal: { kind: 'owner' } } } : { rejection: 401 },
+  })
+  const connection = new HostConnectionService(ctx, [])
   const request = {headers:{host:'localhost:123', origin:'http://localhost:123', 'sec-fetch-site':'same-origin'}}
-  assert.equal(check.call(connection, request), 401)
+  assert.equal(connection.admit(request).rejection, 401)
   authenticated = true
-  assert.equal(check.call(connection, request), undefined)
-  assert.equal(check.call(connection, {headers:{...request.headers, origin:'https://evil.invalid'}}), 403)
+  assert.equal(connection.admit(request).rejection, undefined)
+  assert.equal(connection.admit({headers:{...request.headers, origin:'https://evil.invalid'}}).rejection, 403)
 })

@@ -225,6 +225,23 @@ function stageSkinConfigSurface(document) {
         Object.assign(tokens,{'--cs-block-label':stageSkinConfigLength(c.row.block.label),'--cs-block-control':stageSkinConfigLength(c.row.block.control)});
     }
     // controls.paint (§18 N30): the words on the value plate, kept on a focused row
+    // metrics: the measured rhythm (theme.css «config metrics»), each a length in art units
+    if (c.metrics) {
+        marks['data-fk-cs-metrics']=Object.keys(c.metrics).join(' ');
+        for (const [key,value] of Object.entries(c.metrics)) {
+            if (key === 'screen') {marks['data-fk-cs-unit']='screen'; tokens['--cs-m-screen']=String(value);}
+            else if (key === 'pad') {tokens['--cs-m-pad-block']=stageSkinConfigLength(value[0]); tokens['--cs-m-pad-inline']=stageSkinConfigLength(value[1]);}
+            else tokens['--cs-m-' + key]=stageSkinConfigLength(value);
+        }
+    }
+    if (c.words?.spacing !== undefined) {marks['data-fk-cs-words-spacing']=''; tokens['--cs-words-spacing']=c.words.spacing + 'em';}
+    if (c.nav?.weight) {marks['data-fk-cs-nav-weight']=''; tokens['--cs-nav-weight']=String(c.nav.weight);}
+    // row.labelSpan row: the label plate across the whole row (theme.css «config label plates»)
+    if (c.row?.labelSpan === 'row') marks['data-fk-cs-label-span']='row';
+    // controls.segmented.cell: the radio options in even shares of the control, each at most cell em (theme.css «radio cells»)
+    if (c.controls?.segmented?.cell) {marks['data-fk-cs-radio-cell']=''; tokens['--cs-radio-cell']=c.controls.segmented.cell + 'em';}
+    // close: the title row's ✕ drawn by the skin's image (its art part is 'close', as foot.close's)
+    if (c.close) marks['data-fk-cs-close']='';
     if (c.controls?.paint) {marks['data-fk-cs-value-paint']=''; Object.assign(tokens,{'--cs-value-bg':c.controls.paint.bg,'--cs-value-fg':c.controls.paint.fg,'--cs-value-muted':c.controls.paint.fgMuted});}
     // foot (§18 X15): the strip's height is layout (the page ends above it) whether or not its image is served; close moves the ✕ onto it.
     if (c.foot) {marks['data-fk-cs-foot']=''; tokens['--cs-foot-h']=stageSkinConfigLength(c.foot.h); if (c.foot.close) marks['data-fk-cs-foot-close']='';}
@@ -252,6 +269,9 @@ function stageSkinConfigSurface(document) {
     // it is not drawn (its edges would lie over the rows).
     if (c.frame?.plate?.outset !== undefined) marks['data-fk-cs-frame-outset']='';
     if (c.frame?.width) tokens['--cs-width']=Math.round(c.frame.width * 1000) / 10 + '%';
+    // frame.size: the sheet's width in the ladder's art units (with the type), never past 88vw - the frame keeps its
+    // proportion to its words on a phone's larger type (an options card on a landscape phone).
+    if (c.frame?.size) tokens['--cs-width']='min(' + stageSkinConfigLength(c.frame.size) + ', 88vw)';
     if (c.frame?.corner !== undefined) tokens['--cs-corner']=c.frame.corner + 'px';
     if (c.motion?.stagger !== undefined) tokens['--cs-stagger']=c.motion.stagger + 'ms';
     // scale: the size ladder's base (phone body px) and step; theme.css «stage CONFIG size ladder» derives every size from them.
@@ -278,7 +298,7 @@ const STAGE_CONFIG_ART_PARTS = Object.freeze([['frame',c => c.frame?.plate],['ba
     // toggle radio's own marks, the cycler's step buttons, the slider's reading field, the pickers' open list (ground, rows, chosen mark)
     ['tmark',c => c.controls?.toggle?.mark],['steps',c => c.controls?.segmented?.steps],['readout',c => c.controls?.slider?.readout?.plate],
     ['list',c => c.controls?.select?.list?.plate],['option',c => c.controls?.select?.list?.option],['lmark',c => c.controls?.select?.list?.mark],
-    ['foot',c => c.foot && {image:c.foot.image}],['close',c => c.foot?.close]]);
+    ['foot',c => c.foot && {image:c.foot.image}],['close',c => c.foot?.close || c.close]]);
 function stageSkinConfigArt(document, files, entry = '') {
     const c=document?.config;
     if (!c || !files) return null;
@@ -301,12 +321,15 @@ function stageSkinConfigArt(document, files, entry = '') {
         // outset / repeat: the plate drawn past its part / its edges and centre tiled (theme.css reads them with 0 / stretch).
         if (plate.outset !== undefined) tokens[p + '-outset']=[plate.outset].flat().map(stageSkinConfigLength).join(' ');
         // the frame's surroundings above and below the sheet: a wide sheet makes room for them on the stage (theme.css).
+        // the frame's and the tabs' own edges, one by one: a full frame's columns and an index tab's words keep inside them
+        // (theme.css «full frame plates», «index tabs on a plate»).
+        if (part === 'frame' || part === 'nav') ['t','r','b','l'].forEach((side,i) => {tokens['--cs-' + part + '-edge-' + side]=stageSkinConfigLength(edges[i] * scale);});
         if (part === 'frame' && plate.outset !== undefined) {const [top,,bottom=top]=[plate.outset].flat(); tokens['--cs-frame-room-top']=stageSkinConfigLength(top); tokens['--cs-frame-room-bottom']=stageSkinConfigLength(bottom);}
         if (plate.repeat) tokens[p + '-repeat']=plate.repeat;
         // A placed image (the slider thumb, a toggle) keeps its proportions; its height is its control type's size on the ladder.
         const image=file(plate.image || plate.plain).image;
         if (image) tokens[p + '-ratio']=String(Math.round((image.naturalWidth || image.width) / (image.naturalHeight || image.height) * 1000) / 1000);
-        // the foot's close stamp is drawn at its own size (natural x scale).
+        // the foot's close stamp and the title row's drawn ✕ (close) are drawn at their own size (natural x scale).
         if (part === 'close' && image) {tokens[p + '-w']=stageSkinConfigLength((image.naturalWidth || image.width) * scale); tokens[p + '-h']=stageSkinConfigLength((image.naturalHeight || image.height) * scale);}
         // the crest is drawn at its own size (natural x scale) on the frame's top edge, its centre y design px above it.
         // A crest standing taller than wide (a torii's plaque) sets a title on it top to bottom (title.look crest).
@@ -357,14 +380,14 @@ function stageSkinControlIcons(document, files, entry = '') {
 // declared image is not in the bundle (the layout's drawn look stays). Sizes are art px of the design screen.
 // the skin's own faces from its prepared bundle, [{id, blob, weight,
 // fallback}] for tavernFonts.provide; a face whose file is not in the bundle is left out (its role falls back).
-// the skin's sound palette as playable cues - cue -> {url, gain, every, pitch} for the
+// the skin's sound palette as playable cues - cue -> {url, gain, every, pitch, loudness?} for the
 // bundle files that resolved (forkUiSfx.useSkin plays them in place of the engine's own; a missing file keeps the engine cue).
 function stageSkinSfx(document, files, entry = '') {
     if (!document?.sfx || !files) return null;
     const dir=entry.includes('/') ? entry.replace(/[^/]*$/,'') : '', cues={};
     for (const [cue,spec] of Object.entries(document.sfx)) {
         const item=typeof spec === 'string' ? {file:spec} : spec, url=files[dir + item.file]?.url;
-        if (url) cues[cue]={url,gain:item.gain ?? 1,every:item.every || 1,pitch:item.pitch || 0};
+        if (url) cues[cue]={url,gain:item.gain ?? 1,every:item.every || 1,pitch:item.pitch || 0,...(item.loudness ? {loudness:{v:1,lufs:item.loudness.lufs,...(item.loudness.peak === undefined ? {} : {peak:item.loudness.peak})}} : {})};
     }
     return Object.keys(cues).length ? cues : null;
 }
@@ -379,11 +402,11 @@ function stageSkinArt(document, files, entry = '') {
     if (!art || !files) return null;
     const dir=entry.includes('/') ? entry.replace(/[^/]*$/,'') : '', file=name => files[dir + name];
     const url=name => 'url("' + file(name).url + '")';
-    const names=[...Object.values(art.textbox?.images || {}),...Object.values(art.textbox?.tint?.masks || {}),...Object.values(art.choices?.images || {}),...[art.choices?.tint,art.choices?.tool?.image,art.choices?.tool?.tint,art.choices?.tool?.send,art.choices?.focus?.image,art.choices?.focus?.alt,art.choices?.hover?.image,art.choices?.hover?.alt,...(art.choices?.tool?.button ? [art.choices.tool.button.normal,art.choices.tool.button.hover,art.choices.tool.button.disabled] : [])].filter(Boolean),...(art.textbox?.lamp ? [art.textbox.lamp.image] : []),...[stageSkinImage(art.textbox?.next),art.nameplate?.image].filter(Boolean),...Object.values(art.buttons || {}).flatMap(button => [button.image,button.on,button.disabled,button.tint,button.narrow?.image,button.narrow?.on].filter(Boolean)),
+    const names=[...Object.values(art.textbox?.images || {}),...Object.values(art.textbox?.tint?.masks || {}),...Object.values(art.choices?.images || {}),...[art.choices?.tint,art.choices?.tool?.image,art.choices?.tool?.tint,art.choices?.tool?.send,art.choices?.focus?.image,art.choices?.focus?.alt,art.choices?.hover?.image,art.choices?.hover?.alt,...(art.choices?.tool?.button ? [art.choices.tool.button.normal,art.choices.tool.button.hover,art.choices.tool.button.disabled] : [])].filter(Boolean),...(art.textbox?.lamp ? [art.textbox.lamp.image] : []),...[stageSkinImage(art.textbox?.next),art.nameplate?.image].filter(Boolean),...[...Object.values(art.buttons || {}),...Object.values(art.pages || {})].flatMap(button => [button.image,button.hover,button.on,button.disabled,button.tint,button.narrow?.image,button.narrow?.on,button.narrow?.tint].filter(Boolean)),
         ...(art.nameplate?.band ? [art.nameplate.band.image] : []),...Object.values(art.cast || {}).flatMap(entry => [entry.box,entry.plate,entry.band?.image].filter(Boolean)),...(art.decor || []).map(item => item.image),
         ...stageSkinContract.stageSkinScreenFiles(art),...(art.portrait?.frame ? [art.portrait.frame.image,art.portrait.frame.glass,art.portrait.frame.back,art.portrait.frame.speaking,art.portrait.frame.tint].filter(Boolean) : []),...(art.portrait?.placeholder?.image ? [art.portrait.placeholder.image] : []),...(art.item ? [art.item.frame,art.item.gain?.toast?.image].filter(Boolean) : []),
-        ...(art.toast ? [...Object.values(art.toast.plates),...Object.values(art.toast.marks || {})] : []),
-        ...Object.values(document.modes || {}).flatMap(mode => Object.values(mode.buttons || {}).flatMap(button => [button.image,button.on,button.disabled,button.tint].filter(Boolean)))];
+        ...(art.toast ? [...Object.values(art.toast.plates),...Object.values(art.toast.marks || {})] : []),...Object.values(art.parts || {}).map(part => part.image),
+        ...Object.values(document.modes || {}).flatMap(mode => Object.values(mode.buttons || {}).flatMap(button => [button.image,button.hover,button.on,button.disabled,button.tint].filter(Boolean)))];
     if (!names.length && !art.portrait && !art.faceChip && !art.narration && !art.shape || names.some(name => !file(name)?.url || !file(name).image)) return null;
     // An element's `scale` (design px per image px, or [x, y]; the original's sprite scale) sizes its images; 1 = natural size.
     const size=(name,scale = 1) => [file(name).image.naturalWidth || file(name).image.width,file(name).image.naturalHeight || file(name).image.height].map((n,i) => Math.round(n * [].concat(scale)[Math.min(i,[].concat(scale).length - 1)] * 1000) / 1000);
@@ -401,6 +424,16 @@ function stageSkinArt(document, files, entry = '') {
             if (art.toast.marks) tokens['--fk-toast-mark-' + type]=url(art.toast.marks[type]);
         }
         if (art.toast.mark) Object.assign(tokens,{'--fk-toast-mark-x':art.toast.mark[0] + 'px','--fk-toast-mark-h':art.toast.mark[1] + 'px'});
+    }
+    // parts (art.parts): a leased game's panel frames. Each one's picture, cuts and body as numbers (image px) the game's CSS
+    // scales: --gal-part-<name> the picture, -slice its border-image-slice, -t -r -b -l the cuts, -w -h its size, -bw -bh the
+    // body's size, -ot -or -ob -ol the overhang round the body; with a middle -m0 -m1 its ends, -ml the run after it, -mw its width.
+    const parts=Object.keys(art.parts || {});
+    for (const name of parts) {
+        const {image,slice:[t,r,b,l],body:[x0,y0,x1,y1],middle}=art.parts[name], [w,h]=size(image), v='--gal-part-' + name;
+        Object.assign(tokens,{[v]:url(image),[v + '-slice']:[t,r,b,l].join(' '),[v + '-t']:String(t),[v + '-r']:String(r),[v + '-b']:String(b),[v + '-l']:String(l),
+            [v + '-w']:String(w),[v + '-h']:String(h),[v + '-bw']:String(x1 - x0),[v + '-bh']:String(y1 - y0),[v + '-ot']:String(y0),[v + '-or']:String(w - x1),[v + '-ob']:String(h - y1),[v + '-ol']:String(x0),
+            ...(middle ? {[v + '-m0']:String(middle[0]),[v + '-m1']:String(middle[1]),[v + '-ml']:String(w - middle[0]),[v + '-mw']:String(middle[1] - middle[0])} : null)});
     }
     if (box) {
         const [w,h]=size(box.images.plain,box.scale), [x,y,bw,bh]=box.body, [left,right,middle]=box.text, cue=Array.isArray(box.cue) ? box.cue : [0,0,0];
@@ -481,6 +514,9 @@ function stageSkinArt(document, files, entry = '') {
             Object.assign(tokens,{'--art-np-x':String(plate.x),'--art-np-y':String(plate.y),'--art-np-w':String(plate.w || 0),'--art-np-h':String(plate.h),'--art-np-font':String(plate.font),'--art-np-stroke':String(plate.stroke || 0)});
             // A plate from the skin's own image (a ribbon, a rule): its natural size, the name `text` px in.
             if (plate.image) {const [pw,ph]=size(plate.image,plate.scale); marks['data-fk-skin-art-name']='image'; Object.assign(tokens,{'--art-np-img':url(plate.image),'--art-np-w':String(pw),'--art-np-h':String(ph),'--art-np-text':String(plate.text || 0),'--art-np-weight':String(plate.weight || 500)});}
+            // slot [x, y, d]: an empty socket drawn in the plate image (a diamond, a medallion), its centre and size in design px from the plate's top left (like pad) - a
+            // game line's badge (a seat number) is set in it (theme.css «name badge»)
+            if (plate.image && plate.slot) {marks['data-fk-skin-art-np-slot']=''; Object.assign(tokens,{'--art-np-slot-x':String(plate.slot[0]),'--art-np-slot-y':String(plate.slot[1]),'--art-np-slot-d':String(plate.slot[2])});}
             if (plate.emblem) {marks['data-fk-skin-art-emblem']=''; Object.assign(tokens,{'--art-em-x':String(plate.emblem[0]),'--art-em-y':String(plate.emblem[1]),'--art-em-d':String(plate.emblem[2])});}
             // the plate printed on the box images (the name only, in weight), and the name's x
             // per speaker side (align end: its right edge there).
@@ -489,6 +525,8 @@ function stageSkinArt(document, files, entry = '') {
             // name is set smaller to fit (GalNamePlate --fk-name-fit), and on phones it keeps the image's scale (
             // 「名字文字会超出框架」).
             if (plate.printed && plate.w) marks['data-fk-skin-art-np-room']='';
+            // On wide stages, center the name at the configured offset from the printed plate's x origin.
+            if (plate.printed && plate.center != null) {marks['data-fk-skin-art-np-printed-center']=''; tokens['--art-np-center']=String(plate.center);}
             if (plate.sides) {
                 marks['data-fk-skin-art-name-sides']=Object.keys(plate.sides).join(' ');
                 for (const [side,at] of Object.entries(plate.sides)) Object.assign(tokens,{['--art-np-' + side]:String(at.x),['--art-np-' + side + '-end']:at.align === 'end' ? '1' : '0'});
@@ -544,6 +582,12 @@ function stageSkinArt(document, files, entry = '') {
                 Object.assign(tokens,{'--art-np-latin-x':String(l.x),'--art-np-latin-y':String(l.y),'--art-np-latin-size':String(l.size),'--art-np-latin-spacing':(l.spacing || 0) + 'em'});
                 if (l.color) tokens['--art-np-latin-color']=l.color;
             }
+            // mood: the line's 差分 label after the name on the plate's line (theme.css «art name mood»)
+            if (plate.mood) {
+                const m=plate.mood; marks['data-fk-skin-art-name-mood']='';
+                Object.assign(tokens,{'--art-np-mood-gap':String(m.gap || 0),'--art-np-mood-size':String(m.size),'--art-np-mood-color':m.color,
+                    '--art-np-mood-weight':String(m.weight || 500),'--art-np-mood-spacing':(m.spacing || 0) + 'em','--art-np-mood-dy':String(m.dy || 0)});
+            }
             if (plate.initials) {
                 const i=plate.initials;
                 marks['data-fk-skin-art-initials']='';
@@ -589,6 +633,10 @@ function stageSkinArt(document, files, entry = '') {
         const boxTop=box ? art.screen - box.bottom - size(box.images.plain,box.scale)[1] : art.screen;
         tokens['--art-choice-center']=String(c.anchor === 'above-box' ? Math.round(Math.max(0,boxTop) / 2) : c.anchor === 'stage' ? art.screen / 2 : c.center);
         if (c.anchor === 'above-box') marks['data-fk-skin-choices-anchor']='above-box';
+        // field grow: the free-input bar grows with its lines (its end slices stretch cleanly); unset it keeps one line (theme.css).
+        if (c.field === 'grow') marks['data-fk-skin-choices-field']='grow';
+        // dim: the scene darkened behind the menu while it offers something (theme.css「art choices」)
+        if (c.dim !== undefined) { marks['data-fk-skin-choices-dim']=''; tokens['--art-choice-dim']=String(c.dim); }
         // Optional design-space placement and alternating row poses; omitted fields preserve the centred stack.
         if (c.band) Object.assign(tokens,{'--art-choice-top':String(c.band[0]),'--art-choice-bottom':String(c.band[1])});
         if (c.x != null) tokens['--art-choice-x']=String(c.x);
@@ -650,6 +698,8 @@ function stageSkinArt(document, files, entry = '') {
     // art.menu: the stage menu as the original's menu screen on wide stages (theme.css
     // 「stage skin: art menu」): the sheet, the item bars and the title / info / keys strips, in design px.
     if (art.menu) marks['data-fk-skin-art-menu']='';
+    // tray: the menu as a tray under the MENU tab, the scene and the drawn buttons kept (theme.css «art menu tray»)
+    if (art.menu?.tray) marks['data-fk-skin-art-menu-tray']='';
     // poses (§18 N32): each label's own offset and turn, cycled over twelve places (wide --art-mr-p*, phone --art-mn-p*)
     const poses=(p,list) => {for (let i=0; i < 12; i++) {const pose=list[i % list.length]; Object.assign(tokens,{[p + 'x-' + (i + 1)]:String(pose.x || 0),[p + 'r-' + (i + 1)]:(pose.rot || 0) + 'deg'});}};
     if (art.menu?.rows) {
@@ -699,7 +749,10 @@ function stageSkinArt(document, files, entry = '') {
         if (n.rows?.icons) {
             marks['data-fk-skin-art-menu-narrow-icons']=Object.keys(n.rows.icons).join(' ');
             Object.assign(tokens,{'--art-mn-ic-x':String(n.rows.icon.x),'--art-mn-ic-size':String(n.rows.icon.size)});
-            for (const [id,image] of Object.entries(n.rows.icons)) tokens['--art-mn-ic-' + id]=url(image);
+            // a card's row (page:<id> / game:<id>) by its id with the colon a dash (menu.cjs reads it by name)
+            for (const [id,image] of Object.entries(n.rows.icons)) tokens['--art-mn-ic-' + id.replace(':','-')]=url(image);
+            // icon.focus light: the focused bar's icon drawn white
+            if (n.rows.icon.focus === 'light') marks['data-fk-skin-art-menu-narrow-icon-focus']='light';
             if (n.rows.icon.place === 'top') marks['data-fk-skin-art-menu-narrow-icon']='top';
         }
         // rows.cols: the bars as a grid of tiles, cols to a row (theme.css «art menu: narrow grid»)
@@ -716,6 +769,8 @@ function stageSkinArt(document, files, entry = '') {
             [p + '-placed']:String(Object.values(t.art).filter(tile => tile.at).length)});
         if (l.ink) tokens[p + '-ink']=l.ink;
         if (l.focusInk) tokens[p + '-focus-ink']=l.focusInk;
+        // whole: the focused label all in focusInk (themes.css «art.menu.tiles.groups»)
+        if (l.whole) marks['data-fk-skin-art-menu-focus-whole']='';
         // align start: the words from label.x in the cell (a list row), not centred
         if (l.align === 'start') {marks['data-fk-skin-art-menu-label']='start'; tokens[p + '-label-x']=String(l.x || 0);}
         if (l.halo) tokens[p + '-halo']=stageSkinHalo(l.halo);
@@ -734,8 +789,31 @@ function stageSkinArt(document, files, entry = '') {
         if (t.plainFocus) tokens[p + '-plain-focus']=url(t.plainFocus);
         // minScale: the capacity floor (rows close their gaps, then scale down to it, then the grid scrolls inside fit)
         if (t.minScale !== undefined) {marks['data-fk-skin-art-menu-scroll']=''; tokens[p + '-min-scale']=String(t.minScale);}
+        // groups: the rows in story / tools / system, each group a grid row of its own after its caption (menu.cjs places them)
+        if (t.groups) {
+            const g=t.groups; marks['data-fk-skin-art-menu-groups']='';
+            Object.assign(tokens,{'--art-mg-font':String(g.font),'--art-mg-gap':String(g.gap || 0)});
+            if (g.ink) tokens['--art-mg-ink']=g.ink;
+            if (g.ground) tokens['--art-mg-ground']=g.ground;
+            if (g.rule) tokens['--art-mg-rule']=url(g.rule);
+            if (g.align === 'start') marks['data-fk-skin-art-menu-group-start']='';
+            if (g.card) {
+                const [st,sr,sb,sl]=stageSkinSlice(g.card.slice), [ot,or,ob,ol]=g.card.out; marks['data-fk-skin-art-menu-group-card']='';
+                Object.assign(tokens,{'--art-mgc':url(g.card.image),'--art-mgc-st':String(st),'--art-mgc-sr':String(sr),'--art-mgc-sb':String(sb),'--art-mgc-sl':String(sl),
+                    '--art-mgc-ot':String(ot),'--art-mgc-or':String(or),'--art-mgc-ob':String(ob),'--art-mgc-ol':String(ol)});
+            }
+            if (g.plate) {const [w,h]=size(g.plate); Object.assign(tokens,{'--art-mg-plate':url(g.plate),'--art-mg-plate-w':String(w),'--art-mg-plate-h':String(h)});}
+        }
+        // panel: the sheet nine-sliced behind the grid as large as its rows
+        if (t.panel) {
+            const [st,sr,sb,sl]=stageSkinSlice(t.panel.slice), [ot,or,ob,ol]=t.panel.out;
+            marks['data-fk-skin-art-menu-panel']='';
+            Object.assign(tokens,{'--art-mp':url(t.panel.image),'--art-mp-st':String(st),'--art-mp-sr':String(sr),'--art-mp-sb':String(sb),'--art-mp-sl':String(sl),
+                '--art-mp-ot':String(ot),'--art-mp-or':String(or),'--art-mp-ob':String(ob),'--art-mp-ol':String(ol)});
+        }
+        // a card's row (page:<id> / game:<id>): its tokens by the id with the colon a dash (menu.cjs reads them by name)
         for (const [id,tile] of Object.entries(t.art)) {
-            const [w,h]=size(tile.image), q=p + '-' + id;
+            const [w,h]=size(tile.image), q=p + '-' + id.replace(':','-');
             Object.assign(tokens,{[q]:url(tile.image),[q + '-focus']:url(tile.focus || tile.image),[q + '-w']:String(w),[q + '-h']:String(h)});
             if (tile.at) {marks['data-fk-skin-art-menu-at']=[marks['data-fk-skin-art-menu-at'],id].filter(Boolean).join(' '); Object.assign(tokens,{[q + '-at-x']:String(tile.at[0]),[q + '-at-y']:String(tile.at[1])});}
             if (tile.label) tokens[q + '-label-y']=String(tile.label.y);
@@ -813,9 +891,9 @@ function stageSkinArt(document, files, entry = '') {
         const p='--art-' + key;
         // untitled: title false (an original log screen with no title; theme.css 「art screens」 keeps only its accessible name);
         // noclip: clip false (no 导出片段 button beside the close); nolatest: latest false (no 跳到最新 control); noground:
-        // ground false (the stage, not the panel ground, round the sheet)
-        marks['data-fk-skin-art-' + key]=[...['sheet','title','close','clip','help','turn'].filter(part => s[part]),...(s.title === false ? ['untitled'] : []),...(s.clip === false ? ['noclip'] : []),
-            ...(s.latest === false ? ['nolatest'] : []),...(s.ground === false ? ['noground'] : [])].join(' ');
+        // ground false (the stage, not the panel ground, round the sheet); nohalo: halo false (the log's words without the box's halo)
+        marks['data-fk-skin-art-' + key]=[...['sheet','title','close','clip','help','hidden','turn','latest'].filter(part => s[part]),...(s.title === false ? ['untitled'] : []),...(s.clip === false ? ['noclip'] : []),
+            ...(s.latest === false ? ['nolatest'] : []),...(s.ground === false ? ['noground'] : []),...(s.halo === false ? ['nohalo'] : [])].join(' ');
         if (s.sheet) {const [w,h]=size(s.sheet); Object.assign(tokens,{[p + '-sheet']:url(s.sheet),[p + '-sheet-w']:String(w),[p + '-sheet-h']:String(h)});}
         tokens[p + '-dim']=String(s.dim ?? 0);
         tokens[p + '-font']=String(s.font);
@@ -827,7 +905,11 @@ function stageSkinArt(document, files, entry = '') {
         screen('backlog',b);
         // clip (object): the 导出片段 button as the skin's image at its place; on = while the export mode is open.
         if (b.help) placed(p + '-help',b.help);
+        // hidden: the 隐藏信息 toggle as the skin's image; on = while the information is hidden.
+        if (b.hidden) {placed(p + '-hidden',b.hidden); tokens[p + '-hidden-on']=url(b.hidden.on || b.hidden.image);}
         if (b.clip) {placed(p + '-clip',b.clip); tokens[p + '-clip-on']=url(b.clip.on || b.clip.focus || b.clip.image);}
+        // latest (object): the 跳到最新 control as the skin's image at its place (phones: at the shared control's place and size).
+        if (b.latest) placed(p + '-latest',b.latest);
         // turn: the current turn's number in its box (theme.css 「art backlog turn」 sets a long number smaller to fit w).
         if (b.turn) Object.assign(tokens,{[p + '-turn-x']:String(b.turn.x),[p + '-turn-y']:String(b.turn.y),[p + '-turn-w']:String(b.turn.w),[p + '-turn-h']:String(b.turn.h),[p + '-turn-font']:String(b.turn.font),
             ...(b.turn.ink ? {[p + '-turn-ink']:b.turn.ink} : {})});
@@ -935,6 +1017,8 @@ function stageSkinArt(document, files, entry = '') {
         if (c.toggle) {
             const s=c.toggle; parts.push('toggle');
             Object.assign(tokens,{[p + '-tg']:url(s.plain),[p + '-tg-on']:url(s.on),[p + '-tg-focus']:url(s.focus || s.on),[p + '-tg-frame']:s.frame ? url(s.frame) : 'none',[p + '-tg-h']:String(s.h)});
+            // knob false: the cell's own image tells the state (no slider thumb in it).
+            if (s.knob === false) marks['data-fk-skin-art-config-toggle-knob']='none';
         }
         if (c.select) {
             const s=c.select; parts.push('select');
@@ -965,6 +1049,8 @@ function stageSkinArt(document, files, entry = '') {
         // button.choices: the choices' size as a share of the actions' (default .62; 1 = the actions' own size, wrapping)
         if (b.choices !== undefined) {marks['data-fk-skin-art-confirm-choices']=''; tokens[p + '-choices']=String(b.choices);}
         if (b.lead) tokens[p + '-btn-lead']=b.lead;
+        // head: the title's own size and weight (theme.css «art confirm: head»)
+        if (k.head) {marks['data-fk-skin-art-confirm-head']=''; tokens[p + '-head-font']=String(k.head.font); tokens[p + '-head-weight']=String(k.head.weight || 500);}
         // card: the band as a centred dialog nine-sliced round the content column (theme.css «art confirm: card»), and on
         // phones at unit CSS px per design px; primary: the submit action's own images and inks.
         if (k.card) {
@@ -1012,13 +1098,17 @@ function stageSkinArt(document, files, entry = '') {
     const placeButton=([action,button]) => {
         const [w,h]=size(button.image,button.scale);
         // hint: the image's own prompt gives way to a key cap of the action's real key (stage-skin-buttons.js).
-        return {action,url:file(button.image).url,on:button.on ? file(button.on).url : null,disabled:button.disabled ? file(button.disabled).url : null,tint:button.tint ? file(button.tint).url : null,width:w,height:h,
+        return {action,url:file(button.image).url,hover:button.hover ? file(button.hover).url : null,on:button.on ? file(button.on).url : null,disabled:button.disabled ? file(button.disabled).url : null,tint:button.tint ? file(button.tint).url : null,width:w,height:h,
             hint:button.hint ? {action:button.hint.action || action,w:button.hint.w,h:button.hint.h} : null,...(Object.hasOwn(button,'top') ? {top:button.top} : {bottom:button.bottom}),...(Object.hasOwn(button,'left') ? {left:button.left} : {right:button.right}),
             // narrow: its own phone art and place (P5), in the phones' touch unit
             ...(button.narrow ? {narrow:(([nw,nh]) => ({url:file(button.narrow.image).url,on:button.narrow.on ? file(button.narrow.on).url : null,width:nw,height:nh,ntop:button.narrow.top,
+                ...(button.narrow.tint ? {tint:file(button.narrow.tint).url} : null),
                 ...(Object.hasOwn(button.narrow,'left') ? {left:button.narrow.left} : {right:button.narrow.right})}))(size(button.narrow.image,button.narrow.scale))} : null)};
     };
     const buttons=Object.entries(art.buttons || {}).map(placeButton);
+    // art.pages: a card page's top-bar button drawn by the skin, keyed by the page's icon (action 'page', icon = the key). The
+    // stage draws one only for a card page with that icon (controller.cjs); placed and laid out on phones with the buttons.
+    const pageButtons=Object.entries(art.pages || {}).map(entry => ({...placeButton(entry),action:'page',icon:entry[0]}));
     // A mode's own buttons (modes.<id>.buttons, stage-skin-adv.md「modes」): drawn with the others while the mode is on.
     // hud.beside timer: one row ending at the timer's left edge, the last declared nearest; dock = the design px from the
     // timer's left edge to the button's right edge (stage-skin-buttons.js measures the timer; own place without one).
@@ -1059,6 +1149,12 @@ function stageSkinArt(document, files, entry = '') {
         marks['data-fk-skin-buttons']='';
         // A drawn menu button stands in for the folded menu control.
         if (art.buttons.menu) marks['data-fk-skin-menu']='';
+    }
+    // the page buttons stand in the same phone unit and HUD reach as the quick buttons (a page button beside LOG keeps the
+    // revealed top bar and the notices clear of it, whether or not the card has that page).
+    const drawnButtons=[...buttons,...pageButtons];
+    if (drawnButtons.length) {
+        const buttons=drawnButtons;
         // Phones: the skin's own buttons stand there too, in one unit
         // that keeps the smallest a 36px touch target (--art-btn-min, theme.css「stage skin: art」), all hanging from the top
         // edge: the portrait screen's bottom is the text box. A top button keeps its place; the buttons placed from the bottom
@@ -1244,7 +1340,7 @@ function stageSkinArt(document, files, entry = '') {
     // (a first-use SVG left the box, plate and frame blank for two frames on a narration -> speaker change).
     const warm=[...new Set([...Object.values(box?.images || {}),art.portrait?.frame?.speaking].filter(Boolean))];
     if (warm.length > 1) tokens['--art-warm']=warm.map(url).join(',');
-    return {marks,tokens,buttons,modeButtons,decor,cast,tintCue:Boolean(box?.tint?.cue),bust,item,timerHide,faceName,placeholder};
+    return {marks,tokens,buttons,pageButtons,modeButtons,decor,cast,tintCue:Boolean(box?.tint?.cue),bust,item,timerHide,faceName,placeholder,parts};
 }
 // the skin's loader art (art.spinner) belongs to the entry veil, not to the skin bundle: the
 // veil leases its images itself (gal-entry.js) and mounts them on its first frame, before the background or any skin
@@ -1400,7 +1496,7 @@ function stageSkinBacklogLooks(document) {
     // C4: the check line draws the skin's mark beside the generic die icon (the stylesheet shows one of them).
     const roll=b?.roll ? true : null;
     // decor: each layer's loop (the view draws one layer per item; the tokens carry its image and place).
-    const decor=b?.decor ? b.decor.map(item => item.motion?.kind || '') : null;
+    const decor=b?.decor ? b.decor.map(item => ({motion:item.motion?.kind || '',turn:item.turn === true})) : null;
     if (!plates && !letter && !avatar && !roll && !decor) return looks;
     return {...looks,...(roll ? {roll} : null),...(decor ? {decor} : null),...(plates ? {plates:Object.fromEntries(Object.entries(plates).map(([role,plate]) => [role,{images:plate.images.length,poses:plate.poses?.length || 0,slant:plate.slant !== undefined}]))} : null),...(letter ? {letter} : null),...(avatar ? {avatar} : null)};
 }

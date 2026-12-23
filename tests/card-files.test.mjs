@@ -20,6 +20,7 @@ import { openZipFile } from '../tavern-plugin/lib/domain/zip-file.js'
 import { createAssetPacks } from '../tavern-plugin/lib/domain/asset-packs.js'
 import { createMediaStore } from '../tavern-plugin/packages/dsh-asset-library/src/pack-v2/media-store.js'
 import { createCardFiles } from '../tavern-plugin/lib/domain/card-files.js'
+import { createTavernPluginApi } from '../tavern-plugin/lib/plugin-api.js'
 import { createCardPlugins } from '../tavern-plugin/lib/domain/card-plugins.js'
 import { createCardPreparation, projectCardSummary } from '../tavern-plugin/lib/domain/card-preparation.js'
 import { createCardSummaryCache } from '../tavern-plugin/lib/domain/card-summary-cache.js'
@@ -68,12 +69,47 @@ async function library(t, extra = {}, { onLegacyBlobWrite, withAssetLibrary = fa
     exportRoot: join(root, "exports"),
     cardPreparation, fileResources, castAssets, assetPacks, cardSummaries, readCardWorkspace, pluginData,
     worldBooks: { characterBookForCard: async () => undefined },
-    cardPlugins: createCardPlugins({ dataRoot: root, pluginsDir: join(root, 'plugins') }), presetLibrary: {}, importPreset: () => assert.fail('no start defaults'), ...extra, pluginApi: () => assert.fail('not a plugin format'),
+    cardPlugins: createCardPlugins({ dataRoot: root, pluginsDir: join(root, 'plugins') }), presetLibrary: {}, importPreset: () => assert.fail('no start defaults'), pluginApi: () => ({ convertCard: () => assert.fail('not a plugin format') }), ...extra,
     syncBubbles: async cardPath => { bubbleSyncs.push(cardPath) }
   })
   const bubbleSyncs = []
   return { root, files, fileResources, castAssets, bubbleSyncs, cardPreparation, readCardWorkspace, mediaStore, assetPacks, pluginData, service }
 }
+
+test('card import transforms the saved card; a failing plugin does not block import or leak edits', async t => {
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  const warnings = []
+  let api
+  await ctx.plugin({ name: 'card-import-test-host', apply(host) {
+    api = createTavernPluginApi({ ctx: host, logger: { warn: message => warnings.push(message) },
+      runningUserPlugins: new Map([['card-transform', { runtimeName: 'card-transform', origin: 'global' }]]) })
+    host.provide('tavern', api.service)
+  } }).await()
+  const { files, fileResources } = await library(t, { pluginApi: () => api })
+  const raw = { spec: 'chara_card_v3', data: { name: '渡口', scenario: '旧场景', description: ' 第一行\r\n第二行 ', extensions: { extra: { keep: true } } } }
+  const text = JSON.stringify(raw)
+  const importCard = async name => (await files.importCard({ kind: 'text', name, text })).path
+  assert.deepEqual((await fileResources.readCard(await importCard('unchanged.json'))).raw, raw)
+  let fail = true
+  await ctx.plugin({ name: 'card-transform', inject: ['tavern'], apply({ tavern }) {
+    tavern.beforeCardImport({ id: 'scenario', async transform({ card }) {
+      card.data.scenario = '新场景'
+      if (fail) {
+        card.data.extensions.extra.keep = false
+        throw new Error('transform failed')
+      }
+      return card
+    } })
+  } }).await()
+  const failed = await importCard('failed.json')
+  assert.deepEqual((await fileResources.readCard(failed)).raw, raw)
+  assert.match(warnings[0], /card-transform.*导入前处理.*transform failed/)
+  fail = false
+  const transformed = await importCard('transformed.json')
+  assert.deepEqual((await fileResources.readCard(transformed)).raw, { ...raw, data: { ...raw.data, scenario: '新场景' } })
+  await assert.rejects(readFile(fileResources.absolute(transformed, true), 'utf8'), { code: 'ENOENT' })
+})
 
 test('DSHCARD carries the card’s script and style texts and restores bindings without changing global defaults', async t => {
   const source = await library(t), target = await library(t)
@@ -245,6 +281,28 @@ test('unchecking a bound pack round-trips plain and encrypted GUI exports throug
     } finally { await transfer.remove(token) }
   }
   assert.deepEqual(await readRaw(source, card.path), before)
+})
+
+// The export sheet greys a bound pack this machine does not have (`available` false, told by the host, never guessed by the
+// page); leaving it, or the card's 玩法设置 pack, home writes neither into the exported card. Sent along anyway, the host
+// names the missing pack.
+test('a pack missing here is marked for the export sheet; packs left home, 玩法设置 included, leave the exported card', async t => {
+  const source = await library(t, {}, {withAssetLibrary:true})
+  const keep = (await source.service.createPack({name:'Keep', expectedRevision:null})).snapshot.manifest
+  const config = (await source.service.createPack({name:'Config', expectedRevision:null})).snapshot.manifest
+  const ghost = randomUUID()
+  const raw = {spec:'chara_card_v3', spec_version:'3.0', data:{name:'Missing pack export', tags:['dsh-agent-test'], extensions:{
+    dsh_tavern:{schemaVersion:1, assetBindings:{boundPackIds:[keep.id, config.id, ghost]}, modConfigPackId:config.id}}}}
+  const card = await source.files.importCard({kind:'text', name:'missing.json', text:JSON.stringify(raw)})
+  const handlers = createCardHandlers({...source.files, str:String})
+  assert.deepEqual((await handlers.listCardExportPacks({path:card.path})).packs.map(({id, available, required}) => [id, available, required]),
+    [[keep.id, true, false], [config.id, true, true], [ghost, false, false]])
+  const entries = await exportedEntries(await source.files.exportCardFile(card.path, {omitPackIds:[config.id, ghost]}))
+  const ext = JSON.parse(entries.get('card.json')).data.extensions.dsh_tavern
+  assert.deepEqual(ext.assetBindings.boundPackIds, [keep.id])
+  assert.equal(ext.modConfigPackId, undefined)
+  assert.equal(JSON.parse(entries.get('dsh.json')).dependencies, undefined)
+  await assert.rejects(source.files.exportCardFile(card.path, {omitPackIds:[config.id]}), error => error.message.includes(ghost) && /找不到要随卡导出的素材包/.test(error.message))
 })
 
 test('a world book mislabeled as card.json is rejected before attached packs are written', async t => {
@@ -607,6 +665,34 @@ test('撤回 puts the card and the packs it replaced back; only the latest updat
 })
 
 
+
+// Single-copy card update: takes the incoming card and keeps local extension blocks the incoming file omits.
+test('an update takes the incoming card and keeps local extension blocks the new file omits', async t => {
+  const { files, fileResources, cardPreparation, readCardWorkspace } = await library(t)
+  const [kept, config] = ['1', '4'].map(n => n.repeat(8) + '-' + n.repeat(4) + '-4' + n.repeat(3) + '-8' + n.repeat(3) + '-' + n.repeat(12))
+  const card = (name, extra = {}) => ({ kind: 'text', name: 'card.json', text: JSON.stringify({ spec: 'chara_card_v3', data: { name, description: name, ...extra } }) })
+  const imported = await files.importCard(card('第一版', {
+    extensions: {
+      regex_scripts: [{ id: 'page', scriptName: 'page', findRegex: '<p>', replaceString: '旧页面' }],
+      local_block: { kept: true }
+    }
+  }))
+  const workspace = await readCardWorkspace(imported.path)
+  const own = { schemaVersion: 1, assetBindings: { boundPackIds: [kept, config] }, modConfigPackId: config,
+    stage: { enabled: true, widgets: true, defaultSkin: 'crt' } }
+  await fileResources.writeWorking(imported.path, JSON.stringify(cardPreparation.update({ kind: 'card', card: workspace, patch: {}, rawOperations: [{ op: 'set', path: '/data/extensions/dsh_tavern', value: own }] }).card))
+
+  // A new version with updated content and no DSH settings / local_block: incoming content wins, omitted local extensions stay.
+  await files.replaceCard(imported.path, { payload: card('第二版', {
+    extensions: { regex_scripts: [{ id: 'page', scriptName: 'page', findRegex: '<p>', replaceString: '新页面' }] }
+  }) })
+  const data = (await fileResources.readCard(imported.path)).raw.data
+  assert.equal(data.name, '第二版')
+  assert.equal(data.description, '第二版')
+  assert.equal(data.extensions.regex_scripts[0].replaceString, '新页面')
+  assert.deepEqual(data.extensions.local_block, { kept: true })
+  assert.deepEqual(data.extensions.dsh_tavern, own)
+})
 
 test('card replacement backs up bindings without embedding packs, even with legacy metadata', async t => {
   const {createAssetPackService} = await import('../tavern-plugin/packages/dsh-asset-library/src/pack-v2/service.js')

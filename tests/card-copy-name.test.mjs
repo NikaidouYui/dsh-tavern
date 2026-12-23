@@ -4,7 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import test from 'node:test'
-import { createFileResourceStore, normalizeResourcePath } from '../tavern-plugin/lib/domain/file-resources.js'
+import { createFileResourceStore } from '../tavern-plugin/lib/domain/file-resources.js'
+import { createDuplicateCard } from '../tavern-plugin/lib/domain/card-library-ops.js'
 import { projectCardSummary } from '../tavern-plugin/lib/domain/card-preparation.js'
 import { createCardOrganization } from '../tavern-plugin/lib/domain/card-organization.js'
 import { createProfileDataStore } from '../tavern-plugin/lib/profile-data-store.js'
@@ -15,12 +16,8 @@ test('duplicateCard numbers library labels without changing prompt names or ordi
   const fileResources = createFileResourceStore({ dataRoot: root })
   const raw = { spec: 'chara_card_v3', data: { name: 'Story Character', description: '{{char}}' } }
   const source = await fileResources.importCard({ name: 'different-file.json', text: JSON.stringify(raw) }, raw)
-  const host = await readFile(new URL('../tavern-plugin/lib/index.js', import.meta.url), 'utf8')
-  const implementation = host.slice(host.indexOf('  async function duplicateCard('), host.indexOf('  async function deleteCard('))
-  // the host's own helpers duplicateCard reads (index.js str, the card organization over the profile data store)
-  const str = vm.runInNewContext(host.slice(host.indexOf('  function str('), host.indexOf('  function sleep(')) + '\nstr')
   const cardOrganization = createCardOrganization(createProfileDataStore({ dataRoot: root }))
-  const duplicateCard = vm.runInNewContext(implementation + '\nduplicateCard', { fileResources, normalizeResourcePath, str, cardOrganization })
+  const duplicateCard = createDuplicateCard({ fileResources, cardOrganization })
   const client = await readFile(new URL('../tavern-plugin/src/client/features/card-library.js', import.meta.url), 'utf8')
   const display = vm.runInNewContext(client.split('function createCardLibraryFeatureModule')[0] + '\ncardLibraryDisplayName')
   const label = async cardPath => display({ ...projectCardSummary(await fileResources.readCard(cardPath)), path: cardPath })
@@ -33,7 +30,7 @@ test('duplicateCard numbers library labels without changing prompt names or ordi
   }
   await fileResources.remove(copies[0].path)
   assert.equal((await duplicateCard(source)).path, copies[0].path)
-  await writeFile(path.join(root, 'originals/cards/different-file (3).PNG'), 'occupied')
+  await writeFile(path.join(root, 'resources/cards/different-file (3).json'), JSON.stringify(raw))
   assert.equal((await duplicateCard(source)).path, 'cards/different-file (4).json')
   const renamed = await fileResources.rename(copies[1].path, 'renamed')
   assert.equal(await label(renamed.path), 'Story Character')

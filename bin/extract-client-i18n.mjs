@@ -182,7 +182,7 @@ function shouldSkipText(text) {
   return false
 }
 
-function analyzeFile(relPath, source) {
+function analyzeFile(relPath, source, referencedKeys) {
   let ast
   let isModule = false
   try {
@@ -196,6 +196,10 @@ function analyzeFile(relPath, source) {
 
   function walk(node, ancestors) {
     if (!node || typeof node !== 'object') return
+
+    if (referencedKeys && node.type === 'CallExpression' && isDshTavernTCall(node) && isStringLiteral(node.arguments[0])) {
+      referencedKeys.add(node.arguments[0].value)
+    }
 
     // 1. Fold string concatenation chains (`"a" + expr + "b"`)
     if (node.type === 'BinaryExpression' && node.operator === '+') {
@@ -348,23 +352,6 @@ async function listClientFiles() {
   return out
 }
 
-function needsGuard(relPath, source) {
-  if (relPath === 'main.js') return false
-  if (source.includes('typeof globalThis.__dshTavernT === "function"')) return false
-  return true
-}
-
-function insertGuard(source, isModule) {
-  const guard = isModule ? TAVERN_T_GUARD_ESM : TAVERN_T_GUARD_SCRIPT
-  // Keep leading shebang or `"use strict";` directive at top
-  const strictMatch = source.match(/^((?:\s*\/\/[^\n]*\n|\s*\/\*[\s\S]*?\*\/\s*)*)(['"]use strict['"];?\s*\n)/)
-  if (strictMatch) {
-    const idx = strictMatch[0].length
-    return source.slice(0, idx) + guard + source.slice(idx)
-  }
-  return guard + source
-}
-
 async function main() {
   const write = process.argv.includes('--write')
   const files = await listClientFiles()
@@ -463,7 +450,21 @@ async function main() {
   console.log(`Wrote ${zhLocalePath} (${sortedKeys.length} keys) and ${enLocalePath}`)
 }
 
-main().catch(err => {
+export async function missingClientKeys(zh) {
+  const missing = []
+  for (const file of await listClientFiles()) {
+    const source = await readFile(file.full, 'utf8')
+    if (!source.includes('__dshTavernT') && !source.includes('tavernT')) continue
+    const keys = new Set()
+    analyzeFile(file.rel, source, keys)
+    for (const key of keys) {
+      if (!Object.hasOwn(zh, key) || !zh[key]) missing.push(file.rel + ': ' + key)
+    }
+  }
+  return missing
+}
+
+if (import.meta.main) main().catch(err => {
   console.error(err)
   process.exitCode = 1
 })

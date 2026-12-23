@@ -42,10 +42,16 @@
 				if (!ownershipKnown) return Object.assign({}, view || {}, { tavernHelperScripts: [], tavernMvuRuntime: null });
 				return Object.assign({}, view || {}, { tavernScriptRuntimeMode: "viewer", tavernMvuRuntime: null });
 			}
+			function hasActiveXiaobaixTasks(view) {
+				const raw = view && view.tavernHelper && view.tavernHelper.xiaobaixTasks;
+				const tasks = Array.isArray(raw) ? raw : (raw && typeof raw === "object" && Array.isArray(raw.tasks) ? raw.tasks : null);
+				return Boolean(tasks && tasks.some(function (task) { return task && typeof task === "object" && task.disabled !== true; }));
+			}
 			function hasScriptRuntime(view) {
 				return Boolean(
 					(Array.isArray(view && view.tavernHelperScripts) && view.tavernHelperScripts.length > 0)
 					|| (view && view.tavernMvuRuntime && view.tavernMvuRuntime.owner === "official")
+					|| (view && view.tavernScriptRuntimeMode !== "viewer" && hasActiveXiaobaixTasks(view))
 				);
 			}
 			function releaseLease(previousLease) {
@@ -60,6 +66,7 @@
 			// CHAT_CHANGED owns chat-level initialization, including [InitVar].
 			// Keep its result tied to the lease, chat and sandbox document that ran it.
 			let chatInitialization = null;
+			let activationSequence = 0;
 			const chatInitDelays = [1500, 4000, 9000];
 			function clearChatInitTimer(state) {
 				if (state?.timer != null) hostWindow.clearTimeout(state.timer);
@@ -93,15 +100,21 @@
 				if (currentChatInitialization() !== state || delivery) return Promise.resolve();
 				if (state.work) return state.work;
 				const currentRuntime = runtime, context = input.view.tavernHelper;
+				const activation = state.activation;
 				state.phase = "running";
 				state.work = Promise.resolve().then(async function () {
 					if (currentChatInitialization() !== state) return;
 					// MVU ignores a repeat of the same chat ID. Reset it with an empty
 					// ID first so the retry applies the current chat's initial variables.
 					if (force) await currentRuntime.emit("CHAT_CHANGED", [""], context);
-					if (currentChatInitialization() === state) await currentRuntime.emit("CHAT_CHANGED", [state.chatId], context);
+					if (currentChatInitialization() === state) {
+						await currentRuntime.emit("CHAT_CHANGED", [state.chatId], context, undefined, undefined, activation);
+					}
 				}).then(function () {
-					if (currentChatInitialization() === state) state.phase = "ready";
+					if (currentChatInitialization() === state) {
+						state.phase = "ready";
+						if (state.activation === activation) state.activation = undefined;
+					}
 				}, function (error) {
 					if (currentChatInitialization() === state) {
 						state.phase = "failed";
@@ -272,7 +285,9 @@
 					let inspection = ownershipKnown && !active ? { scripts: [] } : currentRuntime.inspect();
 					const official = input.view?.tavernMvuRuntime?.owner === "official" && Boolean(input.view.chatId);
 					const initialization = currentChatInitialization(inspection);
-					if (initialization?.phase === "waiting") void announceChat(initialization).catch(function () {});
+					if (initialization?.phase === "waiting" || (initialization?.activation && initialization.phase === "ready")) {
+						void announceChat(initialization).catch(function () {});
+					}
 					else if (initialization) scheduleChatInitialization(initialization);
 					// InitVar and other CHAT_CHANGED writes must finish before the host reserves an MVU draft.
 					if (official && initialization?.phase !== "ready") {
@@ -286,8 +301,8 @@
 						if (result && result.active) releaseLease(currentLease);
 						return;
 					}
-					if (result && result.active) claimRetryCount = 0;
-					else if (pageVisible()) scheduleClaimRetry(currentLease);
+					if (result && (result.active || result.serverManaged)) claimRetryCount = 0;
+					else if (pageActive()) scheduleClaimRetry(currentLease);
 					if (!ownershipKnown || Boolean(result && result.active) !== active) {
 						ownershipKnown = true;
 						active = Boolean(result && result.active);
@@ -296,12 +311,21 @@
 					}
 						currentEvent = result && result.event;
 						leaseToken = String(result && result.leaseToken || "");
-                        const currentInspection = official && currentEvent ? currentRuntime.inspect() : null;
-                        const documentReady = !official || (currentInspection && initialization && currentChatInitialization(currentInspection) === initialization
-                            && initialization.phase === "ready" && tavernScriptRuntimeReady(currentInspection));
+                        const currentInspection = currentEvent ? currentRuntime.inspect() : null;
+                        const lifecycleReady = !currentEvent || currentEvent.name !== "CHAT_CREATED" || Boolean(initialization
+                            && initialization.chatId === String(input.view?.chatId || "")
+                            && initialization.phase === "ready"
+                            && currentChatInitialization(currentInspection) === initialization);
+                        const documentReady = lifecycleReady && (!official || (currentInspection && initialization && currentChatInitialization(currentInspection) === initialization
+                            && initialization.phase === "ready" && tavernScriptRuntimeReady(currentInspection)));
                         if (active && currentEvent && documentReady) {
                             delivery = { lease: currentLease, runtime: currentRuntime, event: currentEvent, token: leaseToken, diagnostics: diagnostics, phase: "starting", busy: false };
                             void deliverWork(delivery);
+                        } else if (active && currentEvent && currentEvent.name === "CHAT_CREATED") {
+                            // Ownership is ready but CHAT_CHANGED has not completed
+                            // yet. Keep the offered creation lease and retry after
+                            // the normal chat announcement finishes.
+                            scheduleClaimRetry(currentLease);
                         }
 				} catch (error) {
 					if (lease !== currentLease) return;
@@ -339,13 +363,33 @@
 				}
 				void claimWork();
 			}
+			function reactivateChat() {
+				if (!runtime || !active || !input) return Promise.resolve();
+				const state = chatInitialization;
+				if (!state || currentChatInitialization() !== state) return Promise.resolve();
+				// The runtime may stay alive while its session is in the background.
+				// Re-announce CHAT_CHANGED when that retained chat becomes current
+				// again so its chat_changed tasks rebuild listeners and instances.
+				if (!foreground || state.activation !== undefined) return Promise.resolve();
+				state.activation = ++activationSequence;
+				state.retries = 0;
+				clearChatInitTimer(state);
+				return announceChat(state).catch(function () {});
+			}
 			return Object.freeze({
 				sync: sync, dispose: dispose,
 				parseMvuMessage: function (message, baseline, lifecycleRevision) {
 					if (!runtime) throw new Error((globalThis.__dshTavernT?.("common.d62b4a33") ?? "人物卡脚本尚未运行"));
 					return runtime.parseMvuMessage(message, baseline, lifecycleRevision);
 				},
-                setForeground: function (value) { const changed = foreground !== value; foreground = value; if (runtime && runtime.setForeground) runtime.setForeground(value); if (changed && lease) void claimWork(); },
+                setForeground: function (value) {
+					const changed = foreground !== value;
+					foreground = value;
+					if (!value && chatInitialization) chatInitialization.activation = undefined;
+					if (runtime && runtime.setForeground) runtime.setForeground(value);
+					if (changed && lease) void claimWork();
+				},
+				reactivate: reactivateChat,
 				retryMvuLoad: function () { return Boolean(runtime && active && runtime.retryMvuLoad()); },
 				triggerButton: function (scriptId, name) {
 					if (!runtime || !ownershipKnown) return Promise.reject(new Error((globalThis.__dshTavernT?.("scriptExecution.e218d796") ?? "人物卡脚本尚未加载完成")));
@@ -428,6 +472,34 @@
                         || view.settleStatus === "running" || record.execution.inspect().busy;
                 });
             }
+			function syncVirtualDom(record) {
+				if (typeof syncStVirtualDomState !== "function") return;
+				const target = record || current;
+				const sid = target ? target.sessionId : "";
+				const generating = Boolean(sid && (target.foregroundRunning || sessions.list.getSnapshot().byId?.[sid]?.running === true));
+				const view = target && target.viewState && target.viewState.phase === "ready" ? (target.viewState.view || {}) : null;
+				const helper = view && view.tavernHelper && typeof view.tavernHelper === "object" ? view.tavernHelper : null;
+				const character = (helper && helper.character) || (view && view.character) || undefined;
+				const userAvatar = (helper && helper.userAvatar !== undefined ? helper.userAvatar : undefined)
+					?? (view && view.userAvatar !== undefined ? view.userAvatar : undefined);
+				const invokeRpc = options.rpc || rpc;
+				syncStVirtualDomState({
+					generating: generating,
+					character: character,
+					userAvatar: userAvatar,
+					onStopGeneration: sid ? function () {
+						Promise.resolve(invokeRpc("interruptTurn", {}, sid)).catch(function () {});
+						Promise.resolve(invokeRpc("stopAllTavernHelperGeneration", {}, sid)).catch(function () {});
+					} : null,
+					onStartNewChat: sid ? function () {
+						if (typeof options.executeSlash === "function") {
+							Promise.resolve(options.executeSlash("/newchat", sid)).catch(function () {});
+						} else if (hostWindow && typeof hostWindow.dispatchEvent === "function" && typeof hostWindow.CustomEvent === "function") {
+							hostWindow.dispatchEvent(new hostWindow.CustomEvent("dsh-tavern-st-start-new-chat", { detail: { sessionId: sid } }));
+						}
+					} : null
+				}, { window: hostWindow, document: hostWindow && hostWindow.document });
+			}
 			function syncView(record) {
 				if (records.get(record.sessionId) !== record) return;
 				if (current === record && transition.getSnapshot()) return;
@@ -439,8 +511,16 @@
 						retire(record);
 						return;
 					}
+					if (
+						(view.tavernRuntimePolicy?.stCompat === true || view.tavernHelper?.stCompat === true)
+						&& hostWindow && hostWindow.__dshStCompat && hostWindow.__dshStCompat.lwb
+						&& typeof hostWindow.__dshStCompat.lwb.ensureHostInstalled === "function"
+					) {
+						try { hostWindow.__dshStCompat.lwb.ensureHostInstalled(hostWindow); } catch (_) {}
+					}
 					record.execution.sync(record.sessionId, view);
 					record.templatePanel.sync(record.sessionId, view);
+					if (current === record) syncVirtualDom(record);
 				}
 				retire(record);
 			}
@@ -485,6 +565,7 @@
                     const visible = tavernMainSessionId(sessions) === sessionId;
                     if (current?.execution.setForeground) current.execution.setForeground(visible);
                     if (current && !visible) current.templatePanel.close();
+                    syncVirtualDom(current);
                     return;
                 }
 				const previous = current;
@@ -494,6 +575,7 @@
 				hostWindow.__dshTavernSelectedSessionId = sessionId;
 				current = sessionId ? records.get(sessionId) || createRecord(sessionId) : null;
                 if (current && current.execution.setForeground) current.execution.setForeground(tavernMainSessionId(sessions) === sessionId);
+				if (current && typeof current.execution.reactivate === "function") void current.execution.reactivate();
 				if (previous) {
 					// Do not retire from a cached idle view: the settlement-start
 					// notification may still be in flight when navigation happens.
@@ -509,6 +591,10 @@
 						record.fresh = true;
 						syncView(record);
 					});
+				}
+				syncVirtualDom(current);
+				if (previous && current && previous.sessionId !== current.sessionId && typeof notifyStVirtualDomNewChat === "function") {
+					notifyStVirtualDomNewChat({ sessionId: current.sessionId, previousSessionId: previous.sessionId }, { window: hostWindow, document: hostWindow && hostWindow.document });
 				}
 				publish();
 			}
@@ -529,6 +615,7 @@
 				hostWindow.__dshTavernSelectedSessionId = "";
 				retention.clear();
 				records.forEach(release);
+				syncVirtualDom(null);
 				publish();
 			}
 			function triggerButton(sessionId, scriptId, name) {
@@ -589,21 +676,94 @@
 			});
 		}
 
+		const EMPTY_SCRIPT_OWNER_SNAPSHOT = Object.freeze({ sessionId: null, buttons: [], loadState: null });
+		const EMPTY_ST_EXTENSION_ITEMS = Object.freeze([]);
+		const EMPTY_SCRIPT_OWNER_SUBSCRIBE = function () { return function () {}; };
+		const EMPTY_SCRIPT_OWNER_GET_SNAPSHOT = function () { return EMPTY_SCRIPT_OWNER_SNAPSHOT; };
+		const EMPTY_ST_EXTENSION_GET_SNAPSHOT = function () { return EMPTY_ST_EXTENSION_ITEMS; };
+		const activeScriptOwnerListeners = new Set();
+		let activeScriptOwner = null;
+		function setActiveTavernScriptOwner(owner) {
+			const next = owner || null;
+			if (activeScriptOwner === next) return;
+			activeScriptOwner = next;
+			activeScriptOwnerListeners.forEach(function (listener) { listener(); });
+		}
+		function clearActiveTavernScriptOwner(owner) {
+			if (owner && activeScriptOwner !== owner) return;
+			setActiveTavernScriptOwner(null);
+		}
+		function useActiveTavernScriptOwner() {
+			return React.useSyncExternalStore(
+				function (listener) {
+					activeScriptOwnerListeners.add(listener);
+					return function () { activeScriptOwnerListeners.delete(listener); };
+				},
+				function () { return activeScriptOwner; },
+				function () { return activeScriptOwner; }
+			);
+		}
+
 		function TavernScriptButtonMenu({ owner, sessionId }) {
-			const { sessionId: activeSessionId, buttons } = React.useSyncExternalStore(owner.subscribe, owner.getSnapshot, owner.getSnapshot);
+			const sharedOwner = useActiveTavernScriptOwner();
+			const activeOwner = owner || sharedOwner;
+			const { sessionId: activeSessionId, buttons } = React.useSyncExternalStore(
+				activeOwner ? activeOwner.subscribe : EMPTY_SCRIPT_OWNER_SUBSCRIBE,
+				activeOwner ? activeOwner.getSnapshot : EMPTY_SCRIPT_OWNER_GET_SNAPSHOT,
+				activeOwner ? activeOwner.getSnapshot : EMPTY_SCRIPT_OWNER_GET_SNAPSHOT
+			);
+			const extensionItems = React.useSyncExternalStore(
+				typeof subscribeStExtensionsMenuItems === "function" ? subscribeStExtensionsMenuItems : EMPTY_SCRIPT_OWNER_SUBSCRIBE,
+				typeof getStExtensionsMenuItems === "function" ? getStExtensionsMenuItems : EMPTY_ST_EXTENSION_GET_SNAPSHOT,
+				typeof getStExtensionsMenuItems === "function" ? getStExtensionsMenuItems : EMPTY_ST_EXTENSION_GET_SNAPSHOT
+			);
 			const trigger = React.useRef(null);
-			if (sessionId !== activeSessionId || !buttons.length) return null;
+			const activeButtons = activeOwner && sessionId === activeSessionId ? buttons : [];
+			const activeExtensions = activeOwner && sessionId === activeSessionId ? extensionItems : [];
+			if (!activeButtons.length && !activeExtensions.length) return null;
 			const h = React.createElement, label = (globalThis.__dshTavernT?.("common.7ff7a3c9") ?? "脚本按钮");
-			return h("div", { className: "ap-ui dsh-tavern-script-buttons", ref: trigger }, h(packUi.Popover, {
-				label, className: "dsh-tavern-script-menu", stopClicks: true,
-				trigger: ({ open, toggle }) => h(packUi.Button, { "aria-haspopup": "menu", "aria-expanded": open, onClick: toggle }, label),
-				content: close => buttons.map(({ scriptId, name }) => h(packUi.MenuItem, {
-					key: JSON.stringify([scriptId, name]), onClick: () => {
-						close();
-						trigger.current?.querySelector("button")?.focus({ preventScroll: true });
-						owner.triggerButton(sessionId, scriptId, name).catch(error => tavernErrorHub.report(name, error));
-					}
-				}, name))
+			const scriptIcon = h("svg", {
+				className: "dsh-tavern-choice-icon",
+				width: 14, height: 14, viewBox: "0 0 16 16", fill: "none",
+				stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round",
+				"aria-hidden": "true"
+			},
+				h("path", { d: "M3 4.5L6.5 8L3 11.5" }),
+				h("path", { d: "M8.25 11.5H13" }));
+			const chevronIcon = h("svg", {
+				className: "dsh-tavern-choice-chevron",
+				width: 12, height: 12, viewBox: "0 0 16 16", fill: "none",
+				stroke: "currentColor", strokeWidth: 1.75, strokeLinecap: "round", strokeLinejoin: "round",
+				"aria-hidden": "true"
+			}, h("path", { d: "M4 6.25L8 10.25l4-4" }));
+			return h("div", { className: "dsh-tavern-script-buttons", ref: trigger }, h(packUi.Popover, {
+				label, className: "dsh-tavern-script-menu", stopClicks: true, float: true,
+				trigger: ({ open, toggle }) => h("button", {
+					type: "button",
+					className: "dsh-tavern-choice-trigger",
+					"data-fork-action": "script-buttons",
+					"aria-haspopup": "menu",
+					"aria-expanded": open,
+					onClick: toggle
+				}, scriptIcon, h("span", null, label), chevronIcon),
+				content: close => [
+					...activeButtons.map(({ scriptId, name }) => h(packUi.MenuItem, {
+						key: "btn:" + JSON.stringify([scriptId, name]), onClick: () => {
+							close();
+							trigger.current?.querySelector("button")?.focus({ preventScroll: true });
+							activeOwner.triggerButton(sessionId, scriptId, name).catch(error => tavernErrorHub.report(name, error));
+						}
+					}, name)),
+					...activeExtensions.map(item => h(packUi.MenuItem, {
+						key: "ext:" + item.key, disabled: item.disabled, onClick: () => {
+							close();
+							trigger.current?.querySelector("button")?.focus({ preventScroll: true });
+							try { item.click(); } catch (error) { tavernErrorHub.report(item.label, error); }
+						}
+					}, item.icon ? h("i", { className: item.icon, "aria-hidden": "true", style: { marginRight: "6px" } })
+						: (item.iconSrc ? h("img", { src: item.iconSrc, alt: "", "aria-hidden": "true", style: { width: "14px", height: "14px", marginRight: "6px", objectFit: "contain" } }) : null),
+						item.label))
+				]
 			}));
 		}
 

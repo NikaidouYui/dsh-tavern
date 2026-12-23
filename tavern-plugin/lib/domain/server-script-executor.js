@@ -6,8 +6,10 @@ import { createRequire } from 'node:module'
 import { dirname } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { finished } from 'node:stream/promises'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isMobileRuntime } from './mobile-runtime.js'
+import { buildSandboxedWorkerSpawnOptions } from './sandbox-worker-exec.js'
+import { serveTemplateHistoryPipe } from './template-history-pipe.js'
 
 const require = createRequire(import.meta.url)
 const worker = fileURLToPath(new URL('./server-script-worker.js', import.meta.url))
@@ -18,15 +20,16 @@ const ALLOWED_METHODS = new Set([
   'getSession', 'hydrateTavernHelperMessages', 'getTavernHelperContext',
   'claimTavernScriptWork', 'startTavernScriptWork', 'getTavernScriptWorkState', 'heartbeatTavernScriptRuntime',
   'completeTavernHelperEvent', 'releaseTavernHelperRuntime',
-  'updateTavernHelperPrompts', 'updateTavernHelperVariables', 'updateTavernHelperMessages', 'createTavernHelperMessages',
-  'getTavernHelperWorldbook', 'replaceTavernHelperWorldbook', 'patchTavernHelperWorldbook', 'loadTavernWorldInfo',
+  'updateTavernHelperPrompts', 'updateTavernHelperVariables', 'updateTavernHelperMessages', 'createTavernHelperMessages', 'deleteTavernHelperMessages',
+  'getTavernHelperWorldbook', 'replaceTavernHelperWorldbook', 'patchTavernHelperWorldbook', 'createTavernHelperWorldbook', 'rebindTavernHelperWorldbooks', 'loadTavernWorldInfo',
   'generateTavernHelper', 'generateTavernHelperRaw', 'stopTavernHelperGeneration', 'stopAllTavernHelperGeneration',
-  'recordMvuRuntimeDiagnostic', 'recordTavernCompatibilityCalls', 'saveTavernExtensionSettings', 'saveTavernWorldInfo', 'saveTavernChatData',
+  'recordMvuRuntimeDiagnostic', 'recordTavernCompatibilityCalls', 'saveTavernExtensionSettings', 'saveTavernWorldInfo', 'saveTavernChatData', 'syncTavernCustomMacros',
   'getFullPromptTemplateState', 'releaseFullTemplateRuntime', 'heartbeatFullTemplateRuntime', 'claimFullTemplateWork', 'completeFullTemplateWork'
 ])
 const API_PREFIX = '/api/dsh-tavern/'
 const SCRIPT_ORIGIN = 'http://tavern.invalid'
-const ALLOWED_GET = /^\/api\/dsh-tavern\/(?:vendor\/|client-assets\/|remote-assets\/|plugin-assets\/|(?:static-assets|helper-history|session-resource)$)/
+const HELPER_HISTORY_PATH = API_PREFIX + 'helper-history'
+const ALLOWED_GET = /^\/api\/dsh-tavern\/(?:vendor\/|client-assets\/|remote-assets\/|plugin-assets\/|(?:static-assets|session-resource)$)/
 
 // Like a page, only the game being played runs: a runtime lives while a page
 // shows its game in the foreground or a settlement waits for it, and stops
@@ -49,8 +52,36 @@ function resolveEnvInt(name, fallback, min, max, unit = '') {
   return value
 }
 
+export async function isServerScriptSessionBusy(sessionId, {
+  dispatchStatus,
+  readState,
+  pendingMvuSettlement,
+  backgroundActivity,
+  foregroundRunning,
+  hasCardScripts
+} = {}) {
+  if (dispatchStatus?.(sessionId)?.busy === true) return true
+  const state = await Promise.resolve(readState?.(sessionId)).catch(() => null)
+  if (!state) return false
+  const officialMvu = Boolean(state.mvu?.enabled && state.mvu.owner === 'official')
+  if (officialMvu && state.mvu.openingInitialization?.status === 'pending') return true
+  const pendingMvu = pendingMvuSettlement?.(state)
+  if (pendingMvu?.hasSubmission && !pendingMvu.prepared) return true
+  const activity = backgroundActivity?.(state)
+  if (activity && activity.role === 'settlement'
+    && (activity.busy || activity.phase === 'pending' || activity.phase === 'running')) {
+    return true
+  }
+  if (foregroundRunning?.(sessionId) === true) {
+    if (officialMvu) return true
+    if (await Promise.resolve(hasCardScripts?.(state)).catch(() => false)) return true
+  }
+  return false
+}
+
 export function createServerScriptExecutor({
   handle,
+  readHistory,
   subscribeSignals,
   busy = () => false,
   lingerMs,
@@ -68,12 +99,12 @@ export function createServerScriptExecutor({
   if (!Number.isInteger(heapMb) || heapMb < 128 || heapMb > 4096) throw new RangeError('DSH_TAVERN_SCRIPT_HEAP_MB 必须是 128 到 4096 之间的整数（MB）')
   const resolvedLingerMs = lingerMs !== undefined
     ? Number(lingerMs)
-    : resolveEnvInt('DSH_TAVERN_SCRIPT_LINGER_MS', isMobileRuntime() ? 2 * 60 * 1000 : 5 * 60 * 1000, 1000, 60 * 60 * 1000, '（毫秒）')
+    : resolveEnvInt('DSH_TAVERN_SCRIPT_LINGER_MS', isMobileRuntime() ? 90 * 1000 : 3 * 60 * 1000, 1000, 60 * 60 * 1000, '（毫秒）')
   if (!Number.isFinite(resolvedLingerMs) || resolvedLingerMs <= 0) throw new RangeError('lingerMs 必须是正数')
   const resolvedReapIntervalMs = reapIntervalMs !== undefined ? Number(reapIntervalMs) : Math.max(1000, Math.floor(resolvedLingerMs / 3))
   const resolvedMaxSessions = maxSessions !== undefined
     ? Number(maxSessions)
-    : resolveEnvInt('DSH_TAVERN_SCRIPT_MAX_SESSIONS', isMobileRuntime() ? 1 : 4, 1, 16)
+    : resolveEnvInt('DSH_TAVERN_SCRIPT_MAX_SESSIONS', isMobileRuntime() ? 1 : 2, 1, 16)
   if (!Number.isInteger(resolvedMaxSessions) || resolvedMaxSessions < 1 || resolvedMaxSessions > 16) {
     throw new RangeError('DSH_TAVERN_SCRIPT_MAX_SESSIONS 必须是 1 到 16 之间的整数')
   }
@@ -129,6 +160,16 @@ export function createServerScriptExecutor({
     } finally { reaping = false }
   }, resolvedReapIntervalMs)
   reaper.unref?.()
+  async function readSessionHistory(record, token, from, to) {
+    const isActive = () => records.get(record.sessionId) === record
+    try {
+      if (readHistory && isActive()) {
+        const result = await readHistory(record.sessionId, token, from, to)
+        if (isActive()) return result
+      }
+    } catch {}
+    throw new Error('History unavailable; refresh the session')
+  }
   async function answer(record, message) {
     const reply = data => { if (record.child.connected) record.child.send({ type: 'fetch-result', id: message.id, ...data }, () => {}) }
     try {
@@ -136,6 +177,17 @@ export function createServerScriptExecutor({
       const { pathname } = url
       // SillyTavern feature probe served outside /api/dsh-tavern.
       if (url.origin === SCRIPT_ORIGIN && pathname === '/version' && message.method === 'GET') { reply({ status: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ pkgVersion: '1.12.14' })) }); return }
+      if (url.origin === SCRIPT_ORIGIN && pathname === HELPER_HISTORY_PATH && message.method === 'GET') {
+        const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' }
+        const { searchParams: query } = url
+        try {
+          const result = await readSessionHistory(record, query.get('cap'), Number(query.get('from') ?? NaN), Number(query.get('to') ?? NaN))
+          reply({ status: 200, headers, body: Buffer.from(JSON.stringify(result)) })
+        } catch (error) {
+          reply({ status: 403, headers, body: Buffer.from(JSON.stringify({ error: error.message })) })
+        }
+        return
+      }
       const allowed = message.method === 'POST' ? pathname.startsWith(API_PREFIX) && ALLOWED_METHODS.has(pathname.slice(API_PREFIX.length))
         : message.method === 'GET' && ALLOWED_GET.test(pathname)
       if (url.origin !== SCRIPT_ORIGIN || !allowed) {
@@ -179,15 +231,25 @@ export function createServerScriptExecutor({
   }
   function startChild(id, demandedAt) {
     const modules = dirname(dirname(require.resolve('jsdom/package.json')))
+    const jsdomEntry = pathToFileURL(require.resolve('jsdom')).href
     const plugin = fileURLToPath(new URL('../../', import.meta.url))
-    const permissionFlag = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission'
-    const child = spawn(worker, [], {
-      env: { NODE_ENV: 'production', ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) },
-      execArgv: ['--experimental-vm-modules', '--no-warnings', permissionFlag, '--allow-fs-read=' + plugin, '--allow-fs-read=' + modules, '--max-old-space-size=' + heapMb],
-      stdio: ['ignore', 'ignore', 'pipe', 'ipc'], serialization: 'advanced', windowsHide: true
+    const { env, execArgv } = buildSandboxedWorkerSpawnOptions({
+      baseDirs: [plugin],
+      moduleDirs: [modules],
+      heapMb,
+      extraExecArgv: ['--experimental-vm-modules', '--no-warnings'],
+    })
+    const child = spawn(worker, [jsdomEntry], {
+      env,
+      execArgv,
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc', readHistory ? 'pipe' : 'ignore'], serialization: 'advanced', windowsHide: true
     })
     const record = { sessionId: id, child, demandedAt: Math.max(demandedAt, now()), stderr: '', stopSignals: () => {}, startTimer: null }
     records.set(id, record)
+    if (child.stdio?.[4]) {
+      // Synchronous legacy Helper reads can only address this worker's save.
+      serveTemplateHistoryPipe(child.stdio[4], ({ token, messageId }) => readSessionHistory(record, token, messageId, messageId))
+    }
     starting.add(id)
     record.startTimer = setTimeout(() => finishStart(id, record), resolvedStartTimeoutMs)
     record.startTimer.unref?.()

@@ -1,8 +1,38 @@
 import { upgradeReferences, storyEventTurn } from './session-upgrade-references.js'
 import { replaceSessionSurface } from './session-surface-mutations.js'
-import { restoredSurfaceSeqs } from './surface-restoration.js'
+import { restoreSurface, restoredSurfaceSeqs } from './surface-restoration.js'
 import { sessionEventAt, sessionEvents, surfaceReplacementRange, withSurfaceEditTurn } from './session-events.js'
 import { randomUUID } from 'node:crypto'
+
+export function surfaceNodesAt(events, boundary) {
+  const nodes = []
+  for (const event of events) {
+    if (event.seq > boundary) break
+    if (event.surfaceOp === 'append') nodes.push(event.seq)
+    else if (event.surfaceOp?.op === 'replace') {
+      const { start, end } = surfaceReplacementRange(event.surfaceOp)
+      const first = nodes.indexOf(start), last = nodes.indexOf(end)
+      if (first < 0 || last < first) throw new Error('玩法成员对话的历史替换范围无效')
+      nodes.splice(first, last - first + 1, event.seq)
+    }
+  }
+  return nodes
+}
+
+// A game can return to a saved branch whose messages a later rewind replaced.
+// A cutoff on today's surface cannot bring those messages back. Replay the saved
+// prefix only when there has been a replacement since that checkpoint.
+export function resumeGameConversation(session, boundary, agent) {
+  const events = sessionEvents(session)
+  if (sessionEventAt(session, boundary)?.type !== 'turn/end') throw new Error('存档引用的玩法成员对话边界已不可用')
+  let index = events.length - 1
+  while (index >= 0 && events[index].seq > boundary && events[index].surfaceOp?.op !== 'replace') index--
+  if (index < 0 || events[index].seq <= boundary) return rewindBackgroundSurface(session, boundary, agent)
+  const target = surfaceNodesAt(events, boundary)
+  const current = session.surface.nodes
+  if (target.every((seq, i) => seq === current[i])) return rewindBackgroundSurface(session, boundary, agent)
+  withSurfaceEditTurn(session, agent, () => restoreSurface(session, target))
+}
 
 export function rewindBackgroundSurface(session, boundary, agent, formatVersion = 4) {
   if (!Number.isSafeInteger(boundary)) return 0

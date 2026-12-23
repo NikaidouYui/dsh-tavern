@@ -1,3 +1,4 @@
+import { generateSchema } from './mvu-schema.generated.js'
 import { promptSection } from './prompt-section.js'
 import { openingSettlementContext } from './settlement-turn.js'
 import { keyForms } from './encoded-keys.js'
@@ -5,8 +6,19 @@ import { createBackgroundTaskFrame } from './agent-input-frame.js'
 import { variableDiagnosticSummary } from './mvu-diagnostics.js'
 import { normalizeBackgroundTasks } from './tavern-settings.js'
 import { resolveRuntimeMacroText } from './runtime-content-projection.js'
-import { createMvuWriteGate, operationPointers, pathsOverlap, pointerSegments, variablesPointer } from './mvu-write-gate.js'
+import { createMvuWriteGate, operationPointers, pathsOverlap, pointerSegments, segmentMvuOperations, variablesPointer } from './mvu-write-gate.js'
 import { clampMvuSubmissionOperationsWithReport } from './narrative-damper.js'
+import { formatSettlementDebugDirective, normalizeDebugDirective } from './debug-prefix.js'
+import {
+  createSeededRandom,
+  getHybridMode,
+  isCodeOwnedPath,
+  normalizeMvuClassification,
+  pruneSchemaForSettlement,
+  pruneVariablesForSettlement
+} from './mvu-classification.js'
+import { compileMergedMvuDerivedGraph, extractDerivedOnlyClassification, mergeDerivedAutoClassification } from './mvu-derived-graph.js'
+import { isMvuPathRevealed, normalizeMvuVisibility } from './mvu-visibility.js'
 
 // Prompt prose source. Keys are stable; interpolation arguments are data.
 export const PROMPT_PROSE = Object.freeze({
@@ -33,7 +45,7 @@ const operationSchema = {
   properties: {
     op: { type: 'string', enum: ['replace', 'insert', 'add', 'delta', 'remove', 'move'] },
     path: { type: 'string' },
-    valueJson: { type: 'string', description: 'replace/insert/add/delta 必填：实际值的 JSON 编码字符串。例如数字编码为 999995，布尔编码为 false，对象编码为 {"名称":"长剑"}；字符串值须包含 JSON 双引号。delta 必须编码有限数字。remove/move 不需要此字段。' },
+    valueJson: { type: 'string', description: 'replace/insert/add/delta 必填：实际值的 JSON 编码字符串。例如数字写 "999995"，布尔写 "false"，对象写 "{\\"名称\\":\\"长剑\\"}"，文本值须包含 JSON 双引号（如 "\\"城市街道\\""）。delta 必须编码有限数字。remove/move 不需要此字段。' },
     from: { type: 'string', description: '仅 move 必填：来源绝对路径。' }
   },
   required: ['op', 'path']
@@ -47,7 +59,7 @@ export const MVU_SUBMIT_UPDATE_TOOL = Object.freeze({
   description: [
     '提交本轮正文确认的变量变化，以返回的实际执行校验结果为准。变量通过本工具提交，不在回复中输出 XML 变量协议；人物卡中的变量含义、更新条件和校验规则仍须遵守。',
     '所有写入值使用 valueJson 提交 JSON 编码字符串，不使用 value；对象必须编码完整对象，数字不能用布尔值代替。',
-    '最多提交三次。若 ok=false 且 segmented=true：kept 里的改动已经留下，不要再交；只重交 rejected 里改好的几条（对照 current、allowed、reason），放弃它们就提交空 operations。',
+    '最多提交三次。若 ok=false 且 segmented=true：kept 中的改动会随补交一起执行，请按 rejected 的顺序重交修正后的改动（对照 current、allowed、reason），放弃它们就提交空 operations。',
     '若 ok=false、retryable=true 且没有 segmented：整批修改未保存，读取 error、failures 和 runtimeDiagnostics，根据 currentVariables 与变量结构修正完整 operations 后重试；这时提交空 operations 等于放弃这些变化，所以先修好失败项再提交。不要原样反复提交。',
     '返回 ok=true 或 retryable=false 后停止调用本工具，不能重复执行已成功的变量更新，也不能绕过人物卡校验。'
   ].join('\n'),
@@ -78,13 +90,34 @@ function object(value) {
 }
 
 function sameValue(left, right) {
-  return JSON.stringify(left) === JSON.stringify(right)
+  if (left === right) return true
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {
+    return typeof left === 'number' && typeof right === 'number' && Number.isNaN(left) && Number.isNaN(right)
+  }
+  const leftArray = Array.isArray(left)
+  if (leftArray !== Array.isArray(right)) return false
+  if (leftArray) {
+    if (left.length !== right.length) return false
+    for (let i = 0; i < left.length; i++) if (!sameValue(left[i], right[i])) return false
+    return true
+  }
+  let leftDefined = 0
+  for (const key in left) {
+    if (!Object.prototype.hasOwnProperty.call(left, key) || left[key] === undefined) continue
+    leftDefined++
+    if (!Object.prototype.hasOwnProperty.call(right, key) || !sameValue(left[key], right[key])) return false
+  }
+  let rightDefined = 0
+  for (const key in right) {
+    if (Object.prototype.hasOwnProperty.call(right, key) && right[key] !== undefined) rightDefined++
+  }
+  return leftDefined === rightDefined
 }
 
 // Prompt-only projection. Never strip the authoritative Frame or the runtime's
 // validation/persistence data. MVU's display/delta roots are derived mirrors;
 // its schema is sent once in the dedicated structure section instead.
-function promptVariables(value) {
+function promptVariables(value, classification = null) {
   const variables = clone(object(value))
   if (variables.stat_data !== null && typeof variables.stat_data === 'object' && !Array.isArray(variables.stat_data)) {
     delete variables.schema
@@ -92,7 +125,7 @@ function promptVariables(value) {
     delete variables.delta_data
     withoutMetadataKeys(variables.stat_data)
   }
-  return variables
+  return classification ? pruneVariablesForSettlement(variables, classification) : variables
 }
 
 // MVU reads `$meta` (strictSet, extensible, templates) into the schema and the
@@ -149,13 +182,17 @@ function withoutMetadataKeys(value) {
   }
 }
 
-function retryPromptState(variables, initialSchema) {
-  const schema = object(variables && variables.schema)
+function retryPromptState(variables, initialSchema, classification = null) {
+  const rawSchema = object(variables && variables.schema)
+  const schema = classification && Object.keys(rawSchema).length > 0 ? pruneSchemaForSettlement(rawSchema, classification) : rawSchema
+  const baseInitialSchema = classification && Object.keys(object(initialSchema)).length > 0
+    ? pruneSchemaForSettlement(initialSchema, classification)
+    : initialSchema
   return {
-    currentVariables: promptVariables(variables),
+    currentVariables: promptVariables(variables, classification),
     // Initial schema is already in context. If validation produced a new one,
     // retain it for correction rather than silently applying the old contract.
-    ...(Object.keys(schema).length > 0 && !sameValue(schema, initialSchema) ? { variableSchema: clone(schema) } : {})
+    ...(Object.keys(schema).length > 0 && !sameValue(schema, baseInitialSchema) ? { variableSchema: clone(schema) } : {})
   }
 }
 
@@ -181,17 +218,20 @@ function segmentedRejection(audit) {
   return { kept: audit.segments.filter(segment => segment.id !== 'side' && segment.id !== 'rules' && !segment.failures.length).flatMap(segment => segment.operations), rejected: failing }
 }
 
+const MAX_SEGMENT_REJECTION_ROWS = 40
+
 // What goes back for each rejected operation: what it sent, the value now, what is allowed and why; nothing else of the state.
 function rejectionRows(segments, baseline) {
   return segments.flatMap(segment => segment.operations.map(operation => {
     const failure = segment.failures.find(item => item.operation === operation.op && item.path === operation.path)
       || segment.failures.find(item => operationPointers(operation).some(pointer => pathsOverlap(item.path, pointer)))
     const current = valueAtPointer(baseline, variablesPointer(operation.path))
-    return { path: operation.path, op: operation.op, ...(Object.hasOwn(operation, 'value') ? { submitted: clone(operation.value) } : {}),
+    return { path: operation.path, op: operation.op, ...(operation.op === 'move' ? { from: operation.from } : {}),
+      ...(Object.hasOwn(operation, 'value') ? { submitted: clone(operation.value) } : {}),
       ...(current.exists ? { current: clone(current.value) } : {}), ...(failure?.allowed ? { allowed: failure.allowed } : {}),
       reason: failure ? failure.message : '同一段里的另一条改动没通过，这一条和它一起退回',
       ...(failure?.existingKeys ? { existingKeys: failure.existingKeys } : {}) }
-  })).slice(0, 40)
+  }))
 }
 
 function pointerSegment(value) {
@@ -206,16 +246,30 @@ function displayValue(value) {
 }
 
 function diffValues(before, after, path = '', result = []) {
-  if (sameValue(before, after) || result.length >= 200) return result
+  if (before === after || result.length >= 200) return result
   const beforeObject = before !== null && typeof before === 'object'
   const afterObject = after !== null && typeof after === 'object'
   if (beforeObject && afterObject && Array.isArray(before) === Array.isArray(after)) {
-    const keys = new Set(Array.isArray(before)
-      ? Array.from({ length: Math.max(before.length, after.length) }, function (_value, index) { return String(index) })
-      : Object.keys(before).concat(Object.keys(after)))
-    for (const key of keys) diffValues(before[key], after[key], path + '/' + pointerSegment(key), result)
+    if (Array.isArray(before)) {
+      const length = Math.max(before.length, after.length)
+      for (let i = 0; i < length && result.length < 200; i++) {
+        diffValues(before[i], after[i], path + '/' + i, result)
+      }
+      return result
+    }
+    for (const key in before) {
+      if (result.length >= 200) break
+      if (!Object.prototype.hasOwnProperty.call(before, key)) continue
+      diffValues(before[key], after[key], path + '/' + pointerSegment(key), result)
+    }
+    for (const key in after) {
+      if (result.length >= 200) break
+      if (!Object.prototype.hasOwnProperty.call(after, key) || Object.prototype.hasOwnProperty.call(before, key)) continue
+      diffValues(undefined, after[key], path + '/' + pointerSegment(key), result)
+    }
     return result
   }
+  if (typeof before === 'number' && typeof after === 'number' && Number.isNaN(before) && Number.isNaN(after)) return result
   result.push({
     operation: before === undefined ? 'insert' : (after === undefined ? 'delete' : 'set'),
     path: path || '/',
@@ -306,10 +360,12 @@ function shenghaoEventCommits(before, after, operation, target) {
  * and values outside the card's declared limits. */
 // `operations` are the background's, `ruleOperations` the rule tools' (written ahead of them, one segment). The gate's
 // segments say which of the background's operations failed; a failure outside them (the card's own scripts) fails the batch.
-function auditMvuSettlement(before, after, operations, gate, target, ruleOperations, unchanged) {
+function auditMvuSettlement(before, after, operations, gate, target, ruleOperations, unchanged, { forceBypass = false } = {}) {
   const allChanges = diffValues(before, after)
   const claimed = new Set()
-  const checked = gate.check({ source: 'settlement', before, after, operations, ruleOperations })
+  const checked = forceBypass
+    ? { failures: [], segments: [], side: { warnings: [] } }
+    : gate.check({ source: 'settlement', before, after, operations, ruleOperations })
   const failures = [...checked.failures]
   for (const operation of [...ruleOperations, ...operations]) {
     const eventCommits = shenghaoEventCommits(before, after, operation, target)
@@ -384,52 +440,169 @@ export function extractMvuStoryText(value, { allowEmpty = false } = {}) {
   return text
 }
 
-function normalizeOperation(raw, index) {
+function assertFiniteJsonValue(value, label, path) {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error(label + '（' + path + '）的 valueJson 不是有效 JSON：数字必须有限')
+    return value
+  }
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    for (const item of value) assertFiniteJsonValue(item, label, path)
+    return value
+  }
+  if (typeof value === 'object') {
+    for (const item of Object.values(value)) {
+      if (item !== undefined) assertFiniteJsonValue(item, label, path)
+    }
+    return value
+  }
+  throw new Error(label + '（' + path + '）的 valueJson 必须是 JSON 编码字符串（例如数字写 "12"、布尔写 "false"、文本写 "\\"城市街道\\""）')
+}
+
+const MAX_EXTRA_QUOTE_LAYERS = 3
+const FINITE_JSON_NUMBER_RE = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/
+
+function parseJsonStringLayer(text) {
+  if (typeof text !== 'string' || text.length < 2 || text[0] !== '"' || text[text.length - 1] !== '"') {
+    return { ok: false, value: text }
+  }
+  try {
+    const parsed = JSON.parse(text)
+    if (typeof parsed === 'string') return { ok: true, value: parsed }
+  } catch { /* Not a JSON-encoded string literal; keep legitimate quoted prose intact. */ }
+  return { ok: false, value: text }
+}
+
+// Persistent background sessions can fall into a positive-feedback loop where the model
+// double- or triple-encodes valueJson strings (e.g. "\"清晨 约06:00\"", "\"\""). Unwrap
+// up to MAX_EXTRA_QUOTE_LAYERS nested JSON string literals without touching normal prose
+// that contains interior or unmatched quotes.
+function unwrapExtraJsonStringLayers(text, maxLayers = MAX_EXTRA_QUOTE_LAYERS) {
+  let current = text
+  let layers = 0
+  while (layers < maxLayers) {
+    const next = parseJsonStringLayer(current)
+    if (!next.ok) break
+    current = next.value
+    layers++
+  }
+  return { value: current, layers, hasMoreLayers: parseJsonStringLayer(current).ok }
+}
+
+function parseFiniteNumericString(text) {
+  if (typeof text !== 'string' || !FINITE_JSON_NUMBER_RE.test(text)) return { ok: false, nonFinite: false }
+  const number = Number(text)
+  if (!Number.isFinite(number)) return { ok: false, nonFinite: true }
+  return { ok: true, value: number }
+}
+
+// A numeric field receiving a string from valueJson already carries 1 extra quote layer on
+// top of any nested JSON string layers unwrapped earlier. Accept 1..MAX_EXTRA_QUOTE_LAYERS
+// total extra quote layers; reject deeper nesting or non-numeric content with an explicit hint.
+function coerceQuotedFiniteNumber(text, priorLayers = 0, hasMoreLayers = false) {
+  if (hasMoreLayers || priorLayers + 1 > MAX_EXTRA_QUOTE_LAYERS) {
+    return { ok: false, nonFinite: false, hasExtraQuotes: true }
+  }
+  const parsed = parseFiniteNumericString(text)
+  if (parsed.ok) return { ok: true, value: parsed.value, extraLayers: priorLayers + 1 }
+  return { ok: false, nonFinite: parsed.nonFinite, hasExtraQuotes: priorLayers > 0 }
+}
+
+function normalizeOperationWithMeta(raw, index) {
   const operation = object(raw)
   const op = str(operation.op).trim().toLowerCase()
   const label = '变量操作 #' + (index + 1)
   if (!['replace', 'insert', 'add', 'delta', 'remove', 'move'].includes(op)) throw new Error(label + ' 的 op 不受支持')
   const normalized = { op, path: assertPointer(operation.path, label + ' path') }
+  const meta = { fromValueJson: false, unwrappedQuoteLayers: 0, hasMoreQuoteLayers: false, elementMetas: null }
   if (op === 'move') {
     normalized.from = assertPointer(operation.from, label + ' from')
-    return normalized
+    return { operation: normalized, meta }
   }
-  if (op === 'remove') return normalized
+  if (op === 'remove') return { operation: normalized, meta }
   let value
   if (Object.hasOwn(operation, 'valueJson')) {
-    if (Object.hasOwn(operation, 'value')) throw new Error(label + ' 不得同时提交 valueJson 和 value')
-    if (typeof operation.valueJson !== 'string') throw new Error(label + ' 的 valueJson 必须是 JSON 编码字符串')
-    try {
-      value = JSON.parse(operation.valueJson, (_key, item) => {
-        if (typeof item === 'number' && !Number.isFinite(item)) throw new RangeError('数字必须有限')
-        return item
-      })
-    } catch (error) {
-      // Models often send a text value bare (得意 for "得意"). Text that starts like neither JSON
-      // nor a number can only mean that text; a broken object, list or number still goes back.
-      const bare = operation.valueJson.trim()
-      // A bare 51/100 is no JSON and no number: it can only be the text of a "current/cap" meter.
-      if (error instanceof RangeError || !bare || (/^[[{"\d+\-.]/.test(bare) && !/^-?\d+\/-?\d+$/.test(bare))) {
-        // Name the path and the cause so the retry fixes this operation, not guesses. A broken object or list says
-        // where it broke (11-25: three retries sent the same extra closing brace after a quote-only hint).
-        const at = /position (\d+)/.exec(String(error?.message))?.[1]
-        const cause = error instanceof RangeError ? error.message
-          : /^[[{]/.test(bare) ? '第 ' + (at === undefined ? '?' : Number(at) + 1) + ' 个字符处解析失败' + (at === undefined ? '' : '（前后：「' + operation.valueJson.slice(Math.max(0, at - 20), Number(at) + 20) + '」）') + '；对象和列表的 {} [] 要成对，不要多出或漏掉括号，键和文本值都带双引号'
-          : '无法解析；文本值须带 JSON 双引号，例如 "城市街道"'
-        throw new Error(label + '（' + normalized.path + '）的 valueJson 不是有效 JSON：' + cause)
+    if (Object.hasOwn(operation, 'value')) throw new Error(label + '（' + normalized.path + '）不得同时提交 valueJson 和 value')
+    if (typeof operation.valueJson === 'string') {
+      meta.fromValueJson = true
+      try {
+        value = JSON.parse(operation.valueJson, (_key, item) => {
+          if (typeof item === 'number' && !Number.isFinite(item)) throw new RangeError('数字必须有限')
+          return item
+        })
+      } catch (error) {
+        // Models often send a text value bare (得意 for "得意"). Text that starts like neither JSON
+        // nor a number can only mean that text; a broken object, list or number still goes back.
+        const bare = operation.valueJson.trim()
+        // A bare 51/100 is no JSON and no number: it can only be the text of a "current/cap" meter.
+        if (error instanceof RangeError || !bare || (/^[[{"\d+\-.]/.test(bare) && !/^-?\d+\/-?\d+$/.test(bare))) {
+          // Name the path and the cause so the retry fixes this operation, not guesses. A broken object or list says
+          // where it broke (11-25: three retries sent the same extra closing brace after a quote-only hint).
+          const at = /position (\d+)/.exec(String(error?.message))?.[1]
+          const cause = error instanceof RangeError ? error.message
+            : /^[[{]/.test(bare) ? '第 ' + (at === undefined ? '?' : Number(at) + 1) + ' 个字符处解析失败' + (at === undefined ? '' : '（前后：「' + operation.valueJson.slice(Math.max(0, at - 20), Number(at) + 20) + '」）') + '；对象和列表的 {} [] 要成对，不要多出或漏掉括号，键和文本值都带双引号'
+            : '无法解析；文本值须带 JSON 双引号，例如 "城市街道"'
+          throw new Error(label + '（' + normalized.path + '）的 valueJson 不是有效 JSON：' + cause)
+        }
+        value = bare
       }
-      value = bare
+      if (typeof value === 'string') {
+        const unwrapped = unwrapExtraJsonStringLayers(value)
+        value = unwrapped.value
+        meta.unwrappedQuoteLayers = unwrapped.layers
+        meta.hasMoreQuoteLayers = unwrapped.hasMoreLayers
+        if (op !== 'delta' && unwrapped.hasMoreLayers) {
+          throw new Error(label + '（' + normalized.path + '）的 valueJson 检测到过多外层引号（多重 JSON 编码）；文本值只需一层 JSON 双引号，例如 "城市街道"')
+        }
+      } else if (Array.isArray(value)) {
+        meta.elementMetas = value.map((item, itemIndex) => {
+          if (typeof item !== 'string') return null
+          const unwrapped = unwrapExtraJsonStringLayers(item)
+          if (unwrapped.hasMoreLayers) {
+            throw new Error(label + '（' + normalized.path + '）的列表元素检测到过多外层引号（多重 JSON 编码）；文本值只需一层 JSON 双引号，例如 "城市街道"')
+          }
+          value[itemIndex] = unwrapped.value
+          return { fromValueJson: true, unwrappedQuoteLayers: unwrapped.layers, hasMoreQuoteLayers: false }
+        })
+      }
+    } else {
+      // Models sometimes pass bare JSON values (e.g. 12, false, {...}) instead of a JSON-encoded string.
+      value = assertFiniteJsonValue(operation.valueJson, label, normalized.path)
     }
   } else {
     // Pending deliveries and older in-flight callers already store decoded values.
-    if (!Object.hasOwn(operation, 'value')) throw new Error(label + ' 缺少 valueJson（旧格式 value）')
+    if (!Object.hasOwn(operation, 'value')) throw new Error(label + '（' + normalized.path + '）缺少 valueJson（旧格式 value）')
     value = operation.value
   }
-  if (op === 'delta' && (typeof value !== 'number' || !Number.isFinite(value))) {
-    throw new Error(label + ' 的 delta value 必须是有限数字')
+  if (op === 'delta') {
+    if (typeof value === 'string' && meta.fromValueJson) {
+      const numeric = coerceQuotedFiniteNumber(value, meta.unwrappedQuoteLayers, meta.hasMoreQuoteLayers)
+      if (numeric.ok) {
+        value = numeric.value
+      } else if (numeric.hasExtraQuotes) {
+        throw new Error(label + '（' + normalized.path + '）的 delta value 必须是有限数字（检测到多余外层引号/多重 JSON 编码；数字不带引号，valueJson 直接写如 "3"）')
+      }
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new Error(label + '（' + normalized.path + '）的 delta value 必须是有限数字')
+    }
   }
   normalized.value = clone(value)
-  return normalized
+  return { operation: normalized, meta }
+}
+
+function collectNormalizedOperations(rawOperations) {
+  const operations = []
+  const errors = []
+  for (const [index, raw] of rawOperations.entries()) {
+    try {
+      const { operation, meta } = normalizeOperationWithMeta(raw, index)
+      operations.push({ index, operation, meta })
+    } catch (error) {
+      errors.push(error.message)
+    }
+  }
+  return { operations, errors }
 }
 
 /** Validate and normalize the single tool submission before any runtime effect. */
@@ -437,8 +610,10 @@ export function normalizeMvuToolSubmission(value) {
   const input = object(value)
   if (!Array.isArray(input.operations)) throw new Error('mvu_submit_update 缺少 operations 数组')
   // Older callers may still include `analysis`; it is intentionally ignored.
+  const { operations, errors } = collectNormalizedOperations(input.operations)
+  if (errors.length) throw new Error(errors.join('\n'))
   return {
-    operations: input.operations.map(normalizeOperation)
+    operations: operations.map(item => item.operation)
   }
 }
 
@@ -453,14 +628,30 @@ function assertProviderPointer(pointer, label) {
   if (segments.some(segment => forbidden.has(segment))) throw new Error(label + ' 不能访问 MVU schema、元数据或原型路径')
 }
 
+function normalizeMvuProviderSubmissionWithMeta(value) {
+  const input = object(value)
+  if (!Array.isArray(input.operations)) throw new Error('mvu_submit_update 缺少 operations 数组')
+  const { operations: parsed, errors } = collectNormalizedOperations(input.operations)
+  if (errors.length) throw new Error(errors.join('\n'))
+  const pathErrors = []
+  for (const [index, item] of parsed.entries()) {
+    try {
+      assertProviderPointer(item.operation.path, '变量操作 #' + (index + 1) + ' path')
+      if (item.operation.op === 'move') assertProviderPointer(item.operation.from, '变量操作 #' + (index + 1) + ' from')
+    } catch (error) {
+      pathErrors.push(error.message)
+    }
+  }
+  if (pathErrors.length) throw new Error(pathErrors.join('\n'))
+  return {
+    submission: { operations: parsed.map(item => item.operation) },
+    metas: parsed.map(item => item.meta)
+  }
+}
+
 /** Provider patches have a narrower path contract than persisted legacy submissions. */
 export function normalizeMvuProviderSubmission(value) {
-  const submission = normalizeMvuToolSubmission(value)
-  for (const [index, operation] of submission.operations.entries()) {
-    assertProviderPointer(operation.path, '变量操作 #' + (index + 1) + ' path')
-    if (operation.op === 'move') assertProviderPointer(operation.from, '变量操作 #' + (index + 1) + ' from')
-  }
-  return submission
+  return normalizeMvuProviderSubmissionWithMeta(value).submission
 }
 
 function valueKind(value) {
@@ -472,7 +663,7 @@ const SCHEMA_KINDS = { string: '文本', number: '数字', boolean: '布尔值' 
 // number, and MVU turns text sent to a number field into Number(text) (NaN for 12%).
 // Let the agent fix it and retry. The stored value is the type (MVU regenerates its
 // schema from the values); the schema only speaks where no value is stored yet.
-function assertMvuValueKinds(operations, variables) {
+function assertMvuValueKinds(operations, variables, indices = null, metas = null) {
   const root = object(variables)
   const elementKind = list => {
     const kinds = [...new Set(list.map(valueKind))]
@@ -494,34 +685,61 @@ function assertMvuValueKinds(operations, variables) {
     }
     return SCHEMA_KINDS[node.type] || null
   }
-  const hint = (before, value) => before === '文本' && typeof value === 'number' ? '文本值要带 JSON 双引号，valueJson 写 ' + JSON.stringify(String(value))
-    : before === '数字' && typeof value === 'string' ? '数字不带引号也不带单位，valueJson 写数字本身，例如 12；正文没有给出数字就不改这一项'
+  const hint = (before, value, hasExtraQuotes = false) => before === '文本' && typeof value === 'number' ? '文本值要带 JSON 双引号，valueJson 写 ' + JSON.stringify(String(value))
+    : before === '数字' && typeof value === 'string'
+      ? (hasExtraQuotes ? '检测到多余外层引号（多重 JSON 编码）；' : '') + '数字不带引号也不带单位，valueJson 写 JSON 数字字符串（如 "12"）；正文没有给出数字就不改这一项'
     : '请按原类型提交（列表用 JSON 数组，元素与已有元素同形）'
-  const check = (index, path, before, value, element) => {
-    const after = valueKind(value)
-    if (before && before !== after) throw new Error('变量操作 #' + (index + 1) + ' 类型不一致：' + path + (element ? ' 的列表元素' : '') + ' 当前是' + before + '，提交的是' + after + '；' + hint(before, value))
+  const errors = []
+  const check = (index, path, before, value, element, meta = null, assign = null) => {
+    let candidate = value
+    let hasExtraQuotes = false
+    if (before === '数字' && typeof candidate === 'string' && meta?.fromValueJson) {
+      const numeric = coerceQuotedFiniteNumber(candidate, meta.unwrappedQuoteLayers || 0, Boolean(meta.hasMoreQuoteLayers))
+      if (numeric.ok) {
+        candidate = numeric.value
+        if (assign) assign(candidate)
+      } else {
+        hasExtraQuotes = numeric.hasExtraQuotes
+      }
+    }
+    const after = valueKind(candidate)
+    if (before && before !== after) errors.push('变量操作 #' + (index + 1) + ' 类型不一致：' + path + (element ? ' 的列表元素' : '') + ' 当前是' + before + '，提交的是' + after + '；' + hint(before, candidate, hasExtraQuotes))
   }
-  for (const [index, operation] of operations.entries()) {
+  for (const [pos, operation] of operations.entries()) {
+    const index = indices ? indices[pos] : pos
+    const meta = metas ? metas[pos] : null
     if (!['replace', 'insert', 'add'].includes(operation.op)) continue
     const keys = operation.path.split('/').slice(1).map(key => key.replace(/~1/g, '/').replace(/~0/g, '~'))
     const self = lookup(keys)
-    if (operation.op === 'replace' && self.found && self.target !== null) {
-      check(index, operation.path, valueKind(self.target), operation.value, false)
+    const parent = lookup(keys.slice(0, -1))
+    const isArrayElementWrite = parent.found && Array.isArray(parent.target) && (keys.at(-1) === '-' || /^\d+$/.test(keys.at(-1)))
+    // Inserting into a list: the new element matches its siblings.
+    if (operation.op !== 'replace' && isArrayElementWrite) {
+      check(index, operation.path, parent.target.length ? elementKind(parent.target) : schemaKind(keys), operation.value, true, meta, next => { operation.value = next })
+      continue
+    }
+    if (self.found && self.target !== null) {
+      check(index, operation.path, valueKind(self.target), operation.value, isArrayElementWrite, meta, next => { operation.value = next })
       // Elements of a list keep the shape of the existing ones (MVU infers the element schema).
-      if (Array.isArray(self.target) && Array.isArray(operation.value) && self.target.length) {
-        const kind = elementKind(self.target)
-        if (kind) for (const item of operation.value) check(index, operation.path, kind, item, true)
+      if (Array.isArray(self.target) && Array.isArray(operation.value)) {
+        const kind = self.target.length ? elementKind(self.target) : schemaKind([...keys, '-'])
+        if (kind) {
+          const beforeCount = errors.length
+          for (let itemIndex = 0; itemIndex < operation.value.length; itemIndex++) {
+            check(index, operation.path, kind, operation.value[itemIndex], true, meta?.elementMetas?.[itemIndex] || null, next => { operation.value[itemIndex] = next })
+            if (errors.length > beforeCount) break
+          }
+        }
       }
       continue
     }
-    // Inserting into a list: the new element matches its siblings.
-    const parent = lookup(keys.slice(0, -1))
-    if (parent.found && Array.isArray(parent.target) && (keys.at(-1) === '-' || /^\d+$/.test(keys.at(-1)))) {
-      check(index, operation.path, parent.target.length ? elementKind(parent.target) : schemaKind(keys), operation.value, true)
+    if (isArrayElementWrite) {
+      check(index, operation.path, parent.target.length ? elementKind(parent.target) : schemaKind(keys), operation.value, true, meta, next => { operation.value = next })
       continue
     }
-    if (!self.found || self.target === null) check(index, operation.path, schemaKind(keys), operation.value, false)
+    check(index, operation.path, schemaKind(keys), operation.value, false, meta, next => { operation.value = next })
   }
+  if (errors.length) throw new Error(errors.join('\n'))
 }
 
 function resolveMvuValueMacros(value, input) {
@@ -587,12 +805,36 @@ export function collectMvuHelperContext(messages, messageId) {
     .map(message => str(message.text).trim())].filter(Boolean)
 }
 
+function extractUnlistedForceClassification(mvuVisibility, statData = null) {
+  const rules = normalizeMvuVisibility(mvuVisibility)
+  if (!rules) return null
+  const out = {}
+  for (const [pattern, rule] of Object.entries(rules)) {
+    if (!rule || rule.mode !== 'unlisted') continue
+    if (statData && isMvuPathRevealed(rule, statData)) continue
+    out[pattern] = { llm: false, code: true }
+  }
+  return Object.keys(out).length ? out : null
+}
+
 export function createMvuBackgroundTaskFrame(input = {}) {
   const currentVariables = clone(object(input.currentVariables))
   const variableSchema = clone(object(input.variableSchema || currentVariables.schema))
+  const baseClassification = normalizeMvuClassification(input.variableClassification)
+  const variableClassification = Array.isArray(input.mvuControllers) && input.mvuControllers.length
+    ? mergeDerivedAutoClassification(baseClassification, input.mvuControllers)
+    : baseClassification
+  const derivedClassification = extractDerivedOnlyClassification(variableClassification, input.mvuControllers)
+  const unlistedForceClassification = extractUnlistedForceClassification(input.mvuVisibility, currentVariables.stat_data)
+  const forceHiddenClassification = (derivedClassification || unlistedForceClassification)
+    ? { ...(unlistedForceClassification || {}), ...(derivedClassification || {}) }
+    : null
   const storyText = extractMvuStoryText(input.storyText)
   const messageId = Number(input.messageId)
   const swipeId = Number(input.swipeId)
+  const normalizedDebug = normalizeDebugDirective(input.debugDirective)
+  const debugInstruction = normalizedDebug?.instruction || ''
+  const forceBypass = input.forceBypass === true || normalizedDebug?.forceBypass === true
   if (!Number.isInteger(messageId) || messageId < 0) throw new Error('变量结算 messageId 无效')
   if (!Number.isInteger(swipeId) || swipeId < 0) throw new Error('变量结算 swipeId 无效')
   return createBackgroundTaskFrame({
@@ -609,8 +851,15 @@ export function createMvuBackgroundTaskFrame(input = {}) {
     },
     foregroundOutput: { storyText },
     authoritativeState: { currentVariables, variableSchema, variableLimits: Array.isArray(input.variableLimits) ? clone(input.variableLimits) : [],
+      ...(variableClassification ? { variableClassification: clone(variableClassification) } : {}),
+      ...(derivedClassification ? { derivedClassification: clone(derivedClassification) } : {}),
+      ...(forceHiddenClassification ? { forceHiddenClassification: clone(forceHiddenClassification) } : {}),
       // The write gate's words for the prompt (the card's limits and the rules' constraints), from the same gate that checks.
-      variableRules: createMvuWriteGate({ limits: Array.isArray(input.variableLimits) ? input.variableLimits : [], constraints: input.variableConstraints || null }).describe() },
+      variableRules: createMvuWriteGate({
+        limits: Array.isArray(input.variableLimits) ? input.variableLimits : [],
+        constraints: input.variableConstraints || null,
+        classification: forceBypass ? forceHiddenClassification : variableClassification
+      }).describe() },
     taskRules: {
       updateRules: Array.isArray(input.updateRules) ? input.updateRules.map(str).filter(Boolean) : [],
       backgroundTasks: normalizeBackgroundTasks(input.backgroundTasks),
@@ -627,10 +876,94 @@ export function createMvuBackgroundTaskFrame(input = {}) {
       ownedPaths: (input.backfillTools || []).flatMap(tool => Array.isArray(tool.owns) ? tool.owns.map(str) : []),
       guides: Array.isArray(input.guides) ? input.guides.map(item => str(item?.text ?? item).trim()).filter(Boolean) : [],
       guidance: str(input.guidance).trim(),
+      ...(debugInstruction ? { debugDirective: debugInstruction } : {}),
+      ...(forceBypass ? { forceBypass: true } : {}),
       updateOnlyFromStory: true
     },
     outputContract: { tool: MVU_SUBMIT_UPDATE_TOOL_NAME, required: true, singleCommit: true, maxToolCalls: 3 }
   })
+}
+
+const DEFAULT_FALSE_SCHEMA_KEYS = new Set([
+  'extensible', 'recursiveExtensible', 'required', 'strictSet', 'strictTemplate', 'concatTemplateArray'
+])
+const SCHEMA_META_KEY_ORDER = [
+  'type', 'extensible', 'recursiveExtensible', 'required', 'strictSet', 'strictTemplate', 'concatTemplateArray', 'elementType', 'template'
+]
+const SCHEMA_SHORTHAND_LEGEND = 'Schema shorthand: omitted flags default to false; "T" = {"type":"T"}; $group:[{keys,schema}] = listed keys share one schema.'
+
+function canonicalizeJsonValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalizeJsonValue)
+  if (value === null || typeof value !== 'object') return value
+  const out = {}
+  for (const key of Object.keys(value).sort()) out[key] = canonicalizeJsonValue(value[key])
+  return out
+}
+
+/**
+ * Losslessly compact an MVU variable schema for prompt injection:
+ * - omits default-false boolean flags
+ * - shorthands single-key {"type":"X"} to "X"
+ * - groups homomorphic sibling properties under $group when it saves characters
+ * - sorts keys deterministically for Prompt Cache stability
+ */
+export function compactMvuSchema(node) {
+  if (node === null || typeof node !== 'object' || Array.isArray(node)) return node
+  const keys = Object.keys(node)
+  if (keys.length === 0) return {}
+  const out = {}
+  const extraKeys = keys.filter(key => !SCHEMA_META_KEY_ORDER.includes(key) && key !== 'properties' && key !== '$group').sort()
+  for (const key of [...SCHEMA_META_KEY_ORDER, ...extraKeys]) {
+    if (!Object.hasOwn(node, key) || node[key] === undefined) continue
+    const value = node[key]
+    if (DEFAULT_FALSE_SCHEMA_KEYS.has(key) && value === false) continue
+    if (key === 'elementType') out[key] = compactMvuSchema(value)
+    else if (key === 'template') out[key] = canonicalizeJsonValue(value)
+    else out[key] = value
+  }
+  if (node.properties && typeof node.properties === 'object' && !Array.isArray(node.properties)) {
+    const propKeys = Object.keys(node.properties).sort()
+    const compactedByKey = new Map()
+    const groupsBySignature = new Map()
+    for (const key of propKeys) {
+      const compacted = compactMvuSchema(node.properties[key])
+      compactedByKey.set(key, compacted)
+      const sig = JSON.stringify(compacted)
+      let bucket = groupsBySignature.get(sig)
+      if (!bucket) { bucket = { schema: compacted, sig, keys: [] }; groupsBySignature.set(sig, bucket) }
+      bucket.keys.push(key)
+    }
+    const groupedKeySet = new Set()
+    const groups = []
+    for (const bucket of groupsBySignature.values()) {
+      if (bucket.keys.length < 2) continue
+      const keyChars = bucket.keys.reduce((sum, key) => sum + JSON.stringify(key).length + 1, 0)
+      const ungroupedChars = keyChars + bucket.keys.length * (bucket.sig.length + 1)
+      const groupedChars = 22 + keyChars + bucket.sig.length
+      if (groupedChars < ungroupedChars) {
+        groups.push({ keys: bucket.keys, schema: bucket.schema })
+        for (const key of bucket.keys) groupedKeySet.add(key)
+      }
+    }
+    const remainingProps = {}
+    for (const key of propKeys) {
+      if (!groupedKeySet.has(key)) remainingProps[key] = compactedByKey.get(key)
+    }
+    if (Object.keys(remainingProps).length > 0) out.properties = remainingProps
+    if (groups.length > 0) {
+      groups.sort((a, b) => (a.keys[0] < b.keys[0] ? -1 : a.keys[0] > b.keys[0] ? 1 : 0))
+      out.$group = groups
+    }
+  }
+  const outKeys = Object.keys(out)
+  if (outKeys.length === 1 && outKeys[0] === 'type' && typeof out.type === 'string') return out.type
+  return out
+}
+
+export function formatMvuSchemaForPrompt(schema) {
+  const source = object(schema)
+  if (Object.keys(source).length === 0) return '{}'
+  return SCHEMA_SHORTHAND_LEGEND + '\n' + JSON.stringify(compactMvuSchema(source))
 }
 
 /** Stable, isolated input for one background provider request. */
@@ -640,6 +973,12 @@ export function projectMvuBackgroundRequest(frame) {
   const output = object(frame.foregroundOutput)
   const rules = object(frame.taskRules)
   const updateRules = Array.isArray(rules.updateRules) ? rules.updateRules : []
+  const forceBypass = rules.forceBypass === true
+  const classification = normalizeMvuClassification(state.variableClassification)
+  const forceHiddenClassification = normalizeMvuClassification(state.forceHiddenClassification || state.derivedClassification)
+  const projectionClassification = forceBypass ? forceHiddenClassification : classification
+  const projectedSchema = projectionClassification ? pruneSchemaForSettlement(state.variableSchema || {}, projectionClassification) : (state.variableSchema || {})
+  const projectedSnapshot = promptVariables(withToolOperations(state.currentVariables, toolOperationsOf(rules.toolResults || [])), projectionClassification)
   return {
     messages: [{
       id: frame.frameId + ':story',
@@ -651,11 +990,11 @@ export function projectMvuBackgroundRequest(frame) {
     // Stable schema and rules precede the per-turn snapshot so the shared background prefix stays cacheable.
     turnContext: promptSection('variable_state', [
       PROMPT_PROSE.p001,
-      JSON.stringify(state.variableSchema || {}),
+      formatMvuSchemaForPrompt(projectedSchema),
       ...(state.variableRules ? [promptSection('variable_limits', ['写入后不在范围内的那几条会退回重交，其余照常留下；写明自动收回的由程序按边界收回。', state.variableRules].join('\n'))] : []),
       ...(updateRules.length === 0 ? [] : [PROMPT_PROSE.p002, updateRules.join('\n\n')]),
       PROMPT_PROSE.p003,
-      JSON.stringify(promptVariables(withToolOperations(state.currentVariables, toolOperationsOf(rules.toolResults || [])))),
+      JSON.stringify(projectedSnapshot),
       ...(rules.toolResults?.length ? [promptSection('turn_tool_results', [
         '下面这些变量由正文里的工具算定，程序会原样写入；上面的当前变量快照已经是写入后的值。这些路径不用再提交（提交了也不会保存），正文里写到同一件事时也不要再记一次。',
         ...rules.toolResults.map(toolResultText)].join('\n'))] : []),
@@ -668,7 +1007,8 @@ export function projectMvuBackgroundRequest(frame) {
       ...(rules.guides?.length ? [PROMPT_PROSE.p006,
         PROMPT_PROSE.p007,
         ...rules.guides.map((text, index) => (index + 1) + '. ' + text)] : []),
-      ...(rules.guidance ? [PROMPT_PROSE.p008, str(rules.guidance)] : [])
+      ...(rules.guidance ? [PROMPT_PROSE.p008, str(rules.guidance)] : []),
+      ...(rules.debugDirective ? [formatSettlementDebugDirective(rules.debugDirective, { forceBypass })] : [])
     ].join('\n')),
     system: promptSection('variable_settlement', [
       PROMPT_PROSE.p011,
@@ -677,6 +1017,122 @@ export function projectMvuBackgroundRequest(frame) {
     ].join('\n')),
     tools: [...(rules.backfillTools || []), MVU_SUBMIT_UPDATE_TOOL]
   }
+}
+
+function applyOperationsToVariables(value, operations) {
+  if (!Array.isArray(operations) || !operations.length) return clone(object(value))
+  const variables = clone(object(value))
+  for (const operation of operations) {
+    if (!operation || !operation.path) continue
+    if (operation.op === 'move' && operation.from) {
+      const fromKeys = pointerSegments(variablesPointer(operation.from))
+      const toKeys = pointerSegments(variablesPointer(operation.path))
+      const found = valueAtPointer(variables, variablesPointer(operation.from))
+      if (!found.exists) continue
+      const moved = clone(found.value)
+      let fromParent = variables
+      for (const key of fromKeys.slice(0, -1)) fromParent = fromParent?.[key]
+      if (Array.isArray(fromParent)) fromParent.splice(Number(fromKeys.at(-1)), 1)
+      else if (fromParent && typeof fromParent === 'object') delete fromParent[fromKeys.at(-1)]
+      let toParent = variables
+      for (const key of toKeys.slice(0, -1)) toParent = toParent[key] = toParent[key] !== null && typeof toParent[key] === 'object' ? toParent[key] : {}
+      if (Array.isArray(toParent) && toKeys.at(-1) === '-') toParent.push(moved)
+      else toParent[toKeys.at(-1)] = moved
+      continue
+    }
+    const keys = pointerSegments(variablesPointer(operation.path))
+    if (!keys.length) continue
+    let parent = variables
+    for (const key of keys.slice(0, -1)) {
+      parent = parent[key] = parent[key] !== null && typeof parent[key] === 'object' ? parent[key] : {}
+    }
+    const last = keys.at(-1)
+    if (operation.op === 'remove') {
+      if (Array.isArray(parent) && /^\d+$/.test(last)) parent.splice(Number(last), 1)
+      else if (parent && typeof parent === 'object') delete parent[last]
+    } else if (operation.op === 'delta') {
+      const current = parent?.[last]
+      if (typeof current === 'number' && Number.isFinite(current) && typeof operation.value === 'number' && Number.isFinite(operation.value)) {
+        parent[last] = Number((current + operation.value).toPrecision(12))
+      } else if (typeof current === 'string' && /^-?\d+\/-?\d+$/.test(current) && typeof operation.value === 'number') {
+        const [cur, cap] = current.split('/').map(Number)
+        parent[last] = (cur + operation.value) + '/' + cap
+      }
+    } else if ((operation.op === 'add' || operation.op === 'insert') && Array.isArray(parent) && last === '-') {
+      parent.push(clone(operation.value))
+    } else {
+      parent[last] = clone(operation.value)
+    }
+  }
+  return variables
+}
+
+// An old closed schema may predate a controller's new top-level field.
+// Admit only that controller's explicit code-only add on the transaction copy.
+// MVU still applies and validates the value, and the saved retry baseline stays intact.
+function tickBaseline(baseline, controller, classification, operations) {
+  const schema = baseline?.schema
+  if (schema?.type !== 'object' || schema.extensible !== false) return baseline
+  let next = baseline
+  for (const op of operations) {
+    if (op.op !== 'add') continue
+    const segments = pointerSegments(op.path)
+    const key = segments[1]
+    if (segments.length !== 2 || !key || ['__proto__', 'constructor', 'prototype', '$meta', '*'].includes(key)
+      || Object.hasOwn(baseline.stat_data || {}, key) || Object.hasOwn(next.schema.properties || {}, key)) continue
+    const rule = controller.classification?.[op.path.slice('/stat_data'.length)]
+    if (rule?.code !== true || rule.llm !== false || !isCodeOwnedPath(classification, op.path)) continue
+    if (next === baseline) next = clone(baseline)
+    next.schema.properties ??= {}
+    next.schema.properties[key] = generateSchema({ [key]: clone(op.value) }).properties[key]
+  }
+  return next
+}
+
+function normalizeControllerOperations(raw) {
+  if (!raw) return { operations: [], signals: [] }
+  const ops = []
+  const signals = []
+  const pushOp = op => {
+    if (!op || typeof op !== 'object' || !op.op || !op.path) return
+    const normalized = { ...clone(op), path: variablesPointer(op.path) }
+    if (normalized.op === 'move' && normalized.from) normalized.from = variablesPointer(normalized.from)
+    ops.push(normalized)
+  }
+  if (Array.isArray(raw)) {
+    raw.forEach(pushOp)
+    return { operations: ops, signals }
+  }
+  if (typeof raw === 'object') {
+    if (Array.isArray(raw.operations)) raw.operations.forEach(pushOp)
+    if (Array.isArray(raw.patch)) raw.patch.forEach(pushOp)
+    if (raw.set && typeof raw.set === 'object' && !Array.isArray(raw.set)) {
+      for (const [k, v] of Object.entries(raw.set)) {
+        pushOp({ op: 'replace', path: k, value: v })
+      }
+    }
+    if (Array.isArray(raw.signals)) {
+      for (const item of raw.signals) {
+        if (item !== undefined && item !== null && item !== '') signals.push(clone(item))
+      }
+    }
+  }
+  return { operations: ops, signals }
+}
+
+function annotateChangesWithSource(changes, sourceMap) {
+  if (!sourceMap || !sourceMap.size || !Array.isArray(changes) || !changes.length) return changes
+  return changes.map(change => {
+    if (!change || typeof change !== 'object') return change
+    const pointer = variablesPointer(change.path)
+    let source = sourceMap.get(pointer)
+    if (!source) {
+      for (const [key, tag] of sourceMap.entries()) {
+        if (pathsOverlap(pointer, key)) { source = tag; break }
+      }
+    }
+    return source ? { ...change, source } : change
+  })
 }
 
 /** Own model/tool/runtime details behind one variable-settlement action. */
@@ -689,14 +1145,24 @@ export function createMvuSettlementModule(options = {}) {
   }
 
   function gateOf(input, frame) {
-    return createMvuWriteGate({ limits: frame.authoritativeState.variableLimits, ownedPaths: frame.taskRules.ownedPaths, constraints: input.variableConstraints || null })
+    return createMvuWriteGate({
+      limits: frame.authoritativeState.variableLimits,
+      ownedPaths: frame.taskRules.ownedPaths,
+      constraints: input.variableConstraints || null,
+      classification: frame.authoritativeState.variableClassification || null
+    })
   }
 
   // `kept`: the background's operations an earlier attempt of this settlement already passed (segmented validation). They run
-  // again with this submission from the same baseline, so the result equals saving them first; an operation of this
-  // submission that touches a kept path is ignored (a kept delta sent twice would add twice).
+  // again with this submission from the same baseline. A new dependency needs an explicitly ordered full batch.
   async function applySubmission(input, frame, submission, diagnosticId, backfill = {}, kept = []) {
+    const forceBypass = frame.taskRules.forceBypass === true
     const gate = gateOf(input, frame)
+    const classification = normalizeMvuClassification(frame.authoritativeState.variableClassification)
+    const derivedClassification = normalizeMvuClassification(frame.authoritativeState.derivedClassification)
+    const forceHiddenClassification = normalizeMvuClassification(frame.authoritativeState.forceHiddenClassification || frame.authoritativeState.derivedClassification)
+    const controllers = Array.isArray(input.mvuControllers) ? input.mvuControllers : []
+    const hasPipeline = Boolean(classification || derivedClassification || controllers.length > 0)
     const rows = toolRowsWith(input, frame.taskRules.toolResults, backfill)
     submission = resolveSubmissionPaths(submission, input.currentVariables)
     // The tools' values are the host's to write: the background's operations on those paths are dropped (its copy of
@@ -718,22 +1184,414 @@ export function createMvuSettlementModule(options = {}) {
         try { await options.diagnostics?.record(input.sessionId, { diagnosticId, operationId: input.operationId, chatId: input.chatId, branchId: input.branchId, messageId: input.messageId, swipeId: input.swipeId, stage: 'tool-paths-dropped', operations: dropped }) } catch { /* Diagnostics must not change settlement behaviour. */ }
       }
     }
-    let damper = null
-    if (input.narrativeDamperRuling) {
-      const clampedResult = clampMvuSubmissionOperationsWithReport(submission, input.currentVariables, input.narrativeDamperRuling)
-      submission = clampedResult.submission
-      damper = clampedResult.report
+    const writeStripClassification = forceBypass ? forceHiddenClassification : classification
+    if (writeStripClassification && submission.operations.length) {
+      const codeDropped = []
+      submission = { ...submission, operations: submission.operations.filter(operation => {
+        const hit = operationPointers(operation).some(pointer => isCodeOwnedPath(writeStripClassification, pointer))
+        if (hit) codeDropped.push(operation)
+        return !hit
+      }) }
+      if (codeDropped.length) {
+        try { await options.diagnostics?.record(input.sessionId, { diagnosticId, operationId: input.operationId, chatId: input.chatId, branchId: input.branchId, messageId: input.messageId, swipeId: input.swipeId, stage: forceBypass ? 'derived-paths-dropped' : 'code-owned-paths-dropped', operations: codeDropped }) } catch { /* Diagnostics must not change settlement behaviour. */ }
+      }
     }
-    const keptPointers = kept.flatMap(operationPointers)
-    const ignored = submission.operations.filter(operation => operationPointers(operation).some(pointer => keptPointers.some(item => pathsOverlap(pointer, item))))
-    // The host computes the numbers from the same baseline, including when replaying kept operations.
-    const prepared = gate.prepare([...kept, ...submission.operations.filter(operation => !ignored.includes(operation))],
-      withToolOperations(input.currentVariables, own))
-    submission = { ...submission, operations: prepared.operations }
-    // The durable copy holds the background's share only: a redelivery adds the tools' operations again, from the same records.
-    if (input.onSubmission) await input.onSubmission(clone(Object.keys(backfill).length ? { ...submission, toolBackfill: backfill } : submission))
-    const background = submission.operations
-    if (own.length) submission = { ...submission, operations: [...own, ...background] }
+    const baseAfterTools = withToolOperations(input.currentVariables, own)
+    const ignored = []
+    if (kept.length && submission.operations.length) {
+      const keptSet = new Set(kept)
+      const isRepeated = operation => kept.some(previous => previous.op === operation.op
+        && variablesPointer(previous.path) === variablesPointer(operation.path)
+        && (operation.op !== 'move' || variablesPointer(previous.from) === variablesPointer(operation.from))
+        && sameValue(previous.value, operation.value))
+      const newOperations = new Set(submission.operations.filter(operation => !isRepeated(operation)))
+      const conflict = segmentMvuOperations([...kept, ...submission.operations], baseAfterTools)
+        .find(segment => segment.operations.some(operation => keptSet.has(operation))
+          && segment.operations.some(operation => newOperations.has(operation)))
+      if (conflict) return { retryOrderConflict: conflict.operations.map(operation => operation.path), baseAfterTools }
+      ignored.push(...submission.operations.filter(operation => !newOperations.has(operation)))
+    }
+    const activeLlmOps = [...kept, ...submission.operations.filter(operation => !ignored.includes(operation))]
+    const explicitPaths = forceBypass ? [...new Set(activeLlmOps.flatMap(operationPointers))] : []
+    const isExplicitlyProtected = op => {
+      if (!explicitPaths.length) return false
+      return operationPointers(op).some(ptr => explicitPaths.some(explicit => pathsOverlap(ptr, explicit)))
+    }
+    const protectedDerivePaths = []
+    const protectedDeriveSet = new Set()
+
+    // Stage 1 Hybrid contract pre-check: reject Hybrid(split) whole-object replace/remove and Hybrid(additive) replace via segmentedRejection before Stage 2/3.
+    if (classification && !forceBypass && activeLlmOps.length) {
+      const contracts = gate.checkOperationContracts(activeLlmOps, { source: 'settlement', before: baseAfterTools })
+      if (contracts.failures.length) {
+        const audit = {
+          changes: [],
+          sideEffects: [],
+          failures: contracts.failures,
+          segments: [...contracts.segments, { id: 'side', operations: [], pointers: [], failures: [], warnings: [] }],
+          warnings: []
+        }
+        return {
+          applied: { rejected: true, retryable: true, diagnostics: [] },
+          after: clone(input.currentVariables),
+          audit,
+          rolledBack: true,
+          changes: [],
+          sideEffects: [],
+          status: 'error',
+          effect: null,
+          damper: null,
+          background: activeLlmOps,
+          ignored,
+          clamped: []
+        }
+      }
+    }
+
+    let damper = null
+    let background
+    let allRuleOps = own
+    let wireOperations
+    let baselineVariables = input.currentVariables
+    let preparedClamped = []
+    let preparedUnchanged = new Set()
+    let sourceMap = null
+    const narrativeSignals = []
+    const modulatedReport = []
+    let derivedGraphEval = null
+
+    if (!hasPipeline) {
+      // Fast path for legacy cards without classification or MVU controllers: 100% identical to original behaviour.
+      let damperSubmission = { ...submission, operations: activeLlmOps }
+      if (!forceBypass && input.narrativeDamperRuling) {
+        const clampedResult = clampMvuSubmissionOperationsWithReport(damperSubmission, input.currentVariables, input.narrativeDamperRuling)
+        damperSubmission = clampedResult.submission
+        damper = clampedResult.report
+      }
+      const prepared = forceBypass
+        ? { operations: damperSubmission.operations, clamped: [], unchanged: new Set() }
+        : gate.prepare(damperSubmission.operations, baseAfterTools)
+      background = prepared.operations
+      preparedClamped = prepared.clamped
+      preparedUnchanged = prepared.unchanged
+      if (input.onSubmission) await input.onSubmission(clone(Object.keys(backfill).length ? { operations: background, toolBackfill: backfill } : { operations: background }))
+      wireOperations = own.length ? [...own, ...background] : background
+    } else {
+      // Durable copy stores Stage 1 LLM operations before Stage 2/3 so deferred recovery replays Stage 2-4 deterministically from the same baseline.
+      const durableLlmOps = clone(activeLlmOps)
+      if (input.onSubmission) {
+        await input.onSubmission(clone(Object.keys(backfill).length ? { operations: durableLlmOps, toolBackfill: backfill } : { operations: durableLlmOps }))
+      }
+
+      sourceMap = new Map()
+      for (const op of own) for (const ptr of operationPointers(op)) sourceMap.set(ptr, 'tool')
+      for (const op of activeLlmOps) {
+        for (const ptr of operationPointers(op)) {
+          const mode = classification ? getHybridMode(classification, ptr) : null
+          sourceMap.set(ptr, mode === 'auto-default' ? 'hybrid-override' : 'llm')
+        }
+      }
+
+      const seededRandom = (ruleId = 'default') => createSeededRandom([
+        str(input.chatId || input.sessionId),
+        str(input.branchId || 'main'),
+        String(input.turn ?? 0),
+        str(ruleId)
+      ])
+      const toolTouched = new Set(own.flatMap(operationPointers))
+      const llmTouched = new Set(activeLlmOps.flatMap(operationPointers))
+      const isTouched = (set, targetPath) => {
+        const ptr = variablesPointer(targetPath)
+        for (const item of set) if (pathsOverlap(item, ptr)) return true
+        return false
+      }
+
+      let preparedLlm
+      let preparedAdditive
+      let preparedAutoDefaults
+      let workingVariables
+      const tickOps = []
+
+      if (forceBypass) {
+        // /force bypass: skip Stage 2 (modulate, damper, static $meta.limits clamp) and Stage 3 (tick).
+        preparedLlm = clone(activeLlmOps)
+        preparedAdditive = []
+        preparedAutoDefaults = []
+        preparedClamped = []
+        workingVariables = applyOperationsToVariables(baseAfterTools, preparedLlm)
+      } else {
+        // Stage 2a: Hybrid modulation, additive codeDelta composition, and auto-default injection.
+        let currentLlmOps = clone(activeLlmOps)
+        const codeDeltas = []
+        const autoDefaultCandidates = []
+        for (const controller of controllers) {
+          if (typeof controller?.modulate !== 'function') continue
+          try {
+            const out = await controller.modulate({
+              baseline: clone(object(input.currentVariables.stat_data)),
+              state: clone(object(baseAfterTools.stat_data)),
+              llmOperations: clone(currentLlmOps),
+              toolOperations: clone(own),
+              classification: clone(classification),
+              turn: input.turn,
+              chatId: input.chatId,
+              branchId: input.branchId,
+              storyText: frame.foregroundOutput.storyText,
+              seededRandom,
+              isToolTouched: p => isTouched(toolTouched, p),
+              isLlmTouched: p => isTouched(llmTouched, p),
+              getOperation: p => {
+                const ptr = variablesPointer(p)
+                return currentLlmOps.find(op => variablesPointer(op.path) === ptr) || null
+              },
+              getValue: p => valueAtPointer(baseAfterTools, variablesPointer(p)).value
+            })
+            if (out && typeof out === 'object') {
+              if (Array.isArray(out.operations)) {
+                const nextOps = out.operations.map(op => ({ ...clone(op), path: variablesPointer(op.path), ...(op.op === 'move' && op.from ? { from: variablesPointer(op.from) } : {}) }))
+                for (const op of nextOps) {
+                  const ptr = variablesPointer(op.path)
+                  const prev = currentLlmOps.find(item => variablesPointer(item.path) === ptr)
+                  if (!prev || !sameValue(prev, op)) sourceMap.set(ptr, 'hybrid-modulated')
+                }
+                currentLlmOps = nextOps
+              }
+              if (Array.isArray(out.codeDeltas)) {
+                for (const entry of out.codeDeltas) {
+                  if (entry && entry.path && typeof entry.delta === 'number' && Number.isFinite(entry.delta)) {
+                    codeDeltas.push({ path: variablesPointer(entry.path), delta: entry.delta })
+                  }
+                }
+              } else if (out.codeDeltas && typeof out.codeDeltas === 'object') {
+                for (const [k, delta] of Object.entries(out.codeDeltas)) {
+                  if (typeof delta === 'number' && Number.isFinite(delta)) codeDeltas.push({ path: variablesPointer(k), delta })
+                }
+              }
+              if (Array.isArray(out.autoDefaults)) {
+                for (const entry of out.autoDefaults) {
+                  if (entry && entry.path && Object.hasOwn(entry, 'value')) {
+                    autoDefaultCandidates.push({ op: entry.op || 'replace', path: variablesPointer(entry.path), value: clone(entry.value) })
+                  }
+                }
+              } else if (out.autoDefaults && typeof out.autoDefaults === 'object') {
+                for (const [k, val] of Object.entries(out.autoDefaults)) {
+                  autoDefaultCandidates.push({ op: 'replace', path: variablesPointer(k), value: clone(val) })
+                }
+              }
+              if (Array.isArray(out.modulated)) {
+                for (const item of out.modulated) {
+                  modulatedReport.push(clone(item))
+                  if (item?.path) sourceMap.set(variablesPointer(item.path), 'hybrid-modulated')
+                }
+              }
+              if (Array.isArray(out.signals)) {
+                for (const item of out.signals) if (item !== undefined && item !== null && item !== '') narrativeSignals.push(clone(item))
+              }
+            }
+          } catch (error) {
+            try { await options.diagnostics?.record(input.sessionId, { diagnosticId, operationId: input.operationId, chatId: input.chatId, branchId: input.branchId, messageId: input.messageId, swipeId: input.swipeId, stage: 'mvu-controller-error', controller: controller.owner + ':' + controller.name, hook: 'modulate', error: str(error?.message || error) }) } catch { /* ignore */ }
+            throw error
+          }
+        }
+
+        // Compose Hybrid(additive): baseline + toolDelta + codeDelta + llmDelta.
+        const additiveOps = []
+        if (codeDeltas.length) {
+          const groupedCode = new Map()
+          for (const item of codeDeltas) groupedCode.set(item.path, (groupedCode.get(item.path) || 0) + item.delta)
+          for (const [ptr, codeDelta] of groupedCode.entries()) {
+            let llmDelta = 0
+            const remaining = []
+            for (const op of currentLlmOps) {
+              if (op.op === 'delta' && variablesPointer(op.path) === ptr && typeof op.value === 'number') {
+                llmDelta += op.value
+              } else {
+                remaining.push(op)
+              }
+            }
+            currentLlmOps = remaining
+            const netDelta = Number((codeDelta + llmDelta).toPrecision(12))
+            sourceMap.set(ptr, 'hybrid-additive')
+            if (netDelta !== 0) additiveOps.push({ op: 'delta', path: ptr, value: netDelta })
+            else preparedUnchanged.add(ptr)
+          }
+        }
+
+        // Inject Hybrid(auto-default) only when neither tool nor LLM touched the path.
+        const autoDefaultOps = []
+        for (const candidate of autoDefaultCandidates) {
+          if (isTouched(toolTouched, candidate.path) || isTouched(llmTouched, candidate.path)) continue
+          autoDefaultOps.push(candidate)
+          sourceMap.set(candidate.path, 'hybrid-auto-default')
+        }
+
+        // Narrative damper on LLM operations (after business modulation, before static $meta.limits).
+        if (input.narrativeDamperRuling && currentLlmOps.length) {
+          const clampedResult = clampMvuSubmissionOperationsWithReport({ operations: currentLlmOps }, baseAfterTools, input.narrativeDamperRuling)
+          currentLlmOps = clampedResult.submission.operations
+          damper = clampedResult.report
+        }
+
+        // Static $meta.limits clamp on all Stage 2a operations against baseAfterTools.
+        const stage2aRaw = [...currentLlmOps, ...additiveOps, ...autoDefaultOps]
+        const prepared = gate.prepare(stage2aRaw, baseAfterTools)
+        preparedLlm = prepared.operations.slice(0, currentLlmOps.length)
+        preparedAdditive = prepared.operations.slice(currentLlmOps.length, currentLlmOps.length + additiveOps.length)
+        preparedAutoDefaults = prepared.operations.slice(currentLlmOps.length + additiveOps.length)
+        preparedClamped = prepared.clamped
+        for (const path of prepared.unchanged) preparedUnchanged.add(path)
+
+        workingVariables = applyOperationsToVariables(baseAfterTools, prepared.operations)
+
+        // Stage 2b: Code-owned Stateful Tick (deterministic, with seededRandom).
+        for (const controller of controllers) {
+          if (typeof controller?.tick !== 'function') continue
+          try {
+            const out = await controller.tick({
+              ...(input.playerAction && input.playerAction.owner === controller.owner ? { playerAction: clone(input.playerAction) } : {}),
+              baseline: clone(object(input.currentVariables.stat_data)),
+              state: clone(object(workingVariables.stat_data)),
+              llmOperations: clone(durableLlmOps),
+              toolOperations: clone(own),
+              appliedOperations: clone(prepared.operations),
+              classification: clone(classification),
+              turn: input.turn,
+              chatId: input.chatId,
+              branchId: input.branchId,
+              storyText: frame.foregroundOutput.storyText,
+              seededRandom
+            })
+            const normalized = normalizeControllerOperations(out)
+            for (const sig of normalized.signals) narrativeSignals.push(sig)
+            const effective = normalized.operations.filter(op => {
+              if (op.op !== 'replace') return true
+              const cur = valueAtPointer(workingVariables, op.path)
+              return !cur.exists || !sameValue(cur.value, op.value)
+            })
+            if (effective.length) {
+              baselineVariables = tickBaseline(baselineVariables, controller, classification, effective)
+              workingVariables = applyOperationsToVariables(workingVariables, effective)
+              for (const op of effective) {
+                tickOps.push(op)
+                for (const ptr of operationPointers(op)) sourceMap.set(ptr, 'code-tick')
+              }
+            }
+          } catch (error) {
+            try { await options.diagnostics?.record(input.sessionId, { diagnosticId, operationId: input.operationId, chatId: input.chatId, branchId: input.branchId, messageId: input.messageId, swipeId: input.swipeId, stage: 'mvu-controller-error', controller: controller.owner + ':' + controller.name, hook: 'tick', error: str(error?.message || error) }) } catch { /* ignore */ }
+            throw error
+          }
+        }
+      }
+
+      // Stage 3: Pure Derived Recomputation.
+      // Stage 3a: Declarative Derived DAG is the single source of truth for all derived paths —
+      // always evaluated in topological order (including under /force) from updated base variables.
+      const derivedOps = []
+      const mergedDerived = compileMergedMvuDerivedGraph(controllers, { classification })
+      if (mergedDerived.evaluators.length) {
+        derivedGraphEval = {
+          order: [...mergedDerived.order],
+          evaluatedNodes: [],
+          changedPaths: [],
+          skippedGuardPaths: []
+        }
+        for (const node of mergedDerived.evaluators) {
+          const targetPointer = variablesPointer(node.path)
+          const evalCtx = {
+            get: p => valueAtPointer(workingVariables, variablesPointer(p)).value,
+            has: p => valueAtPointer(workingVariables, variablesPointer(p)).exists,
+            getPrevious: p => valueAtPointer(input.currentVariables, variablesPointer(p)).value,
+            state: clone(object(workingVariables.stat_data)),
+            previousState: clone(object(input.currentVariables.stat_data)),
+            baseline: clone(object(input.currentVariables.stat_data)),
+            classification: clone(classification),
+            turn: input.turn,
+            chatId: input.chatId,
+            branchId: input.branchId,
+            seededRandom,
+            forceBypass,
+            explicitPaths: forceBypass ? [...explicitPaths] : []
+          }
+          try {
+            if (typeof node.when === 'function') {
+              const allowed = await node.when(evalCtx)
+              if (!allowed) {
+                derivedGraphEval.skippedGuardPaths.push(node.path)
+                continue
+              }
+            }
+            derivedGraphEval.evaluatedNodes.push(node.path)
+            const nextValue = await node.compute(evalCtx)
+            if (nextValue === undefined) continue
+            const cur = valueAtPointer(workingVariables, targetPointer)
+            if (cur.exists && sameValue(cur.value, nextValue)) continue
+            const op = { op: 'replace', path: targetPointer, value: clone(nextValue) }
+            workingVariables = applyOperationsToVariables(workingVariables, [op])
+            derivedOps.push(op)
+            sourceMap.set(targetPointer, 'code-derived')
+            derivedGraphEval.changedPaths.push(node.path)
+          } catch (error) {
+            try { await options.diagnostics?.record(input.sessionId, { diagnosticId, operationId: input.operationId, chatId: input.chatId, branchId: input.branchId, messageId: input.messageId, swipeId: input.swipeId, stage: 'mvu-controller-error', controller: (node.owner || '') + ':' + (node.controller || 'default'), hook: 'derived', path: node.path, error: str(error?.message || error) }) } catch { /* ignore */ }
+            throw error
+          }
+        }
+      }
+
+      // Stage 3b: Handwritten controller.derive(ctx) (runs after DAG for 100% backward compatibility).
+      for (const controller of controllers) {
+        if (typeof controller?.derive !== 'function') continue
+        try {
+          const out = await controller.derive({
+            baseline: clone(object(input.currentVariables.stat_data)),
+            state: clone(object(workingVariables.stat_data)),
+            classification: clone(classification),
+            turn: input.turn,
+            chatId: input.chatId,
+            branchId: input.branchId,
+            seededRandom,
+            ...(forceBypass ? { forceBypass: true, explicitPaths: [...explicitPaths] } : {})
+          })
+          const normalized = normalizeControllerOperations(out)
+          for (const sig of normalized.signals) narrativeSignals.push(sig)
+          const effective = normalized.operations.filter(op => {
+            if (op.op === 'replace') {
+              const cur = valueAtPointer(workingVariables, op.path)
+              if (cur.exists && sameValue(cur.value, op.value)) return false
+            }
+            if (forceBypass && isExplicitlyProtected(op)) {
+              for (const ptr of operationPointers(op)) {
+                if (!protectedDeriveSet.has(ptr)) {
+                  protectedDeriveSet.add(ptr)
+                  protectedDerivePaths.push(ptr)
+                }
+              }
+              return false
+            }
+            return true
+          })
+          if (effective.length) {
+            workingVariables = applyOperationsToVariables(workingVariables, effective)
+            for (const op of effective) {
+              derivedOps.push(op)
+              for (const ptr of operationPointers(op)) sourceMap.set(ptr, 'code-derived')
+            }
+          }
+        } catch (error) {
+          try { await options.diagnostics?.record(input.sessionId, { diagnosticId, operationId: input.operationId, chatId: input.chatId, branchId: input.branchId, messageId: input.messageId, swipeId: input.swipeId, stage: 'mvu-controller-error', controller: controller.owner + ':' + controller.name, hook: 'derive', error: str(error?.message || error) }) } catch { /* ignore */ }
+          throw error
+        }
+      }
+
+      if (forceBypass && protectedDerivePaths.length) {
+        try { await options.diagnostics?.record(input.sessionId, { diagnosticId, operationId: input.operationId, chatId: input.chatId, branchId: input.branchId, messageId: input.messageId, swipeId: input.swipeId, stage: 'force-bypass-derive-protected', explicitPaths, protectedDerivePaths }) } catch { /* Diagnostics must not change settlement behaviour. */ }
+      }
+
+      background = preparedLlm
+      const programOps = [...preparedAdditive, ...preparedAutoDefaults, ...tickOps, ...derivedOps]
+      allRuleOps = [...own, ...programOps]
+      wireOperations = [...own, ...preparedLlm, ...programOps]
+    }
+
     const applied = await options.runtime.settleMvuUpdate({
       compactResult: true,
       durable: Boolean(input.onSubmission), signal: input.signal,
@@ -741,18 +1599,18 @@ export function createMvuSettlementModule(options = {}) {
       chatId: input.chatId, branchId: input.branchId, basedOnRevision: input.basedOnRevision,
       sessionId: input.sessionId, messageId: input.messageId, swipeId: input.swipeId,
       expectedLifecycleRevision: input.expectedLifecycleRevision, diagnosticId,
-      baselineVariables: input.currentVariables,
+      baselineVariables,
       // Card constraints must see the same setup/Helper facts as the model, including durable retries.
       storyText: [...frame.taskRules.helperContext, frame.foregroundOutput.storyText].filter(Boolean).join('\n\n'),
-      command: formatMvuUpdateCommand(submission),
-      validate: ({ before, after }) => auditMvuSettlement(before, after, background, gate, input, own, prepared.unchanged)
+      command: formatMvuUpdateCommand({ operations: wireOperations }),
+      validate: ({ before, after }) => auditMvuSettlement(before, after, background, gate, input, allRuleOps, preparedUnchanged, { forceBypass })
     })
-    if (applied.deferred === true || applied.stale === true) return { applied, damper }
+    if (applied.deferred === true || applied.stale === true) return { applied, damper, forceBypass, protectedDerivePaths }
     const projected = applied.context?.messages?.[input.messageId]
     const after = clone(applied.variables || projected?.variables || {})
-    const audit = applied.validation || auditMvuSettlement(input.currentVariables, after, background, gate, input, own, prepared.unchanged)
+    const audit = applied.validation || auditMvuSettlement(input.currentVariables, after, background, gate, input, allRuleOps, preparedUnchanged, { forceBypass })
     const rolledBack = applied.rejected === true
-    const changes = rolledBack ? [] : audit.changes
+    const changes = rolledBack ? [] : (sourceMap ? annotateChangesWithSource(audit.changes, sourceMap) : audit.changes)
     const sideEffects = rolledBack ? [] : audit.sideEffects
     const status = audit.failures.length > 0
       ? (changes.length > 0 ? 'partial' : 'error')
@@ -760,10 +1618,10 @@ export function createMvuSettlementModule(options = {}) {
     if (audit.warnings?.length) {
       try { await options.diagnostics?.record(input.sessionId, { diagnosticId, operationId: input.operationId, chatId: input.chatId, branchId: input.branchId, messageId: input.messageId, swipeId: input.swipeId, stage: 'script-writes-out-of-limits', warnings: audit.warnings }) } catch { /* Diagnostics must not change settlement behaviour. */ }
     }
-    return { applied, after, audit, rolledBack, changes, sideEffects, status, effect: applied.effect, damper, background, ignored, clamped: prepared.clamped }
+    return { applied, after, audit, rolledBack, changes, sideEffects, status, effect: applied.effect, damper, background, ignored, clamped: preparedClamped, narrativeSignals, modulated: modulatedReport, forceBypass, protectedDerivePaths, derivedGraphEval }
   }
 
-  function pendingReceipt(applied, diagnosticId, damper = null) {
+  function pendingReceipt(applied, diagnosticId, damper = null, forceBypass = false) {
     const reasons = {
       'claim-timeout': '任务领取超时，变量操作已保存，等待重新投递；无需反复重载 MVU。',
       'runtime-busy': '执行器正在处理其他任务，变量操作已保存，等待空闲后继续。',
@@ -771,7 +1629,7 @@ export function createMvuSettlementModule(options = {}) {
       'delivery-interrupted': '任务投递中断，变量操作已保存，等待重新投递。'
     }
     const deferredReason = Object.hasOwn(reasons, applied.deferredReason) ? applied.deferredReason : 'runtime-not-ready'
-    return { version: 1, status: 'pending', deferredReason, summary: reasons[deferredReason], diagnosticId, changes: [], sideEffects: [], failures: [], ...(damper ? { damper } : {}) }
+    return { version: 1, status: 'pending', deferredReason, summary: reasons[deferredReason], diagnosticId, changes: [], sideEffects: [], failures: [], ...(forceBypass ? { forceBypass: true } : {}), ...(damper ? { damper } : {}) }
   }
 
   async function resumeVariables(input = {}) {
@@ -784,16 +1642,22 @@ export function createMvuSettlementModule(options = {}) {
       : outcome.damper
     if (outcome.applied.deferred === true) {
       return { frame, submission, variables: clone(input.currentVariables),
-        receipt: pendingReceipt(outcome.applied, diagnosticId, resolvedDamper) }
+        receipt: pendingReceipt(outcome.applied, diagnosticId, resolvedDamper, outcome.forceBypass) }
     }
     if (outcome.applied.stale === true) {
-      return { frame, submission, receipt: { version: 1, status: 'stale', summary: '变量结算目标已经变化，迟到结果未写入。', diagnosticId, changes: [], sideEffects: [], failures: [], ...(resolvedDamper ? { damper: resolvedDamper } : {}) } }
+      return { frame, submission, receipt: { version: 1, status: 'stale', summary: '变量结算目标已经变化，迟到结果未写入。', diagnosticId, changes: [], sideEffects: [], failures: [], ...(outcome.forceBypass ? { forceBypass: true } : {}), ...(resolvedDamper ? { damper: resolvedDamper } : {}) } }
     }
     const result = {
       frame, submission, variables: outcome.after, effect: outcome.effect,
       receipt: { version: 1, status: outcome.status, summary: '', diagnosticId,
         runtimeDiagnostics: outcome.applied.diagnostics || [], changes: outcome.changes,
         sideEffects: outcome.sideEffects, failures: outcome.audit.failures,
+        ...(outcome.forceBypass ? { forceBypass: true } : {}),
+        ...(outcome.protectedDerivePaths?.length ? { protectedDerivePaths: outcome.protectedDerivePaths } : {}),
+        ...(outcome.derivedGraphEval ? { derivedGraphEval: outcome.derivedGraphEval } : {}),
+        ...(outcome.clamped?.length ? { clamped: outcome.clamped } : {}),
+        ...(outcome.narrativeSignals?.length ? { narrativeSignals: outcome.narrativeSignals } : {}),
+        ...(outcome.modulated?.length ? { modulated: outcome.modulated } : {}),
         ...(resolvedDamper ? { damper: resolvedDamper } : {}) }
     }
     if (input.onPrepared && outcome.audit.failures.length === 0) await input.onPrepared(clone(result))
@@ -801,8 +1665,8 @@ export function createMvuSettlementModule(options = {}) {
   }
 
   async function resumeProviderVariables(input = {}) {
-    const submission = normalizeMvuProviderSubmission(input.submission)
-    assertMvuValueKinds(submission.operations, input.currentVariables)
+    const { submission, metas } = normalizeMvuProviderSubmissionWithMeta(input.submission)
+    assertMvuValueKinds(submission.operations, input.currentVariables, null, metas)
     return await resumeVariables({ ...input, submission })
   }
 
@@ -848,13 +1712,33 @@ export function createMvuSettlementModule(options = {}) {
       await record('start', { variables: variableDiagnosticSummary(input.currentVariables) })
       let submission
       try {
-        submission = resolveMvuSubmissionMacros(normalizeMvuToolSubmission(call.arguments), input)
-        assertMvuValueKinds(submission.operations, input.currentVariables)
+        const rawInput = object(call.arguments)
+        if (!Array.isArray(rawInput.operations)) throw new Error('mvu_submit_update 缺少 operations 数组')
+        const { operations: parsed, errors } = collectNormalizedOperations(rawInput.operations)
+        const resolved = parsed.map(item => ({
+          index: item.index,
+          meta: item.meta,
+          operation: Object.hasOwn(item.operation, 'value')
+            ? { ...item.operation, value: resolveMvuValueMacros(item.operation.value, input) }
+            : item.operation
+        }))
+        try {
+          assertMvuValueKinds(
+            resolved.map(item => item.operation),
+            input.currentVariables,
+            resolved.map(item => item.index),
+            resolved.map(item => item.meta)
+          )
+        } catch (kindError) {
+          errors.push(kindError.message)
+        }
+        if (errors.length) throw new Error(errors.join('\n'))
+        submission = { operations: resolved.map(item => item.operation) }
         if (feedback && !feedback.segmented && submission.operations.length === 0) throw new Error('上一批更新未通过校验，请修正完整 operations，不能用空数组跳过失败')
       } catch (error) {
         await record('submission-rejected', { error: error.message, argumentKeys: Object.keys(object(call?.arguments)), operations: object(call?.arguments).operations })
         feedback = { ok: false, retryable: attempt < maxAttempts, rolledBack: true, error: error.message,
-          ...(feedback?.segmented ? { segmented: true, kept: feedback.kept, rejected: feedback.rejected, note: feedback.note } : { currentVariables: promptVariables(withToolOperations(input.currentVariables, toolOperationsOf(toolRowsWith(input, frame.taskRules.toolResults, backfill)))) }),
+          ...(feedback?.segmented ? { segmented: true, kept: feedback.kept, rejected: feedback.rejected, note: feedback.note } : { currentVariables: promptVariables(withToolOperations(input.currentVariables, toolOperationsOf(toolRowsWith(input, frame.taskRules.toolResults, backfill))), frame.taskRules.forceBypass ? (frame.authoritativeState.forceHiddenClassification || frame.authoritativeState.derivedClassification) : frame.authoritativeState.variableClassification) }),
           attemptsRemaining: maxAttempts - attempt }
         result = { variables: clone(input.currentVariables), receipt: { version: 1, status: 'error',
           summary: feedback.error, diagnosticId, changes: [], sideEffects: [], failures: [{ message: feedback.error }] } }
@@ -884,9 +1768,22 @@ export function createMvuSettlementModule(options = {}) {
         result = { submission, receipt: { version: 1, status: 'error', summary: feedback.error, diagnosticId, changes: [], sideEffects: [], failures: [{ message: feedback.error }] } }
         return feedback
       }
+      if (applied.retryOrderConflict) {
+        kept = []
+        rejectedRows = []
+        const error = '补交与之前保留的改动存在路径或数组下标的顺序依赖。本轮改动尚未保存，请把之前保留的改动和本次修正一起按执行顺序提交完整 operations。'
+        const failures = [...new Set(applied.retryOrderConflict)].map(path => ({ path, rule: 'retry-order', message: error }))
+        feedback = { ok: false, retryable: attempt < maxAttempts, rolledBack: true, error, failures,
+          ...retryPromptState(applied.baseAfterTools, frame.authoritativeState.variableSchema, frame.authoritativeState.variableClassification),
+          attemptsRemaining: maxAttempts - attempt }
+        result = { variables: clone(input.currentVariables), receipt: { version: 1, status: 'error', summary: error,
+          diagnosticId, changes: [], sideEffects: [], failures } }
+        await record('retry-order-conflict', { paths: applied.retryOrderConflict })
+        return feedback
+      }
       if (applied.applied.deferred === true) {
         await record('deferred')
-        const receipt = pendingReceipt(applied.applied, diagnosticId, applied.damper)
+        const receipt = pendingReceipt(applied.applied, diagnosticId, applied.damper, applied.forceBypass)
         feedback = { ok: false, retryable: false, deferred: true, deferredReason: receipt.deferredReason, error: receipt.summary }
         result = { variables: clone(input.currentVariables), submission: { operations: applied.background || submission.operations },
           receipt }
@@ -895,7 +1792,7 @@ export function createMvuSettlementModule(options = {}) {
       if (applied.applied.stale === true) {
         await record('stale')
         feedback = { ok: false, retryable: false, error: '变量结算目标已经变化，迟到结果未写入。' }
-        result = { receipt: { version: 1, status: 'stale', summary: feedback.error, changes: [], sideEffects: [], failures: [], ...(applied.damper ? { damper: applied.damper } : {}) } }
+        result = { receipt: { version: 1, status: 'stale', summary: feedback.error, changes: [], sideEffects: [], failures: [], ...(applied.forceBypass ? { forceBypass: true } : {}), ...(applied.damper ? { damper: applied.damper } : {}) } }
         return feedback
       }
       const after = applied.after
@@ -913,12 +1810,24 @@ export function createMvuSettlementModule(options = {}) {
         variables: after, submission: saved, effect: applied.effect,
         receipt: { version: 1, status, summary: dropped.length ? dropped.length + ' 条变量改动没通过检查，已丢弃；其余已保存。' : '', diagnosticId,
           runtimeDiagnostics: applied.applied.diagnostics || [], changes, sideEffects, failures: audit.failures,
+          ...(applied.forceBypass ? { forceBypass: true } : {}),
+          ...(applied.protectedDerivePaths?.length ? { protectedDerivePaths: applied.protectedDerivePaths } : {}),
+          ...(applied.derivedGraphEval ? { derivedGraphEval: applied.derivedGraphEval } : {}),
           ...(dropped.length ? { dropped } : {}),
           ...(applied.clamped.length ? { clamped: applied.clamped } : {}),
+          ...(applied.narrativeSignals?.length ? { narrativeSignals: applied.narrativeSignals } : {}),
+          ...(applied.modulated?.length ? { modulated: applied.modulated } : {}),
           ...(applied.damper ? { damper: applied.damper } : {}) }
       }
       if (input.onPrepared && audit.failures.length === 0) await input.onPrepared(clone(result))
-      const segments = !final && rolledBack && applied.applied.retryable === true ? segmentedRejection(audit) : null
+      const retrySegments = !final && rolledBack && applied.applied.retryable === true ? segmentedRejection(audit) : null
+      const rejectionCount = retrySegments?.rejected.reduce((count, segment) => count + segment.operations.length, 0) ?? 0
+      // A partial list of rejected operations can leave later array indexes pointing at the wrong elements.
+      const segments = rejectionCount > MAX_SEGMENT_REJECTION_ROWS ? null : retrySegments
+      if (!segments && rolledBack) {
+        kept = []
+        rejectedRows = []
+      }
       if (segments) {
         kept = segments.kept
         rejectedRows = rejectionRows(segments.rejected, withToolOperations(input.currentVariables, toolOperationsOf(toolRowsWith(input, frame.taskRules.toolResults, backfill))))
@@ -928,7 +1837,7 @@ export function createMvuSettlementModule(options = {}) {
           ...(applied.ignored.length ? { ignored: [...new Set(applied.ignored.map(operation => operation.path))] } : {}),
           rejected: rejectedRows,
           runtimeDiagnostics: applied.applied.diagnostics || [],
-          note: 'kept 里的改动已经留下，不要再交（再交会被忽略）；只重交 rejected 里改好的几条，放弃它们就交空数组 operations: []。',
+          note: 'kept 中的改动会随补交一起执行。请按 rejected 中的顺序重交修正后的改动，放弃它们就交空数组 operations: []。重复的改动会被忽略。',
           attemptsRemaining: maxAttempts - attempt
         }
       } else feedback = {
@@ -938,10 +1847,16 @@ export function createMvuSettlementModule(options = {}) {
         ...(applied.ignored.length ? { ignored: [...new Set(applied.ignored.map(operation => operation.path))] } : {}),
         ...(dropped.length ? { dropped } : {}),
         runtimeDiagnostics: applied.applied.diagnostics || [],
-        ...(audit.failures.length === 0 ? {} : { error: '变量更新未通过校验：请对照 rejectedOperations 的提交值与执行后值检查人物卡约束，修正后提交完整 operations。原样重试会得到同样的结果。', rejectedOperations: rejectedOperations(applied.background, audit.failures, after), ...retryPromptState(after, frame.authoritativeState.variableSchema) }),
+        ...(audit.failures.length === 0 ? {} : { error: '变量更新未通过校验：请对照 rejectedOperations 的提交值与执行后值检查人物卡约束，修正后提交完整 operations。原样重试会得到同样的结果。', rejectedOperations: rejectedOperations(applied.background, audit.failures, after), ...retryPromptState(after, frame.authoritativeState.variableSchema, frame.taskRules.forceBypass ? (frame.authoritativeState.forceHiddenClassification || frame.authoritativeState.derivedClassification) : frame.authoritativeState.variableClassification) }),
         attemptsRemaining: maxAttempts - attempt
       }
-      await record('result', { status, rolledBack, retryable: feedback.retryable, segmented: Boolean(segments), variables: variableDiagnosticSummary(after), changes, sideEffects, failures: audit.failures, runtimeDiagnostics: applied.applied.diagnostics || [] })
+      await record('result', {
+        status, rolledBack, retryable: feedback.retryable, segmented: Boolean(segments),
+        ...(applied.forceBypass ? { forceBypass: true } : {}),
+        ...(applied.protectedDerivePaths?.length ? { protectedDerivePaths: applied.protectedDerivePaths } : {}),
+        ...(applied.derivedGraphEval ? { derivedGraphEval: applied.derivedGraphEval } : {}),
+        variables: variableDiagnosticSummary(after), changes, sideEffects, failures: audit.failures, runtimeDiagnostics: applied.applied.diagnostics || []
+      })
       return feedback
     }    let run = {}
     try {
@@ -982,14 +1897,20 @@ export function createMvuSettlementModule(options = {}) {
       error.traceBoundary = traceBoundary
       throw error
     }
+    const missingRequiredTools = Array.isArray(run.missingRequiredTools) ? run.missingRequiredTools.map(str).filter(Boolean) : []
     // A backfill the rules refused: the story and the rules disagree, which the receipt shows.
     if (refusals.length && result.receipt) result.receipt = { ...result.receipt, backfillRefused: refusals }
+    if (missingRequiredTools.length && result.receipt) {
+      result.receipt = { ...result.receipt, missingRequiredTools }
+      await record('missing-required-tools', { tools: missingRequiredTools })
+    }
     await record('finished', { status: result.receipt.status })
     return {
       frame,
       text: str(run.text),
       traceSessionId,
       traceBoundary,
+      ...(missingRequiredTools.length ? { missingRequiredTools } : {}),
       ...result
     }
   }

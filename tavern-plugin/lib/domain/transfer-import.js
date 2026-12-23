@@ -4,6 +4,7 @@ import { TAVERN_SETTINGS_PATH } from '../profile-data-store.js'
 import { beginRelaxedSync, endRelaxedSync } from './conversation-page-store.js'
 import { cardNameFromText, inspectSillyTavernChatItem, isSillyTavernChatItem } from './transfer-chats.js'
 import { isPng, pngCardPayload } from './card-assets.js'
+import { sha256 } from './transfer-bundle.js'
 
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
@@ -13,10 +14,42 @@ function stemOf(value) {
   return path.posix.basename(str(value), path.posix.extname(str(value))) || '未命名'
 }
 
-const IMPORTABLE = Object.freeze(['cards', 'worldbooks', 'presets', 'prompts', 'profile', 'regex', 'settings', 'chats', 'plugins', 'scripts', 'fonts', 'plugin-data', 'skills', 'assets', 'memory'])
+const IMPORTABLE = Object.freeze(['cards', 'worldbooks', 'presets', 'prompts', 'regex', 'settings', 'chats', 'plugins', 'scripts', 'fonts', 'plugin-data', 'skills', 'assets', 'memory'])
 // Only these kinds can be compared by content after import; prompts/regex have no local twin.
 const DEDUPE_KINDS = Object.freeze(['cards', 'worldbooks', 'presets', 'scripts'])
 const SETTINGS_PART = 'settings'
+
+// Resolve only the exact entry that was shared at export. Keep at most one
+// document per kind in memory while materializing a game's rollback history.
+function snapshotReader(manifest, files, presetLibrary, presetPaths) {
+  const cache = new Map()
+  async function read(kind, key, hash) {
+    const last = cache.get(kind)
+    if (last && last.key === key && last.hash === hash) return last.value
+    const item = manifest.parts.find(part => part.kind === kind)?.items.find(row => row.key === key && row.sha256 === hash)
+    const bytes = item && item.usable !== false && await files.get(item.entry)
+    if (!bytes || sha256(bytes) !== hash) throw new Error('存档所需的快照资源缺失或已变化：' + key)
+    const text = bytes.toString('utf8')
+    const value = kind === 'worldbooks' ? JSON.parse(text) : await presetLibrary.snapshotFromText(presetPaths.get(hash) || key, text)
+    cache.set(kind, { key, hash, value })
+    return value
+  }
+  return async (state, refs) => {
+    if (refs.worldbook) {
+      const { snapshot, hash } = refs.worldbook
+      const document = await read('worldbooks', snapshot.source.path, hash)
+      state.openingWorldbookSnapshot = { ...snapshot, document }
+    }
+    if (refs.preset) {
+      const snapshot = await read('presets', state.runtimePresetPath, refs.preset)
+      // A different preset at the old path would replace the snapshot on the
+      // very next turn. Follow only the matching install, or stay frozen.
+      const presetPath = presetPaths.get(refs.preset) || ''
+      state.runtimePresetSnapshot = { ...snapshot, presetPath }
+      state.runtimePresetPath = presetPath
+    }
+  }
+}
 
 /** A name that does not collide: 名字, 名字 (2), 名字 (3), … */
 function uniqueName(taken, base, limit = 60) {
@@ -48,7 +81,7 @@ function errorText(error) {
  * overwritten. The one singleton, settings, merges whitelisted fields after a backup.
  */
 export function createTransferImport(deps) {
-  const { fileResources, worldBooks, presetLibrary, promptDocuments, userPreferenceProfile, regexManager,
+  const { fileResources, worldBooks, presetLibrary, promptDocuments, regexManager,
     readTavernSettings, updateTavernSettings, importCard, importPreset, backup, chats, plugins, materials, fonts, pluginData, skills,
     removeCreated, readSettingsDocument, cardArchives, assets, memory } = deps
 
@@ -104,12 +137,15 @@ export function createTransferImport(deps) {
     .filter(function (entry) { return typeof entry[1] === 'string' && entry[1].trim() !== '' })
     .map(function (entry) { return [entry[0], entry[1].trim()] }))
 
+  const substituteMode = value => (value === 'RAW' || value === 'raw' ? 1 : (value === 'ESCAPED' || value === 'escaped' ? 2 : (Number(value) === 1 || Number(value) === 2 ? Number(value) : 0)))
+
   const regexBody = entry => ({
     findRegex: str(entry && entry.findRegex), replaceString: str(entry && entry.replaceString),
     trimStrings: Array.isArray(entry && entry.trimStrings) ? entry.trimStrings : [],
     placement: Array.isArray(entry && entry.placement) ? entry.placement : [],
     markdownOnly: entry && entry.markdownOnly === true, promptOnly: entry && entry.promptOnly === true,
     runOnEdit: entry && entry.runOnEdit === true,
+    substituteRegex: substituteMode(entry && (entry.substituteRegex ?? entry.substitute_regex)),
     minDepth: entry && entry.minDepth === undefined ? null : entry.minDepth,
     maxDepth: entry && entry.maxDepth === undefined ? null : entry.maxDepth
   })
@@ -122,14 +158,18 @@ export function createTransferImport(deps) {
   }
 
   // What is already here, by content: importing the same package twice must not double the library.
-  async function contentIndex() {
+  async function contentIndex(presetPaths) {
     const kinds = { cards: 'card', worldbooks: 'worldbook', presets: 'preset', scripts: 'source' }
     const index = new Map()
     for (const [kind, listKind] of Object.entries(kinds)) {
       const hashes = new Set()
       for (const path of await fileResources.list(listKind).catch(() => [])) {
         const text = await fileResources.readText(path).catch(() => undefined)
-        if (typeof text === 'string') hashes.add(contentHashOf(kind, text))
+        if (typeof text === 'string') {
+          const hash = contentHashOf(kind, text)
+          hashes.add(hash)
+          if (kind === 'presets') presetPaths?.set(hash, path)
+        }
       }
       index.set(kind, hashes)
     }
@@ -149,16 +189,6 @@ export function createTransferImport(deps) {
     }
     index.set('prompts', promptHashes)
 
-    const profileHashes = new Set()
-    const library = await userPreferenceProfile.read().catch(() => ({ profiles: [] }))
-    for (const row of library.profiles || []) {
-      const profile = await userPreferenceProfile.read(row.id).catch(() => null)
-      if (profile && profile.confirmed) {
-        profileHashes.add(fingerprintOf({ summary: str(profile.confirmed.summary), injectionText: str(profile.confirmed.injectionText) }))
-      }
-    }
-    index.set('profile', profileHashes)
-
     const chatHashes = new Set()
     if (chats && typeof chats.importedHashes === 'function') {
       for (const hash of await chats.importedHashes().catch(() => new Set())) chatHashes.add(hash)
@@ -174,11 +204,10 @@ export function createTransferImport(deps) {
   }
 
   async function existingIndex() {
-    const [cards, worlds, presets, profiles] = await Promise.all([
+    const [cards, worlds, presets] = await Promise.all([
       cardIndex(),
       worldBooks.catalog().then(catalog => catalog.standalone).catch(() => []),
-      presetLibrary.catalog().then(catalog => catalog.presets).catch(() => []),
-      userPreferenceProfile.read().then(library => library.profiles || []).catch(() => [])
+      presetLibrary.catalog().then(catalog => catalog.presets).catch(() => [])
     ])
     const regex = await regexManager.read('').catch(() => ({ global: [] }))
     const pluginFolders = plugins ? new Set((await plugins.list().catch(() => [])).map(row => str(row.key).toLowerCase())) : new Set()
@@ -202,7 +231,6 @@ export function createTransferImport(deps) {
       presetNames: new Set(presets.map(row => str(row.title || stemOf(row.path)).toLowerCase())),
       presetStems: new Set(presets.map(row => stemOf(row.path).toLowerCase())),
       promptNames: new Set((((settings.promptSets || {}).sets) || []).map(row => str(row.name).toLowerCase())),
-      profileNames: new Set(profiles.map(row => str(row.name).toLowerCase())),
       regexIds: new Set((regex.global || []).map(row => str(row.id))),
       pluginFolders,
       materialNames,
@@ -220,7 +248,6 @@ export function createTransferImport(deps) {
     if (kind === 'worldbooks') return index.worldNames.has(title) || index.worldStems.has(stem) ? '本机已有同名世界书，会加「导入」副本' : ''
     if (kind === 'presets') return index.presetNames.has(title) || index.presetStems.has(stem) ? '本机已有同名预设，会加「导入」副本' : ''
     if (kind === 'prompts') return index.promptNames.has(title) ? '本机已有同名方案，会加新方案' : ''
-    if (kind === 'profile') return index.profileNames.has(title) ? '本机已有同名长期偏好，会加新的一份' : ''
     if (kind === 'regex') return index.regexIds.has(str(item.key)) ? '同编号的正则已存在，会换新编号' : ''
     if (kind === 'chats') return ''
     if (kind === 'plugins') return index.pluginFolders.has(stemOf(item.entry).toLowerCase()) ? '同文件夹的插件已存在，会加序号' : ''
@@ -262,7 +289,7 @@ export function createTransferImport(deps) {
     for (const part of manifest.parts) {
       if (!IMPORTABLE.includes(part.kind)) {
         parts.push({ kind: part.kind, label: part.label, importable: false, conflicts: 0, selectable: 0,
-          note: part.kind === 'logs' ? '诊断日志只导出，不导入' : '下一版支持，这次不会导入', items: part.items.map(function (item) {
+          note: part.kind === 'logs' ? '诊断日志只导出，不导入' : part.kind === 'profile' ? '长期偏好功能已移除，不会导入' : '下一版支持，这次不会导入', items: part.items.map(function (item) {
             return { key: item.key, title: item.title, bytes: item.bytes, usable: false, conflict: false, duplicate: false, reason: '不导入' }
           }) })
         continue
@@ -301,7 +328,8 @@ export function createTransferImport(deps) {
             duplicate = true
             reason = '本机已有相同内容的对话记录，默认不导入'
           }
-          return { key: item.key, title: item.title, bytes: item.bytes, usable: true, conflict: false, duplicate, reason }
+          return { key: item.key, title: item.title, bytes: item.bytes, usable: true, conflict: false, duplicate, reason,
+            ...(inspected.warnings.length ? { warnings: inspected.warnings } : {}) }
         }
         if (contents && packed && part.kind === 'chats') {
           const hash = createHash('sha256').update(packed).digest('hex')
@@ -338,8 +366,10 @@ export function createTransferImport(deps) {
   }
 
   async function apply({ manifest, files, policies = {}, selection = null, onProgress = null }) {
+    const presetPaths = new Map()
+    const restoreSnapshots = snapshotReader(manifest, files, presetLibrary, presetPaths)
     const index = await existingIndex()
-    const contents = await contentIndex()
+    const contents = await contentIndex(presetPaths)
     const dedupe = new Set(DEDUPE_KINDS)
     // 这一趟已经处理过的内容，用来挡住同一个包里重复的条目。
     const handled = new Set()
@@ -409,17 +439,19 @@ export function createTransferImport(deps) {
 
     for (const part of orderedParts) {
       const result = resultByPart.get(part)
-      if (!IMPORTABLE.includes(part.kind)) { result.skipped = part.items.length; result.note = '下一版支持'; continue }
+      if (!IMPORTABLE.includes(part.kind)) { result.skipped = part.items.length; result.note = part.kind === 'profile' ? '长期偏好功能已移除' : '下一版支持'; continue }
       const policy = policies[part.kind] === 'skip' ? 'skip' : 'apply'
       if (policy === 'skip') { result.skipped = part.items.length; finishedItems += part.items.length; continue }
       report(part.kind, part.label, 'start')
 
-      const picked = selection && Array.isArray(selection[part.kind]) ? new Set(selection[part.kind]) : null
+      const picked = selection
+        ? (selection[part.kind] === true ? null : new Set(Array.isArray(selection[part.kind]) ? selection[part.kind] : []))
+        : null
       for (const item of part.items) {
         finishedItems += 1
         report(part.kind, part.label, 'item')
-        if (item.usable === false) { result.failed.push({ title: item.title, error: '包内文件损坏或缺失' }); continue }
         if (picked && !picked.has(item.key)) { result.skipped += 1; continue }
+        if (item.usable === false) { result.failed.push({ title: item.title, error: '包内文件损坏或缺失' }); continue }
         const content = await files.get(item.entry)
         if (content === undefined) { result.failed.push({ title: item.title, error: '包内缺少该文件' }); continue }
         if (part.kind === 'cards' && isCardArchive(item)) {
@@ -499,7 +531,9 @@ export function createTransferImport(deps) {
             result.added += 1
             if (importedPreset && importedPreset.path) {
               result.created.push({ kind: 'presets', title: item.title, path: importedPreset.path })
-              await dropDuplicate('presets', result, item.title, importedPreset.path)
+              if (!await dropDuplicate('presets', result, item.title, importedPreset.path)) {
+                presetPaths.set(sha256(content), importedPreset.path)
+              }
             }
             continue
           }
@@ -519,28 +553,6 @@ export function createTransferImport(deps) {
             await updateTavernSettings({ promptSet: patch })
             used.promptNames.add(name.toLowerCase())
             result.added += 1
-            continue
-          }
-          if (part.kind === 'profile') {
-            let document
-            try { document = JSON.parse(text) } catch { throw new Error('长期偏好文件不是有效的 JSON') }
-            const list = Array.isArray(document && document.profiles) ? document.profiles : []
-            if (!list.length) throw new Error('包里没有可导入的长期偏好')
-            for (const row of list) {
-              const name = uniqueName(used.profileNames, str(row.name) || '导入的长期偏好')
-              const content = str(row.injectionText).trim()
-              if (!content) { result.failed.push({ title: name, error: '正文为空' }); continue }
-              const profileHash = fingerprintOf({ summary: str(row.summary), injectionText: content })
-              if (contents.get('profile').has(profileHash)) {
-                result.skipped += 1
-                result.duplicates = (result.duplicates || []).concat(name)
-                continue
-              }
-              contents.get('profile').add(profileHash)
-              await userPreferenceProfile.manage({ action: 'create', name, content, summary: str(row.summary) })
-              used.profileNames.add(name.toLowerCase())
-              result.added += 1
-            }
             continue
           }
           if (part.kind === 'regex') {
@@ -637,6 +649,7 @@ export function createTransferImport(deps) {
                 content,
                 sha256: saveHash,
                 latestOnly,
+                restoreSnapshots,
                 cardPathsByCharacter
               })
             } finally {

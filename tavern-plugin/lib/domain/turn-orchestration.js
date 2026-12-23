@@ -9,11 +9,9 @@ import { commitChatFields, rebaseChatChanges, sameChatMessageIdentity, sameChatM
 import { validAnchor } from './round-anchor.js'
 import { CARD_MEMORY_TOOLS } from '../../packages/dsh-tavern-card-memory/index.js'
 import { inputAttachments } from './player-input-content.js'
-import { lastUserMessageOf, resolveRuntimePresetMacros } from './runtime-presets.js'
+import { lastUserMessageOf, presetMacroContext, resolveRuntimePresetMacros } from './runtime-presets.js'
 import { composeTavernRegexScripts } from './card-extension-reading.js'
 import { scriptPromptFrameInputs, consumeScriptPrompts } from './tavern-script-prompts.js'
-import { ledgerFrameInputs } from './story-ledger.js'
-import playFeatures from '../../shared/play-features.cjs'
 import { projectBackgroundInput } from './runtime-content-projection.js'
 import { lastTavernHelperVariables } from './tavern-helper-context.js'
 import { normalizeResourcePath } from './file-resources.js'
@@ -21,17 +19,22 @@ import { applyJsonChangesShared, diffJson } from './json-mutation.js'
 import { hasTavernCredit, withTavernCredit } from './card-credit.js'
 import { projectPluginBody } from './st-contract-service.js'
 import { STORY_CONTEXT_TOOL_NAME, STORY_GENERATE_TOOL_NAME, STORY_SUBMIT_TOOL_NAME, storyToolCallEnabled } from './story-tool-submission.js'
-import { normalizeDisabledForegroundTools, WORKBENCH_READ_LOREBOOK_TOOL, WORKBENCH_RUNTIME_TOOLS, WORKBENCH_UPDATE_LOREBOOK_TOOL } from './foreground-tools.js'
+import { normalizeDisabledForegroundTools, WORKBENCH_LOREBOOK_TOOL, WORKBENCH_RUNTIME_TOOLS } from './foreground-tools.js'
 import { playToolNames } from './play-request-policy.js'
-import { variableUpdateFor } from './variable-update.js'
+import { panelUpdateForStory } from './mvu-panel-derived.js'
+import { variableUpdateText } from './variable-update.js'
+import { extractCardMvuVisibility } from './mvu-visibility.js'
 import { buildGuideRequest } from './turn-guides.js'
 import { replyProse } from './reply-prose.js'
 import { captureBodyRegenerationSource, findBodyRegenerationFrame } from './body-regeneration-materials.js'
-import { frameUserInput } from './agent-input-frame.js'
+import { foregroundFrameText, frameUserInput } from './agent-input-frame.js'
 import { nextPlainDamperState, readDamperStateSnapshot, summarizeDamperRulingOutcome } from './narrative-damper.js'
+import { formatForegroundDebugDirective, parseDebugPrefix } from './debug-prefix.js'
 import { readRowsAt } from './bounded-history.js'
+import { normalizeForegroundToolResults } from './foreground-tool-results.js'
+import { activeHistoryWorldbookEntries, mergeWorldbookHistoryEntries } from './worldbook-auto-injection.js'
 import { isDeepStrictEqual } from 'node:util'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { canonicalJson } from '../../packages/dsh-presentation-protocol/src/asset-pack-json.js'
 
 export const PROMPT_PROSE = Object.freeze({
@@ -40,11 +43,12 @@ export const PROMPT_PROSE = Object.freeze({
 })
 
 export const cordisToolNames = Object.freeze([
+  'cordis_inspect',
   'cordis_inspect_list', 'cordis_inspect_query', 'cordis_inspect_self',
   'cordis_define', 'cordis_run', 'cordis_stop', 'cordis_undefine'
 ])
 
-export const dshFileToolNames = Object.freeze(['read', 'write', 'edit', 'read_image', 'apply_patch'])
+export const dshFileToolNames = Object.freeze(['read', 'write', 'edit', 'read_image'])
 
 const RECENT_REGENERATION_FRAMES = 3
 const FRAME_INSTRUCTION_KIND = Object.freeze({
@@ -179,6 +183,24 @@ function rememberedFrame(chat, operationId) {
   return isObj(frame) && frame.kind === 'foreground' ? clone(frame) : null
 }
 
+function panelHint(frame) {
+  return frame.contributions?.find(item => item.source?.sectionKind === 'variable-update')
+}
+
+function samePanelSnapshot(left, right) {
+  return isDeepStrictEqual(left.messages, right.messages) && isDeepStrictEqual(left.variableUpdate, right.variableUpdate) &&
+    isDeepStrictEqual(left.promptTemplateInput, right.promptTemplateInput) && isDeepStrictEqual(left.mvuVisibility, right.mvuVisibility)
+}
+
+function refreshPanelHint(frame, hint, update) {
+  const text = update ? variableUpdateText(update) : ''
+  if (text === hint.text) return false
+  if (text) hint.text = text
+  else frame.contributions = frame.contributions.filter(item => item !== hint)
+  frame.context[hint.slot] = foregroundFrameText({ contributions: frame.contributions.filter(item => item.slot === hint.slot) })
+  return true
+}
+
 function compactArchivedFrame(frame) {
   if (!isObj(frame?.source) || (!Object.hasOwn(frame.source, 'regenerationState') && !Object.hasOwn(frame.source, 'regenerationMaterials'))) return frame
   const { regenerationState: _s, regenerationMaterials: _m, ...source } = frame.source
@@ -224,8 +246,17 @@ export function foregroundFrameInputs(plan, sourceText, projectedText, presetSna
   if (usesOfficialMvu(chat)) {
     inputs.push({ kind: 'foreground.writing-rules', text: promptSection('variable_ownership', PROMPT_PROSE.p001), required: true, source: { stage: 'mvu-background-owner' } })
   }
-  const tail = inputs.concat(playFeatures.storyLedger ? ledgerFrameInputs(chat) : [], presetMiddleInstructions(presetSnapshot), scriptPromptFrameInputs(chat))
+  const tail = inputs.concat(presetMiddleInstructions(presetSnapshot), scriptPromptFrameInputs(chat))
   for (const s of plugins.filter(i => i.position === 'last')) tail.push(pluginInput(s))
+  const debugPrefix = parseDebugPrefix(sourceText)
+  if (debugPrefix.active) {
+    tail.push({
+      kind: 'foreground.guide',
+      text: formatForegroundDebugDirective(debugPrefix.instruction, { forceBypass: debugPrefix.forceBypass }),
+      required: true,
+      source: { stage: 'debug-directive', ...(debugPrefix.forceBypass ? { mode: 'force', forceBypass: true } : {}) }
+    })
+  }
   return tail
 }
 
@@ -362,7 +393,7 @@ export function createTurnOrchestrator(options) {
         const head = await store.readChatSlice(input.sessionId, [assistantIndex], ['id', '_storageRevision']).catch(() => null)
         const row = head?.denseMessages ? head.chat?.messages?.[0] : head?.chat?.messages?.[assistantIndex]
         if (head?.chat?.id === chat.id && row?.placeholder === true && !matches(row.narrativeDamper)) {
-          await store.patchChat(chat.id, head.chat._storageRevision, [{ op: 'set', path: ['messages', assistantIndex, 'narrativeDamper'], value: [clone(outcome)] }], { source: 'foreground.prepare-damper' }).catch(() => false)
+          await store.patchChat(chat.id, head.chat._storageRevision, [{ op: 'set', path: ['messages', assistantIndex, 'narrativeDamper'], value: [clone(outcome)] }], { source: 'foreground.prepare-damper', returnProjection: ['id', '_storageRevision'] }).catch(() => false)
         }
       } else if (typeof store.updateChat === 'function') {
         await store.updateChat(chat.id, current => {
@@ -439,7 +470,8 @@ export function createTurnOrchestrator(options) {
               if (!before || !after) throw conflict('missing-message', { ...versions, index })
               if (!sameChatMessageIdentity(before, after, index) || !sameChatMessageStory(before, after)) throw conflict('message-changed', { ...versions, index })
               changedRows.set(index, after)
-              if (!isDeepStrictEqual(before.variables, after.variables)) refreshNeeded = true
+              // A floor can be hidden without touching its variables.
+              if (chat.variableUpdate?.changes?.length || !isDeepStrictEqual(before.variables, after.variables)) refreshNeeded = true
               if (index === savedUserIndex) latestUser = after
             }
           }
@@ -480,8 +512,59 @@ export function createTurnOrchestrator(options) {
     const turn = Math.max(0, Number(input.turn) || 0), requestId = str(input.requestId).trim(), userText = str(input.userText).trim()
     const requestCommit = commitForRequest(chat, requestId)
     if (requestCommit !== null) return { ready: false, duplicate: true, committedTurn: Math.max(0, Number(requestCommit.turn) || 0), mode: chat.mode || 'story', cardName: str(chat.cardName) }
+    const action = preview ? input.replayAction : options.playerActions?.actionFor(input, chat)
+    const debugPrefix = parseDebugPrefix(userText)
     let runtimeUserText = userText, reusedRuntimeInput = false, foregroundOperation = null, preparedDamperOutcome = null
     const mode = chat.mode || 'story'
+    if (isPlayMode(mode) && debugPrefix.active) runtimeUserText = debugPrefix.instruction
+    const currentUpdate = (state, sourceCard) => panelUpdateForStory(state, async () => {
+      if (options.mvuPanelRulesFor) return options.mvuPanelRulesFor(state, input.sessionId)
+      const policy = await options.mvuForegroundPolicyFor?.(state, input.sessionId)
+      const extensions = await store.readCardExtensions?.(cardPathOf(state), state)
+      const visibility = extensions?.mvuVisibility ?? state.mvuVisibility ?? state.mvu?.visibility ??
+        extractCardMvuVisibility(sourceCard ?? await store.readCard(cardPathOf(state), state))
+      return { policy, visibility }
+    })
+    async function retryPanelFrame(cached) {
+      const { operationId, basedOn } = foregroundOperation
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const reload = attempt > 0 || chatChanged
+        const state = reload ? await contextForSession(input.sessionId) : chat
+        const frame = reload ? rememberedFrame(state, operationId) : cached
+        if (!frame || state?.id !== chat.id || state.timeline?.branchId !== basedOn.branchId ||
+          state.timeline.revision !== basedOn.revision || state.timeline.operations?.[operationId]?.status !== 'running') {
+          throw preparationConflict('timeline-changed-during-retry')
+        }
+        let revision = state._storageRevision
+        const hint = panelHint(frame)
+        if (hint && refreshPanelHint(frame, hint, await currentUpdate(state))) {
+          let saved
+          if (store.patchChat && Number.isSafeInteger(revision)) {
+            saved = await store.patchChat(state.id, revision, [
+              { op: 'set', path: ['foregroundFrames', operationId], value: frame }
+            ], { source: 'foreground.prepare', returnProjection: ['id', '_storageRevision'] })
+          } else {
+            // An update that declines to write can still return the current Chat.
+            let applied = false
+            saved = await store.updateChat(state.id, current => {
+              applied = current._storageRevision === revision && (Number.isSafeInteger(revision) || samePanelSnapshot(current, state))
+              if (!applied) return undefined
+              current.foregroundFrames[operationId] = frame
+              return current
+            }, { source: 'foreground.prepare' })
+            if (!applied) continue
+          }
+          if (!saved) continue
+          revision = saved._storageRevision
+        }
+        // Even an unchanged hint can become stale while its visibility rules are loading.
+        const selected = Number.isSafeInteger(revision) && await store.readChatSlice?.(input.sessionId, [], ['id', '_storageRevision'])
+        const head = selected?.chat ?? await contextForSession(input.sessionId)
+        if (head?.id === state.id && head._storageRevision === revision &&
+          (Number.isSafeInteger(revision) || samePanelSnapshot(head, state))) return frame
+      }
+      throw preparationConflict('revision-retries-exhausted')
+    }
     if (!preview && isPlayMode(mode) && requestId && (userText || inputAttachments(input.userContent).length)) {
       if (!chat.messages.some(row => matchesRequestUser(row, requestId))) {
         await appendUser({ sessionId: input.sessionId, requestId, userText, userContent: input.userContent })
@@ -506,12 +589,13 @@ export function createTurnOrchestrator(options) {
         if (resolvedOutcome && operation?.placeholder && JSON.stringify(resolvedOutcome) !== JSON.stringify(cachedFrame.source?.narrativeDamperOutcome ?? null)) {
           await syncPlaceholderDamper(operation.placeholder.assistantIndex, resolvedOutcome)
         }
-        return { ready: true, mode, cardName: str(chat.cardName), userText: frameUserInput(cachedFrame).projectedText, frame: cachedFrame }
+        const frame = panelHint(cachedFrame) ? await retryPanelFrame(cachedFrame) : cachedFrame
+        return { ready: true, mode, cardName: str(chat.cardName), userText: frameUserInput(frame).projectedText, frame }
       }
       chatChanged = true
       const cachedRuntimeInput = runtimeInputFor(chat, turn, userText)
       if (cachedRuntimeInput !== null) { runtimeUserText = cachedRuntimeInput; reusedRuntimeInput = true }
-      else if (renderMacros !== null && userText.includes('{{')) runtimeUserText = renderMacros(userText, chat)
+      else if (renderMacros !== null && runtimeUserText.includes('{{')) runtimeUserText = renderMacros(runtimeUserText, chat, input.turnMacros)
     }
 
     const cardPath = cardPathOf(chat)
@@ -523,15 +607,16 @@ export function createTurnOrchestrator(options) {
       const extensions = Object.hasOwn(input, 'cardExtensions') ? clone(input.cardExtensions) : (typeof store.readCardExtensions === 'function' ? await store.readCardExtensions(cardPath, chat) : null)
       const regexScripts = composeTavernRegexScripts(extensions, await resolvePresetRegexScripts(chat), chat.regexOverrides?.preset)
       const promptOnly = regexScripts.filter(s => s?.promptOnly === true)
-      runtimeUserText = projectBackgroundInput(runtimeUserText, regexScripts.filter(s => s?.promptOnly !== true), 1).text
+      const identity = { charName: card?.name || chat.cardName || '', macroState: chat.macroState }
+      runtimeUserText = projectBackgroundInput(runtimeUserText, regexScripts.filter(s => s?.promptOnly !== true), 1, identity).text
       if (typeof options.projectUserTemplate === 'function' && runtimeUserText !== '') {
         const baselineDigest = inputVariablesDigest(chat.messages[requestUserIndex(chat.messages, requestId)])
         const projected = await options.projectUserTemplate({ chat, card, turn, text: runtimeUserText, preview })
         runtimeUserText = projected.message.text
         stageTemplateInput(chat, turn, userText, projected, baselineDigest)
       }
-      const prompted = projectBackgroundInput(runtimeUserText, promptOnly, 1)
-      if (prompted.changed) runtimeUserText = renderMacros !== null && prompted.text.includes('{{') ? renderMacros(prompted.text, chat) : prompted.text
+      const prompted = projectBackgroundInput(runtimeUserText, promptOnly, 1, identity)
+      if (prompted.changed) runtimeUserText = renderMacros !== null && prompted.text.includes('{{') ? renderMacros(prompted.text, chat, input.turnMacros) : prompted.text
       rememberRuntimeInput(chat, turn, userText, runtimeUserText)
       chatChanged = true
       if (chat.promptTemplateInput?.turn === turn && typeof options.projectForegroundWorldbook !== 'function') await savePreparation({ source: 'prompt-template.input' })
@@ -605,7 +690,7 @@ export function createTurnOrchestrator(options) {
     let foregroundWorldBook = null
     if (typeof options.projectForegroundWorldbook === 'function') {
       await savePreparation({ source: 'foreground.prepare-worldbook' })
-      foregroundWorldBook = await options.projectForegroundWorldbook({ chat, card, turn, userText: runtimeUserText, requestKey: foregroundOperation.operationId, signal: input.signal })
+      foregroundWorldBook = await options.projectForegroundWorldbook({ chat, card, turn, userText: runtimeUserText, turnMacros: input.turnMacros, requestKey: foregroundOperation.operationId, signal: input.signal })
       const screenedFrom = Number(preparationBase?._storageRevision)
       if (!preview) { chat = await contextForSession(input.sessionId); if (chat) preparationBase = captureChatHeader(chat) }
       const current = chat && timeline.inspect({ chat })
@@ -629,23 +714,30 @@ export function createTurnOrchestrator(options) {
     }
 
     const plannedUserName = chat.macroState?.userName, storyTurn = Number.isSafeInteger(input.storyTurn) ? input.storyTurn : turn
-    const planBody = (state, waitForGuide) => {
+    const planBody = (state, waitForGuide, variableUpdate) => {
       const templateMacros = templateWorldBook?.macroState
       const macroState = templateMacros && state.macroState?.userName !== plannedUserName ? { ...templateMacros, userName: state.macroState?.userName } : templateMacros
       return planner.plan({
-        purpose: 'body', card, chat: macroState ? { ...state, macroState } : state, userText: runtimeUserText, rawUserText: userText,
-        sessionId: input.sessionId, nativeTurn: turn, scriptReference, variableUpdate: variableUpdateFor(state),
+        purpose: 'body', card, chat: macroState ? { ...state, macroState } : state, userText: runtimeUserText, rawUserText: userText, turnMacros: input.turnMacros,
+        sessionId: input.sessionId, nativeTurn: turn, scriptReference, variableUpdate,
         guideRequest: buildGuideRequest({ stage: 'body', turn, storyTurn, beforeBody: !preview, waitForGuide, signal: input.signal }),
         worldBookContext, worldBookTitleHints: foregroundWorldBook?.titleHints
       })
     }
-    const plan = await planBody(chat, true)
+    const panelUpdate = isPlayMode(mode) ? await currentUpdate(chat, card) : null
+    const plan = await planBody(chat, true, panelUpdate)
     const pluginSections = Object.hasOwn(input, 'pluginSections') && Array.isArray(input.pluginSections)
       ? clone(input.pluginSections)
       : (typeof options.pluginTurnContext === 'function' ? await options.pluginTurnContext({ gameId: input.sessionId, turn, input: userText, signal: input.signal }).catch(() => []) : [])
+    if (action) pluginSections.push({ owner: action.owner, name: action.name, position: 'last', text: action.prompt })
     if (storyGraphVariableDelta) pluginSections.push({ owner: 'dsh-tavern', name: 'story-graph-variable-delta', position: 'after', text: storyGraphVariableDelta })
     const capabilityUpdate = foregroundWorldBook && typeof options.foregroundCapabilityUpdate === 'function' ? await options.foregroundCapabilityUpdate({ chat, userText: runtimeUserText }) : null
     const source = frameSource(chat, card, foregroundOperation)
+    if (debugPrefix.active) {
+      source.debugDirective = debugPrefix.forceBypass
+        ? { instruction: debugPrefix.instruction, mode: 'force', forceBypass: true }
+        : { instruction: debugPrefix.instruction }
+    }
     if (capabilityUpdate?.record) source.foregroundCapabilityUpdate = capabilityUpdate.record
     if (typeof options.bodyGeneration === 'function') source.bodyGeneration = await (options.prepareBodyGeneration || options.bodyGeneration)(input.sessionId)
     if (typeof options.activeDamperRuling === 'function') {
@@ -658,6 +750,9 @@ export function createTurnOrchestrator(options) {
     if (typeof scriptWorldBook?.recordReads === 'function') chat.worldBookReads = scriptWorldBook.recordReads(chat.worldBookReads)
     source.worldBook.templateRefs = Array.isArray(templateWorldBook?.refs) ? clone(templateWorldBook.refs) : []
     if (foregroundWorldBook?.automaticContext) source.worldBook.automaticContext = foregroundWorldBook.automaticContext
+    if (Array.isArray(foregroundWorldBook?.automaticEntries) && foregroundWorldBook.automaticEntries.length > 0) {
+      source.worldBook.automaticEntries = clone(foregroundWorldBook.automaticEntries)
+    }
     if (foregroundWorldBook?.virtualState) {
       const refs = foregroundWorldBook.changedVirtualRefs || [], entries = foregroundWorldBook.virtualState.entries
       source.worldBook.virtualWorldbook = {
@@ -675,7 +770,9 @@ export function createTurnOrchestrator(options) {
       chatId: state.id, branchId: foregroundOperation.basedOn.branchId, basedOnRevision: foregroundOperation.basedOn.revision,
       operationId: foregroundOperation.operationId, turn,
       inputs: foregroundFrameInputs(contextPlan, userText, runtimeUserText,
-        Object.hasOwn(input, 'runtimePresetSnapshot') ? input.runtimePresetSnapshot : resolveRuntimePresetMacros(state.runtimePresetSnapshot, { charName: card.name, macroState: state.macroState, lastUserMessage: lastUserMessageOf(state, userText) }).snapshot, state, pluginSections),
+        Object.hasOwn(input, 'runtimePresetSnapshot') ? input.runtimePresetSnapshot : resolveRuntimePresetMacros(state.runtimePresetSnapshot, {
+          ...presetMacroContext(state, card), messages: state.messages, lastUserMessage: lastUserMessageOf(state, userText), ...input.turnMacros
+        }).snapshot, state, pluginSections),
       source: { ...source, card: { ...source.card, systemPromptText: contextPlan.systemPromptText }, ...regenerationState }
     })
     let frame = buildFrame(chat, plan, preparedState)
@@ -686,19 +783,19 @@ export function createTurnOrchestrator(options) {
       Object.assign(source.worldBook, receipt)
       frame = buildFrame(chat, plan, preparedState)
     }
-    const { ledgerInjection, tavernScriptPrompts } = chat
+    const { tavernScriptPrompts } = chat
     consumeScriptPrompts(chat)
-    if (playFeatures.storyLedger) delete chat.ledgerInjection
     rememberFrame(chat, frame)
     if (isPlayMode(mode)) {
       frame = await saveStoryPreparation(async latest => {
         if (tavernScriptPrompts !== undefined) latest.tavernScriptPrompts = tavernScriptPrompts
-        if (playFeatures.storyLedger) latest.ledgerInjection = ledgerInjection
         const current = regeneration(latest, plan.systemPromptText)
-        if (isDeepStrictEqual(current.regenerationMaterials.generationState, preparedState.regenerationMaterials.generationState)
+        const latestUpdate = await currentUpdate(latest, card)
+        if (isDeepStrictEqual(latestUpdate, panelUpdate)
+          && isDeepStrictEqual(current.regenerationMaterials.generationState, preparedState.regenerationMaterials.generationState)
           && isDeepStrictEqual(latest.macroState?.userName, plannedUserName)
           && isDeepStrictEqual(current.regenerationState.tavernHelperScriptVariables, preparedState.regenerationState.tavernHelperScriptVariables)) return undefined
-        const refreshed = await planBody(latest, false)
+        const refreshed = await planBody(latest, false, latestUpdate)
         return buildFrame(latest, refreshed, regeneration(latest, refreshed.systemPromptText))
       }) || frame
     } else await savePreparation({ source: 'foreground.prepare' })
@@ -770,6 +867,15 @@ export function createTurnOrchestrator(options) {
   }
 
   async function finalize(input) {
+    let result
+    try { result = await persistFinalized(input) }
+    catch (error) { options.playerActions?.finish(input, error); throw error }
+    options.playerActions?.finish(input, result.saved && result.reply ? null : new Error('行动未提交，请重试'))
+    if (result.saved && result.reply) await options.recordSpeakerColors?.(input.sessionId, result.reply.projectionText)
+    return result
+  }
+
+  async function persistFinalized(input) {
     const scoped = await finalizeAppend(input)
     if (scoped !== null) return scoped
     const chat = await store.chatForSession(input.sessionId)
@@ -804,17 +910,43 @@ export function createTurnOrchestrator(options) {
         if (!rows?.denseMessages || rows.chat.id !== before.id || rows.chat._storageRevision !== revision) { stale = true; return [] }
         return rows.chat.messages
       }
+      async function* recentRows() {
+        for (let end = count, size = 8; end > 0; end -= size, size = Math.min(size * 8, 512)) {
+          const start = Math.max(0, end - size)
+          const rows = await readRows(Array.from({ length: end - start }, (_, i) => start + i))
+          if (stale) return
+          yield { start, rows }
+        }
+      }
+      let requestRow
+      let checkedRequest = false
       const history = {
         userMessage: async index => (await readRows([index]))[0],
+        requestUser: async requestId => {
+          if (!checkedRequest) {
+            checkedRequest = true
+            for await (const { start, rows } of recentRows()) {
+              const offset = rows.findLastIndex(row => matchesRequestUser(row, requestId))
+              if (offset >= 0) { requestRow = { index: start + offset, row: rows[offset] }; break }
+            }
+          }
+          return requestRow
+        },
         previousVariables: async () => {
-          for (let end = count, size = 8; end > 0; end -= size, size = Math.min(size * 8, 512)) {
-            const start = Math.max(0, end - size)
-            const rows = await readRows(Array.from({ length: end - start }, (_, i) => start + i))
-            if (stale) return undefined
+          for await (const { rows } of recentRows()) {
             const found = lastTavernHelperVariables(rows)
             if (found !== undefined) return found
           }
-          return undefined
+        },
+        damperSnapshot: async excludeIndex => {
+          let plain
+          for await (const { start, rows } of recentRows()) {
+            const state = readDamperStateSnapshot({ messages: rows }, { excludeAssistantIndex: excludeIndex - start, defaultForPlain: false })
+            if (state.kind === 'mvu') return state
+            if (state.kind === 'plain-fallback') plain ??= state
+          }
+          const header = readDamperStateSnapshot(before)
+          return header.kind === 'mvu' ? header : plain ?? header
         }
       }
       let next, metadata
@@ -834,10 +966,12 @@ export function createTurnOrchestrator(options) {
         let items = messages
         const inputRequestId = messages[0]?.role === 'user' ? str(messages[0].source?.rpcId).trim() : ''
         if (inputRequestId) {
-          const start = Math.max(0, count - 8)
-          const tail = await readRows(Array.from({ length: count - start }, (_, o) => start + o))
+          const existing = await history.requestUser(inputRequestId)
           if (stale) continue
-          if (tail.some(row => matchesRequestUser(row, inputRequestId))) items = messages.slice(1)
+          if (existing) {
+            changes.push({ op: 'set', path: ['messages', existing.index], value: messages[0] })
+            items = messages.slice(1)
+          }
         }
         if (items.length) changes.push({ op: 'splice', path: ['messages'], index: count, deleteCount: 0, items })
       }
@@ -875,20 +1009,23 @@ export function createTurnOrchestrator(options) {
       operation = runningBodyOp(chat, turn)
       const placeholder = chat.timeline?.operations?.[operation?.id]?.placeholder, userIndex = placeholder?.userIndex
       const template = chat.promptTemplateInput?.turn === turn ? chat.promptTemplateInput : null
-      if (validMessageIndex(userIndex)) {
-        const row = history ? await history.userMessage(userIndex) : chat.messages[userIndex]
+      if (validMessageIndex(userIndex) || requestId) {
+        const row = validMessageIndex(userIndex)
+          ? history ? await history.userMessage(userIndex) : chat.messages[userIndex]
+          : history ? (await history.requestUser(requestId))?.row : chat.messages[requestUserIndex(chat.messages, requestId)]
         if (row?.role === 'user' && row.placeholder === true && (!requestId || row.source?.rpcId === requestId)) currentUser = row
       }
-      preserveInputVariables = Boolean(currentUser && (placeholder.inputVariablesDigest ? inputVariablesDigest(currentUser) !== placeholder.inputVariablesDigest : Array.isArray(currentUser.variables)))
+      preserveInputVariables = Boolean(currentUser && (placeholder?.inputVariablesDigest ? inputVariablesDigest(currentUser) !== placeholder.inputVariablesDigest : Array.isArray(currentUser.variables)))
       if (!pluginBody && renderMacros !== null && assistantText.includes('{{')) assistantText = renderMacros(assistantText, chat)
       previousMvuVariables = preserveInputVariables ? lastTavernHelperVariables([currentUser], undefined, { includePlaceholder: true })
         : template ? lastTavernHelperVariables([template.message], undefined, { includePlaceholder: true })
         : history ? await history.previousVariables() ?? lastTavernHelperVariables([], chat.variables) : lastTavernHelperVariables(chat.messages, chat.variables)
       const extensions = typeof store.readCardExtensions === 'function' ? await store.readCardExtensions(cardPathOf(chat), chat) : null
       const regexScripts = composeTavernRegexScripts(extensions, await resolvePresetRegexScripts(chat), chat.regexOverrides?.preset)
+      const identity = { charName: chat.cardName, macroState: chat.macroState }
       reply = pluginBody
-        ? await projectPluginBody(sourceText, { hostRegex, regexScripts, pluginRegexScripts: generated?.regexScripts, projectionWarning: generated?.projectionWarning })
-        : projectReply(sourceText, { projectionText: assistantText, regexScripts, placement: 2, isEdit: false, depth: 0 })
+        ? await projectPluginBody(sourceText, { ...identity, hostRegex, regexScripts, pluginRegexScripts: generated?.regexScripts, projectionWarning: generated?.projectionWarning })
+        : projectReply(sourceText, { ...identity, projectionText: assistantText, regexScripts, placement: 2, isEdit: false, depth: 0 })
       assistantText = str(reply.sessionText).trim()
     }
     if (assistantText === '') throw new Error('本轮最终回复为空，无法保存酒馆状态')
@@ -930,6 +1067,7 @@ export function createTurnOrchestrator(options) {
       return { saved: true, mode, changed, chatId: chat.id, cardName: chat.cardName, ...(cardPath === '' ? { createdCard: created === null ? null : { path: created.path, name: created.card.name } } : {}) }
     }
 
+    const action = options.playerActions?.actionFor(input, chat, previousMvuVariables, true)
     if (operation === undefined && input.adopt === true) {
       const begun = timeline.apply({ chat, intent: { kind: 'body.begin', turn, userText } })
       chat = begun.chat; operation = chat.timeline.operations[begun.value.operationId]
@@ -938,7 +1076,7 @@ export function createTurnOrchestrator(options) {
     const liveOperation = chat.timeline?.operations?.[operation.id], placeholder = liveOperation?.placeholder || null
     if (liveOperation) delete liveOperation.placeholder
     const before = {
-      ledger: playFeatures.storyLedger && chat.ledger ? structuredClone(chat.ledger) : null,
+      ledger: null,
       preparedWorldBookContext: str(chat.preparedWorldBookContext),
       preparedWorldBook: clone(chat.preparedWorldBook === undefined ? null : chat.preparedWorldBook)
     }
@@ -947,6 +1085,14 @@ export function createTurnOrchestrator(options) {
       playScript = await store.readScript(cardPathOf(chat))
       if (!playScript || !Array.isArray(playScript.chunks) || !playScript.chunks.length) throw new Error('剧本文件不存在，请重新为人物卡导入剧本')
     }
+    const adopted = input.adopt === true
+    const activeDamperEntry = !adopted && typeof options.activeDamperRuling === 'function' ? options.activeDamperRuling(chat.id, turn) : null
+    const latestDamperFrameSource = !adopted ? Object.values(chat.foregroundFrames || {}).filter(i => i?.kind === 'foreground' && Number(i.turn) === Number(turn)).at(-1)?.source || null : null
+    const persistedDamper = activeDamperEntry?.ruling || latestDamperFrameSource?.narrativeDamper || null
+    const excludeAssistantIndex = validMessageIndex(placeholder?.assistantIndex) ? placeholder.assistantIndex : -1
+    const priorScopedDamper = history && persistedDamper && persistedDamper.fallbackStateForPlainCards !== false && !usesOfficialMvu(chat)
+      ? await history.damperSnapshot(excludeAssistantIndex)
+      : null
     const completed = timeline.complete({
       chat, operationId: operation.id, basedOn: operation.basedOn, outcome: { status: 'success' },
       apply(draft) {
@@ -955,10 +1101,11 @@ export function createTurnOrchestrator(options) {
           draft.scriptState = committed.state; scriptReference = committed.reference; before.scriptRevision = committed.revision
         }
         if (userText !== '' || attachments.length) {
+          const savedAttachments = attachments.length ? attachments : currentUser?.inputAttachments
           const userMessage = {
             role: 'user', text: userText, ts: now(), native: true,
             ...(requestId ? { source: { kind: 'user', rpcId: requestId } } : {}),
-            ...(attachments.length ? { inputAttachments: attachments } : {})
+            ...(savedAttachments?.length ? { inputAttachments: clone(savedAttachments) } : {})
           }
           if (previousMvuVariables !== undefined) Object.assign(userMessage, { swipeId: 0, swipes: [userText], variables: [clone(previousMvuVariables)] })
           if (draft.promptTemplateInput?.turn === turn) Object.assign(userMessage, clone(draft.promptTemplateInput.message), { templateInputSource: userText })
@@ -971,22 +1118,31 @@ export function createTurnOrchestrator(options) {
             Object.assign(userMessage, { swipeId: 0, swipes: [userText], variables: [merged] })
             delete draft.pendingOpeningMessageVariables
           }
+          if (action) userMessage.playerActionId = action.requestId
           commitUserMessageRow(draft, placeholder, userMessage)
         }
         delete draft.promptTemplateInput
-        const adopted = input.adopt === true
+        const persistedToolResults = !adopted ? normalizeForegroundToolResults(input.foregroundToolResults) : []
+        const persistedWorldbookEntries = !adopted
+          ? mergeWorldbookHistoryEntries(
+              frame?.source?.worldBook?.automaticEntries,
+              input.worldbookReadEntries,
+              activeHistoryWorldbookEntries(draft)
+            )
+          : []
         const assistantMessage = {
+          ...(action ? { playerAction: action } : {}),
           role: 'assistant', ...replyProse(reply.sourceText, { ...reply, sessionText: assistantText }), displayMode: 'html',
+          messageUid: randomUUID(),
           ...(adopted ? {} : { stagePageVersion: 2 }), ts: now(), native: true, turn,
           ...(pluginBody ? { bodyRegenerationProcessed: true } : {}),
           ...(hostRegex ? { bodyHostRegexApplied: true } : {}),
           ...(generated?.regexScripts !== undefined || generated?.projectionWarning ? { bodyPluginProjection: true } : {}),
+          ...(persistedToolResults.length > 0 ? { foregroundToolResults: persistedToolResults } : {}),
+          ...(persistedWorldbookEntries.length > 0 ? { worldbookEntries: persistedWorldbookEntries } : {}),
           ...(input.incomplete === true ? { incomplete: true, incompleteReason: str(input.incompleteReason) || '这次生成被中断，保留了已生成的部分正文' } : {}),
           ...(validAnchor(input.nativeAnchor) && input.nativeAnchor.turn === turn ? { nativeAnchor: { ...input.nativeAnchor } } : {})
         }
-        const activeDamperEntry = !adopted && typeof options.activeDamperRuling === 'function' ? options.activeDamperRuling(draft.id, turn) : null
-        const latestDamperFrameSource = !adopted ? Object.values(draft.foregroundFrames || {}).filter(i => i?.kind === 'foreground' && Number(i.turn) === Number(turn)).at(-1)?.source || null : null
-        const persistedDamper = activeDamperEntry?.ruling || latestDamperFrameSource?.narrativeDamper || null
         let persistedDamperOutcome = activeDamperEntry?.outcome || latestDamperFrameSource?.narrativeDamperOutcome || (persistedDamper ? summarizeDamperRulingOutcome(persistedDamper) : null)
         if (usesOfficialMvu(draft)) Object.assign(assistantMessage, {
           swipeId: 0, swipes: [str(reply.projectionText)], variables: [clone(previousMvuVariables || {})],
@@ -994,7 +1150,8 @@ export function createTurnOrchestrator(options) {
             : { pending: true, modified: false, diagnostics: [], events: [] }
         })
         else if (!adopted && persistedDamper && persistedDamper.fallbackStateForPlainCards !== false) {
-          const priorPlain = readDamperStateSnapshot(draft, { excludeAssistantIndex: Number.isInteger(placeholder?.assistantIndex) ? placeholder.assistantIndex : -1, fallbackForPlain: true })
+          const draftState = readDamperStateSnapshot(draft, { excludeAssistantIndex: history ? -1 : excludeAssistantIndex })
+          const priorPlain = draftState.kind === 'mvu' ? draftState : priorScopedDamper ?? draftState
           if (priorPlain.kind === 'plain-fallback') {
             const nextPlain = nextPlainDamperState(priorPlain.data, persistedDamper)
             assistantMessage.damperState = [nextPlain]
@@ -1022,12 +1179,12 @@ export function createTurnOrchestrator(options) {
         }
       } else if (chat.candidates) delete chat.candidates
     }
-    if (options.recordSpeakerColors) await options.recordSpeakerColors(chat, reply.projectionText)
     await writeChat(chat, { source: 'foreground.commit', operationId: operation.id })
     return { saved: true, mode, changed: false, chatId: chat.id, cardName: chat.cardName, reply, candidates: chat.candidates || null }
   }
 
   async function recordFailure(input) {
+    options.playerActions?.finish(input, new Error(input.message || '正文生成失败，行动未提交'))
     const target = await store.chatForSession(input.sessionId)
     if (target === undefined || isDetachedRegen(target)) return false
     const turn = Math.max(0, Number(input.turn) || 0)
@@ -1061,6 +1218,7 @@ export function createTurnOrchestrator(options) {
   }
 
   async function discard(input) {
+    options.playerActions?.finish(input, new Error('正文生成已停止，行动未提交'))
     const target = await store.chatForSession(input.sessionId)
     if (target === undefined || isDetachedRegen(target)) return false
     const turn = Math.max(0, Number(input.turn) || 0)
@@ -1100,17 +1258,20 @@ export function createTurnOrchestrator(options) {
 
   async function foregroundTools(sessionId) {
     const chat = store.headerForSession
-      ? await store.headerForSession(sessionId, ['mode', 'cardPath', 'usedModTools', 'webSearchEnabled', 'disabledForegroundTools', 'backgroundTasks'])
+      ? await store.headerForSession(sessionId, ['mode', 'cardPath', 'usedModTools', 'webSearchEnabled', 'storyOutputToolCall', 'disabledForegroundTools', 'backgroundTasks'])
       : await (store.stateForSession || store.chatForSession)(sessionId)
     if (!chat) return { visible: [], callable: [] }
     const mode = chat.mode || 'story', bodyMode = (await options.bodyGeneration?.(sessionId))?.mode, pluginGeneration = bodyMode?.startsWith('plugin-')
-    const outputToolCall = !pluginGeneration && (await options.storyToolCall?.()) === true
+    const outputToolCall = !pluginGeneration && (await options.storyToolCall?.(chat)) === true
     const inputToolCall = (await options.storyInputToolCall?.()) === true
     const storyTools = storyToolCallEnabled(chat, outputToolCall || inputToolCall) ? [STORY_SUBMIT_TOOL_NAME] : []
-    if (storyToolCallEnabled(chat, inputToolCall) && (await options.historyLayout?.()) === 'envelope') storyTools.push(STORY_CONTEXT_TOOL_NAME)
+    const provider = typeof options.providerForSession === 'function' ? await options.providerForSession(sessionId) : ''
+    if (storyToolCallEnabled(chat, inputToolCall) && ((await options.historyLayout?.()) === 'envelope' || provider === 'antigravity')) {
+      storyTools.push(STORY_CONTEXT_TOOL_NAME)
+    }
     if (pluginGeneration && isPlayMode(mode)) storyTools.push(STORY_GENERATE_TOOL_NAME)
     if (mode === 'card') {
-      const names = [...CARD_MEMORY_TOOLS, 'web_search', 'web_fetch', shellToolName, ...dshFileToolNames, 'skill', 'tavern_read_skill_reference', 'tavern_read_skill', 'tavern_save_skill', ...cordisToolNames, 'tavern_read_card', 'tavern_read_card_raw', 'tavern_search_card', 'tavern_replace_card_text', 'tavern_mvu_overview', 'tavern_apply_mvu', 'tavern_read_play_chat', ...WORKBENCH_RUNTIME_TOOLS, WORKBENCH_READ_LOREBOOK_TOOL, WORKBENCH_UPDATE_LOREBOOK_TOOL, 'tavern_read_preset', 'tavern_update_preset', 'tavern_read_regex_library', 'tavern_copy_card', 'tavern_set_card_cover', 'tavern_export_card_png', 'tavern_audit_card', 'tavern_pack_dshcard', 'tavern_update_card', 'tavern_restore_card', 'tavern_validate_card']
+      const names = [...CARD_MEMORY_TOOLS, 'web_search', 'web_fetch', shellToolName, ...dshFileToolNames, 'skill', 'tavern_read_skill_reference', 'tavern_read_skill', 'tavern_save_skill', ...cordisToolNames, 'tavern_read_card', 'tavern_replace_card_text', 'tavern_mvu_overview', 'tavern_apply_mvu', 'tavern_read_play_chat', ...WORKBENCH_RUNTIME_TOOLS, WORKBENCH_LOREBOOK_TOOL, 'tavern_preset', 'tavern_copy_card', 'tavern_set_card_cover', 'tavern_audit_card', 'tavern_pack_dshcard', 'tavern_update_card', 'tavern_validate_card']
       return { visible: names, callable: names }
     }
     const modTools = [], replayOnly = new Set(), cardOffer = await options.cardOffer?.(chat)
@@ -1120,7 +1281,11 @@ export function createTurnOrchestrator(options) {
       if (offered || (chat.usedModTools || []).includes(tool.name)) modTools.push(tool.name)
       if (!offered) replayOnly.add(tool.name)
     }
-    const names = playToolNames({ mode, webSearchEnabled: chat.webSearchEnabled, modTools, storyTools })
+    const foregroundPolicy = isPlayMode(mode) && typeof options.mvuForegroundPolicyFor === 'function'
+      ? await options.mvuForegroundPolicyFor(chat, sessionId).catch(() => null)
+      : null
+    const hideVariableDirectory = foregroundPolicy?.hideDirectory === true
+    const names = playToolNames({ mode, webSearchEnabled: chat.webSearchEnabled, modTools, storyTools, hideVariableDirectory })
     const disabled = new Set(normalizeDisabledForegroundTools(chat.disabledForegroundTools))
     if (bodyMode === 'plugin-direct') disabled.delete(STORY_GENERATE_TOOL_NAME)
     if (bodyMode === 'plugin-tool-call' && disabled.has(STORY_GENERATE_TOOL_NAME)) throw new Error('已选择插件生成正文，但本局禁用了正文生成工具')

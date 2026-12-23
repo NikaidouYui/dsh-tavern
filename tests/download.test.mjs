@@ -11,7 +11,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 const require = createRequire(import.meta.url)
-const { download, downloadFile, downloadRuntime, probeArchives, DownloadError } = require('../bin/download.cjs')
+const { download, downloadFile, downloadRuntime, probeArchives, readManifest, proxyEnvironment, DownloadError } = require('../bin/download.cjs')
 const moduleFile = fileURLToPath(new URL('../bin/download.cjs', import.meta.url))
 const execute = promisify(execFile)
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -149,11 +149,22 @@ test('Windows system proxy becomes standard proxy variables', () => {
 
 test('downloads honour proxy variables through NODE_USE_ENV_PROXY', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'download-proxy-'))
-  t.after(() => rm(directory, { recursive: true, force: true }))
+  let proxy
+  let upstream
+  t.after(async () => {
+    try {
+      const closeServer = target => target?.listening
+        ? new Promise(resolve => { target.closeAllConnections(); target.close(resolve) })
+        : Promise.resolve()
+      await Promise.all([closeServer(proxy), closeServer(upstream)])
+    } finally {
+      await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+    }
+  })
   const seen = []
-  const proxy = createServer((req, res) => { seen.push(req.url); res.end('via proxy') })
+  proxy = createServer((req, res) => { seen.push(req.url); res.end('via proxy') })
   // undici tunnels plain HTTP through CONNECT as well; answer with a tiny upstream.
-  const upstream = createServer((req, res) => { seen.push(`upstream ${req.url}`); res.end('via proxy') })
+  upstream = createServer((req, res) => { seen.push(`upstream ${req.url}`); res.end('via proxy') })
   await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
   proxy.on('connect', (req, socket) => {
     seen.push(`CONNECT ${req.url}`)
@@ -162,7 +173,6 @@ test('downloads honour proxy variables through NODE_USE_ENV_PROXY', async t => {
     })
   })
   await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve))
-  t.after(() => { proxy.closeAllConnections(); proxy.close(); upstream.closeAllConnections(); upstream.close() })
   const env = { ...process.env, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: `http://127.0.0.1:${proxy.address().port}`, NO_PROXY: '' }
   // An unroutable host proves the request never left through a direct connection.
   await execute(process.execPath, [moduleFile, 'file', path.join(directory, 'out'), '--stall', '5', '--attempts', '1', 'http://unreachable.test/file'], { env })
@@ -422,4 +432,149 @@ test('自动取源发现大版本差异时直接下载校验过的压缩包', as
   assert.deepEqual([...hits.keys()], [archivePath])
   assert.deepEqual(await readFile(path.join(destination, file)), bytes)
   if (process.platform !== 'win32') assert.ok((await stat(path.join(destination, file))).mode & 0o100)
+})
+
+test('readManifest advances past a superseded targetCommit when minSequence is provided', async t => {
+  const oldCommit = '1'.repeat(40)
+  const newerCommit = '2'.repeat(40)
+  const newerManifest = {
+    schemaVersion: 2,
+    revision: newerCommit,
+    releaseSequence: 120,
+    version: '3.5.0',
+    files: [{ path: 'package.json', size: 2, sha256: sha(Buffer.from('{}')) }],
+  }
+  const { base } = await serve(t, { '/manifest.json': (_req, res) => res.end(JSON.stringify(newerManifest)) })
+  const resolved = await readManifest({
+    metadataUrl: `${base}/manifest.json`,
+    targetCommit: oldCommit,
+    minSequence: 100,
+    exact: true,
+  })
+  assert.equal(resolved.revision, newerCommit)
+  assert.equal(resolved.releaseSequence, 120)
+  await assert.rejects(readManifest({
+    metadataUrl: `${base}/manifest.json`,
+    targetCommit: oldCommit,
+    minSequence: 150,
+    exact: true,
+  }), /不再提供目标提交/)
+})
+
+test('extractRuntimeArchive falls back to alternate archive URLs when preferred archiveUrl fails', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'download-archive-fallback-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const bytes = Buffer.from('{"ok":true}\n')
+  const zip = zipOf([['package.json', bytes, false]])
+  const revision = 'a'.repeat(40), archiveCommit = 'b'.repeat(40)
+  const manifest = {
+    schemaVersion: 2,
+    revision,
+    releaseSequence: 50,
+    files: [{ path: 'package.json', size: bytes.length, sha256: sha(bytes) }],
+    archive: { commit: archiveCommit, path: 'runtime.zip', size: zip.length, sha256: sha(zip) },
+  }
+  const requested = []
+  const fakeFetch = async url => {
+    const parsed = new URL(String(url))
+    requested.push(parsed.hostname)
+    if (parsed.hostname === 'cdn.jsdelivr.net') return new Response('bad gateway', { status: 502 })
+    return new Response(zip, { status: 200 })
+  }
+  const destination = path.join(root, 'out')
+  await downloadRuntime({
+    manifest,
+    rootUrl: 'https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern',
+    destination,
+    mode: 'archive',
+    archiveUrl: `https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern@${archiveCommit}/runtime.zip`,
+    fetch: fakeFetch,
+  })
+  assert.deepEqual(requested, ['cdn.jsdelivr.net', 'fastly.jsdelivr.net'])
+  assert.deepEqual(await readFile(path.join(destination, 'package.json')), bytes)
+})
+
+test('proxyEnvironment detects macOS and Linux system proxies with loopback NO_PROXY', () => {
+  const mac = proxyEnvironment({}, {
+    platform: 'darwin',
+    readMacProxy: () => ({ http: '127.0.0.1:7890', https: '127.0.0.1:7890', bypass: ['.local'] }),
+  })
+  assert.equal(mac.source, 'system')
+  assert.equal(mac.added.HTTPS_PROXY, 'http://127.0.0.1:7890')
+  assert.equal(mac.added.HTTP_PROXY, 'http://127.0.0.1:7890')
+  assert.equal(mac.added.NODE_USE_ENV_PROXY, '1')
+  assert.match(mac.added.NO_PROXY, /127\.0\.0\.1/)
+
+  const linux = proxyEnvironment({}, {
+    platform: 'linux',
+    readGnomeProxy: () => ({ http: '127.0.0.1:8080', https: '127.0.0.1:8080', bypass: ['localhost'] }),
+  })
+  assert.equal(linux.source, 'system')
+  assert.equal(linux.added.HTTPS_PROXY, 'http://127.0.0.1:8080')
+  assert.equal(linux.added.NODE_USE_ENV_PROXY, '1')
+})
+
+test('updateSource=github skips all CDN nodes and dist pointer uses immutable @<distCommit>', async () => {
+  const { manifestCandidates, distPointerUrl, pinnedManifestUrls } = require('../bin/download.cjs')
+  const url = 'https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json'
+  const distCommit = 'e'.repeat(40)
+  assert.equal(distPointerUrl(url), 'https://flizzywine.github.io/dsh-tavern/dist-latest.json')
+  assert.equal(distPointerUrl(url, 'none'), '')
+  assert.deepEqual(manifestCandidates(url, false, { updateSource: 'github', distCommit }), [
+    'https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json',
+  ])
+  const cdnList = manifestCandidates(url, false, { updateSource: 'cdn', distCommit })
+  assert.equal(cdnList[0], `https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern@${distCommit}/dsh-tavern-runtime.json`)
+  assert.equal(cdnList.some(u => u.includes('raw.githubusercontent.com')), false)
+  assert.equal(pinnedManifestUrls(url, distCommit).length, 3)
+
+  const seenGithub = []
+  await assert.rejects(readManifest({
+    metadataUrl: url,
+    updateSource: 'github',
+    attempts: 1,
+    stallMs: 500,
+    fetch: async target => { seenGithub.push(String(target)); return new Response('', { status: 503 }) },
+  }), /GitHub 直连获取运行清单失败/)
+  assert.equal(seenGithub.every(u => u.includes('raw.githubusercontent.com')), true)
+
+  const freshManifest = {
+    schemaVersion: 2,
+    version: '3.7.0',
+    revision: 'f'.repeat(40),
+    releaseSequence: 999,
+    files: [{ path: 'package.json', size: 2, sha256: sha(Buffer.from('{}')) }],
+  }
+  const staleManifest = { ...freshManifest, revision: 'a'.repeat(40), releaseSequence: 100 }
+  const resolved = await readManifest({
+    metadataUrl: url,
+    updateSource: 'cdn',
+    attempts: 1,
+    stallMs: 1000,
+    fetch: async target => {
+      const href = String(target)
+      if (href.endsWith('/dist-latest.json')) return Response.json({ distCommit })
+      if (href.includes(`@${distCommit}/`)) return Response.json(freshManifest)
+      return Response.json(staleManifest)
+    },
+  })
+  assert.equal(resolved.revision, freshManifest.revision)
+  assert.equal(resolved.releaseSequence, 999)
+
+  const probed = []
+  const probeResult = await probeArchives(
+    { archive: { commit: '1'.repeat(40), path: 'runtime.zip', size: 10, sha256: '2'.repeat(64) } },
+    'https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern',
+    'https://codeload.github.com/flizzywine/dsh-tavern/zip/' + 'f'.repeat(40),
+    {
+      updateSource: 'github',
+      timeoutMs: 1000,
+      fetch: async target => {
+        probed.push(String(target))
+        return new Response(Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]), { status: 200 })
+      },
+    },
+  )
+  assert.equal(probeResult, 'github')
+  assert.equal(probed.some(u => u.includes('jsdelivr')), false)
 })

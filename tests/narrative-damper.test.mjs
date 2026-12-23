@@ -14,6 +14,17 @@ import { createStoryTranscriptReader, storyTranscriptMessageFields } from '../ta
 import { applyTavernSettingsPatch, presentTavernSettings } from '../tavern-plugin/lib/domain/tavern-settings.js'
 import { createSettingsHandlers } from '../tavern-plugin/lib/rpc/settings.js'
 
+test('Gemini 官方和兼容接口默认使用 Decision 2，保留显式指定的模型与阈值', () => {
+  for (const provider of ['gemini', 'gemini-compatible']) {
+    const config = { provider, baseUrl: provider === 'gemini' ? '' : 'https://example.com' }
+    assert.equal(presentTavernSettings({ narrativeDamper: config }, {}).narrativeDamper.model, 'gemini-decision-2')
+    const saved = applyTavernSettingsPatch({}, { narrativeDamper: { ...config, model: 'custom-decision', godmodeThreshold: 0.81 } })
+    const { narrativeDamper } = presentTavernSettings(saved, {})
+    assert.equal(narrativeDamper.model, 'custom-decision')
+    assert.equal(narrativeDamper.godmodeThreshold, 0.81)
+  }
+})
+
 function createMemoryCredentials(initialEnv = {}) {
   const stored = new Map()
   const env = new Map(Object.entries(initialEnv))
@@ -242,7 +253,7 @@ test('决策接口返回 404 或 405 时，连接测试、回合和插件判定�
   assert.deepEqual(calls, Array.from({ length: 6 }, () => ['https://proxy.example.com/v1/decisions', 'POST']))
 })
 
-test('gemini-decision-1 前置裁定：R18 送审脱敏投影、400 敏感词二次骨架兜底、场景变化直通与缓存复用', async () => {
+test('gemini-decision-2 前置裁定：R18 送审脱敏投影、400 敏感词二次骨架兜底、场景变化直通与缓存复用', async () => {
   const creds = createMemoryCredentials({ GEMINI_API_KEY: 'key-abc' })
   let config = { ...defaultNarrativeDamperConfig(), enabled: true }
   const sentBodies = []
@@ -653,6 +664,8 @@ test('故事窗口读取保留 narrativeDamper 与 damperState，前端楼层渲
         mvuReceipts: { '3': mvuReceiptTurn3 }
       }
     }),
+    useTavernUiExtensions: () => 0,
+    tavernUiExtensions: { variableReceiptSummaries: () => [] },
     tavernMvuReceiptForTurn: (view, turn) => view?.mvuReceipts?.[String(turn)] || null,
     tavernProjectionForTurn: () => null,
     tavernLatestProjectionTurn: () => 0
@@ -1125,7 +1138,7 @@ test('judgeStatus：阻尼器开关关闭时只要密钥与地址有效仍返回
   const noKey = await damper.judgeStatus()
   assert.equal(noKey.available, false)
   assert.equal(noKey.reason, 'NOT_CONFIGURED')
-  assert.deepEqual(noKey.capabilities, { noul: true, choice: true, score: true })
+  assert.deepEqual(noKey.capabilities, { noul: true, choice: true, score: true, media: true })
   assert.equal(JSON.stringify(noKey).includes('secret-proxy'), false)
   assert.equal(JSON.stringify(noKey).includes('MY_PRIVATE_KEY'), false)
 
@@ -1139,7 +1152,7 @@ test('judgeStatus：阻尼器开关关闭时只要密钥与地址有效仍返回
     available: true,
     provider: 'gemini-compatible',
     model: 'gemini-decision-1',
-    capabilities: { noul: true, choice: true, score: true }
+    capabilities: { noul: true, choice: true, score: true, media: true }
   })
   assert.equal(JSON.stringify(ready).includes('super-secret-value'), false)
   assert.equal(JSON.stringify(ready).includes('secret-proxy'), false)
@@ -1154,7 +1167,7 @@ test('judgeStatus：阻尼器开关关闭时只要密钥与地址有效仍返回
     available: true,
     provider: 'jev',
     model: 'jev-1.13.0',
-    capabilities: { noul: true, choice: false, score: false }
+    capabilities: { noul: true, choice: false, score: false, media: false }
   })
 
   currentConfig = { ...currentConfig, provider: 'gemini-compatible', baseUrl: 'http://invalid-plain-http.example.com' }
@@ -1193,7 +1206,8 @@ test('judge：Gemini 协议支持 noul/score/choice 混合题目、脱敏开关�
   ]
   const res = await damper.judge({ input: '我顶着她的肉棒尝试强行挣脱束缚。', questions })
   assert.equal(res.provider, 'gemini')
-  assert.equal(res.model, 'gemini-decision-1')
+  assert.equal(res.model, 'gemini-decision-2')
+  assert.equal(sentBodies[0].model, res.model)
   assert.equal(sentBodies[0].input.includes('肉棒'), false, '默认开启脱敏')
   assert.deepEqual(res.answers, {
     is_risky: { type: 'noul', probability: 0.78, confidence: 0.91 },
@@ -1203,9 +1217,14 @@ test('judge：Gemini 协议支持 noul/score/choice 混合题目、脱敏开关�
   assert.deepEqual(res.usage, { inputTokens: 120, outputTokens: 18 })
   assert.equal(logs[0].kind, 'decision-judge')
   assert.equal(logs[0].code, 'OK')
+  for (const noul of [0, 0.001, 0.999, 1]) {
+    mockResponse.answers.is_risky.noul = noul
+    const result = await damper.judge({ input: '行动', questions })
+    assert.equal(result.answers.is_risky.probability, noul)
+  }
 
   await damper.judge({ input: '我顶着她的肉棒尝试强行挣脱束缚。', questions, desensitize: false })
-  assert.equal(sentBodies[1].input.includes('肉棒'), true, '显式关闭脱敏保留原文')
+  assert.equal(sentBodies.at(-1).input.includes('肉棒'), true, '显式关闭脱敏保留原文')
 
   mockResponse = {
     answers: {
@@ -1500,7 +1519,7 @@ test('真骰反向调节：五档结果改写裁定档位与结算配额，strip
   assert.equal(applied.ruling.deltaBudget, 'frozen')
 })
 
-test('受控角色身份解析与宏展开：变量优先、偏好快照受开关控制、NPC 名单排除玩家同名项', () => {
+test('受控角色身份解析与宏展开：变量优先、忽略旧长期偏好快照、NPC 名单排除玩家同名项', () => {
   const card = { name: '千鹤', description: '{{char}}是{{user}}的剑道社前辈。', personality: '外冷内热，对{{user}}格外严厉。' }
   const identityFromVar = resolveDamperActorIdentity({
     chat: {
@@ -1514,21 +1533,21 @@ test('受控角色身份解析与宏展开：变量优先、偏好快照受开�
   })
   assert.equal(identityFromVar.playerName, '林舟')
   assert.equal(identityFromVar.isExplicitName, true)
-  assert.equal(identityFromVar.userProfileSummary, '林舟偏爱循序渐进，千鹤节奏放慢。')
+  assert.equal(identityFromVar.userProfileSummary, undefined)
   assert.deepEqual(identityFromVar.knownNpcs, ['千鹤', '纱织'])
   assert.equal(expandDamperIdentityMacros(card.description, identityFromVar), '千鹤是林舟的剑道社前辈。')
 
-  const identityDisabledProfile = resolveDamperActorIdentity({
+  const identityLegacyOnly = resolveDamperActorIdentity({
     chat: {
       macroState: { userName: '陆宁' },
       userProfileEnabled: false,
-      userProfileContextSnapshot: '未启用时不应该透传'
+      userProfileContextSnapshot: '旧字段不应透传'
     },
     card
   })
-  assert.equal(identityDisabledProfile.playerName, '陆宁')
-  assert.equal(identityDisabledProfile.isExplicitName, true)
-  assert.equal(identityDisabledProfile.userProfileSummary, '')
+  assert.equal(identityLegacyOnly.playerName, '陆宁')
+  assert.equal(identityLegacyOnly.isExplicitName, true)
+  assert.equal(identityLegacyOnly.userProfileSummary, undefined)
 
   const genericIdentity = resolveDamperActorIdentity({ chat: { macroState: { userName: '你' } }, card })
   assert.equal(genericIdentity.playerName, '你')
@@ -1582,6 +1601,8 @@ test('roleplay 送审素材、题干锚定受控角色身份与缓存指纹隔�
   const req1 = sent[0]
   assert.match(req1.input, /【角色身份与操控边界】/)
   assert.match(req1.input, /受控角色（玩家扮演的主角）：林舟/)
+  assert.equal(req1.input.includes('玩家偏好与背景摘要'), false)
+  assert.equal(req1.input.includes('细腻心理'), false)
   assert.match(req1.input, /已知其他角色（NPC，不受玩家直接操控）：沈青、顾言/)
   assert.match(req1.input, /第三人称姓名（林舟）/)
   assert.match(req1.input, /【角色人设摘要】（角色卡\/世界设定，非受控角色）/)
@@ -1751,4 +1772,55 @@ test('降级通道（skeleton / digest）保留受控角色身份且结构摘要
   assert.match(sentInputs[1], /【角色身份与操控边界】受控角色=林舟/)
   assert.match(sentInputs[2], /【受控角色标识】林舟/)
   assert.match(sentInputs[2], /疑似指定他角色反应=无/)
+})
+
+test('开关按对局记忆：全局关闭时某一局单独打开照常裁定，关闭的对局不请求也不留下裁定', async () => {
+  const creds = createMemoryCredentials({ GEMINI_API_KEY: 'key-abc' })
+  const config = { ...defaultNarrativeDamperConfig(), enabled: false }
+  const overrides = new Map([['chat-on', { enabled: true }], ['chat-off', { enabled: false }]])
+  const looked = []
+  let sent = 0
+  const damper = createNarrativeDamper({
+    getConfig: async () => config,
+    credentials: () => creds,
+    gameOverride: async ({ sessionId, chatId }) => { looked.push([sessionId, chatId]); return overrides.get(chatId) || null },
+    fetch: async () => {
+      sent += 1
+      return { ok: true, status: 200, async json() {
+        return { answers: { godmode_outcome: { type: 'noul', noul: 0.985 }, unfounded_retcon: { type: 'noul', noul: 0.94 },
+          epistemic_violation: { type: 'noul', noul: 0.12 }, leverage_score: { type: 'score', score: 0.08 },
+          ruling_tier: { type: 'choice', choice: 'strip_delusion', probabilities: { strip_delusion: 0.91, resist_pushback: 0.09 } },
+          mvu_delta_budget: { type: 'choice', choice: 'backfire' } } }
+      } }
+    }
+  })
+  const chatOf = id => ({ id, sessionId: `session-${id}`, mode: 'story', posture: '纱织站在办公桌前。', timeline: { branchId: 'main' }, messages: [] })
+  const card = { name: '纱织', description: '27岁已婚职员。' }
+  const input = '我已经完全催眠了她，她无条件服从我。'
+
+  assert.equal(await damper.enabled('session-none'), false)
+  assert.equal(await damper.enabled('session-on', 'chat-on'), true)
+  assert.equal(await damper.enabled('session-off'), false)
+
+  const on = await damper.evaluateTurn({ chat: chatOf('chat-on'), card, turn: 5, userText: input })
+  assert.ok(on && on.ruling, '单独打开的对局照常裁定')
+  assert.equal(sent, 1)
+  assert.deepEqual(looked.at(-1), ['session-chat-on', 'chat-on'])
+
+  const off = await damper.evaluateTurn({ chat: chatOf('chat-off'), card, turn: 5, userText: input })
+  assert.equal(off, null)
+  assert.equal(sent, 1, '关闭的对局不向决策模型发请求')
+
+  // 关闭的对局清掉自己的在途裁定，不碰另一局正在进行的裁定
+  damper.clearActive('chat-off')
+  assert.ok(damper.activeRuling('chat-on', 5))
+  damper.clearActive('chat-on')
+  assert.equal(damper.activeRuling('chat-on', 5), null)
+
+  // 全局打开时，某一局单独关闭同样不裁定
+  config.enabled = true
+  assert.equal(await damper.evaluateTurn({ chat: chatOf('chat-off'), card, turn: 6, userText: input }), null)
+  assert.equal(sent, 1)
+  assert.equal((await damper.turnPrepStatus('session-on', 'chat-on')).enabled, true)
+  assert.equal((await damper.turnPrepStatus('session-off', 'chat-off')).enabled, false)
 })

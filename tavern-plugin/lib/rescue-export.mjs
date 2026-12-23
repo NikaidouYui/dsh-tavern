@@ -20,6 +20,7 @@ import { createFileResourceStore, normalizeResourcePath } from './domain/file-re
 import { createGameFootprint } from './domain/game-footprint.js'
 import { createGameSaveExporter } from './domain/game-save-export.js'
 import { assertGameSaveExportable, createGameSaveSnapshot } from './domain/game-save-snapshot.js'
+import { createPluginData } from './domain/plugin-data.js'
 import { createPluginDataStore } from './domain/plugin-data-store.js'
 import { createPluginMedia } from './domain/plugin-media.js'
 import { createPresetLibrary } from './domain/preset-library.js'
@@ -45,7 +46,6 @@ import { createTransferPluginData } from './domain/transfer-plugin-data.js'
 import { createTransferPlugins } from './domain/transfer-plugins.js'
 import { createTransferSkills } from './domain/transfer-skills.js'
 import { createUserPluginInstaller } from './domain/user-plugin-install.js'
-import { createUserPreferenceProfile } from './domain/user-preference-profile.js'
 import { createWorldBookLibrary } from './domain/worldbook-library.js'
 import { createProfileDataStore, TAVERN_SETTINGS_PATH } from './profile-data-store.js'
 import { prompt as promptFile, SYSTEM_PROMPT_NAMES } from './prompt-catalog.js'
@@ -202,8 +202,7 @@ export async function createRescueTransferCatalog(options = {}) {
     if (existing === undefined) return undefined
     if (cardPreparation.isWorkspace(existing)) return existing
     // 救援模式只读不写回：在内存中临时迁移为 workspace 形态。
-    const payload = await fileResources.originalCardPayload(normalized).catch(() => null)
-    return cardPreparation.migrate({ working: existing, payload })
+    return cardPreparation.migrate({ working: existing, payload: null })
   }
 
   async function readCard(cardPath) {
@@ -256,7 +255,6 @@ export async function createRescueTransferCatalog(options = {}) {
     return presentTavernSettings(raw, promptDefaults())
   }
   const promptDocuments = createSystemPromptDocuments()
-  const userPreferenceProfile = createUserPreferenceProfile({ store: profileData })
 
   const tavernExtensionSettings = createTavernExtensionSettings(profileData)
   const regexManager = createRegexManager({
@@ -351,7 +349,8 @@ export async function createRescueTransferCatalog(options = {}) {
   const gameFootprint = createGameFootprint({ dataRoot, sessionsRoot })
   const sceneWorldbookArchive = createSceneWorldbooks({ store: profileData })
   const pluginDataStore = createPluginDataStore({ dataRoot })
-  const pluginMedia = createPluginMedia({ store: profileData })
+  const gamePluginData = createPluginData({ store: profileData })
+  const pluginMedia = createPluginMedia({ store: profileData, dataRoot })
 
   const gameSaveSnapshot = createGameSaveSnapshot({
     readChat,
@@ -368,17 +367,16 @@ export async function createRescueTransferCatalog(options = {}) {
     gameFootprint,
     sceneWorldbookArchive,
     getAttachments: () => attachments,
+    requirePluginData: true,
     exportPluginData: async chatId => {
       const [data, media] = await Promise.all([
-        pluginDataStore.snapshot(chatId).catch(() => null),
-        pluginMedia.snapshot(chatId).catch(() => null)
+        gamePluginData.snapshot(chatId),
+        pluginMedia.snapshot(chatId)
       ])
       return data || media ? { data, media } : null
     },
-    hasBoundWorldbook: async cardPath => {
-      if (str(cardPath) === '') return false
-      try { return (await worldBooks.bound(cardPath)) !== null } catch { return false }
-    },
+    boundWorldbookPath: async cardPath => (await worldBooks.bound(cardPath))?.source?.path,
+    hydratePreset: presetLibrary.snapshotDocuments.hydrate,
     tavernVersion,
     warn: (...args) => warnings.push(args.map(str).join(' '))
   })
@@ -430,7 +428,6 @@ export async function createRescueTransferCatalog(options = {}) {
     worldBooks,
     presetLibrary,
     promptDocuments,
-    userPreferenceProfile,
     regexManager,
     readTavernSettings,
     tavernVersion,
@@ -529,9 +526,6 @@ export async function exportRescueBundle(options = {}) {
     throw new Error(hasSelection ? '所选板块或条目没有可导出的内容' : '没有找到可导出的存档或资源')
   }
 
-  // 与正常「导出」一致：同包已包含世界书/预设时，不在每局对话存档里重复嵌入整份副本，大幅减小体积与内存占用。
-  const embedWorldbook = !targets.some(part => part.kind === 'worldbooks')
-  const embedPreset = !targets.some(part => part.kind === 'presets')
   const includeImages = options.includeImages !== false
 
   const parts = []
@@ -574,7 +568,8 @@ export async function exportRescueBundle(options = {}) {
 
   try {
     for (const part of targets) {
-      const collectOpts = { images: includeImages, embedWorldbook, embedPreset }
+      // 逐项救援时只引用已成功写进包里的资源，不能把跳过的损坏项算进去。
+      const collectOpts = { images: includeImages, collectedParts: parts }
       if (WHOLE_PART_KINDS.has(part.kind)) {
         const keys = part.items.map(item => item.key)
         report(part.label, '')

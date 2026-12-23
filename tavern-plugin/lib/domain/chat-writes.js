@@ -28,8 +28,8 @@ export function createChatWrites({ persistence, isDeleted, candidatesChanged, sy
     }
     if (saved === undefined) return saved
     void publish(saved.sessionId)
-    // A Skill switch changes future availability, not story/template data.
-    if (kind !== 'update' || source !== 'writing-skill.switch') {
+    // A Skill switch or favorite toggle changes metadata only, not story/template data.
+    if (kind !== 'update' || (source !== 'writing-skill.switch' && source !== 'conversation.favorite')) {
       syncTemplates(saved, metadata)
       // Header/patch writers historically schedule even for compaction sources.
       if ((kind === 'header' || kind === 'patch' || !source.startsWith('compaction.'))
@@ -99,5 +99,13 @@ export function createChatWrites({ persistence, isDeleted, candidatesChanged, sy
     return update(chatId, async current => Object.assign(current, await mutate(structuredClone(pick(current)))), metadata)
   }
 
-  return Object.freeze({ write, writeHeader, update, patch, writeRaw, updateHeader })
+  async function patchQuiet(id, revision, changes, metadata = {}) {
+    return patch(id, revision, changes, { returnProjection: ['id', '_storageRevision'], ...metadata })
+  }
+
+  async function patchHead(id, revision, changes, metadata = {}) {
+    return patch(id, revision, changes, { returnProjection: ['id', '_storageRevision', 'updatedAt'], ...metadata })
+  }
+
+  return Object.freeze({ write, writeHeader, update, patch, patchQuiet, patchHead, writeRaw, updateHeader })
 }

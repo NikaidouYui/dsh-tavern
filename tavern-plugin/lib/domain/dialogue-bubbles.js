@@ -5,12 +5,13 @@ const { createSpeakerHandleResolver } = figureResolution
 // optional height fields never infer a height for legacy characters.
 import { figureCharacter } from './figure-scale.js'
 import { matchBubbleMood, figureBubbleMoods, bubbleCharacter, effectiveVoiceLanguage, voiceTranslates } from '../../src/client/bubble-line.cjs'
-import { validateFigureEmotions } from '../../packages/dsh-asset-library/lib/asset-packs/figure-emotions.js'
+import { validateFigureEmotions, emotionPromptOptions } from '../../packages/dsh-asset-library/lib/asset-packs/figure-emotions.js'
 import { normalizeStageWidgetTuning } from '../../src/client/widget-contracts.cjs'
 import { updateWorldBookDocument } from './worldbook-resource.js'
+import { BUBBLE_FORMAT_TITLE, LEGACY_BUBBLE_FORMAT_TITLES } from './worldbook-entry-title.js'
 import { normalizeSpriteDialogue } from './layered-sprite-dialogue.js'
 import { normalizeStageBudget } from './stage-incremental.js'
-import { estimateDirectorTokens } from './stage-director-tokens.js'
+import { estimateRequestTokens } from './request-cache-diff.js'
 // stage.theme accepts exactly the built-in skin registry's ids.
 import skinContract from '../../packages/dsh-presentation-protocol/src/stage-skin.cjs'
 // per-card dialogue bubbles.
@@ -58,13 +59,15 @@ export const PROMPT_PROSE = Object.freeze({
   p023: "- Fields: handle identifies the speaker; name is their displayed name; variant selects the expression, mood or pose shown on stage; text is their words. Every line carries all four fields in this order, each separated by `|`; a speaker with no variant options keeps the variant field empty, as in `@bubble:niangao|年糕||[喵～]`.",
 })
 
+export const VOICE_TEXT_INSTRUCTIONS = [PROMPT_PROSE.p013, PROMPT_PROSE.p014, PROMPT_PROSE.p015].join('\n')
+
 export const BUBBLE_MOOD_GROUPS = moods
 const MOOD_IDS = new Set(BUBBLE_MOOD_GROUPS.map(group => group.id))
 export const CUSTOM_EMOTION_ID = /^[a-z][a-z0-9_-]{0,23}$/
 
 export function normalizeBubbleEmotions(value) {
   if (value == null) return []
-  if (!Array.isArray(value)) throw new Error('差分须为列表')
+  if (!Array.isArray(value)) throw new Error('表情须为列表')
   const ids = new Set(MOOD_IDS)
   const labels = new Set(BUBBLE_MOOD_GROUPS.flatMap(group => [group.label, ...group.words.split(/\s+/)]))
   const foldedLabels = new Set([...labels].map(label => label.toLowerCase()))
@@ -73,9 +76,9 @@ export function normalizeBubbleEmotions(value) {
     const label = typeof raw?.label === 'string' ? raw.label.trim() : ''
     const note = typeof raw?.note === 'string' ? raw.note.trim() : ''
     const foldedLabel = label.toLowerCase()
-    if (!CUSTOM_EMOTION_ID.test(id) || ids.has(id) || foldedLabels.has(id)) throw new Error('差分 ID 无效、重复或与名称冲突')
-    if (!label || [...label].length > 6 || /[|｜\[\]\r\n]/.test(label) || labels.has(label) || ids.has(foldedLabel)) throw new Error('差分名称须为 1–6 字，且不能与已有名称或 ID 重复')
-    if ((raw.note != null && typeof raw.note !== 'string') || [...note].length > 60) throw new Error('差分提示最多 60 字')
+    if (!CUSTOM_EMOTION_ID.test(id) || ids.has(id) || foldedLabels.has(id)) throw new Error('表情 ID 无效、重复或与名称冲突')
+    if (!label || [...label].length > 6 || /[|｜\[\]\r\n]/.test(label) || labels.has(label) || ids.has(foldedLabel)) throw new Error('表情名称须为 1–6 字，且不能与已有名称或 ID 重复')
+    if ((raw.note != null && typeof raw.note !== 'string') || [...note].length > 60) throw new Error('表情提示最多 60 字')
     ids.add(id); labels.add(label); foldedLabels.add(foldedLabel)
     if (raw.words != null && typeof raw.words !== 'string') throw new Error('Emotion words must be a string')
     const words = (raw.words || '').trim().split(/\s+/).filter(Boolean)
@@ -239,9 +242,9 @@ export function resolveBubbleVoiceConfig(config, voices = []) {
   return { ...current, ...(spriteDialogue.length ? { spriteDialogue } : {}), ...(voiceWarnings.length ? { voiceWarnings } : {}) }
 }
 
-export const BUBBLE_WORLDBOOK_COMMENT = '格式要求（由「对话气泡」设置维护）'
+export const BUBBLE_WORLDBOOK_COMMENT = BUBBLE_FORMAT_TITLE
 // Earlier entry names; an unmarked entry with one of them is still ours, and sync renames it.
-export const LEGACY_BUBBLE_WORLDBOOK_COMMENTS = Object.freeze(['对白格式（由「对话气泡」设置维护）', '对话气泡格式（由「对话气泡」设置维护）', '说话人名单'])
+export const LEGACY_BUBBLE_WORLDBOOK_COMMENTS = Object.freeze([...LEGACY_BUBBLE_FORMAT_TITLES, '对白格式（由「对话气泡」设置维护）', '对话气泡格式（由「对话气泡」设置维护）', '说话人名单'])
 
 export function bubbleInstruction(config, options = {}) {
   return bubbleInstructionPreview(config, options).instruction
@@ -288,9 +291,7 @@ function voicedBubblesSection(current, characters) {
       PROMPT_PROSE.p011,
       PROMPT_PROSE.p012,
       ...(voiceDirection ? [PROMPT_PROSE.p020] : []),
-      PROMPT_PROSE.p013,
-      PROMPT_PROSE.p014,
-      PROMPT_PROSE.p015
+      VOICE_TEXT_INSTRUCTIONS
     ] : voiceDirection ? [PROMPT_PROSE.p020] : []).join('\n'))
 }
 function rosterGroups(current, speakerRows, characters) {
@@ -305,11 +306,7 @@ function rosterGroups(current, speakerRows, characters) {
     const rows = figureBubbleMoods([], character.emotions)
       .filter(row => !character.promptEmotionIds || character.promptEmotionIds.includes(row.id))
 
-    // the migration's exact stock sentence is not authored guidance.
-    const variants = rows.map(row => {
-      const note = row.guidance?.trim() || row.note?.trim() || ''
-      return {label:row.label, note:['用于' + row.label + '的表情或动作。', '用于' + row.label + '的动作。'].includes(note) ? '' : note}
-    })
+    const variants = emotionPromptOptions(rows)
     const key = JSON.stringify(variants.map(row => row.label))
     if (!groups.has(key)) groups.set(key, {names:[], lines:[], variants, guidance:new Map()})
     const group = groups.get(key)
@@ -346,8 +343,8 @@ export function bubbleInjection(config, options = {}) {
   const roster = bubbleFigureEntries(config, options)[0]
   const content = [text, roster?.content].filter(Boolean).join('\n')
   return [{key:'format', name:BUBBLE_WORLDBOOK_COMMENT, constant:true, text:content,
-    ...(roster ? {packs:roster.packIds} : {}), tokens:estimateDirectorTokens(content),
-    ...(voice ? {voice:{tokens:estimateDirectorTokens(voice)}} : {})}]
+    ...(roster ? {packs:roster.packIds} : {}), tokens:estimateRequestTokens(content),
+    ...(voice ? {voice:{tokens:estimateRequestTokens(voice)}} : {})}]
 }
 
 export function bubbleVoiceSwitches(config, character) {
@@ -388,7 +385,6 @@ export function bubbleInstructionPreview(config, options = {}) {
   const sections = [
     { key: 'format', title: '格式规则', text: PROMPT_PROSE.p017 + format + (!current.characters.length ? '\n' + PROMPT_PROSE.p027.replaceAll('{{user}}', () => userName).trimEnd() : '') },
     { key: 'voice', title: '配音规则', text: voice },
-    { key: 'emotions', title: '差分', text: replacements.bubble_emotions },
     { key: 'characters', title: '角色表', text: replacements.bubble_characters },
     { key: 'extra', title: '补充要求', text: current.injection.extra }
   ]

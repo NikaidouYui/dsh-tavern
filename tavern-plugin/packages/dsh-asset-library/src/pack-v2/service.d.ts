@@ -34,7 +34,7 @@ export interface AutomaticReadContext {
 export interface AutomaticFigureTexts {name?: string; aliases?: string[]; description?: string | null; guidance?: string | null}
 /** auto-cast only: what a figure change may add besides its texts. Images name keys of AutomaticWriteInput.images. */
 export interface AutomaticFigureExtras {
-  voice?: {from: {packId: string; voiceId: string}; language?: string} | {spec: VoiceSpec; language?: string};
+  voice?: ({from: {packId: string; voiceId: string}} | {spec: VoiceSpec}) & {language?: string; selectionReason?: string};
   settei?: {image: string; palette?: Array<{role: string; hex: string; zone: string}>};
   /** emotion: a 差分 id or label (matchBubbleMood); outfit: an existing outfit key, absent = the first enabled one, else a new 默认. */
   sprites?: Array<{emotion: string; image: string; outfit?: string}>;
@@ -107,7 +107,7 @@ export interface PackLimits { entries: number; entrySize: number; totalSize: num
 export interface CardBundleAdapter {
   snapshot(input: {path: string}): Promise<{path: string; cardId: string; revision: string | null; raw: unknown; cover?: Uint8Array}>;
   inspectRaw(raw: unknown): {raw: unknown; boundPackIds: string[]; modConfigPackId?: string; name?: string};
-  unbindPack(input: {packId: string}): Promise<void>;
+  withPackUnbound<T>(input: {packId: string; expectedCards?: {path: string; revision: string}[]}, remove: () => Promise<T>): Promise<T>;
   requireUnboundPack?(input: {packId: string; exceptPath?: string}): Promise<void>;
   withExistingBoundPack?<T>(input: {path: string; expectedRevision: string; packId: string}, publish: (card: {cardId: string; revision: string}) => Promise<T>): Promise<T>;
   withBoundPack?(input: {path: string; expectedRevision: string; packId: string; replacePackIds?: string[]}, publish: (card: {record: unknown; commit(): Promise<void>; status(): Promise<'before' | 'after' | 'unknown'>}) => Promise<void>): Promise<void>;
@@ -208,6 +208,8 @@ export interface AssetPackService extends CatalogueService {
   getPackSnapshot(input: {packId: string}): Promise<PackSnapshot | null>;
   /** Host-only; validated pack media, no arbitrary paths or remote URLs. */
   readMedia(input: PackWrite & {hash: string}): Promise<{bytes: Uint8Array; descriptor: BlobDescriptor}>;
+  /** Host-only: one file of an 'other' bundle (a card plugin's 其他 folder), read at the revision that resolved it. */
+  readOtherFile(input: {packId: string; bundleKey: string; file: string; expectedRevision: string}): Promise<{bytes: Uint8Array; mime: string}>;
   createPack(input: {name: string; description?: string; expectedRevision: null}): Promise<PackMutation>;
   /** Explicit offline conversion, not exposed by the authenticated browser RPC. */
   migrateCgFigures(input: PackWrite): Promise<PackMutation>;
@@ -237,7 +239,7 @@ export interface AssetPackService extends CatalogueService {
   legacyReadingVoices(): Promise<Array<{id:string; voiceSpec:VoiceSpec; binding:Voice} | {id:string; link:{packId:string; figureId:string}}>>;
   assignLegacyReadingVoice(input: PackWrite & {readingId:string; figureId:string}): Promise<PackMutation & {voiceId:string}>;
   dropLegacyReadingVoices(): Promise<{dropped:number}>;
-  removePack(input: PackWrite): Promise<{status: 'removed'; packId: string}>;
+  removePack(input: PackWrite & {cards?: {path: string; revision: string}[]}): Promise<{status: 'removed'; packId: string}>;
   putBlob(input: PackWrite & {bytes: Uint8Array; descriptor: BlobDescriptor}): Promise<PackMutation & {hash: string; descriptor: BlobDescriptor}>;
   copyFigure(input: {source: FigureRef; target: PackWrite}): Promise<PackMutation & {figureId: string}>;
   reconcileCopiedMouthDebt(input: PackWrite & {figureId: string; source: FigureRef; sourceRevision: string; dryRun?: boolean}): Promise<PackMutation & {carriedGaps: number}>;
@@ -251,7 +253,7 @@ export interface AssetPackService extends CatalogueService {
   setFigureAvatarCrop(input: PackWrite & {figureId: string; outfitKey: string; scope: 'outfit' | 'state'; stateId?: string; crop: {x: number; y: number; w: number; h: number} | null}): Promise<PackMutation>;
   createSimpleSprite(input: PackWrite & {spriteKey: string; name?: string; images: Record<string, {hash: string; width: number; height: number}>}): Promise<PackMutation & {sprite: {manifestKey: string; assets: Record<string, string>}}>;
   removeBlob(input: PackWrite & {hash: string}): Promise<PackMutation>;
-  putBundle(input: PackWrite & {bundleKey: string; descriptor: {kind: 'live2d' | 'spine' | 'widget' | 'skin' | 'performance' | 'entrance' | 'video'; entry: string}; files: Map<string, Uint8Array>}): Promise<PackMutation>;
+  putBundle(input: PackWrite & {bundleKey: string; descriptor: {kind: 'live2d' | 'spine' | 'widget' | 'skin' | 'performance' | 'entrance' | 'video' | 'other'; entry: string}; files: Map<string, Uint8Array>}): Promise<PackMutation>;
   removeBundle(input: PackWrite & {bundleKey: string}): Promise<PackMutation>;
   deliverFigures(input: PackWrite & {delivery: FigureDelivery; dryRun?: boolean}): Promise<{status: 'updated' | 'noop' | 'dry-run'; snapshot: PackSnapshot}>;
   createFigure(input: PackWrite & {figure: Omit<Figure, 'id'>}): Promise<PackMutation & {figureId: string}>;
@@ -267,7 +269,8 @@ export interface AssetPackService extends CatalogueService {
   resolveAssets(input: {refs: AssetRef[]}): Promise<Array<{ref: AssetRef; value: PackManifest['assets'][number] | null; revision: string | null; contentHash: string | null; diagnostics: string[]}>>;
   /** Resolved clone references expand textFile to verified UTF-8 text (64 KiB / 16384 code points maximum), from the returned revision. Authored documents are unchanged. */
   resolveFigures(input: {refs: FigureRef[]}): Promise<Array<{ref: FigureRef; value: Figure | null; voiceSpec: VoiceSpec | null; revision: string | null; contentHash: string | null; diagnostics: string[]}>>;
-  figureProfiles(input: {refs: FigureRef[]}): Promise<Array<{name: string; work: string; description?: string; guidance?: string} | null>>;
+  /** emotions: the figure's labelled 差分 a model may name (emotionPromptOptions); empty for a single-image figure. */
+  figureProfiles(input: {refs: FigureRef[]}): Promise<Array<{name: string; work: string; description?: string; guidance?: string; emotions: Array<{label: string; note: string}>} | null>>;
   /** Host-only disk input; never exposed by browser transport. */
   inspectImportFile(input: {file: string; copy?: boolean}): Promise<PackInspection | PackSetInspection>;
   /** Host-only entry streams from a card archive. */
@@ -283,7 +286,7 @@ export interface AssetPackService extends CatalogueService {
   /** packIds: the packs to embed (default: every bound pack). The exported card stays bound to every pack it binds;
    * bound packs not embedded are dependencies (contentHash null when this library lacks the pack). */
   withCardExport<T>(input: {path: string; expectedRevision?: string; packIds?: string[]; keepPackIds?: string[]}, consume: (snapshot: {path: string; revision: string; raw: Record<string, unknown>; packs: PackExportSnapshot[]; dependencies: {id: string; title: string; contentHash: string | null}[]}) => Promise<T>): Promise<T>;
-  exportCardBundle(input: {path: string; expectedRevision: string; packIds: string[]}): Promise<PackArchive & {dependencies: CardBundleInspection['dependencies']}>;
+  exportCardBundle(input: {path: string; expectedRevision: string; packIds: string[]; dependencyPackIds?: string[]}): Promise<PackArchive & {dependencies: CardBundleInspection['dependencies']}>;
   inspectCardBundleUrl(input: {path: string; url: string}): Promise<CardBundleInspection>;
   inspectCardBundle(input: {path: string; bytes: Uint8Array}): Promise<CardBundleInspection>;
   previewCardBundleDecisions(input: {inspectionId: string; decisions: Record<string, ImportDecision>}): Promise<{mappings: Array<PackMapping & {from: string}>; scriptRisk: ScriptRisk[]; cardWidgetRisks: Array<Pick<ScriptRisk, 'packId' | 'packName' | 'widgetId' | 'widgetName'>>; raw: unknown}>;

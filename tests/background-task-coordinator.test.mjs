@@ -1,6 +1,10 @@
 import { applyJsonChanges } from '../tavern-plugin/lib/domain/json-mutation.js'
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
+import { createChatJournalStore } from '../tavern-plugin/lib/domain/chat-journal-store.js'
 import { createChatPersistence } from '../tavern-plugin/lib/domain/chat-persistence.js'
 import { createStoryTimeline } from '../tavern-plugin/lib/domain/story-timeline.js'
 
@@ -307,10 +311,105 @@ test('复用快照开始时撞上并发写入：只重读任务状态字段再�
 test('排队期间剧情回退（换了分支），排队的任务取消，不在新剧情上开始', async () => {
   const { coordinator, current } = coordinatorHarness()
   const holder = await coordinator.begin(current(), 'settlement')
-  const waiting = coordinator.begin(current(), 'ledger', { queue: true })
+  const waiting = coordinator.begin(current(), 'candidate', { queue: true })
   await new Promise(resolve => setTimeout(resolve, 20))
   current().timeline.branchId = 'branch-after-rollback'
   await holder.commit({ stateChanged: false })
   await assert.rejects(waiting, error => error.code === 'BACKGROUND_QUEUE_CANCELLED')
   assert.equal(coordinator.activity(current()).busy, false)
+})
+
+for (const move of ['body.edit', 'body.commit', 'background']) test(`a running background receipt follows story revisions (${move})`, async () => {
+  const { coordinator, timeline, current } = coordinatorHarness()
+  const start = await coordinator.begin(current(), 'candidate')
+  current().messages.push({ role: 'assistant', turn: 2, text: 'original' })
+  await start.bindSession('candidate-session')
+  if (move === 'body.edit') {
+    Object.assign(current(), timeline.apply({ chat: current(), intent: { kind: move, turn: 2, patch: { text: 'player edit' } } }).chat)
+  } else if (move === 'body.commit') {
+    const body = timeline.apply({ chat: current(), intent: { kind: 'body.begin', turn: 3, userText: 'continue' } })
+    Object.assign(current(), timeline.complete({ chat: body.chat, ...body.value, outcome: { status: 'success' },
+      apply: chat => chat.messages.push({ role: 'assistant', turn: 3, text: 'next body' }) }).chat)
+  } else {
+    const other = await coordinator.begin(current(), 'polish')
+    await other.commit({ stateChanged: true })
+    await start.bindSession('candidate-session')
+  }
+  const result = await start.commit({ participant: start.participant({ sessionId: 'candidate-session', boundary: 42 }),
+    apply: chat => { chat.candidates = { items: ['generated'] } } })
+  if (move === 'background') {
+    assert.equal(result.status, 'committed')
+    assert.equal(current().timeline.participants.background.syncedRevision, start.basedOn.revision)
+    assert.notEqual(start.basedOn.revision, current().timeline.revision)
+  } else {
+    assert.equal(result.status, 'stale')
+    assert.equal(current().candidates, null)
+    assert.equal(current().timeline.participants.background.syncedRevision, null)
+  }
+})
+
+test('checkpointMessage 与 settlement commit 使用精简 returnProjection，不带回大存档头', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'bg-checkpoint-proj-'))
+  t.after(async () => { await rm(dir, { recursive: true, force: true }) })
+  const store = createChatJournalStore({ dataRoot: dir, newConversations: true, conversationFormat: 3 })
+  const p = createChatPersistence({ store })
+  t.after(async () => { await store.closeAll() })
+  const timeline = createStoryTimeline()
+  const created = await p.write({
+    id: 'c',
+    sessionId: 's',
+    mode: 'story',
+    cardName: 'HeavyCard',
+    cardDefinitionSnapshot: { name: 'HeavyCard', blob: 'c'.repeat(128 * 1024) },
+    foregroundFrames: { op1: { payload: 'f'.repeat(64 * 1024) } },
+    nativeCommits: { '1': { blob: 'n'.repeat(128 * 1024) } },
+    timeline: { schemaVersion: 1, branchId: 'b', revision: 1, operations: {}, checkpoints: [], participants: {} },
+    messages: [{ id: 'm0', role: 'assistant', turn: 1, text: 'hello', mvu: { pending: true, receipt: { seq: 1 } } }]
+  })
+
+  const receipts = new Map()
+  const coordinator = createBackgroundTaskCoordinator({
+    timeline,
+    store: {
+      readChat: p.read,
+      writeChat: p.write,
+      updateChat: p.update,
+      readState: p.readSessionState,
+      readSlice: p.readSlice,
+      readSettlementCheckpoint: p.readSettlementCheckpoint,
+      patchChat: async (...args) => {
+        const saved = await p.patch(...args)
+        const source = args[3]?.source
+        if (source && saved) receipts.set(source, { keys: Object.keys(saved).sort(), returnProjection: args[3]?.returnProjection })
+        return saved
+      }
+    }
+  })
+
+  const job = await coordinator.begin(created, 'settlement', { reuseSnapshot: true })
+  await job.checkpointMessage(0, (_, row) => { row.mvu = { ...(row.mvu || {}), pendingSubmission: [1] } })
+  const cpReceipt = receipts.get('background.settlement.checkpoint')
+  assert.ok(cpReceipt, 'checkpointMessage 应走 patchChat 路径')
+  assert.deepEqual(cpReceipt.returnProjection, ['id', '_storageRevision'])
+  assert.deepEqual(cpReceipt.keys, ['_storageRevision', 'id', 'messages'])
+  assert.deepEqual((await p.readSlice('c', [0], [])).chat.messages[0].mvu.pendingSubmission, [1])
+
+  const committed = await job.commit({
+    status: 'success',
+    stateChanged: true,
+    messageIndices: [0],
+    apply: chat => {
+      chat.messages[0].mvu.pending = false
+      chat.messages[0].mvu.receipt.seq = 2
+    }
+  })
+  assert.equal(committed.status, 'committed')
+  const commitReceipt = receipts.get('background.settlement.commit')
+  assert.ok(commitReceipt, 'settlement commit 应走 patchChat 路径')
+  assert.deepEqual(commitReceipt.returnProjection, ['id', '_storageRevision', 'updatedAt'])
+  assert.ok(!commitReceipt.keys.includes('cardDefinitionSnapshot'))
+  assert.ok(!commitReceipt.keys.includes('foregroundFrames'))
+  assert.ok(!commitReceipt.keys.includes('nativeCommits'))
+  assert.equal(committed.chat._storageRevision, (await p.readSlice('c', [], ['_storageRevision'])).chat._storageRevision)
+  assert.equal(committed.chat.messages[0].mvu.receipt.seq, 2)
 })

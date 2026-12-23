@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { createServer } from 'node:http'
 import assert from 'node:assert/strict'
 import { generateImage, supportsImageTaskResume, testImageChannel } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/image-providers.js'
 import { imageReferenceLimit } from '../tavern-plugin/packages/dsh-tavern-image-bundled/lib/image-provider-capabilities.js'
@@ -41,7 +42,8 @@ test('Gemini Interactions sends named image parts, using a single authenticated 
     requests++
     assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/interactions')
     assert.equal(init.headers['x-goog-api-key'], channel.apiKey)
-    const { input, response_format: responseFormat } = JSON.parse(init.body)
+    const { model, input, response_format: responseFormat } = JSON.parse(init.body)
+    assert.equal(model, 'gemini-nano-banana-3')
     assert.deepEqual(input, [
       { type: 'text', text: '图 1 (Image 1):' }, image,
       { type: 'text', text: '图 2 (Image 2):' }, image,
@@ -129,13 +131,14 @@ test('ModelScope submits exactly once and can resume the same provider task with
 
 test('custom Gemini inlineData, Gemini Chat image parts, Seedream and Grok use documented input shapes', async t => {
   await t.test('Gemini', async () => {
-    await generateImage(custom('gemini'), { positive: 'edit this', references: [ref()] }, { fetchImpl: async (url, init) => {
+    await generateImage(custom('gemini'), { positive: 'edit this', width: 1024, height: 1024, references: [ref()] }, { fetchImpl: async (url, init) => {
       assert.equal(url, 'https://relay.example.test/api/v1/models/user-model:generateContent')
       assert.equal(init.headers['x-goog-api-key'], 'user-secret-key')
       assert.equal(init.headers.authorization, undefined)
       const body = JSON.parse(init.body)
       assert.deepEqual(body.contents[0].parts[0], { inlineData: { mimeType: 'image/png', data: PNG.toString('base64') } })
       assert.equal(body.contents[0].parts.at(-1).text, 'edit this')
+      assert.deepEqual(body.generationConfig, { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '1:1', imageSize: '1K' } })
       return json({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'image/png', data: PNG.toString('base64') } }] } }] })
     } })
   })
@@ -234,6 +237,9 @@ test('OpenAI Images sends the same quality and moderation in JSON generation and
       const options = { quality, moderation }
       return [quality, custom('openai', options), {}, options]
     }),
+    ['caller quality on a channel that sends none', named, { quality: 'high' }, {}],
+    ['caller quality on a server-default channel', { ...named, options: { quality: '' } }, { quality: 'high' }, {}],
+    ['caller quality on a channel that sends one', { ...named, options: { quality: 'auto' } }, { quality: 'high' }, { quality: 'high' }],
     ['request override', custom('openai', { quality: 'medium' }), { quality: 'max' }, { quality: 'max' }],
     ['request override xhigh', { ...named, options: { quality: 'medium' } }, { quality: 'xhigh' }, { quality: 'xhigh' }],
     ['invalid override', custom('openai', { quality: 'auto', moderation: 'invalid' }), { quality: 'invalid' }, { quality: 'auto' }],
@@ -265,4 +271,73 @@ test('custom provider errors redact entered keys and endpoint URLs', async () =>
     assert.match(error.message, /redacted/)
     return true
   })
+})
+
+test('Gemini image discovery follows pages, keeps generation models and strips resource prefixes', async () => {
+  const row = (name, method = 'generateContent') => ({ name: 'models/' + name, supportedGenerationMethods: [method] })
+  const channel = { provider: 'gemini', apiKey: 'test', baseUrl: 'https://example.org/api/v1beta' }
+  const urls = []
+  const result = await testImageChannel(channel, { fetchImpl: async (url, init) => {
+    urls.push(url)
+    assert.equal(init.headers['x-goog-api-key'], 'test')
+    return json(url.includes('?') ? { models: [row('gemini-nano-banana-3'), row('gemini-5-image'), row('gemini-3.1-flash-image')] }
+      : { models: [row('gemini-3.1-flash-image'), row('gemini-4'), row('lyria-4'), row('other-image', 'predict')], nextPageToken: 'a+b' })
+  } })
+  assert.deepEqual(urls, ['https://example.org/api/v1beta/models', 'https://example.org/api/v1beta/models?pageToken=a%2Bb'])
+  assert.deepEqual(result.models, ['gemini-3.1-flash-image', 'gemini-nano-banana-3', 'gemini-5-image'])
+  const loop = await testImageChannel(channel, { fetchImpl: async () => json({ models: [], nextPageToken: 'loop' }) })
+  assert.equal(loop.ok, false)
+  assert.match(loop.message, /分页/)
+})
+
+test('聊天中转明确要求图片接口时只切换一次，按渠道模型记住成功的协议', async t => {
+  const calls = []
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    calls.push([req.url, Buffer.concat(chunks).toString()])
+    if (req.url === '/v1/chat/completions') {
+      res.writeHead(400)
+      res.end(JSON.stringify({ error: { message: '模型 agnes-image-2.5-flash 是 image 模型，请使用 /v1/images/generations' } }))
+    } else res.end(JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }] }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const channel = { ...custom('gemini-chat'), baseUrl: `http://127.0.0.1:${server.address().port}/v1`, model: 'agnes-image-2.5-flash' }
+  await generateImage(channel, { positive: 'lake' })
+  await generateImage(structuredClone(channel), { positive: 'lake', references: [ref()] })
+  assert.deepEqual(calls.map(([path]) => path), ['/v1/chat/completions', '/v1/images/generations', '/v1/images/edits'])
+  assert.equal(JSON.parse(calls[0][1]).messages[0].role, 'user')
+  assert.equal(JSON.parse(calls[1][1]).model, channel.model)
+  assert.match(calls[2][1], /filename=/)
+})
+
+test('不猜测接口、不丢参考图；保留接口路径但隐藏签名、私有路径和地址', async () => {
+  for (const [status, message, expected] of [
+    [400, '请使用 /v1/images/generations', /OpenAI 图片 API.*\/v1\/images\/generations/],
+    [400, 'do not use /images/edits', /\/images\/edits/],
+    [500, '请使用 /images/edits', /\/images\/edits/],
+    [400, 'https://private.test/tenant/v1/images/edits?token=secret "/home/private user/photo.png"', /\/v1\/images\/edits/],
+  ]) {
+    let count = 0
+    await assert.rejects(generateImage(custom('gemini-chat'), { references: [ref()] }, { fetchImpl: async () => {
+      count++
+      return json({ message }, status)
+    } }), error => {
+      assert.match(error.message, expected)
+      assert.doesNotMatch(error.message, /tenant|secret|private|photo/)
+      return true
+    })
+    assert.equal(count, 1)
+  }
+})
+
+test('改用图片编辑后断线不再重发，标记可能已接单', async () => {
+  const paths = []
+  await assert.rejects(generateImage(custom('gemini-chat'), { references: [ref()] }, { fetchImpl: async url => {
+    paths.push(new URL(url).pathname)
+    if (paths.length === 1) return json({ message: 'Please use /v1/images/edits' }, 400)
+    throw new Error('connection lost')
+  } }), error => error.requestMayHaveSucceeded)
+  assert.deepEqual(paths, ['/api/v1/chat/completions', '/api/v1/images/edits'])
 })

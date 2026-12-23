@@ -1,19 +1,23 @@
-// The 世界书库 book page (WorldBookDetail) from the built client, mounted on a tiny stateful React stand-in: the page's own
+// The 世界书库 book page (WorldBookDetail) from the assembled client, mounted on a tiny stateful React stand-in: the page's own
 // components (rows, the entry editor, 内容) and the windowed lists expand in place, shared components stay elements, so a test
 // reads props and calls handlers the way a click would.
 import vm from './client-vm.mjs'
-import { readFile } from 'node:fs/promises'
+import { readClientSource } from '../helpers/runtime-artifacts.mjs'
 
-const source = await readFile(new URL('../../tavern-plugin/lib/client.js', import.meta.url), 'utf8')
+const source = await readClientSource()
 const slice = (from, to) => source.slice(source.indexOf(from), source.indexOf(to))
 const code = slice('function worldBookEntryLamp(', 'function createWorldBookLibraryFeatureModule(') + '\n' +
-  slice('const WORLD_BOOK_SELECTIVE_LOGIC', 'function WorldBookLibraryTab(') +
+  slice('const WORLD_BOOK_CHANNEL_OPTIONS', 'function WorldBookLibraryTab(') +
   '\n({ WorldBookDetail, WorldBookEntryRow, WorldBookEntryEditor, WorldBookEntryText })'
 
-export function mountWorldBookDetail(view, { open = true, props: extra = {} } = {}) {
+// rpc / setError: replace the page's RPC and the 世界书编辑 error setter (usePersistentError) for failure tests.
+export function mountWorldBookDetail(view, { open = true, props: extra = {}, rpc, setError } = {}) {
   const state = [], calls = []
   let index = 0, tree = null
   const named = new Proxy({}, { get: (cache, name) => cache[name] ||= Object.defineProperty(function () {}, 'name', { value: String(name) }) })
+  // Hooks of shared components the page calls (a row's menu, the group reorder): inert here, the browser tests drive them.
+  const packUi = new Proxy(named, { get: (target, name) => name === 'useContextMenu' ? () => ({ target: {}, trigger: {}, layer: null, show() {} }) : target[name] })
+  const useListReorder = () => ({ row: () => ({}), dragging: false })
   const React = {
     Fragment: 'Fragment',
     createElement: (tag, props, ...children) => ({ tag, props: props || {}, children: children.flat() }),
@@ -32,10 +36,10 @@ export function mountWorldBookDetail(view, { open = true, props: extra = {} } = 
   }
   const page = vm.runInNewContext(code, {
     React, Set, Promise, JSON, setTimeout,
-    packUi: named, InlineGrid: named.InlineGrid, InlineRow: named.InlineRow, InlineField: named.InlineField, Switch: named.Switch,
+    packUi, useListReorder, InlineGrid: named.InlineGrid, InlineRow: named.InlineRow, InlineField: named.InlineField, Switch: named.Switch,
     EmptyState: named.EmptyState, PanelLoading: named.PanelLoading, WorldBookAddMenu: named.WorldBookAddMenu, HelpTip: named.HelpTip,
-    useTavernConfirm: () => async () => true, usePersistentError: () => ['', () => {}], notifyTavernDataChanged() {},
-    rpc: async (method, args) => { calls.push([method, args]); return {} }
+    useTavernConfirm: () => async () => true, usePersistentError: () => ['', setError || (() => {})], notifyTavernDataChanged() {},
+    rpc: async (method, args) => { calls.push([method, args]); return rpc ? rpc(method, args) : {} }
   })
   const own = new Set([page.WorldBookEntryRow, page.WorldBookEntryEditor, page.WorldBookEntryText])
   const expand = node => {
@@ -45,7 +49,7 @@ export function mountWorldBookDetail(view, { open = true, props: extra = {} } = 
     if (node.tag === named.WindowedItems) return { ...node, children: node.props.items.map(item => expand(node.props.render(item))) }
     return { ...node, children: node.children.map(expand) }
   }
-  const props = { record: { source: { kind: 'standalone', path: 'books/test.json' }, view }, sessionId: 's', onSaved() {}, onBack() {}, ...extra }
+  const props = { record: { source: { kind: 'standalone', path: 'books/test.json' }, view }, sessionId: 's', enqueueWrite: run => run(), onSaved() {}, onBack() {}, ...extra }
   function render() { index = 0; tree = expand(page.WorldBookDetail(props)) }
   render()
   const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : !node || typeof node !== 'object' ? [] : [node, ...nodes(node.children)]

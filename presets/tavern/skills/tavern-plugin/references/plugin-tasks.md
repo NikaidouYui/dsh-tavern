@@ -41,10 +41,13 @@
 | `turn-started` | 玩家发送 |
 | `reply-started` | 正文开始 |
 | `reply-committed` | 正文写完 |
+| `settlement-committed` | 变量已结算 |
 | `turn-settled` | 本轮结算完（带 `turn`；结算结果已写进存档，要读结算后的局面就挂这里） |
 | `turn-discarded` | 回合作废 |
+| `turn-interrupted` | 回合打断（玩家停止本轮，带 `turn`、`withdrawn`） |
 | `story-rewound` | 剧情回退或改写（回退、重新生成、编辑正文、精修写回） |
 | `task-finished` | 任务完成（带 `task`、`member`、`status`、`turn`；变量结算的这一刻结果还没写进存档，读局面请用本轮结算完） |
+| `context-compacted` | 上下文归卷（前台剧情上下文完成压缩与摘要） |
 
 插件还能发出自己的事件，名字是 `插件名:事件名`。
 
@@ -142,7 +145,7 @@
 | `tavern.runTask({ gameId, prompt, tools, member })` | 在 `run` 里调模型；带 `member` 进该成员会话排队，不带就开临时 Agent；返回 `{ text }`。成员有自己的前缀时，`prompt` 就是送给它的一张工单（需要的正文自己用 `getTurn` 取来放进去），不能再带 `tools`；没有时 Tavern 会自动附上最近两段正文 |
 | `tavern.on(event, handler)` | 只观察一个时刻，不算任务（写日志、更新界面） |
 | `tavern.emit(name, { gameId, data })` | 发自己的事件 `插件名:name`；data ≤ 8 KB，每局 10 秒内 ≤ 60 次 |
-| `tavern.publishOutput({ gameId, turn, name, value })` / `tavern.readOutput({ gameId, turn, plugin, name })` | 把结果存进存档（≤ 64 KB），重启后也读得到；绑定到这一轮和它的正文版本 |
+| `tavern.publishOutput({ gameId, turn, name, value, textVersion? })` / `tavern.readOutput({ gameId, turn, plugin, name })` | 把结果存进存档（≤ 64 KB），重启后也读得到；绑定到这一轮和它的正文版本。传入 `textVersion` 时，版本已变化则拒绝发布 |
 
 ### `job` 的字段
 

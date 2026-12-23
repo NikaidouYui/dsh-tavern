@@ -64,7 +64,7 @@ export async function createOptionalStage(core,{enabled=true,load,onStatus=()=>{
     const raw=(await core.readCardWorkspace(cardPath))?.raw
     const extension=raw && hasCardAssetBindings(raw) ? cardAssetExtensionView(raw) : null
     const effective=extension ? effectiveCardStage(extension,core.assetEngineSettings?.read().values) : null
-    if (effective?.dialogue && state !== 'ready') await core.ensureStage?.()
+    if ((effective?.dialogue || effective?.stage) && state !== 'ready') await core.ensureStage?.()
     return {dialogue:state==='ready' && effective?.dialogue===true,
       stage:state==='ready' && effective?.stage===true,isStageCard:cardStageChoice(extension?.stage,'stage')==='on'}
   }
@@ -73,7 +73,15 @@ export async function createOptionalStage(core,{enabled=true,load,onStatus=()=>{
   // The stage's own part of a turn's foreground capabilities: its mods' rules (foreground-capabilities.js modPrompts);
   // none while the stage is not running.
   const foregroundMods=(chat,options)=>runtime ? runtime.foregroundMods(chat,options) : undefined
-  const api = Object.freeze({assets:{cardStageMode,cardSpeech},foregroundMods,enable,disable,
+  const leaseVoiceLanguage = async (cardPath, speaker) => {
+    if (state !== 'ready') await core.ensureStage?.()
+    return runtime ? runtime.assets.assetRuntime.leaseVoiceLanguage(cardPath, speaker) : null
+  }
+  const resolveLeaseFigures = async (names, cardPath) => {
+    if (state !== 'ready') await core.ensureStage?.()
+    return runtime ? runtime.assets.assetRuntime.resolveLeaseFigures(names, cardPath) : names.map(() => null)
+  }
+  const api = Object.freeze({assets:{cardStageMode,cardSpeech,leaseVoiceLanguage,resolveLeaseFigures},foregroundMods,enable,disable,
     cards(bindings) {
       phases.set('cards',[bindings])
       if(runtime)try{cards=runtime.cards(bindings)}catch(error){failed(error)}

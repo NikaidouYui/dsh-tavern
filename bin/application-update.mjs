@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { runInstallationProcess } from './installation-process.mjs'
 import installationState from './installation-state.cjs'
 import installationLocation from './installation-location.cjs'
-import { applySystemProxy, withoutAppliedSystemProxy } from './system-proxy.mjs'
+import { applySystemProxy, refreshSystemProxy, withoutAppliedSystemProxy } from './system-proxy.mjs'
 import { createUpdateState } from './update-state.mjs'
 import { readInstallationReceipt } from './installation-receipt.mjs'
 import { closeSync, copyFileSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
@@ -13,6 +13,7 @@ import { StringDecoder } from 'node:string_decoder'
 import os from 'node:os'
 import path from 'node:path'
 import { INSTALL_HOSTS, SOURCE_ROOT, DSH_ROOT, RUNTIME_HOST, argsBeforeOptionTerminator, runtimeEnvironment, commandExists, sleep } from './launcher-environment.mjs'
+import { inspectRecordedProcess } from './service-process-identity.mjs'
 import { startupTimeoutMs } from './service-startup.mjs'
 import { assertDesktopStopped } from './import-user-home.mjs'
 import { processAlive, relaunchApp } from '../tavern-plugin/packages/dsh-tavern/lib/helper.mjs'
@@ -100,6 +101,9 @@ export function parseUpdateOptions(args) {
   let targetCommit = ''
   let attemptId = ''
   let desktopPids
+  let offlineArchive = ''
+  let cleanupOfflineArchive = false
+  let source = ''
   for (let index = 0; index < options.length; index += 1) {
     const value = options[index]
     if (value === '--host') host = options[++index]
@@ -115,17 +119,24 @@ export function parseUpdateOptions(args) {
     else if (value === '--target-commit') targetCommit = options[++index]
     else if (value.startsWith('--target-commit=')) targetCommit = value.slice('--target-commit='.length)
     else if (value === '--desktop-pids') desktopPids = (options[++index] || '').split(',').map(Number)
+    else if (value === '--offline-archive') offlineArchive = options[++index] || ''
+    else if (value.startsWith('--offline-archive=')) offlineArchive = value.slice('--offline-archive='.length)
+    else if (value === '--cleanup-offline-archive') cleanupOfflineArchive = true
+    else if (value === '--source') source = String(options[++index] || '').trim().toLowerCase()
+    else if (value.startsWith('--source=')) source = value.slice('--source='.length).trim().toLowerCase()
     else throw new Error(`无法识别的更新参数：${value}`)
   }
   if (!INSTALL_HOSTS.has(host)) throw new Error(`不支持的安装宿主：${host}`)
+  if (source !== '' && !['auto', 'github', 'cdn'].includes(source)) throw new Error(`不支持的更新源：${source}（可选：auto、github、cdn）`)
   if (statusFile !== '' && !path.isAbsolute(statusFile)) throw new Error('更新状态文件必须使用绝对路径')
+  if (offlineArchive !== '' && !path.isAbsolute(offlineArchive)) throw new Error('离线安装包路径必须使用绝对路径')
   if (!Number.isInteger(delay) || delay < 0 || delay > 5000) throw new Error('更新延迟必须是 0 到 5000 毫秒的整数')
   if (targetCommit !== '' && !/^[0-9a-f]{40}$/i.test(targetCommit)) throw new Error('目标提交号无效')
   if (attemptId && !/^[a-zA-Z0-9-]{1,100}$/.test(attemptId)) throw new Error('更新尝试编号无效')
   if (desktopPids && (host !== 'desktop' || desktopPids.length !== 2 || !desktopPids.every(pid => Number.isSafeInteger(pid) && pid > 1) || desktopPids[0] === desktopPids[1])) {
     throw new Error('桌面更新进程编号无效')
   }
-  return { host, statusFile, delay, targetCommit, ...(attemptId ? { attemptId } : {}), ...(desktopPids ? { desktopPids } : {}) }
+  return { host, statusFile, delay, targetCommit, ...(attemptId ? { attemptId } : {}), ...(desktopPids ? { desktopPids } : {}), ...(offlineArchive ? { offlineArchive } : {}), ...(cleanupOfflineArchive ? { cleanupOfflineArchive } : {}), ...(source ? { source } : {}) }
 }
 
 
@@ -164,7 +175,7 @@ export async function updateApplication(options = { host: RUNTIME_HOST, statusFi
   const serviceEnvironment = withoutAppliedSystemProxy(runtimeEnvironment({ installation: false }))
   // 更新器自己的诊断请求和随后的安装子进程都要能看到系统代理：先翻译成环境变量，
   // 子进程用同一份 env 启动（Windows 的 WinINET 设置对 Node/curl/git/pnpm 都不可见）。
-  applySystemProxy()
+  refreshSystemProxy()
   options = { statusFile: '', delay: 0, ...options }
   const sourceRoot = path.resolve(options.sourceRoot || SOURCE_ROOT)
   const log = typeof options.log === 'function' ? options.log : console.log
@@ -185,7 +196,9 @@ export async function updateApplication(options = { host: RUNTIME_HOST, statusFi
   const writeUpdateStatus = value => state.write(value, { attemptId })
   const controller = new AbortController()
   const desktopGate = options.host === 'desktop' && options.desktopPids ? installationState.desktopPublishGate(lease.lockDir) : ''
+  const desktopExitGraceMs = Number.isFinite(options.desktopExitGraceMs) ? Math.max(0, options.desktopExitGraceMs) : 15_000
   let desktopPublishing = false
+  let desktopExitedAt = 0
   let desktopGateError
   const poll = setInterval(() => {
     if (controller.signal.aborted || desktopPublishing) return
@@ -196,7 +209,18 @@ export async function updateApplication(options = { host: RUNTIME_HOST, statusFi
       }
       if (!desktopGate || !existsSync(desktopGate + '.ready') || options.desktopPids.some(processAlive)) return
       const checkDesktopStopped = options.assertDesktopStopped || assertDesktopStopped
-      checkDesktopStopped([dshHome], { requireGuiClosed: true, preparingForPid: process.pid })
+      try {
+        checkDesktopStopped([dshHome], { requireGuiClosed: true, preparingForPid: process.pid })
+      } catch (checkError) {
+        // Electron's GPU/renderer/utility helpers frequently take 0.2s–5s to finish exiting
+        // after the main and host PIDs disappear. Wait out that brief shutdown window
+        // instead of aborting a prepared update on the first 200ms poll tick.
+        if (checkError?.code === 'DSH_DESKTOP_RUNNING') {
+          if (!desktopExitedAt) desktopExitedAt = Date.now()
+          if (Date.now() - desktopExitedAt < desktopExitGraceMs) return
+        }
+        throw checkError
+      }
       lease.withOwnership(() => {
         if (installationState.cancellationRequested(dshHome, attemptId)) return
         writeFileSync(desktopGate + '.tmp', 'publish', { flag: 'wx', mode: 0o600 })
@@ -208,6 +232,7 @@ export async function updateApplication(options = { host: RUNTIME_HOST, statusFi
       controller.abort(error)
     }
   }, 200)
+  let previousServiceRunning = false
   let safeToRelease = true
   let reopenDesktop = false
   const targetCommit = String(options.targetCommit || '')
@@ -222,6 +247,12 @@ export async function updateApplication(options = { host: RUNTIME_HOST, statusFi
       ...(targetCommit ? { targetCommit } : {}),
     })
     if (options.delay > 0) await sleep(options.delay)
+    if (options.host === 'cli') {
+      try {
+        const record = JSON.parse(readFileSync(path.join(dshHome, 'logs', 'tavern.pid.json'), 'utf8'))
+        previousServiceRunning = inspectRecordedProcess(record, { host: 'cli', home: dshHome }) === 'owned'
+      } catch {}
+    }
     log('正在更新 DSH Tavern……')
     const program = resolveUpdateProgram(options.host, process.platform, sourceRoot)
     const installer = program.script
@@ -280,6 +311,8 @@ export async function updateApplication(options = { host: RUNTIME_HOST, statusFi
           DSH_TAVERN_INSTALL_MANIFEST: targetCommit && existsSync(checkedManifest) ? checkedManifest : '',
           ...(captureOutput ? { DSH_TAVERN_UPDATE_LOG_ROOT: outputLogRoot } : {}),
           ...(options.targetCommit ? { DSH_TAVERN_TARGET_COMMIT: options.targetCommit } : {}),
+          ...(options.source ? { DSH_TAVERN_UPDATE_SOURCE: options.source } : {}),
+          ...(options.offlineArchive ? { DSH_TAVERN_OFFLINE_ARCHIVE: options.offlineArchive } : {}),
           ...(reportToUi ? { DSH_TAVERN_NO_OPEN: '1' } : {}),
         },
         stdio: captureOutput ? [reportToUi ? 'ignore' : 'inherit', 'pipe', 'pipe'] : 'inherit',
@@ -344,7 +377,7 @@ export async function updateApplication(options = { host: RUNTIME_HOST, statusFi
     let failure = error
     if (error.unsafeToRetry || installationState.readInstallation(dshHome)?.unsafeToRetry) {
       safeToRelease = false
-      lease.update({ state: 'blocked', unsafeToRetry: true })
+      lease.retain(String(error?.message || error), { ownerDone: true })
     }
     if (temporary !== '' && existsSync(temporary)) {
       try { unlinkSync(temporary) } catch (cleanupError) {
@@ -358,12 +391,21 @@ export async function updateApplication(options = { host: RUNTIME_HOST, statusFi
     // Its earlier receipt still matching proves that build is intact. The installer
     // job has ended, so the service may be started outside it, as on success.
     let restored = false
+    let serviceRestored = false
     if (desktopGate && safeToRelease) {
       const stager = [installedAppRoot, installedAppRoot + '.previous'].map(root => path.join(root, 'bin/staged-app-install.mjs')).find(file => existsSync(file))
       try {
         if (desktopPublishing) {
           const checkDesktopStopped = options.assertDesktopStopped || assertDesktopStopped
-          checkDesktopStopped([dshHome], { requireGuiClosed: true, preparingForPid: process.pid })
+          for (let attempt = 0; ; attempt++) {
+            try {
+              checkDesktopStopped([dshHome], { requireGuiClosed: true, preparingForPid: process.pid })
+              break
+            } catch (checkError) {
+              if (checkError?.code !== 'DSH_DESKTOP_RUNNING' || attempt >= 15) throw checkError
+              await sleep(250)
+            }
+          }
         }
         if (stager) await promisify(execFile)(process.execPath, [stager, desktopPublishing ? 'rollback' : 'discard', '--app', installedAppRoot], { windowsHide: true, timeout: 120_000 })
         restored = !!await readInstallationReceipt({ sourceRoot: installedAppRoot, dshHome, host: options.host })
@@ -383,8 +425,11 @@ export async function updateApplication(options = { host: RUNTIME_HOST, statusFi
         catch (rollbackError) { failure = new Error(`${String(failure?.message || failure)}\n恢复原版本失败：${String(rollbackError?.stderr || rollbackError?.message || rollbackError)}`) }
       }
       restored = !!await readInstallationReceipt({ sourceRoot: appRoot, dshHome, host: options.host })
-      if (existsSync(path.join(appRoot, 'bin/dsh-tavern.mjs'))) {
-        try { await (options.startService || startUpdatedService)({ sourceRoot: appRoot, dshHome, log, noOpen: options.statusFile !== '', env: serviceEnvironment }) }
+      if (restored && previousServiceRunning && existsSync(path.join(appRoot, 'bin/dsh-tavern.mjs'))) {
+        try {
+          await (options.startService || startUpdatedService)({ sourceRoot: appRoot, dshHome, log, noOpen: options.statusFile !== '', env: serviceEnvironment })
+          serviceRestored = true
+        }
         catch (startError) { failure = new Error(`${String(failure?.message || failure)}\n${String(startError?.message || startError)}`) }
       }
     }
@@ -416,13 +461,23 @@ export async function updateApplication(options = { host: RUNTIME_HOST, statusFi
     }
     await writeUpdateStatus({
       phase: safeToRelease ? 'failed' : 'blocked', attemptId, ...(restored ? {} : { repairRequired: true, repairSince: Date.now() }), host: options.host, failedAt: Date.now(),
-      error: (restored ? (options.host === 'cli' ? '更新未完成，已恢复原版本并继续运行。' : '更新未完成，已恢复更新前的源码。') : '') + String(failure?.message || failure),
+      error: (restored ? (serviceRestored ? '更新未完成，已恢复原版本并继续运行。' : '更新未完成，已恢复更新前的源码。') : '') + String(failure?.message || failure),
       ...(targetCommit ? { targetCommit } : {}),
     })
     throw failure
   } finally {
     clearInterval(poll)
-    if (safeToRelease) lease.release()
+    if (options.cleanupOfflineArchive && options.offlineArchive && existsSync(options.offlineArchive)) {
+      try { unlinkSync(options.offlineArchive) } catch {}
+    }
+    if (safeToRelease) {
+      try { lease.release() } catch (error) {
+        const message = `无法释放安装锁：${error.message}`
+        log(message)
+        if (options.statusFile) recordUpdateDiagnostic(path.dirname(options.statusFile), { event: 'updater.lock-release.failed', attemptId, error: message })
+        if (!reopenDesktop) throw error
+      }
+    }
     if (reopenDesktop) {
       const reportRelaunchError = error => {
         log('请重新打开 DeepSeek Harness：' + error.message)

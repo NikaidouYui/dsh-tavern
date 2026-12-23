@@ -1,7 +1,8 @@
 import { copyFileSync, symlinkSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import { adaptedDshVersion } from './dsh-compatibility.mjs'
+import { adaptedDshVersion, classifySupportedDshVersion, isKeepCliRuntime } from './dsh-compatibility.mjs'
 import { copyTreeSync, removeTreeSync } from './portable-fs.mjs'
 
 export function cliRuntimeCommand(root, platform = process.platform) {
@@ -9,20 +10,35 @@ export function cliRuntimeCommand(root, platform = process.platform) {
 }
 
 // Validate the private CLI before reuse; never search PATH for a global DSH.
-export function healthyCliRuntime(root, platform = process.platform) {
+export function healthyCliRuntime(root, platform = process.platform, { acceptSupportedRange = false } = {}) {
   try {
     const packageFile = path.join(root, platform === 'win32' ? 'node_modules/@deepseek-ai/dsh/package.json' : 'lib/node_modules/@deepseek-ai/dsh/package.json')
     const pkg = JSON.parse(readFileSync(packageFile, 'utf8'))
     const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.dsh
-    if (pkg.version !== adaptedDshVersion || !bin || !existsSync(cliRuntimeCommand(root, platform))) return false
+    const versionOk = acceptSupportedRange
+      ? classifySupportedDshVersion(pkg.version).status === 'allowed'
+      : pkg.version === adaptedDshVersion
+    if (!versionOk || !bin || !existsSync(cliRuntimeCommand(root, platform))) return false
     const result = spawnSync(process.execPath, [path.resolve(path.dirname(packageFile), bin), '--version'], {
       encoding: 'utf8', timeout: 15000, windowsHide: true,
     })
-    return !result.error && result.status === 0 && result.stdout.trim() === adaptedDshVersion
+    return !result.error && result.status === 0 && result.stdout.trim() === pkg.version
   } catch { return false }
 }
 
-export async function installCliRuntime({ root, run, platform = process.platform, force = process.env.DSH_TAVERN_REINSTALL_RUNTIME === '1' }) {
+export async function installCliRuntime({
+  root,
+  run,
+  platform = process.platform,
+  force = process.env.DSH_TAVERN_REINSTALL_RUNTIME === '1',
+  keepExisting = isKeepCliRuntime(),
+}) {
+  if (keepExisting && !force) {
+    if (healthyCliRuntime(root, platform, { acceptSupportedRange: true })) {
+      return { command: cliRuntimeCommand(root, platform), reused: true, commit() {}, rollback() {} }
+    }
+    throw new Error('当前选定的独立 DSH 运行时缺失或不在支持范围内，请切换或重新下载运行时。')
+  }
   if (!force && healthyCliRuntime(root, platform)) {
     return { command: cliRuntimeCommand(root, platform), reused: true, commit() {}, rollback() {} }
   }
@@ -90,10 +106,9 @@ export function migrateCliHome({ source, target }) {
   const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'))
   if (manifest.dshTavern?.host !== 'cli') return false
   if (existsSync(path.join(source, 'logs/tavern.pid.json'))) {
-    const launcher = path.join(manifest.dshTavern.source || '', 'bin/dsh-tavern.mjs')
-    if (!existsSync(launcher)) throw new Error('请先停止旧 CLI 酒馆，再迁移数据；找不到旧启动器。')
-    const stopped = spawnSync(process.execPath, [launcher, 'stop'], { windowsHide: true,
-      stdio: 'inherit', env: { ...process.env, DSH_HOME: source, DSH_TAVERN_CLI_HOME: source, DSH_TAVERN_RUNTIME_HOST: 'cli' },
+    const launcher = fileURLToPath(new URL('./stop-recorded-cli.mjs', import.meta.url))
+    const stopped = spawnSync(process.execPath, [launcher, source], { windowsHide: true,
+      stdio: 'inherit',
     })
     if (stopped.error || stopped.status !== 0) throw new Error('停止旧 CLI 失败，尚未复制数据。请先停止旧酒馆后重试。')
   }

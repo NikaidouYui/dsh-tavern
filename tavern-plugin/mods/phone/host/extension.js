@@ -9,7 +9,7 @@ const {figureSpeakerHandle} = figureResolution
 // (getStagePhoneThreads) and its calls (phoneCall*, phone-call.md). Speech recognition stays the core's shared service
 // (ctx 'asr'); the call's voice goes through the card's asset consumer as the stage's own voices do. The core helpers it
 // shares with the stage come in hostLibrary (the stage's request bindings: the core's mod library, lib/mod-library.js), never by import.
-export function createStagePhoneHost({ctx, managedModManagement, readCardWorkspace, stageDirector, chatForSession, assetRuntime, profileData, callModel,
+export function createStagePhoneHost({ctx, managedModManagement, readCardWorkspace, stageDirector, chatForSession, chatHeaderForSession, assetRuntime, profileData, callModel,
   readRoundOps, readChatCard, readModCard, modConfigHost, replyDisplayForChat, pluginApi, resolveSlot, agentRegistry, backgroundTasks, speech,
   speechRecognition, readStageChat, readRoundView, worldbookRecallLog, dialogueBubbles, figureRuntimes,
   hostLibrary}) {
@@ -36,24 +36,35 @@ export function createStagePhoneHost({ctx, managedModManagement, readCardWorkspa
   // The experimental summary relay (off unless switched on for a card); only where the host provides the shared context.
   // A host without the shared-context service (upstream today) has no relay: the phone works as before.
   const contextHost = ctx.get('tavernContextHost')
-  const relay = contextHost ? createPhoneRelayHost({library:hostLibrary, estimate:contextHost.estimate, chatForSession, profileData, managedModManagement, modConfigHost, readModCard,
+  const relay = contextHost ? createPhoneRelayHost({library:hostLibrary, estimate:contextHost.estimate, chatForSession, chatHeaderForSession, profileData, managedModManagement, modConfigHost, readModCard,
     contextHost, service:ctx.get('tavern')}) : null
   if (relay) ctx.effect(() => () => relay.dispose())
 
   // calls with one phone contact. Each contact's calls are
   // its own context window, stored beside the chat (phone-calls/<chatId>.json), anchored to the story position; the
   // story is read, never written. Recognition comes from the shared speech service, local by default.
+  const readHeader = (sessionId, fields) => chatHeaderForSession ? chatHeaderForSession(sessionId, fields) : chatForSession(sessionId)
+  const consumerFor = async (sessionId, origin, messages = []) => {
+    const head = await readHeader(sessionId, ['sessionId', 'cardPath'])
+    if (!head?.cardPath) return null
+    return assetRuntime.consumer({ ...head, sessionId: head.sessionId || sessionId, messages: Array.isArray(messages) ? messages : [] }, origin)
+  }
   const phoneCalls = createPhoneCalls({library:hostLibrary,
     serviceState:async ({sessionId, contact, origin}) => {
-      const whole = await chatForSession(sessionId)
-      const consumer = whole?.cardPath && await assetRuntime.consumer(whole, origin)
+      const consumer = await consumerFor(sessionId, origin)
       return consumer ? consumer.speech.serviceState(contact.id) : {state:'unavailable'}
     },
     // An open call keeps her voice's provider resident (the generic residency lease), so it cannot go cold mid-call.
     hold:async ({sessionId, contact, origin}) => {
-      const whole = await chatForSession(sessionId)
-      const consumer = whole?.cardPath && await assetRuntime.consumer(whole, origin)
+      const consumer = await consumerFor(sessionId, origin)
       return consumer ? consumer.speech.hold(contact.id) : null
+    },
+    // 云端通话: her voice's realtime session, through the card's asset consumer as her lines go (the voice plugin owns the
+    // service, its key and the temporary voice).
+    realtime:async ({sessionId, contact, origin, ...spec}) => {
+      const consumer = await consumerFor(sessionId, origin)
+      if (!consumer) throw Object.assign(new Error('voice-unbound'), {code:'voice-unbound'})
+      return consumer.speech.realtime(contact.id, spec)
     },
     store:{read:chatId => profileData.readJson('phone-calls/' + chatId + '.json'), update:(chatId, fn) => profileData.updateJson('phone-calls/' + chatId + '.json', fn)},
     model:async ({sessionId, anchor, contactId, selection, system, messages, signal, onText, onChunk}) => {
@@ -122,8 +133,15 @@ export function createStagePhoneHost({ctx, managedModManagement, readCardWorkspa
     async startByContact({sessionId, contactId, origin, at}) {
       const chat = await readStageChat.view(sessionId)
       if (!chat) throw new Error('会话不存在')
-      const contact = await phoneCallHost.contact(sessionId, chat, contactId, origin)
+      // 云端通话: the session hears the player itself - no recognition, no cached greeting (she answers in the session);
+      // her voice is only read (its references), not warmed on her own service.
+      const cloud = await phoneCallHost.cloudCall(sessionId, contactId, origin)
+      const contact = await phoneCallHost.contact(sessionId, chat, contactId, origin, {readOnly:cloud})
       if (!contact.voiceAvailable) throw new Error(contact.voiceProblem === 'voice-unbound' ? '这位联系人还没有配音，打不了电话' : '她的声音暂时打不开，请再拨一次')
+      if (cloud) {
+        const {voiceProblem, consumer, ...callee} = contact
+        return {...await phoneCalls.start({sessionId, chat, ...callee, at, origin, live:true}), voiceAvailable:true}
+      }
       const recognition = await phoneCallHost.listening()
       const {voiceProblem, consumer, ...callee} = contact
       const greeting = await phoneCallHost.greeting({sessionId, contactId, origin, consumer, language:callee.language, mood:callee.contact.defaultEmotion})
@@ -143,14 +161,14 @@ export function createStagePhoneHost({ctx, managedModManagement, readCardWorkspa
     wantGreetings({sessionId, origin, contactIds}) { for (const contactId of contactIds) callGreetings.want({sessionId, contactId, origin}) },
     // The phone directory comes from the stage view; persona and voice from the whole chat, as the stage's own voices.
     async contact(sessionId, chat, contactId, origin, {readOnly = false} = {}) {
-      const directory = await stagePhoneDirectory(chat), whole = await chatForSession(sessionId)
+      const directory = await stagePhoneDirectory(chat), whole = await readHeader(sessionId, ['sessionId', 'cardPath', 'characterDesignDocument'])
       if (!directory.enabled) throw new Error('手机模组没有为这张卡开启')
       const row = directory.contacts.find(item => item.id === contactId)
       if (!row) throw new Error('联系人不存在')
       const figure = directory[PHONE_FIGURES].find(item => item.actorKey === contactId)
       const design = (whole?.characterDesignDocument?.characters || []).find(item => figureResolution.resolveFigureName(directory[PHONE_FIGURES],item.name).actorKey === contactId)?.design || {}
       const persona = callDesignPersona(design)
-      const consumer = whole?.cardPath && await assetRuntime.consumer(whole, origin)
+      const consumer = whole?.cardPath && await assetRuntime.consumer({ ...whole, sessionId: whole.sessionId || sessionId, messages: Array.isArray(chat?.messages) ? chat.messages : [] }, origin)
       const opening = readOnly ? {readOnly:true} : {}
       let voice = consumer ? await consumer.speech.open(contactId, opening) : {available:false, diagnostics:['voice-unbound']}
       // The first open on a fresh runtime can race its own revision check; it asks to be opened again (as the stage player does).
@@ -180,7 +198,7 @@ export function createStagePhoneHost({ctx, managedModManagement, readCardWorkspa
       if (!chat) throw new Error('会话不存在')
       const directory = await stagePhoneDirectory(chat)
       if (!directory.enabled) return {chat, directory, consumer:null}
-      const whole = await chatForSession(sessionId), consumer = whole?.cardPath && await assetRuntime.consumer(whole, origin)
+      const consumer = await consumerFor(sessionId, origin, chat.messages)
       return {chat, directory, consumer}
     },
     // a call party's figure as the stage projects it - the same
@@ -218,6 +236,17 @@ export function createStagePhoneHost({ctx, managedModManagement, readCardWorkspa
       const character = actor ? await presentation.character(alias, {actor, historical:true, emotion, live2d, spine, figureRows})
         : await presentation.character(alias, {emotion, live2d, spine, figureRows})
       return ['live2d','spine','sprite'].includes(character.form) ? {character, presentation} : null
+    },
+    // 云端通话 (Fish Realtime): the 语音后端 decides, not the phone - a Fish service set to 手机通话 = Fish 云端通话 takes the
+    // calls of every contact whose voice it can speak with (a Fish voice ID or reference audio); the others call as before.
+    async cloudCall(sessionId, contactId, origin) {
+      const {consumer} = await phoneCallHost.read(sessionId, origin)
+      return Boolean(consumer) && consumer.speech.realtimeCall(contactId)
+    },
+    // Whether calls can be 云端通话 at all here (they then work without speech recognition).
+    async cloudOffered(sessionId, origin) {
+      const {consumer} = await phoneCallHost.read(sessionId, origin)
+      return Boolean(consumer) && consumer.speech.realtimeOffered()
     },
     // The phone hears with the 语音后端's recognition (its first service); it has no recognition setting of its own.
     async readiness() {
@@ -293,6 +322,14 @@ export function createPhoneExtension(core) {
     async phoneCallAlive(args) {
       return deps.phoneCallHost.calls.alive({sessionId:args.sessionId, callId:args.callId})
     },
+    // 云端通话: the page's line to the call's voice session (answer / audio / events / heard, call-realtime.js).
+    async phoneCallLive(args) {
+      const action = String(args.action || '')
+      if (action === 'audio' && (typeof args.audio !== 'string' || !args.audio || args.audio.length > 65536)) throw Object.assign(new Error('Invalid audio'), {code:'INVALID_INPUT'})
+      return deps.phoneCallHost.calls.live({sessionId:args.sessionId, callId:args.callId, action, cue:typeof args.cue === 'string' ? args.cue.slice(0, 200) : '',
+        audio:args.audio, after:Number(args.after) || 0, waitMs:Number(args.waitMs) || 0, reply:String(args.reply || ''), count:args.count, interrupted:args.interrupted === true,
+        timing:args.timing && typeof args.timing === 'object' ? args.timing : {}})
+    },
     // her cached greeting sounded as she picked up: it enters the call's record
     async phoneCallGreeted(args) {
       return deps.phoneCallHost.calls.greeted({sessionId:args.sessionId, callId:args.callId})
@@ -320,7 +357,8 @@ export function createPhoneExtension(core) {
       // The call button shows only where calls can work: local speech recognition answering (started here when it is set
       // up but not running; `starting` asks the page to look again). `voices`: the phone's 电话 app also asks which
       // contacts have a voice to call with.
-      const readiness = chat ? await timed('readinessMs', phoneCallHost.readiness()) : {available:false}
+      // 云端通话 hears with its own session: calls can work without recognition.
+      const readiness = !chat ? {available:false} : await phoneCallHost.cloudOffered(args.sessionId, authority?.origin) ? {available:true} : await timed('readinessMs', phoneCallHost.readiness())
       if (!chat) return {threads:{}, ...readiness}
       const [calls, facts] = await Promise.all([timed('callsMs', phoneCallHost.calls.threads({chat})),
         args.voices === true ? timed('contactsMs', phoneCallHost.directoryFacts(args.sessionId, authority?.origin)) : null])

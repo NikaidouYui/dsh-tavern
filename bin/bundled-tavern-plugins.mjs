@@ -53,6 +53,13 @@ export const BUNDLED_TAVERN_PLUGINS = Object.freeze([
     source: ['tavern-plugin', 'packages', 'dsh-tavern-STcontext'],
     preserveExternalInstalls: true,
   },
+  {
+    folder: 'dsh-tavern-memory-book',
+    packageName: 'dsh-tavern-memory-book',
+    source: ['tavern-plugin', 'packages', 'dsh-tavern-memory-book'],
+    defaultDisabled: true,
+    runtimeFiles: Object.freeze(['package.json', 'index.mjs', 'lib/book.mjs', 'client.js']),
+  },
 ])
 
 /** 已整合进酒馆核心或其他内置插件而废弃的旧内置插件目录；同步时仅清理带 builtin 标记的旧副本，保留用户自建或 Git 检出目录。 */
@@ -71,6 +78,18 @@ const SKIP_NAMES = new Set(['node_modules', '.git', 'src', 'tests', 'build.mjs',
 export const SOURCE_FILE = '.tavern-source.json'
 /** 插件页停用插件后会在目录内留下该标记；整目录替换升级时需原样保留。 */
 const DISABLED_FILE = '.tavern-disabled'
+/** Tavern 运行时生成的入口护栏与状态文件；热升级就地替换目录时保留护栏，避免重启首帧报 ERR_MODULE_NOT_FOUND。 */
+const GUARD_FILE = '.tavern-entry.mjs'
+const STATUS_FILE = '.tavern-status.json'
+const RESTART_FILE = '.tavern-restart.json'
+
+function resolveHostEntry(pkg) {
+  return typeof pkg?.exports === 'string' ? pkg.exports
+    : typeof pkg?.exports?.['.'] === 'string' ? pkg.exports['.']
+      : typeof pkg?.exports?.['.']?.import === 'string' ? pkg.exports['.'].import
+        : typeof pkg?.exports?.['.']?.default === 'string' ? pkg.exports['.'].default
+          : typeof pkg?.main === 'string' ? pkg.main : ''
+}
 
 function readJson(file) {
   try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null }
@@ -96,13 +115,33 @@ function copyTree(from, to) {
   return captured
 }
 
+/** Stat-only tree fingerprint so warm restarts skip staging copies when neither source nor target changed. */
+function treeStatFingerprint(root, directory = root, ignore = null, list = []) {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (SKIP_NAMES.has(entry.name)) continue
+    if (ignore && directory === root && ignore.has(entry.name)) continue
+    const full = path.join(directory, entry.name)
+    const relative = path.relative(root, full).split(path.sep).join('/')
+    if (entry.isSymbolicLink()) return null
+    if (entry.isDirectory()) {
+      if (treeStatFingerprint(root, full, ignore, list) === null) return null
+      continue
+    }
+    if (!entry.isFile()) continue
+    const st = lstatSync(full)
+    list.push(`${relative}\u0000${st.size}\u0000${st.mtimeMs}`)
+  }
+  return createHash('sha256').update(list.sort().join('\n')).digest('hex')
+}
+const TARGET_META_FILES = new Set([SOURCE_FILE, DISABLED_FILE, GUARD_FILE, STATUS_FILE, RESTART_FILE])
+
 /** 内容摘要：酒馆更新时插件代码会变、版本号未必变，靠摘要决定要不要替换已装的副本。 */
-function treeDigest(directory, list = []) {
+function treeDigest(root, directory = root, list = []) {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     if (SKIP_NAMES.has(entry.name)) continue
     const full = path.join(directory, entry.name)
-    const relative = path.relative(directory, full).split(path.sep).join('/')
-    if (entry.isDirectory()) { treeDigest(full, list); continue }
+    const relative = path.relative(root, full).split(path.sep).join('/')
+    if (entry.isDirectory()) { treeDigest(root, full, list); continue }
     if (!entry.isFile()) continue
     list.push(relative + '\u0000' + createHash('sha256').update(readFileSync(full)).digest('hex'))
   }
@@ -121,7 +160,8 @@ function runtimeFilesMatch(expected, installed) {
 
 function runtimeProblem(directory, definition, runtimeImports = []) {
   try {
-    for (const file of [...bundledPluginRuntimeFiles(definition.packageName), ...runtimeImports]) {
+    const requiredFiles = definition.runtimeFiles || bundledPluginRuntimeFiles(definition.packageName)
+    for (const file of [...requiredFiles, ...runtimeImports]) {
       if (typeof file !== 'string' || /[:\\]/.test(file) || file.split('/').some(part => !part || part === '.' || part === '..')) {
         return '无效的运行文件路径'
       }
@@ -219,6 +259,24 @@ function installOne({ sourceRoot, dataRoot, profileDir, profileDependencies, def
       && !bundledReleaseCompatibilityProblem(installed) && !installedRuntimeProblem) {
       return { action: 'skipped', reason: '保留已单独更新的兼容版本', version: bundled.version, installedVersion, target, packageName: definition.packageName }
     }
+    const defaultDisabledFast = definition.defaultDisabled ?? release?.defaultDisabled
+    const restoreLoadDefaultFast = !defaultDisabledFast && recorded?.kind === 'builtin' && recorded.defaultDisabled === true
+    if (!restoreLoadDefaultFast && !installedRuntimeProblem && recorded?.kind === 'builtin'
+      && recorded.sourceStat && recorded.targetStat
+      && comparePluginVersions(bundled.version, installedVersion || '') === 0) {
+      const currentSourceStat = treeStatFingerprint(bundled.directory)
+      const currentTargetStat = currentSourceStat && currentSourceStat === recorded.sourceStat
+        ? treeStatFingerprint(target, target, TARGET_META_FILES)
+        : null
+      if (currentTargetStat && currentTargetStat === recorded.targetStat) {
+        if (legacy) {
+          mkdirSync(path.dirname(backupPath), { recursive: true })
+          const backup = existsNoFollow(backupPath) ? path.join(mkdtempSync(backupPath + '-'), previousName) : backupPath
+          renameSync(legacy, backup)
+        }
+        return { action: 'skipped', reason: '已装的插件与内置副本相同，保留现有内容', version: bundled.version, installedVersion, target, packageName: definition.packageName }
+      }
+    }
   }
 
   mkdirSync(pluginsDir, { recursive: true })
@@ -259,7 +317,13 @@ function installOne({ sourceRoot, dataRoot, profileDir, profileDependencies, def
       retireLegacy()
       return { action: 'skipped', reason: '已装的插件与内置副本相同，保留现有内容', version: bundled.version, installedVersion, target, packageName: definition.packageName }
     }
-    writeFileSync(path.join(staging, SOURCE_FILE), JSON.stringify({ kind: 'builtin', bundled: true, version: bundled.version, digest, installedAt: new Date().toISOString() }, null, 2) + '\n')
+    const sourceStat = treeStatFingerprint(bundled.directory)
+    const targetStat = treeStatFingerprint(staging, staging, TARGET_META_FILES)
+    writeFileSync(path.join(staging, SOURCE_FILE), JSON.stringify({
+      kind: 'builtin', bundled: true, version: bundled.version, digest,
+      ...(sourceStat && targetStat ? { sourceStat, targetStat } : {}),
+      installedAt: new Date().toISOString(),
+    }, null, 2) + '\n')
     const disabledFile = prior && path.join(prior, DISABLED_FILE)
     if (!prior && defaultDisabled) {
       writeFileSync(path.join(staging, DISABLED_FILE), JSON.stringify({ installedDisabled: true }) + '\n')
@@ -268,6 +332,13 @@ function installOne({ sourceRoot, dataRoot, profileDir, profileDependencies, def
       if (marker.isFile() && (!restoreLoadDefault || marker.size > 0)) {
         copyFileSync(disabledFile, path.join(staging, DISABLED_FILE))
       }
+    } else if (definition.packageName === 'dsh-tavern-memory-book' && prior && comparePluginVersions(installedVersion, '0.3.0') === -1
+      && readJson(path.join(dataRoot, 'plugin-data', 'dsh-tavern-memory-book.json'))?.on === false) {
+      writeFileSync(path.join(staging, DISABLED_FILE), JSON.stringify({ disabledAt: new Date().toISOString() }) + '\n')
+    }
+    const guardFile = replacing ? path.join(target, GUARD_FILE) : ''
+    if (guardFile && existsNoFollow(guardFile) && resolveHostEntry(installed) === resolveHostEntry(staged)) {
+      if (lstatSync(guardFile).isFile()) copyFileSync(guardFile, path.join(staging, GUARD_FILE))
     }
     if (replacing) {
       rmSync(retired, { recursive: true, force: true })

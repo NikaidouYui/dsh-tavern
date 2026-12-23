@@ -54,6 +54,70 @@ test('内置命运之骰插件包 client.js 与源码保持同步', async () => 
   assert.equal(res.changed, false)
 })
 
+test('物语素材跨面板复用，切换素材源和卸载时释放 Blob URL，并丢弃过期响应', async () => {
+  const code = await readFile(new URL('client.js', PACKAGE_ROOT), 'utf8')
+  const pending = [], urls = new Set(), startEffects = []
+  let plugin, urlId = 0
+  class Image {
+    removeAttribute(name) { this[name] = '' }
+  }
+  class Video extends Image {
+    load() { this.loadedSrc = this.src }
+    pause() { this.paused = true }
+  }
+  vm.runInNewContext(code, {
+    window: { __ModuleLoader__: { load({factory}) { plugin = factory(() => ({createElement() {}})) } } },
+    document: { createElement(name) { assert.equal(name, 'video'); return new Video() } },
+    Image, Blob, AbortController,
+    URL: {
+      createObjectURL() { const url = 'blob:' + (++urlId); urls.add(url); return url },
+      revokeObjectURL(url) { assert.ok(urls.delete(url), 'every URL is revoked once') }
+    },
+    fetch: (url, {signal}) => new Promise(resolve => pending.push({url, signal, resolve})),
+  })
+  plugin.apply({tavernUi: {}, effect: run => startEffects.push(run)})
+  const stops = startEffects.map(run => run())
+  const { FD_MONO_MEDIA_POOL: media, fdSyncMonogatariPrefs } = plugin.__test
+  const answer = request => request.resolve({ok: true, blob: async () => new Blob(['fixture'])})
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  fdSyncMonogatariPrefs({monogatariMediaBase: 'https://old.example'})
+  for (let panel = 0; panel < 2; panel++) {
+    media.ensureClipImage('hitagi', 'classic')
+    media.ensureClipVideo('hitagi', 'classic')
+  }
+  assert.equal(pending.length, 2)
+  pending.slice(0, 2).forEach(answer)
+  await flush()
+  assert.equal(urls.size, 2)
+  const oldVideo = media.getVideo('hitagi', 'classic')
+  assert.equal(media.ensureClipVideo('hitagi', 'classic'), oldVideo)
+
+  media.ensureClipImage('shinobu', 'classic')
+  const stale = pending.at(-1)
+  fdSyncMonogatariPrefs({monogatariMediaBase: 'https://new.example'})
+  assert.equal(urls.size, 0)
+  assert.equal(oldVideo.paused, true)
+  assert.equal(oldVideo.loadedSrc, '')
+  assert.equal(stale.signal.aborted, true)
+  media.ensureClipImage('shinobu', 'classic')
+  const fresh = pending.at(-1)
+  assert.ok(fresh.url.startsWith('https://new.example/'))
+  answer(stale)
+  await flush()
+  assert.equal(urls.size, 0)
+  media.ensureClipImage('shinobu', 'classic')
+  assert.equal(pending.at(-1), fresh, 'the late old response leaves the new request in flight')
+  answer(fresh)
+  await flush()
+  assert.equal(urls.size, 1)
+
+  stops.forEach(stop => stop())
+  assert.equal(urls.size, 0)
+  const requests = pending.length
+  media.ensureClipVideo('shinobu', 'classic')
+  assert.equal(pending.length, requests, 'a stale panel cannot warm assets after plugin disposal')
+})
+
 test('命运之骰标题旁的滑块按会话独立开启关闭，在两个页签与多会话切换间各自记忆', async () => {
   const clientCode = await readFile(new URL('client.js', PACKAGE_ROOT), 'utf8')
   let mod
@@ -73,7 +137,7 @@ test('命运之骰标题旁的滑块按会话独立开启关闭，在两个页�
     },
     useEffect(effect) { mountPanel = effect },
   }
-  vm.runInNewContext(clientCode, { console: quiet, setTimeout, clearTimeout, window: { __ModuleLoader__: {
+  vm.runInNewContext(clientCode, { console: quiet, AbortController, setTimeout, clearTimeout, window: { __ModuleLoader__: {
     load({ factory }) { mod = factory(() => react) },
   } } })
   const registrations = new Set()
@@ -86,6 +150,7 @@ test('命运之骰标题旁的滑块按会话独立开启关闭，在两个页�
   const enabledByGame = new Map()
   let globalSettings = { enabled: false, animation: 'atelier' }
   const ui = {
+    components: { DecisionModelField() {} },
     registerPanel: () => register('panel'),
     registerMediaRenderer: () => register('capsule'),
     registerTurnView: () => register('turn-view'),
@@ -135,7 +200,7 @@ test('命运之骰标题旁的滑块按会话独立开启关闭，在两个页�
     const toggle = slider.type(slider.props).props
     assert.equal(toggle.role, 'switch')
     assert.equal(toggle['aria-label'], '启用命运之骰')
-    return { toggle, tabs: tabBar.children[0] }
+    return { toggle, tabs: tabBar.children[0], body:tree.children[1].children[0] }
   }
   assert.equal(renderPanel('g1').toggle.disabled, true)
   let unmountPanel = mountPanel()
@@ -144,6 +209,12 @@ test('命运之骰标题旁的滑块按会话独立开启关闭，在两个页�
   assert.equal(checks.tabs[0].props['aria-selected'], 'true')
   assert.equal(checks.toggle.disabled, false)
   assert.equal(checks.toggle['aria-checked'], 'false')
+  checks.tabs[1].props.onClick()
+  const {body} = renderPanel('g1')
+  const model = body.type(body.props).children[0].children[0]
+  assert.equal(model.type, ui.components.DecisionModelField)
+  assert.equal(model.props.slotId, 'diceDecision')
+  checks.tabs[0].props.onClick()
   await checks.toggle.onClick()
   assert.equal(enabledByGame.get('g1'), true)
   assert.equal(globalSettings.enabled, false, '开启 g1 不应污染全局 enabled')
@@ -675,7 +746,12 @@ test('客户端合批与缓存：同帧 30 层并发合并为 1 次 RPC、二次
   assert.equal(calls.length, 0, '插件关闭态下流式读取必须零请求短路')
 })
 
-test('逆命重投与孤注一掷：长按蓄力与点按即投具备差异化刚体运动学，且 UI 完整透传蓄力能量', async () => {
+test('逆命重投与孤注一掷：长按蓄力与点按即投具备差异化刚体运动学，且 UI 完整透传蓄力能量', async t => {
+  // The throws draw random jitter; a seeded sequence keeps the tap/hold speed comparison from flaking.
+  const random = Math.random
+  let seed = 20261122
+  Math.random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648)
+  t.after(() => { Math.random = random })
   const clientCode = await readFile(new URL('client.js', PACKAGE_ROOT), 'utf8')
   let loadedFactory = null
   let fakeNow = 1000
@@ -1888,6 +1964,7 @@ test('单回合多判定 1+2+3：发前条件拆解 / Agent 实时真骰工具 /
   let turnSectionHandler = null
   let settleHandler = null
   let damperQuestionsHandler = null
+  let timelineChangedHandler = null
   const damperShifts = []
   let latestTurnText = ''
 
@@ -1897,6 +1974,7 @@ test('单回合多判定 1+2+3：发前条件拆解 / Agent 实时真骰工具 /
     turnSection: ({ text }) => { turnSectionHandler = text },
     damperTurnQuestions: ({ questions }) => { damperQuestionsHandler = questions },
     onTurnSettled: fn => { settleHandler = fn },
+    onTimelineChanged: fn => { timelineChangedHandler = fn },
     settlementSection() {},
     settlementTool() {},
     toolModes(entry) { toolModeEntries.set(entry.name, entry); return () => toolModeEntries.delete(entry.name) },
@@ -1987,6 +2065,8 @@ test('单回合多判定 1+2+3：发前条件拆解 / Agent 实时真骰工具 /
   lockedGame.settledRolls['1'].rolls[1].tier = 'failure'
   lockedGame.settledRolls['1'].rolls[1].tierLabel = '失败'
   kv.set(gameId, lockedGame)
+  // Reload the edited fixture instead of rerolling the cached random outcome.
+  timelineChangedHandler({ gameId, kind: 'edit' })
   const rerollRes = await rerollTurn({ gameId, turn: 1, mode: 'fate', rollIndex: 1 })
   assert.equal(rerollRes.ok, true)
   assert.equal(rerollRes.rollIndex, 1)

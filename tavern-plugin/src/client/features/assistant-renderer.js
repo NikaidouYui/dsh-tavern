@@ -205,6 +205,25 @@
                             return { submitted:true };
                         }).finally(release);
                 }
+                if (/^\s*\/newchat(?:\s|$)/i.test(String(line))) {
+                    return new Promise(function (resolve) {
+                        let settled = false;
+                        const finish = function (started) {
+                            if (settled) return;
+                            settled = true;
+                            resolve(started ? "started" : "");
+                        };
+                        const detail = { sessionId: sessionId, fresh: false, respond: finish };
+                        if (hostWindow && typeof hostWindow.dispatchEvent === "function" && typeof hostWindow.CustomEvent === "function") {
+                            hostWindow.dispatchEvent(new hostWindow.CustomEvent("dsh-tavern-new-game", { detail: detail }));
+                            if (detail.handled) return;
+                            const compatDetail = { sessionId: sessionId, handled: false, respond: finish };
+                            hostWindow.dispatchEvent(new hostWindow.CustomEvent("dsh-tavern-st-start-new-chat", { detail: compatDetail }));
+                            if (compatDetail.handled) return;
+                        }
+                        finish(false);
+                    });
+                }
                 if (/^\s*\/(?:pass|return|findentry|findlore|findwi)(?:\s|$)/i.test(String(line))) return executeReadPipeline(String(line), sessionId);
                 if (/^\/ejs(?:-refresh)?(?:\s|$)/.test(String(line))) return rpc("executeFullTemplateCommand", {text:line}, sessionId).then(function(result){return result.pipe;});
 				const draftMatch = /^\/setinput(?: ([\s\S]*))?$/.exec(String(line || ""));
@@ -223,11 +242,22 @@
 				const triggerMatch = /^\/trigger(?:\s+await=(true|false))?\s*$/i.exec(String(line || ""));
 				const triggerOnly = Boolean(triggerMatch);
 				if (!draftMatch && !triggerOnly && (!sendOnly || !sendOnly[1].trim()) && (!match || !match[1].trim())) {
+                    const visibilityMatch = /^\s*\/(hide|unhide)(?:\s+([\s\S]*))?$/i.exec(String(line || ""));
+                    if (visibilityMatch) {
+                        const hidden = visibilityMatch[1].toLowerCase() === "hide";
+                        const rawInput = String(visibilityMatch[2] || "").trim();
+                        return rpc("setMessagesHiddenRange", { rawInput: rawInput, hidden: hidden }, sessionId).then(function (result) {
+                            if (result && result.view && typeof liveTavernView !== "undefined" && liveTavernView && typeof liveTavernView.setView === "function") {
+                                liveTavernView.setView(sessionId, result.view);
+                            }
+                            storyChanged(sessionId);
+                            return String(result?.text || "");
+                        });
+                    }
                     if (!ctx.remote?.commands?.execute) return Promise.reject(new Error((globalThis.__dshTavernT?.("assistantRenderer.5cc4fd6d") ?? "当前酒馆没有注册这条命令")));
                     return ctx.remote.commands.execute(sessionId, String(line), []).then(function (execution) {
                         if (!execution) throw new Error((globalThis.__dshTavernT?.("assistantRenderer.5cc4fd6d") ?? "当前酒馆没有注册这条命令"));
                         if (execution.result?.kind === "error") throw new Error(execution.result.text || (globalThis.__dshTavernT?.("assistantRenderer.b852bcda") ?? "命令执行失败"));
-                        if (/^\s*\/(?:hide|unhide)(?:\s|$)/i.test(String(line))) storyChanged(sessionId);
                         return String(execution.result?.text || "");
                     });
                 }
@@ -449,14 +479,16 @@
 					} catch (error) { tavernErrorHub.report((globalThis.__dshTavernT?.("common.98e056db") ?? "编辑输入"), error); }
 					finally { setEditBusy(false); }
 				}
-				const renderedImages = renderTavernMessageImages(props, parts.images, "end");
+				const renderedAttachments = typeof renderTavernUserAttachments === "function"
+					? renderTavernUserAttachments(props, parts, "end")
+					: renderTavernMessageImages(props, parts.images, "end");
 				const extras = parts.rest.map(function (block, index) {
 					return React.createElement("div", { key: index, className: "dsh-tavern-user-extra" }, React.createElement(DshUi.JsonBlock, { label: typeof props.t === "function" ? props.t("message.extraBlock") : (globalThis.__dshTavernT?.("assistantRenderer.c38f0432") ?? "附加内容"), payload: block, truncatedLabel: function (total) { return (globalThis.__dshTavernT ? globalThis.__dshTavernT("common.b82aeb4e", { p0: String(total) }) : ("内容过长（共 " + String(total) + " 项）")); } }));
 				});
 				const time = Number.isFinite(Number(data.time)) ? new Date(Number(data.time)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
 				const templateDisplay = typeof editedText === "string" ? null : liveState.view?.inputTemplateDisplays?.[turn];
 				return React.createElement("div", { className: "dsh-tavern-user-row" },
-					React.createElement("div", { className: "dsh-tavern-user-stack" }, renderedImages, (text !== "" || extras.length > 0) ? React.createElement("div", { className: "dsh-tavern-user-bubble" }, templateDisplay ? React.createElement(TavernMessageFrame, {content:templateDisplay,sessionId:props.sessionId,turn:turn,partIndex:"user-template",frameOwner:props.frameOwner,eager:true}) : React.createElement("div", { style: { whiteSpace: "pre-wrap" } }, text), extras) : null),
+					React.createElement("div", { className: "dsh-tavern-user-stack" }, renderedAttachments, (text !== "" || extras.length > 0) ? React.createElement("div", { className: "dsh-tavern-user-bubble" }, templateDisplay ? React.createElement(TavernMessageFrame, {content:templateDisplay,sessionId:props.sessionId,turn:turn,partIndex:"user-template",frameOwner:props.frameOwner,eager:true}) : React.createElement("div", { style: { whiteSpace: "pre-wrap" } }, text), extras) : null),
 					React.createElement("div", { className: "dsh-tavern-user-actions" }, time ? React.createElement("span", null, time) : null,
 						canEdit ? React.createElement(DshUi.Tooltip, { label: (globalThis.__dshTavernT?.("common.295f07f9") ?? "编辑这条输入"), side: "bottom" }, React.createElement("button", { type: "button", className: "dsh-tavern-user-edit", "aria-label": (globalThis.__dshTavernT?.("common.295f07f9") ?? "编辑这条输入"), disabled: editBusy, onClick: edit }, React.createElement(DshUi.IconEditOutlineRegular, null))) : null,
 						canFork ? React.createElement(DshUi.Tooltip, { label: forking ? (globalThis.__dshTavernT?.("common.a45a4265") ?? "正在分叉…") : (globalThis.__dshTavernT?.("common.8bda78f5") ?? "从这一轮分叉"), side: "bottom" }, React.createElement("button", { type: "button", className: "dsh-tavern-user-fork", "aria-label": (globalThis.__dshTavernT?.("common.8bda78f5") ?? "从这一轮分叉"), disabled: forking, onClick: fork }, React.createElement(DshUi.IconBranchOutlineRegular, null))) : null,
@@ -466,7 +498,8 @@
 			}
 			function tavernAssistantViewPaths(turn, eager = true) {
 				return ["mode", eager ? "tavernHelper" : "$helperAvailable",
-					"cardSave", "tavernRuntimePolicy", "tavernMvuRuntime", "statusBarPlacement", "regenInProgress", "replacingDshTurns", "suppressedDshTurns", "displayRoundOrder"].map(field => [field]).concat([["$projectionTurn", String(turn)], ["$projectionLatestTurn", String(turn)]]);
+					"reasoningRegexScripts", "playerName",
+					"cardSave", "tavernRuntimePolicy", "tavernMvuRuntime", "statusBarPlacement", "regenInProgress", "replacingDshTurns", "suppressedDshTurns", "displayRoundOrder"].map(field => [field]).concat([["card", "name"], ["$projectionTurn", String(turn)], ["$projectionLatestTurn", String(turn)]]);
 			}
 			function tavernReceiptViewPaths(turn, receipt, latest) {
 				const paths = [["$mvuReceiptTurn", String(turn)], ["$settlementOwner", String(turn)], ["polishedTurns"], ["autoPolishedTurns"]];
@@ -851,9 +884,12 @@
 					});
 				}
 				const live = blocks.length > 0 && tavernTurnReasoningIsLive(props.turn, props.fallbackBlocks, props.streaming === true);
-				const text = blocks.map(function (block) { return String(block.text || ""); }).join("\n\n");
+				const rawText = blocks.map(function (block) { return String(block.text || ""); }).join("\n\n");
+				const text = typeof formatTavernReasoningText === "function"
+					? formatTavernReasoningText(rawText, { view: props.reasoningView, depth: props.depth })
+					: rawText;
 				const scroll = tavernReasoningAutoScroll(live, text);
-				if (!blocks.length) return null;
+				if (!blocks.length || !text) return null;
 				return React.createElement("details", {
 					ref: scroll ? scroll.detailsRef : undefined,
 					className: "dsh-tavern-assistant-reasoning dsh-tavern-stream-reasoning",
@@ -889,10 +925,12 @@
 				const streamReasoning = typeof useTavernReasoningStreamEnabled === "function"
 					? useTavernReasoningStreamEnabled()
 					: (typeof tavernReasoningStreamEnabled === "function" && tavernReasoningStreamEnabled());
+				const reasoningView = typeof liveTavernView !== "undefined" && props.sessionId ? liveTavernView.getSnapshot(props.sessionId).view : null;
 				if (!streamReasoning) {
 					return React.createElement(TavernReasoningSeat, {
 						blocks: props.node.data.blocks,
-						streaming: props.node.data.status === "running"
+						streaming: props.node.data.status === "running",
+						...(reasoningView ? { reasoningView: reasoningView, depth: 0 } : {})
 					});
 				}
 				const turnRef = props.node && props.node.location && (props.node.location.kind === "turn" || props.node.location.kind === "step")
@@ -905,14 +943,19 @@
 				return React.createElement(TavernTurnReasoning, {
 					turn: turnRef,
 					fallbackBlocks: props.node.data.blocks,
-					streaming: streaming
+					streaming: streaming,
+					...(reasoningView ? { reasoningView: reasoningView, depth: 0 } : {})
 				});
 			}
 
 			function TavernReasoningBlock(props) {
 				const live = Boolean(props && props.live);
-				const text = String(props && props.text || "");
+				const rawText = String(props && props.text || "");
+				const text = typeof formatTavernReasoningText === "function"
+					? formatTavernReasoningText(rawText, { view: props && props.reasoningView, depth: props && props.depth })
+					: rawText;
 				const scroll = tavernReasoningAutoScroll(live, text);
+				if (!text) return null;
 				return React.createElement("details", {
 					ref: scroll ? scroll.detailsRef : undefined,
 					className: "dsh-tavern-assistant-reasoning",
@@ -932,7 +975,8 @@
 				if (!blocks.length) return null;
 				return React.createElement("div", { className: "dsh-tavern-assistant" }, blocks.map(function (block, index) {
 					const live = props.streaming && index === blocks.length - 1;
-					return React.createElement(TavernReasoningBlock, { key: index, live: live, text: String(block.text || "") });
+					return React.createElement(TavernReasoningBlock, { key: index, live: live, text: String(block.text || ""),
+						...(props.reasoningView ? { reasoningView: props.reasoningView, depth: props.depth } : {}) });
 				}));
 			}
 			// Card-workbench replies a plugin asked to fold (tavernUi.registerReplyPresenter):
@@ -1023,8 +1067,9 @@
 				const waitingForHistory = Boolean(currentView?.historyWindow && ownsTurn && !projection && settled && storyTurn>0 && storyTurn<latestProjectionTurn);
 				const playView = isPlayMode(liveState.view && liveState.view.mode) && storyTurn > 0 && !sessionTransitioning && ownsTurn;
 				const turnView = useTavernTurnView(props.sessionId);
-				const pluginMedia = useTavernPluginMedia(props.sessionId, storyTurn, playView && settled);
-				const pluginText = playView ? createTavernPluginTextContext({ items: pluginMedia.items, extras: [], sessionId: props.sessionId, turn: storyTurn, streaming: data.status === "running" }) : null;
+				const streamingMedia = data.status === "running" || !settled;
+				const pluginMedia = useTavernPluginMedia(props.sessionId, storyTurn, playView, streamingMedia);
+				const pluginText = playView ? createTavernPluginTextContext({ items: pluginMedia.items, extras: [], sessionId: props.sessionId, turn: storyTurn, streaming: streamingMedia }) : null;
 
                 // 正文走工具调用时整段正文一次性落地：宿主把提交折叠成一条普通回复，
                 // 消息 ID 带 tavern-tool-reply: 前缀。普通逐字流式的回复没有这个前缀，
@@ -1083,7 +1128,7 @@
 					helperContext: liveState.view && liveState.view.tavernHelper,
                     frameSizing: liveState.view?.tavernRuntimePolicy?.frameSizing,
                     helperContextReader: () => liveTavernView.getSnapshot(props.sessionId).view?.tavernHelper,
-					trustedCardMode: Boolean(liveState.view && liveState.view.tavernRuntimePolicy && liveState.view.tavernRuntimePolicy.trustedCardMode),
+					trustedCardMode: liveState.view?.tavernRuntimePolicy?.trustedCardMode !== false,
 					htmlSketches: Boolean(liveState.view && groupOfMode(liveState.view.mode) === "card"),
 					frameOwner: props.frameOwner,
                     eagerFrame: storyTurn > 0 && storyTurn === latestProjectionTurn,
@@ -1092,12 +1137,14 @@
 					turn: storyTurn,
 					scriptLayer: (function () {
 						const messageId = liveState.view?.tavernHelper?.turnMessageIds?.[String(storyTurn)];
-						return settled && !sessionTransitioning && Number.isSafeInteger(messageId) && liveState.view?.tavernRuntimePolicy?.trustedCardMode
+						return !sessionTransitioning && Number.isSafeInteger(messageId) && liveState.view?.tavernRuntimePolicy?.trustedCardMode !== false
 							? { sessionId: props.sessionId, messageId: messageId } : null;
 					})(),
 					renderMessageImages: function (images) { return renderTavernMessageImages(props, images && images.images, images && images.align); },
 					plugin: pluginText,
 					mentions: mentions,
+					reasoningView: liveState.view || currentView,
+					depth: Math.max(0, roundDistance),
 					t: props.t
 				});
 				const distantHeight = useTavernDistantFloor(historyNode, !deferredFloor && settled && !sessionTransitioning && storyTurn > 0 && roundDistance >= TAVERN_LIVE_FLOORS);
@@ -1142,8 +1189,7 @@
                 const greetingId = helper?.turnMessageIds?.[String(storyTurn)];
                 const openingNav = playView && settled && greetingId === 0 && helper?.openingHost
                     ? React.createElement(TavernOpeningNav, { sessionId: props.sessionId, opening: helper.openingHost, lifecycleRevision: Number(helper.lifecycleRevision) || 0 }) : null;
-                const stageEntry = playView && settled && greetingId === 0 ? tavernStageBoundary((globalThis.__dshTavernT?.("common.0725417d") ?? "舞台入口"), React.createElement(GalStageOpeningEntry, { sessionId: props.sessionId })) : null;
-                const legacyGreeting = settled && !sessionTransitioning && greetingId === 0 && liveState.view?.tavernRuntimePolicy?.trustedCardMode;
+                const legacyGreeting = settled && !sessionTransitioning && greetingId === 0 && liveState.view?.tavernRuntimePolicy?.trustedCardMode !== false;
                 const greetingSource = helper?.messages?.[0]?.message || "";
                 // Recover messages staged by earlier system versions, independent
                 // of any card name, wording, or rendered guide DOM.
@@ -1157,6 +1203,8 @@
                 const body = playView && !waitingForHistory ? tavernTurnViewElement(turnView, { gameId: props.sessionId, turn: storyTurn, settled: settled, streaming: data.status === "running",
                     greeting: greetingId === 0, text: (data.blocks || []).filter(block => block && block.kind === "text").map(block => String(block.text || "")).join("\n"),
                     lines: bubbleCastLines(projection && projection.body) }, tavernBody) : tavernBody;
+                // The opening floor of a card played on the stage is its opening panel, the greeting inside (stage views.cjs OpeningEntry).
+                const floorBody = playView && settled && greetingId === 0 ? tavernStageBoundary((globalThis.__dshTavernT?.("common.0725417d") ?? "舞台入口"), React.createElement(GalStageOpeningEntry, { sessionId: props.sessionId }, body), body) : body;
                 const refusalNotice = settled && !sessionTransitioning ? tavernModelRefusalNotice((data.blocks || []).filter(block => block && block.kind === "text").map(block => String(block.text || "")).join("\n")) : "";
                 const refusalNode = refusalNotice ? React.createElement("div", { className: "dsh-tavern-refusal-notice", role: "note" }, refusalNotice) : null;
 				// Plugin media without a found anchor goes after the text.
@@ -1171,9 +1219,10 @@
 				const gameSurface = playView && settled && storyTurn === latestProjectionTurn ? React.createElement(tavernReplyObserverFeature.GameModeSurface, { key: props.sessionId, sessionId: props.sessionId }) : null;
 				// 思考只在收尾行画一次（工具步会有好几行，逐行画会重复）；开关关掉时交还宿主。
 				const turnReasoningNode = ownsTurn && streamReasoningEnabled
-					? React.createElement(TavernTurnReasoning, { key: "turn-reasoning", turn: turnRef, fallbackBlocks: data.blocks, streaming: data.status === "running" || Boolean(turnRef && turnRef.status !== "closed") })
+					? React.createElement(TavernTurnReasoning, { key: "turn-reasoning", turn: turnRef, fallbackBlocks: data.blocks, streaming: data.status === "running" || Boolean(turnRef && turnRef.status !== "closed"),
+						reasoningView: liveState.view || currentView, depth: Math.max(0, roundDistance) })
 					: null;
-				return React.createElement("div", { ref:historyNode, className: "dsh-tavern-assistant", "data-streaming": data.status === "running" || undefined }, deletionNode, foldBack, modFloorNodes, turnReasoningNode, body, openingNav, stageEntry, gameSurface, refusalNode, pendingMessage, pluginMediaNode, illustrationDraft, pluginActions, mvuReceiptNode, inlineStatus);
+				return React.createElement("div", { ref:historyNode, className: "dsh-tavern-assistant", "data-streaming": data.status === "running" || undefined }, deletionNode, foldBack, modFloorNodes, turnReasoningNode, floorBody, openingNav, gameSurface, refusalNode, pendingMessage, pluginMediaNode, illustrationDraft, pluginActions, mvuReceiptNode, inlineStatus);
 			}
 			function TavernForkAssistantAction(props) {
 				const liveState = useScopedLiveTavernView(props.sessionId, String(props.messageId || ""), [["mode"], ["forkTurnsByMessageId", String(props.messageId || "")]]);
@@ -1318,18 +1367,17 @@
 				const scriptOwner = createTavernScriptSessionOwner({ sessions: createSessionCompat(input.ctx.sessions, resolveUiWorkspace()), executeSlash: executeSlash });
 				input.ctx.effect(function () {
 					scriptOwner.start();
-					return function () { scriptOwner.dispose(); };
+					setActiveTavernScriptOwner(scriptOwner);
+					return function () {
+						clearActiveTavernScriptOwner(scriptOwner);
+						scriptOwner.dispose();
+					};
 				}, "dsh-tavern: game script owner");
 				input.ctx.effect(function () {
 					return input.slots.inject("conversation.session.header.actions", function () { return input.slots.register({
 						name: "conversation.session.header.actions", id: "dsh-tavern-script-runtime", order: -140, label: (globalThis.__dshTavernT?.("assistantRenderer.c4606174") ?? "人物卡脚本运行时")
 					}, function () { return React.createElement(TavernScriptRuntime, { owner: scriptOwner }); }); });
 				}, "dsh-tavern: conversation script lifecycle");
-				input.ctx.effect(function () {
-					return input.slots.inject("conversation.input.dock", function () { return input.slots.register({
-						name: "conversation.input.dock", id: "dsh-tavern-script-buttons", order: -105, label: (globalThis.__dshTavernT?.("common.7ff7a3c9") ?? "脚本按钮")
-					}, function (props) { return React.createElement(TavernScriptButtonMenu, { key: props.sessionId, owner: scriptOwner, sessionId: props.sessionId }); }); });
-				}, "dsh-tavern: card script buttons");
 				input.ctx.effect(function () {
 					return input.slots.inject("conversation.chat.node", function () { return input.slots.register({
 						name: "conversation.chat.node",
@@ -1346,7 +1394,7 @@
 						// The process panel's copy of the answer step holds only its thinking; the story,
 						// pictures and receipts belong to the reply seat. Otherwise the body shows twice.
 						// 「流式显示思维链」开启时，已有正文后交给回复座位统一渲染；尚未出现正文前借宿步骤区先流式展示，不重不漏。
-						if (props.groupPart === "reasoning") return React.createElement(TavernAssistantReasoningSlot, { node: props.node });
+						if (props.groupPart === "reasoning") return React.createElement(TavernAssistantReasoningSlot, { node: props.node, sessionId: props.sessionId });
 						if (String(props.node.data.finalNode?.messageId || '').startsWith('tavern-game-mode:')) {
 							return React.createElement('section', { className: 'dsh-tavern-game-foreground', 'aria-label': (globalThis.__dshTavernT?.("assistantRenderer.07bb069c") ?? "DM 前台记录") },
 								React.createElement('div', { style: { whiteSpace: 'pre-wrap', lineHeight: 1.8 } }, (props.node.data.blocks || []).filter(block => block.kind === 'text').map(block => block.text).join('\n')),

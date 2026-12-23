@@ -2,19 +2,66 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { createWorldbookFileStore, worldbookFileDigest, worldbookFileLabel } from './worldbook-file-store.js'
 import { worldbookEntryTitle } from './worldbook-entry-title.js'
-import { classifyWorldbookEntry } from './worldbook-entry-classification.js'
-import { currentVirtualState, eligibleVirtualSourceEntries } from './worldbook-virtual-state.js'
+import { classifyWorldbookEntry, staticWorldbookContent } from './worldbook-entry-classification.js'
+import { currentVirtualState, eligibleVirtualSourceEntries, staticWorldbookVersion, virtualEntryVersion, virtualWorldbookText, worldbookRegexOptions } from './worldbook-virtual-state.js'
+import { applyWorldbookRegex } from './tavern-regex-display.js'
 
 const sourceIdentity = source => source?.kind === 'merged'
   ? ['merged', (source.sources || []).map(sourceIdentity)]
   : [source?.kind || '', source?.cardPath || source?.path || '']
-function entryIdentity(state, entry) {
-  if (entry.plugin) return entry.ref
-  const origin = state.worldBook?.mergedSources?.find(book => book.entries.some(item => String(item.uid) === String(entry.sourceUid)))
-  const uid = origin?.entries.find(item => String(item.uid) === String(entry.sourceUid))?.originalUid ?? entry.sourceUid ?? entry.ref
-  return JSON.stringify([sourceIdentity(origin?.source || state.worldBook?.source), uid])
+const mergedSourceIndexCache = new WeakMap()
+
+function mergedSourceIndex(worldBook) {
+  const merged = worldBook?.mergedSources
+  if (!Array.isArray(merged) || !merged.length) return null
+  let index = mergedSourceIndexCache.get(merged)
+  if (index) return index
+  index = new Map()
+  for (const book of merged) {
+    if (!Array.isArray(book?.entries)) continue
+    const sourceId = sourceIdentity(book.source)
+    for (const item of book.entries) {
+      const key = String(item.uid)
+      if (!index.has(key)) index.set(key, { sourceId, originalUid: item.originalUid })
+    }
+  }
+  mergedSourceIndexCache.set(merged, index)
+  return index
 }
 
+function entryIdentity(state, entry) {
+  if (entry.plugin) return entry.ref
+  const index = mergedSourceIndex(state.worldBook)
+  const hit = index?.get(String(entry.sourceUid))
+  const sourceId = hit ? hit.sourceId : sourceIdentity(state.worldBook?.source)
+  const uid = hit?.originalUid ?? entry.sourceUid ?? entry.ref
+  return JSON.stringify([sourceId, uid])
+}
+
+function sliceCodePoints(text, offset, limit) {
+  let codePointIndex = 0
+  let utf16Start = -1
+  let utf16End = text.length
+  const targetEnd = offset + limit
+  let hasMore = false
+  for (let i = 0; i < text.length; ) {
+    if (codePointIndex === offset) utf16Start = i
+    if (codePointIndex === targetEnd) {
+      utf16End = i
+      hasMore = true
+      break
+    }
+    const code = text.charCodeAt(i)
+    i += (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xDC00 && text.charCodeAt(i + 1) <= 0xDFFF) ? 2 : 1
+    codePointIndex++
+  }
+  if (utf16Start < 0) return { text: '', nextOffset: null }
+  return { text: text.slice(utf16Start, utf16End), nextOffset: hasMore ? targetEnd : null }
+}
+
+export const LOREBOOK_MAX_CANDIDATES = 10
+export const LOREBOOK_MAX_KEYWORD = 500
+export const LOREBOOK_PAGE_SIZE = 8000
 const lookupId = row => worldbookFileDigest(row.path)
 const normalizeKeyword = value => String(value).normalize('NFKC').trim().toLowerCase()
 
@@ -30,12 +77,37 @@ export function readLorebookReceipt(text, meta) {
   }
 }
 
-function titleMatchRank(row, keys, keyword) {
-  const title = normalizeKeyword(row.title)
+function titleMatchRank(title, keys, keyword) {
   if (title === keyword) return 0
   if (keys.some(key => key === keyword)) return 1
   if (title.includes(keyword) || keys.some(key => key.includes(keyword))) return 2
   return Infinity
+}
+
+// Keep authoring checks and play on the same read path, without requiring a
+// file generation (or a live session) for every citation in a manuscript.
+export function createWorldbookLookup(rows, entries) {
+  const keys = new Map(entries.map(entry => [entry.ref, Array.isArray(entry.primaryKeys) ? entry.primaryKeys.map(normalizeKeyword).filter(Boolean) : []]))
+  const indexed = rows.map(row => ({ row, title: normalizeKeyword(row.title), aliases: keys.get(row.ref) }))
+  return (keyword, signal) => {
+    const query = normalizeKeyword(keyword)
+    if (/^[a-f0-9]{20}$/.test(query)) {
+      const selected = rows.find(row => row.path && lookupId(row) === query)
+      if (selected) return [selected]
+    }
+    let matches = [], best = Infinity
+    for (const { row, title, aliases } of indexed) {
+      signal?.throwIfAborted()
+      const rank = titleMatchRank(title, aliases, query)
+      if (!Number.isFinite(rank) || rank > best) continue
+      if (rank < best) { matches = []; best = rank }
+      matches.push(row)
+    }
+    return matches.length ? matches : rows.filter(row => {
+      signal?.throwIfAborted()
+      return normalizeKeyword(row.content).includes(query)
+    })
+  }
 }
 
 // JSON remains authoritative. Immutable content generations can be shared by games;
@@ -50,10 +122,13 @@ export function createWorldbookFiles({ directory, load, resourcesAvailable = () 
     if (!state || (state.authorizedSessionId || state.chat?.sessionId) !== scope.session.id) return null
     const visible = eligibleVirtualSourceEntries(state.worldBook, state.chat)
     const snapshots = currentVirtualState(state.chat, visible)
+    const regexOptions = worldbookRegexOptions(state.regexScripts, state.chat, state.card?.name)
     const entries = visible.flatMap(entry => {
       const type = classifyWorldbookEntry(entry)
-      const content = type.dynamic ? snapshots.entries[entry.ref]?.text : entry.content
-      return String(content || '').trim() ? [{ ...entry, content,
+      const content = type.dynamic
+        ? virtualWorldbookText(snapshots.entries[entry.ref], regexOptions)
+        : applyWorldbookRegex(staticWorldbookContent(entry.content), regexOptions)
+      return String(content || '').trim() ? [{ ...entry, content, sourceVersion: type.dynamic ? virtualEntryVersion(entry) : staticWorldbookVersion(entry, content),
         category: type.dynamic ? '动态快照' : type.kind === 'static-constant' ? '常驻资料' : '静态资料' }] : []
     }).sort((a, b) => String(a.ref).localeCompare(String(b.ref)))
     const used = new Set()
@@ -63,7 +138,7 @@ export function createWorldbookFiles({ directory, load, resourcesAvailable = () 
       let name = base, n = 2
       while (used.has(entry.category + '/' + name.toLowerCase())) name = base + '--' + n++
       used.add(entry.category + '/' + name.toLowerCase())
-      return { ref: entry.ref, identity: entryIdentity(state, entry), title: worldbookEntryTitle(entry), category: entry.category, filename: entry.category === '常驻资料' ? path.join(entry.category, name + '.md') : name + '.md', content: '# ' + worldbookEntryTitle(entry) + '\n\n' + String(entry.content) + '\n' }
+      return { ref: entry.ref, identity: entryIdentity(state, entry), title: worldbookEntryTitle(entry), category: entry.category, version: entry.sourceVersion, rawBody: String(entry.content).trim(), filename: entry.category === '常驻资料' ? path.join(entry.category, name + '.md') : name + '.md', content: '# ' + worldbookEntryTitle(entry) + '\n\n' + String(entry.content) + '\n' }
     })
     // Keep dynamic generations separate: a weather/relationship change must not
     // rewrite hundreds of static files or invalidate their already-known paths.
@@ -79,8 +154,7 @@ export function createWorldbookFiles({ directory, load, resourcesAvailable = () 
       groups.push({ key, root, rows: group.map(row => ({ ...row, path: path.join(root, row.filename) })) })
     }
     return { key: worldbookFileDigest(JSON.stringify(groups.map(group => group.key))), root: groups[0].root,
-      directories: groups.map(group => group.root), rows: groups.flatMap(group => group.rows),
-      keys: new Map(entries.map(entry => [entry.ref, Array.isArray(entry.primaryKeys) ? entry.primaryKeys.map(normalizeKeyword).filter(Boolean) : []])) }
+      directories: groups.map(group => group.root), rows: groups.flatMap(group => group.rows), entries }
   }
   async function resource(requested, lookup) {
     const view = await current(lookup)
@@ -114,36 +188,22 @@ export function createWorldbookFiles({ directory, load, resourcesAvailable = () 
         files: view.rows.slice(offset, offset + limit).map(({ path, title, category }) => ({ path, title, category })) }
     },
     async readByKeyword({ keyword, offset = 0 }, lookup) {
-      if (typeof keyword !== 'string' || !keyword.trim() || keyword.length > 500) throw Error('keyword 需要 1–500 字符的标题或搜索词')
+      if (typeof keyword !== 'string' || !keyword.trim() || keyword.length > LOREBOOK_MAX_KEYWORD) throw Error(`keyword 需要 1–${LOREBOOK_MAX_KEYWORD} 字符的标题或搜索词`)
       if (!Number.isSafeInteger(offset) || offset < 0) throw Error('offset 必须为非负整数')
-      const view = await viewFor({}, lookup), query = normalizeKeyword(keyword)
-      const selected = /^[a-f0-9]{20}$/.test(query) ? view.rows.find(row => lookupId(row) === query) : undefined
-      let matches = selected ? [selected] : []
-      let best = Infinity
-      if (!selected) for (const row of view.rows) {
-        lookup?.signal?.throwIfAborted()
-        const rank = titleMatchRank(row, view.keys.get(row.ref), query)
-        if (!Number.isFinite(rank) || rank > best) continue
-        if (rank < best) { matches = []; best = rank }
-        matches.push(row)
-      }
-      if (!matches.length) matches = view.rows.filter(row => {
-        lookup?.signal?.throwIfAborted()
-        return normalizeKeyword(row.content).includes(query)
-      })
+      const view = await viewFor({}, lookup)
+      const matches = createWorldbookLookup(view.rows, view.entries)(keyword, lookup?.signal)
       if (!matches.length) return { status: 'not_found' }
       if (matches.length > 1) return { status: 'multiple', total: matches.length,
-        candidates: matches.slice(0, 10).map(row => ({ id: lookupId(row), title: row.title, category: row.category })) }
+        candidates: matches.slice(0, LOREBOOK_MAX_CANDIDATES).map(row => ({ id: lookupId(row), title: row.title, category: row.category })) }
       const [row] = matches
       const heading = '# ' + row.title + '\n\n'
-      const characters = Array.from(row.content.slice(heading.length, -1))
-      const end = Math.min(offset + 8000, characters.length)
+      const paged = sliceCodePoints(row.content.slice(heading.length, -1), offset, LOREBOOK_PAGE_SIZE)
       lookup?.signal?.throwIfAborted()
       return { status: 'found', id: lookupId(row), title: row.title, category: row.category,
-        text: characters.slice(offset, end).join(''), nextOffset: end < characters.length ? end : null }
+        text: paged.text, nextOffset: paged.nextOffset }
     },
     async searchFiles(args, lookup) {
-      if (typeof args.query !== 'string' || !args.query.trim() || args.query.length > 500) throw Error('query 需要 1–500 字符的非空搜索文本')
+      if (typeof args.query !== 'string' || !args.query.trim() || args.query.length > LOREBOOK_MAX_KEYWORD) throw Error(`query 需要 1–${LOREBOOK_MAX_KEYWORD} 字符的非空搜索文本`)
       const { offset, limit } = page(args), view = await viewFor(args, lookup)
       const query = args.caseSensitive ? args.query : args.query.toLowerCase()
       const terms = args.exactPhrase ? [query] : query.trim().split(/\s+/)
@@ -151,8 +211,8 @@ export function createWorldbookFiles({ directory, load, resourcesAvailable = () 
       let skipped = 0
       for (const row of view.rows) {
         lookup?.signal?.throwIfAborted()
-        await files.verify(row.path, row.content)
-        const lines = (await fs.readFile(row.path, 'utf8')).split('\n')
+        const lines = row.content.split('\n')
+        let id
         for (let i = 0; i < lines.length; i++) {
           const line = args.caseSensitive ? lines[i] : lines[i].toLowerCase()
           let position = line.length
@@ -165,8 +225,15 @@ export function createWorldbookFiles({ directory, load, resourcesAvailable = () 
             skipped++
             continue
           }
+          // Only rows on this page need their derived copy verified. Match the
+          // authoritative text, never content from an edited file on disk.
+          if (!id) {
+            await files.verify(row.path, row.content)
+            lookup?.signal?.throwIfAborted()
+            id = lookupId(row)
+          }
           const start = Math.max(0, position - 120), end = Math.min(lines[i].length, start + 800)
-          matches.push({ id: lookupId(row), title: row.title, line: i + 1, text: lines[i].slice(start, end) })
+          matches.push({ id, title: row.title, line: i + 1, text: lines[i].slice(start, end) })
           if (matches.length === limit) return matches
         }
       }
@@ -178,8 +245,29 @@ export function createWorldbookFiles({ directory, load, resourcesAvailable = () 
       snapshot.version = worldbookFileDigest(JSON.stringify(snapshot))
       const changed = snapshots.get(scope)?.snapshot.version !== snapshot.version
       const rows = view?.rows || []
+      const formatLookupEntry = row => {
+        if (row.category !== '静态资料' || !row.rawBody) return null
+        const safeTitle = String(row.title || '').slice(0, 120).replaceAll('】', '］')
+        const paged = sliceCodePoints(row.rawBody, 0, LOREBOOK_PAGE_SIZE)
+        const body = paged.nextOffset == null ? paged.text : paged.text.trimEnd() + '\n…（已截断）'
+        return {
+          ref: row.ref,
+          title: row.title,
+          text: '【世界书 · ' + safeTitle + '】\n' + body,
+          version: row.version,
+          source: 'lookup'
+        }
+      }
+      const entriesByPath = new Map()
+      const entriesById = new Map()
+      for (const row of rows) {
+        const entry = formatLookupEntry(row)
+        if (!entry) continue
+        entriesByPath.set(row.path, entry)
+        entriesById.set(lookupId(row), entry)
+      }
       snapshots.set(scope, { snapshot, refsByPath: new Map(rows.map(row => [row.path, row.ref])),
-        refsById: new Map(rows.map(row => [lookupId(row), row.ref])) })
+        refsById: new Map(rows.map(row => [lookupId(row), row.ref])), entriesByPath, entriesById })
       return changed
     },
     changeSnapshot(scope) { return snapshots.get(scope)?.snapshot },
@@ -187,6 +275,25 @@ export function createWorldbookFiles({ directory, load, resourcesAvailable = () 
       const indexed = snapshots.get(scope)
       return indexed ? [...new Set([...paths].map(file => indexed.refsByPath.get(file))
         .concat([...ids].map(id => indexed.refsById.get(id))).filter(Boolean))] : []
+    },
+    lookupTurnsFor(scope, { paths, ids } = {}) {
+      const indexed = snapshots.get(scope)
+      if (!indexed) return {}
+      const result = {}
+      const record = (ref, turn) => {
+        if (!ref || !Number.isSafeInteger(turn) || turn <= 0) return
+        if (!(ref in result) || turn > result[ref]) result[ref] = turn
+      }
+      if (paths instanceof Map) for (const [file, turn] of paths) record(indexed.refsByPath.get(file), turn)
+      if (ids instanceof Map) for (const [id, turn] of ids) record(indexed.refsById.get(id), turn)
+      return result
+    },
+    entryForLookup(scope, { id, path: filePath } = {}) {
+      const indexed = snapshots.get(scope)
+      if (!indexed) return null
+      if (typeof id === 'string' && id) return indexed.entriesById?.get(id) || null
+      if (typeof filePath === 'string' && filePath) return indexed.entriesByPath?.get(path.resolve(filePath)) || null
+      return null
     },
     // A deleted card's derived files (named after its file, as current() labels them); a game that reads them again regenerates them.
     removeCard: cardPath => files.removeLabelled(path.parse(String(cardPath)).name),

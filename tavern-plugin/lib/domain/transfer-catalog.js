@@ -38,8 +38,6 @@ const PART_DEFS = [
     note: '原始预设文本原样带走，不改写、不转换' },
   { kind: 'prompts', group: 'style', label: '系统提示词', unit: '套', supported: true,
     note: '带上当前生效的一套；导入后新增方案，不切换默认' },
-  { kind: 'profile', group: 'style', label: '长期偏好', unit: '份', supported: true, privacy: '含个人设定',
-    note: '只带已确认的画像正文' },
   { kind: 'regex', group: 'style', label: '正则库', unit: '条', supported: true,
     note: '全局正则；导入按规则合并，重复的自动换号' },
   { kind: 'settings', group: 'style', label: '酒馆设置', unit: '份', supported: true, privacy: '不含密钥',
@@ -74,7 +72,7 @@ export const TRANSFER_GROUPS = Object.freeze([
  */
 export function createTransferCatalog(deps) {
   const { fileResources, cardPreparation, readCardWorkspace, worldBooks, presetLibrary, promptDocuments,
-    userPreferenceProfile, regexManager, readTavernSettings, fileSize, tavernVersion, cardArchives, chats, plugins, materials, fonts, pluginData, skills, logs, assets, memory } = deps
+    regexManager, readTavernSettings, fileSize, tavernVersion, cardArchives, chats, plugins, materials, fonts, pluginData, skills, logs, assets, memory } = deps
 
   async function sizeOf(relative) {
     try { return await fileSize(relative) } catch { return 0 }
@@ -129,18 +127,6 @@ export function createTransferCatalog(deps) {
     return [{ key: 'current', title: document.name, meta: Object.keys(document.prompts || {}).length + ' 段', bytes: Buffer.byteLength(JSON.stringify(document)) }]
   }
 
-  async function listProfiles() {
-    const library = await userPreferenceProfile.read()
-    const items = []
-    for (const row of library.profiles || []) {
-      const profile = await userPreferenceProfile.read(row.id).catch(() => null)
-      if (!profile || !profile.confirmed || !str(profile.confirmed.injectionText).trim()) continue
-      items.push({ key: row.id, title: row.name, meta: str(profile.confirmed.injectionText).length + ' 字',
-        bytes: Buffer.byteLength(JSON.stringify({ name: row.name, summary: str(profile.confirmed.summary), injectionText: str(profile.confirmed.injectionText) })) })
-    }
-    return items
-  }
-
   async function listRegex() {
     const state = await regexManager.read('')
     return (state.global || []).map(function (script) {
@@ -161,7 +147,7 @@ export function createTransferCatalog(deps) {
   }
 
   const LISTS = { cards: listCards, worldbooks: listWorldBooks, presets: listPresets, prompts: listPrompts,
-    profile: listProfiles, regex: listRegex, settings: listSettings }
+    regex: listRegex, settings: listSettings }
   if (chats) LISTS.chats = () => chats.list()
   if (plugins) LISTS.plugins = () => plugins.list()
   if (materials) LISTS.scripts = () => materials.list()
@@ -339,25 +325,6 @@ export function createTransferCatalog(deps) {
       report('prompts', '系统提示词', 'item', document.name)
     }
 
-    const profileKeys = selected(selection, 'profile')
-    if (profileKeys.length) {
-      report('profile', '长期偏好', 'start')
-      const library = await userPreferenceProfile.read()
-      const matchedProfiles = (library.profiles || []).filter(row => wanted(selection, 'profile', row.id))
-      ensureWildcardTotal(profileKeys, matchedProfiles.length)
-      const profiles = []
-      for (const row of matchedProfiles) {
-        report('profile', '长期偏好', 'item', row.name)
-        const profile = await userPreferenceProfile.read(row.id)
-        finishedItems += 1
-        if (!profile.confirmed || !str(profile.confirmed.injectionText).trim()) continue
-        profiles.push({ name: profile.name || row.name, summary: str(profile.confirmed.summary), injectionText: str(profile.confirmed.injectionText) })
-        report('profile', '长期偏好', 'item', profile.name || row.name)
-      }
-      if (profiles.length) add('profile', '长期偏好', { key: 'profiles', title: '长期偏好 ' + profiles.length + ' 份' }, 'user-profiles.json',
-        JSON.stringify({ spec: 'dsh-tavern.transfer.user-profiles', version: 1, profiles }, null, 2) + '\n')
-    }
-
     const regexKeys = selected(selection, 'regex')
     if (regexKeys.length) {
       report('regex', '正则库', 'start')
@@ -367,6 +334,7 @@ export function createTransferCatalog(deps) {
           return { id: entry.id, scriptName: entry.name, findRegex: entry.findRegex, replaceString: entry.replaceString,
             trimStrings: entry.trimStrings || [], placement: entry.placement || [], disabled: entry.enabled !== true,
             markdownOnly: entry.markdownOnly === true, promptOnly: entry.promptOnly === true, runOnEdit: entry.runOnEdit === true,
+            substituteRegex: entry.substituteRegex === null || entry.substituteRegex === undefined ? 0 : entry.substituteRegex,
             minDepth: entry.minDepth === undefined ? null : entry.minDepth, maxDepth: entry.maxDepth === undefined ? null : entry.maxDepth }
         })
       ensureWildcardTotal(regexKeys, scripts.length)
@@ -378,16 +346,14 @@ export function createTransferCatalog(deps) {
 
     const chatKeys = selected(selection, 'chats')
     if (chats && chatKeys.length) {
-      // 同一个包里已经带上世界书时，局里的开局世界书副本就是重复：每局各存一份整本 JSON，
-      // 11 局能占掉几十兆。导入后这局跟随刚装回来的那本书（卡绑定的世界书）。
-      const embedWorldbook = typeof options.embedWorldbook === 'boolean'
-        ? options.embedWorldbook
-        : selected(selection, 'worldbooks').length === 0
-      const embedPreset = typeof options.embedPreset === 'boolean'
-        ? options.embedPreset
-        : selected(selection, 'presets').length === 0
+      // Only items actually packed count. Rescue exports collect one item at a time.
+      const bundledResources = new Map()
+      for (const part of [...(options.collectedParts || []), ...parts.values()]) {
+        if (part.kind !== 'worldbooks' && part.kind !== 'presets') continue
+        for (const item of part.items) bundledResources.set(item.key, item.sha256)
+      }
       const exports = await collectSubItems('chats', '对话与存档', chatKeys, onItem =>
-        chats.collect(chatKeys, { images: options.images !== false, embedWorldbook, embedPreset, ...(onProgress ? { onItem } : {}) })
+        chats.collect(chatKeys, { images: options.images !== false, bundledResources, ...(onProgress ? { onItem } : {}) })
       )
       for (const item of exports) add('chats', '对话与存档', { key: item.key, title: item.title }, safeTransferFileName(item.fileName, 'game.dshsave'), item.content)
     }

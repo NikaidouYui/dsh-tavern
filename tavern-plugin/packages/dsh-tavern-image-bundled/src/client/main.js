@@ -69,35 +69,21 @@ function createMessageDrawRunner(send, onStart) {
 // 表现成「查看器永远打不开、也没有任何报错」。
 let openImageOverlay = null
 
-    // 浏览器诊断发回宿主的 /state。按指纹去重，并限制普通上报的并发。
+    // 浏览器诊断发回宿主的 /state。按指纹去重，并限制全部上报的并发和总量。
     const REPORT_CONCURRENCY = 6
     const REPORT_TOTAL_BUDGET = 60
     const seenReports = new Set()
     let reportInFlight = 0
     let reportSent = 0
-    // 关键故障和注册结果不受并发限制。
-    const CRITICAL_REPORT_STAGES = new Set([
-      'history-fail', 'history-ok', 'fetch-retry', 'state-fail',
-      'window-error', 'unhandled-rejection',
-      // Tavern 官方接口的注册结果：一次会话只会报一次，而且必须能看到（否则没法判断渲染器到底装没装）
-      'tavernui-attached', 'tavernui-missing', 'tavernui-marker-registered', 'tavernui-marker-failed',
-      'tavernui-media-registered', 'tavernui-media-failed', 'tavernui-action-failed',
-      'apply-start', 'seat-registered', 'seat-failed',
-    ])
-
     function reportFingerprint(stage, data) {
       try { return stage + '|' + JSON.stringify(data ?? null) } catch { return stage + '|' }
     }
 
     function reportHost(stage, data) {
       try {
+        if (reportSent >= REPORT_TOTAL_BUDGET || reportInFlight >= REPORT_CONCURRENCY) return
         const key = reportFingerprint(stage, data)
-        // 同一指纹只报一次（去重：这是原来请求量爆炸的主因）
         if (seenReports.has(key)) return
-        if (!CRITICAL_REPORT_STAGES.has(stage)) {
-          if (reportSent >= REPORT_TOTAL_BUDGET && seenReports.size > 2000) seenReports.clear()
-          if (reportInFlight >= REPORT_CONCURRENCY) return
-        }
         seenReports.add(key)
         reportSent += 1
         reportInFlight += 1
@@ -109,22 +95,63 @@ let openImageOverlay = null
       } catch { /* 报告本身绝不能影响功能 */ }
     }
     // 客户端版本戳：重启 DSH 后可以在 /state 的 clientReports 里确认加载的是哪一版
-    const CLIENT_BUILD = 'client-2026-11-29-story-image-controls'
+    const CLIENT_BUILD = 'client-3.17.60+bundled.5'
     reportHost('bundle-evaluated', { at: Date.now(), href: String(location?.href ?? '').slice(0, 120), build: CLIENT_BUILD, features: 'character-picker,batch-select,safe-design-save,single-caption,plugin-update,system-option-colors,readable-panel,multi-provider-channels,workflow-graph,story-image-layout' })
 
-    try {
-      window.addEventListener('error', event => {
+    function listenForImageErrors() {
+      const imageSource = /(?:^|[\\/])dsh-tavern-image(?:-bundled)?(?:[\\/.?:]|$)/
+      function onError(event) {
+        if (!imageSource.test(event.filename || event.error?.stack || '')) return
         reportHost('window-error', {
-          message: String(event?.message ?? '').slice(0, 300),
-          source: String(event?.filename ?? '').slice(0, 160),
-          line: event?.lineno ?? 0,
-          stack: String(event?.error?.stack ?? '').slice(0, 900),
+          message: String(event.message ?? '').slice(0, 300),
+          source: String(event.filename ?? '').slice(0, 160),
+          line: event.lineno ?? 0,
+          stack: String(event.error?.stack ?? '').slice(0, 900),
         })
+      }
+      function onRejection(event) {
+        if (!imageSource.test(event.reason?.stack || '')) return
+        reportHost('unhandled-rejection', { reason: String(event.reason.message ?? '').slice(0, 500) })
+      }
+      window.addEventListener('error', onError)
+      window.addEventListener('unhandledrejection', onRejection)
+      return () => {
+        window.removeEventListener('error', onError)
+        window.removeEventListener('unhandledrejection', onRejection)
+      }
+    }
+
+    function waitForDrawPoll(signal) {
+      return new Promise((resolve, reject) => {
+        function cancel() {
+          clearTimeout(timer)
+          reject(signal.reason)
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', cancel)
+          resolve()
+        }, 2000)
+        if (signal.aborted) cancel()
+        else signal.addEventListener('abort', cancel, { once: true })
       })
-      window.addEventListener('unhandledrejection', event => {
-        reportHost('unhandled-rejection', { reason: String(event?.reason?.message ?? event?.reason ?? '').slice(0, 500) })
+    }
+
+    async function submitAndWaitForDraw(body, signal) {
+      const { drawId } = await jsonFetch(BASE + '/draw-turn', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...body, async: true }),
+        signal,
       })
-    } catch { /* 老环境没有这些事件就算了 */ }
+      if (!drawId) throw new Error('未收到配图任务编号')
+      while (!signal.aborted) {
+        await waitForDrawPoll(signal)
+        const draw = await jsonFetch(BASE + '/draw-turn?id=' + encodeURIComponent(drawId), { signal })
+        if (draw.settled) return draw.result
+      }
+      throw signal.reason
+    }
+
     // 当前会话 id：设置页里点「让 agent 设计角色」时要拿它去读卡片设定
     let lastSessionId = ''
     const IMAGE_TAG = /image###((?:(?!image###|###)[^\r\n])*?)(?:###|(?=\r?\n)|$)/gi
@@ -155,6 +182,7 @@ let openImageOverlay = null
     // @include prompt-forms.js
     // @include prompt-entry-catalog.js
     // @include prompt-entry-library.js
+    // @include story-prompt.js
     // @include prompt-workspace.js
     // @include prompt-style.js
     // @include prompt-structure-editor.js
@@ -166,6 +194,7 @@ let openImageOverlay = null
       // 卡片工作台不再单独占一个设置页：启用开关、公共服装库、卡片世界书都并进了「配图」设置。
       // 卡片画廊要用 tavernUi 查会话标题，取不到就退化成会话短码。
       cardGalleryCtx = ctx
+      ctx.effect?.(listenForImageErrors, 'dsh-tavern-image: client errors')
       // 诊断：证明 apply 被调到，并看清 ctx 上到底有什么
       try {
         let keys = null
@@ -183,31 +212,28 @@ let openImageOverlay = null
         })
       } catch (error) { reportHost('apply-report-failed', { message: String(error && error.message) }) }
       try {
-        const settings = { smartImageSelection: true, imageEnabled: false }
-        // 配图总开关变化时重新登记 illustrator（关掉时不给 draw，Tavern 就不显示配图按钮）。
+        const settings = { smartImageSelection: true, imageEnabled: false, plannerEnabled: false }
+        // 配图总开关或配图时机变化时重新登记 illustrator（关掉时不给 draw，Tavern 就不显示配图按钮；automatic 告诉 Tavern 是否每轮自动配图）。
         let refreshIllustrator = null
         let receivedImageConfig = false
-        const applyImageEnabled = value => {
-          const next = value !== false
-          if (next === settings.imageEnabled) return
+        const applyImageEnabled = (value, planner) => {
+          const next = value !== false, automatic = planner !== false
+          if (next === settings.imageEnabled && automatic === settings.plannerEnabled) return
           settings.imageEnabled = next
+          settings.plannerEnabled = automatic
           refreshIllustrator?.()
         }
         const updateImageConfig = event => {
           if (!event.detail) return
           receivedImageConfig = true
-          applyImageEnabled(event.detail.imageEnabled)
+          applyImageEnabled(event.detail.imageEnabled, event.detail.plannerEnabled)
+          applyImageWidth(event.detail.imageDisplayWidth)
           applyImagePlacement(event.detail)
         }
         window.addEventListener('dsh-tavern-image:config', updateImageConfig)
         ctx.effect?.(() => () => window.removeEventListener('dsh-tavern-image:config', updateImageConfig), 'dsh-tavern-image: display config')
-        jsonFetch(`${BASE}/state`).then(state => {
-          if (state?.config) {
-            if (!receivedImageConfig) applyImageEnabled(state.config.imageEnabled)
-            // 正文插图统一宽度：每次启动都从 /state 读回来，所以刷新 / 重启之后依然生效。
-            applyImageWidth(state.config.imageDisplayWidth)
-            applyImagePlacement(state.config)
-          }
+        jsonFetch(`${BASE}/state?view=display`).then(state => {
+          if (!receivedImageConfig && state?.config) updateImageConfig({ detail: state.config })
         }).catch(() => { /* 拿不到配置就安静退化成只在有标记时出图 */ })
 
         // 全屏看图浮层
@@ -263,18 +289,6 @@ let openImageOverlay = null
           reportHost('seat-failed', { seat: 'toast', error: String(error?.message ?? error) })
         }
 
-        // 右键菜单
-        try {
-          ctx.slots?.inject?.('shell.overlay', () => ctx.slots.register({
-            name: 'shell.overlay',
-            id: 'dsh-tavern-image-contextmenu',
-            order: 100,
-          }, ContextMenu))
-          reportHost('seat-registered', { seat: 'shell.overlay.contextmenu' })
-        } catch (error) {
-          reportHost('seat-failed', { seat: 'design', error: String(error?.message ?? error) })
-        }
-
         // 助手消息下方的动作（和 Tavern 的分叉、场景生图同一排）
         try {
           const ok = ctx.slots?.inject?.('conversation.chat.assistant-actions', () => ctx.slots.register({
@@ -320,7 +334,17 @@ let openImageOverlay = null
           }
           reportHost('tavernui-attached', { apiVersion: ui.apiVersion })
           try {
+            const pendingDraws = new Set()
+            let disposed = false
+            owner.effect?.(() => {
+              disposed = false
+              return () => {
+                disposed = true
+                for (const controller of pendingDraws) controller.abort()
+              }
+            }, 'dsh-tavern-image: manual draws')
             const drawTurn = async context => {
+              if (disposed) return null
               const body = { gameId: context.gameId, turn: context.turn }
               if (context.instruction !== undefined) {
                 if (typeof context.instruction !== 'string') throw new TypeError((globalThis.__dshTavernT?.("pluginExtensions.644a8a46") ?? "配图要求必须是文本"))
@@ -328,19 +352,36 @@ let openImageOverlay = null
                 if (instruction.length > 2000) throw new RangeError((globalThis.__dshTavernT?.("common.591e0d8c") ?? "配图要求不能超过 2000 字"))
                 if (instruction) body.instruction = instruction
               }
-              // 出图要几分钟：提交后按 drawId 轮询到结算，不让一条请求挂到出完。
-              const r = await (async () => {
-                const { drawId } = await jsonFetch(BASE + '/draw-turn', {
-                  method: 'POST',
-                  headers: { 'content-type': 'application/json' },
-                  body: JSON.stringify({ ...body, async: true }),
-                })
-                for (;;) {
-                  await new Promise(resolve => setTimeout(resolve, 2000))
-                  const draw = await jsonFetch(BASE + '/draw-turn?id=' + encodeURIComponent(drawId))
-                  if (draw.settled) return draw.result
+              // 这里只结束前端等待。渠道可能已经受理，不能重发或取消后台作业。
+              const controller = new AbortController()
+              pendingDraws.add(controller)
+              const { signal } = controller
+              const checkGame = () => {
+                if (ui.getCurrentGameId() !== body.gameId) controller.abort()
+              }
+              let stopWatch
+              const timeout = new Error('等待配图超时，请先查看任务记录和画廊，避免重复提交')
+              const deadline = setTimeout(() => controller.abort(timeout), 12 * 60 * 1000)
+              let r
+              try {
+                if (ui.getCurrentGameId?.() === body.gameId) {
+                  const list = ctx.get?.('sessions')?.list
+                  if (list?.subscribe) stopWatch = list.subscribe(checkGame)
+                  else {
+                    const watch = setInterval(checkGame, 1000)
+                    stopWatch = () => clearInterval(watch)
+                  }
                 }
-              })().catch(error => ({ ok: false, error: String(error && error.message || error) }))
+                r = await submitAndWaitForDraw(body, signal)
+              } catch (error) {
+                if (signal.aborted && signal.reason !== timeout) return null
+                r = { ok: false, error: String(signal.reason?.message || error?.message || error) }
+              } finally {
+                clearTimeout(deadline)
+                pendingDraws.delete(controller)
+                stopWatch?.()
+              }
+              if (signal.aborted && signal.reason !== timeout) return null
               reportHost('attach-turn', {
                 gameId: String(context && context.gameId || '').slice(0, 12), turn: context && context.turn,
                 ok: Boolean(r && r.ok), attached: r && r.attached, error: String(r && r.error || '').slice(0, 160),
@@ -349,7 +390,7 @@ let openImageOverlay = null
             }
             const runMessageDraw = createMessageDrawRunner(async context => {
               const r = await drawTurn(context)
-              if (typeof showToast === 'function') {
+              if (r && typeof showToast === 'function') {
                 if (r && r.ok && r.attached) showToast((globalThis.__dshTavernT ? globalThis.__dshTavernT("imageMain.b3d517cf", { p0: r.attached, p1: Array.isArray(r.warnings) && r.warnings.length ? '。' + r.warnings.join('；') : '' }) : ('已提交 ' + r.attached + ' 张，出图后自动插进正文' + (Array.isArray(r.warnings) && r.warnings.length ? '。' + r.warnings.join('；') : ''))))
                 else if (r && r.ok && r.skipped) showToast((globalThis.__dshTavernT?.("imageMain.8461301f") ?? "本轮自动跳过配图：") + (r.reason || (globalThis.__dshTavernT?.("imageMain.e1f7385e") ?? "没有合适的画面")))
                 else showToast((globalThis.__dshTavernT?.("imageMain.226d3eda") ?? "生图没出画面：") + ((r && r.error) || (globalThis.__dshTavernT?.("imageMain.85afcb27") ?? "规划没有产出画面")))
@@ -359,17 +400,24 @@ let openImageOverlay = null
             // Tavern 第 5 版起提供配图按钮和插图卡：本插件只负责出图，界面交给 Tavern。
             const illustrates = typeof ui.registerIllustrator === 'function'
             if (illustrates) {
+              const selectedImageJob = context => {
+                if (context.historyIndex !== undefined) return context.item.history?.[context.historyIndex]?.data?.jobId
+                return context.item.data?.jobId || context.item.data?.replacement?.jobId
+              }
               const mediaAction = (operation, context, extra = {}) => {
                 const data = context.item && context.item.data || {}
+                const historyIndex = ['redraw', 'revise'].includes(operation) ? context.historyIndex : undefined
+                const jobId = historyIndex === undefined ? data.replacement?.jobId || data.jobId : selectedImageJob(context)
                 return jsonFetch(BASE + '/media-action', {
                   method: 'POST', headers: { 'content-type': 'application/json' },
                   body: JSON.stringify({ operation, gameId: context.gameId, turn: context.turn, textVersion: context.textVersion,
-                    mediaId: context.item.id, jobId: String(data.replacement && data.replacement.jobId || data.jobId || ''), ...extra }),
+                    mediaId: context.item.id, jobId: String(jobId || ''), historyIndex, ...extra }),
                 }).then(result => { if (!result || !result.ok) throw new Error(result && result.error || (globalThis.__dshTavernT?.("common.719a64cd") ?? "请求未确认")); return result })
               }
               // 进度和结果由 Tavern 显示在这一轮正文里：成功不提示，跳过返回说明，失败抛错。
               const draw = createMessageDrawRunner(async context => {
                 const r = await drawTurn(context)
+                if (!r) return {}
                 if (r && r.ok && r.attached) return Array.isArray(r.warnings) && r.warnings.length ? { notice: (globalThis.__dshTavernT ? globalThis.__dshTavernT("imageMain.d53de4bb", { p0: r.warnings.join('；') }) : ('已配图。' + r.warnings.join('；'))) } : {}
                 if (r && r.ok && r.skipped) return { notice: (globalThis.__dshTavernT?.("imageMain.6f97c8d1") ?? "本轮跳过配图：") + (r.reason || (globalThis.__dshTavernT?.("imageMain.e1f7385e") ?? "没有合适的画面")) }
                 throw new Error((globalThis.__dshTavernT?.("imageMain.dc922b6f") ?? "没出画面：") + ((r && r.error) || (globalThis.__dshTavernT?.("imageMain.85afcb27") ?? "规划没有产出画面")))
@@ -379,6 +427,15 @@ let openImageOverlay = null
                 try { offIllustrator?.() } catch {}
                 offIllustrator = ui.registerIllustrator({
                   kinds: ['dsh-tavern-image/image', 'dsh-tavern-comfy/image'],
+                  automatic: settings.imageEnabled && settings.plannerEnabled,
+                  // 舞台设置 › 自动素材 的「自动 CG」开关：开 = 打开配图并每轮自动配图；关 = 配图时机改为仅手动（配图按钮还在）。
+                  setAutomatic: on => jsonFetch(BASE + '/config', {
+                    method: 'POST', headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ view: 'display', config: on ? { imageEnabled: true, plannerEnabled: true } : { plannerEnabled: false } }),
+                  }).then(result => {
+                    if (!result || !result.ok) throw new Error(result && result.error || (globalThis.__dshTavernT?.("common.719a64cd") ?? "请求未确认"))
+                    window.dispatchEvent(new CustomEvent('dsh-tavern-image:config', { detail: result.state?.config }))
+                  }),
                   ...(settings.imageEnabled ? { draw } : {}),
                   redraw: context => mediaAction('redraw', context),
                   revise: context => mediaAction('revise', context, { instruction: context.instruction || '' }),
@@ -386,7 +443,10 @@ let openImageOverlay = null
                   cancel: context => mediaAction('cancel', context),
                   // 图上的「重试」「查询结果」：由宿主侧按任务状态写进 item.actions。
                   action: context => context.actionId === 'image-edit'
-                    ? openImageEditFor(context.item?.data?.replacement?.jobId || context.item?.data?.jobId, context.item?.title)
+                    ? openImageEditFor(selectedImageJob(context), context.item?.title, '', {
+                      gameId: context.gameId, turn: context.turn, textVersion: context.textVersion, mediaId: context.item.id,
+                      jobId: selectedImageJob(context), historyIndex: context.historyIndex,
+                    })
                     : context.actionId === 'force-redraw'
                     ? mediaAction('redraw', context, { confirmUncertain: true })
                     : mediaAction(context.actionId, context),
@@ -402,6 +462,70 @@ let openImageOverlay = null
                 run: runMessageDraw,
               })
               owner.effect?.(() => off, 'dsh-tavern-image: message action')
+            }
+
+            if (ui.apiVersion >= 11 && typeof ui.registerTurnView === 'function' && typeof ui.watchState === 'function') {
+              try {
+                const noticeStores = new Map()
+                const subscribeTurnNotice = (gameId, listener) => {
+                  const id = String(gameId || '')
+                  if (!id) return () => {}
+                  let entry = noticeStores.get(id)
+                  const created = !entry
+                  if (!entry) {
+                    entry = { data: null, listeners: new Set(), stop: null }
+                    noticeStores.set(id, entry)
+                  }
+                  entry.listeners.add(listener)
+                  if (created) {
+                    try {
+                      entry.stop = ui.watchState(id, 'turn-notice', value => {
+                        entry.data = value && typeof value === 'object' ? value : null
+                        for (const fn of [...entry.listeners]) { try { fn() } catch {} }
+                      })
+                    } catch { entry.stop = null }
+                  }
+                  return () => {
+                    entry.listeners.delete(listener)
+                    if (!entry.listeners.size) {
+                      try { entry.stop?.() } catch {}
+                      if (noticeStores.get(id) === entry) noticeStores.delete(id)
+                    }
+                  }
+                }
+                const readTurnNotice = (gameId, turn) => {
+                  const turns = noticeStores.get(String(gameId || ''))?.data?.turns
+                  const notice = turns && turns[String(turn)]
+                  return notice && typeof notice.text === 'string' && notice.text ? notice : null
+                }
+                function TurnImageNotice({ gameId, turn }) {
+                  const [, setTick] = useState(0)
+                  useEffect(() => subscribeTurnNotice(gameId, () => setTick(n => n + 1)), [gameId])
+                  const notice = readTurnNotice(gameId, turn)
+                  if (!notice) return null
+                  return h('figure', { className: 'dsh-tavern-plugin-media dsh-tavern-illustration', 'data-dti-turn-notice': '' },
+                    h('div', {
+                      className: notice.failed ? 'dsh-tavern-plugin-media-failed' : 'dsh-tavern-plugin-media-pending',
+                      role: notice.failed ? 'alert' : 'status',
+                    }, notice.text))
+                }
+                const offTurnNotice = ui.registerTurnView({
+                  id: 'turn-notice',
+                  label: '配图提示',
+                  placement: 'after',
+                  render: ({ gameId, turn, settled, greeting } = {}) => {
+                    if (!settled || greeting || !gameId || !Number.isSafeInteger(turn) || turn < 1) return null
+                    return h(TurnImageNotice, { gameId, turn })
+                  },
+                })
+                owner.effect?.(() => () => {
+                  try { offTurnNotice?.() } catch {}
+                  for (const entry of noticeStores.values()) { try { entry.stop?.() } catch {} }
+                  noticeStores.clear()
+                }, 'dsh-tavern-image: turn notice')
+              } catch (error) {
+                reportHost('tavernui-turn-notice-failed', { message: String(error && error.message || error).slice(0, 200) })
+              }
             }
 
           // 正文里的 image###英文Tag### 标记：就地画一张图。

@@ -1,5 +1,5 @@
 import { stripBubbleCodeQuote } from '../../src/client/bubble-line.cjs'
-import { mayHaveLegacyTemplateDamage, repairLegacyTemplateDisplay } from './legacy-template-display-repair.js'
+import { mayHaveDroppedLeadingStyle, mayHaveLegacyTemplateDamage, repairLegacyTemplateDisplay, restoreDroppedLeadingStyles } from './legacy-template-display-repair.js'
 import { projectDisplayParts } from './display-source.js'
 export { editableReplyParts, projectDisplayParts, hasHtmlCodeBlock, displayModeOf } from './display-source.js'
 import { visibleTemplateDisplay, annotateTemplateStatusParts } from './template-variable-display.js'
@@ -9,17 +9,61 @@ import { encodeOpeningIdentity, replaceOpeningIdentities } from './opening-ident
 import { mvuStatusConfirmed } from './status-view-declaration.js'
 import { stripStyleReferenceMarkup } from './style-reference-protocol.cjs'
 import { mobileScaled } from './mobile-runtime.js'
+import { registerWeakMemoryTrimmer } from './memory-budget.js'
+import { stripHtmlMarkup } from './html-strip.js'
+import { replaceDisplayAvatarMacros } from './avatar-macros.js'
 
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
 }
 
+const INITVAR_BOUNDARY_RE = /<\/?initvar\b[^>]*>/gi
+
+/**
+ * Strip MVU `<initvar>...</initvar>` initialization blocks from model-facing text
+ * (case-insensitive, supporting nested tags) and normalize extra blank lines left behind.
+ * Leaves text without closed `<initvar>` blocks completely untouched.
+ */
+export function stripInitVarBlocks(value) {
+  const source = str(value)
+  if (!/<initvar\b/i.test(source)) return source
+  INITVAR_BOUNDARY_RE.lastIndex = 0
+  let depth = 0
+  let blockStart = -1
+  let cursor = 0
+  let stripped = ''
+  let matched = false
+  let token
+  while ((token = INITVAR_BOUNDARY_RE.exec(source))) {
+    const isClose = token[0].startsWith('</')
+    if (!isClose) {
+      if (depth === 0) blockStart = token.index
+      depth += 1
+    } else if (depth > 0) {
+      depth -= 1
+      if (depth === 0 && blockStart >= 0) {
+        stripped += source.slice(cursor, blockStart)
+        cursor = token.index + token[0].length
+        blockStart = -1
+        matched = true
+      }
+    }
+  }
+  if (!matched) return source
+  stripped += source.slice(cursor)
+  return stripped
+    .replace(/(?:[ \t]*\r?\n){3,}/g, '\n\n')
+    .replace(/^(?:[ \t]*\r?\n)+/, '')
+    .replace(/[ \t\r\n]+$/, '')
+}
+
 /** Display refreshes resolve identity only; never replay stateful/random macros. */
 export function resolveDisplayIdentityMacros(value, options = {}) {
-  return replaceOpeningIdentities(str(value), (name, syntax, token) => {
+  const withNames = replaceOpeningIdentities(str(value), (name, syntax, token) => {
     const value = name === 'user' ? str(options.macroState?.userName) || '你' : str(options.charName)
     return value ? encodeOpeningIdentity(value, syntax) : token
   })
+  return replaceDisplayAvatarMacros(withNames, options)
 }
 
 function targetOptions(options, isMarkdown) {
@@ -27,7 +71,10 @@ function targetOptions(options, isMarkdown) {
     placement: options.placement,
     isMarkdown,
     isEdit: options.isEdit,
-    depth: options.depth
+    depth: options.depth,
+    ...(options.charName !== undefined ? { charName: options.charName } : {}),
+    ...(options.userName !== undefined ? { userName: options.userName } : {}),
+    ...(options.macroState !== undefined ? { macroState: options.macroState } : {})
   }
 }
 
@@ -41,10 +88,10 @@ export function projectProcessedReply(value) {
     displayParts: display.parts, warnings: display.warnings, applied: { session: [], display: [] } }
 }
 
-export function projectPluginReply(value, { hostRegex, regexScripts, pluginRegexScripts } = {}) {
+export function projectPluginReply(value, { hostRegex, regexScripts, pluginRegexScripts, charName, macroState } = {}) {
   if (hostRegex !== true && pluginRegexScripts === undefined) return projectProcessedReply(value)
   const scripts = [...(pluginRegexScripts || []), ...(hostRegex === true ? regexScripts || [] : [])]
-  return projectReplyLayers(value, { regexScripts: scripts, placement: 2, isEdit: false, depth: 0, resolveIdentity: false })
+  return projectReplyLayers(value, { regexScripts: scripts, placement: 2, isEdit: false, depth: 0, resolveIdentity: false, charName, macroState })
 }
 
 /**
@@ -59,6 +106,7 @@ export function projectReplyLayers(value, options = {}) {
     : sourceText
   const scripts = Array.isArray(options.regexScripts) ? options.regexScripts : []
   const session = applyTavernRegexText(projectionText, scripts, targetOptions(options, false))
+  const sessionText = stripInitVarBlocks(session.text)
   const displayOptions = targetOptions(options, true)
   const displayScripts = options.displayRegexScripts || scripts
   let display = applyTavernRegexText(projectionText, displayScripts, displayOptions)
@@ -85,7 +133,7 @@ export function projectReplyLayers(value, options = {}) {
   return {
     sourceText,
     projectionText,
-    sessionText: session.text,
+    sessionText,
     displayText: display.text,
     displayMode,
     displayParts: displayProjection.parts,
@@ -101,7 +149,7 @@ export function projectReplyLayers(value, options = {}) {
 
 /** Strip markup for equality checks; comments and tags contribute no text. */
 function stripHtmlTags(value) {
-  return str(value).replace(/<!--[\s\S]*?-->|<[^>]+>/g, '')
+  return stripHtmlMarkup(value, { stripRawBlocks: false })
 }
 
 /** Tags with attributes imply author/UI HTML, not a plain markdown wrap. */
@@ -137,9 +185,11 @@ function restoreMvuStatusDisplay(text, options) {
 }
 
 /** Bound retained projection data as well as entry count; oversized replies bypass caching. */
-export function createReplyHistoryProjector({ maxCacheBytes = mobileScaled(16, 8) * 1024 * 1024, maxCacheEntries = mobileScaled(2048, 512) } = {}) {
-  const cache = new Map()
-  let bytes = 0, hits = 0, misses = 0, copies = 0
+export function createReplyHistoryProjector({ maxCacheBytes = mobileScaled(2, 1) * 1024 * 1024, maxCacheEntries = mobileScaled(256, 128) } = {}) {
+  const state = { cache: new Map(), bytes: 0 }
+  const { cache } = state
+  let hits = 0, misses = 0, copies = 0
+  registerWeakMemoryTrimmer(state, target => { target.cache.clear(); target.bytes = 0 })
   function digest(value) { return createHash('sha256').update(value).digest('hex') }
   function projectCached(sourceText, projectionText, options, signature, confirmed = false) {
     const key = createHash('sha256').update(signature).update(String(sourceText.length) + ':')
@@ -158,20 +208,21 @@ export function createReplyHistoryProjector({ maxCacheBytes = mobileScaled(16, 8
       // This is a conservative payload estimate, not a measurement of V8 heap usage.
       const size = value.displayText.length * 2 > maxCacheBytes ? Infinity : JSON.stringify(value).length * 2 + 256
       if (size > maxCacheBytes || maxCacheEntries <= 0) return value
-      while (cache.size && (bytes + size > maxCacheBytes || cache.size >= maxCacheEntries)) {
+      while (cache.size && (state.bytes + size > maxCacheBytes || cache.size >= maxCacheEntries)) {
         const oldest = cache.keys().next().value
-        bytes -= cache.get(oldest).size
+        state.bytes -= cache.get(oldest).size
         cache.delete(oldest)
       }
       item = { value, size }
       cache.set(key, item)
-      bytes += size
+      state.bytes += size
     }
     return item.value
   }
   function signatureOf(options) {
     return digest(JSON.stringify({ regexScripts: options.regexScripts || [],
       charName: options.charName, userName: options.macroState?.userName,
+      userAvatar: options.userAvatar, charAvatar: options.charAvatar,
       placement: options.placement, isEdit: options.isEdit, depth: options.depth }))
   }
   function projectHistory(messages, options = {}, signature = signatureOf(options)) {
@@ -220,15 +271,18 @@ export function createReplyHistoryProjector({ maxCacheBytes = mobileScaled(16, 8
       if (validDisplay && !ordinaryDisplay
         && !isDegenerateTemplateDisplay(templateDisplay.html, sourceText, options)) {
         let repaired = templateDisplay
-        if (mayHaveLegacyTemplateDamage(templateDisplay)) {
-          // Historical recovery needs proof of an author's original script, not
+        const needsLegacyRepair = mayHaveLegacyTemplateDamage(templateDisplay)
+        const needsStyleRestore = mayHaveDroppedLeadingStyle(templateDisplay, options.regexScripts, sourceText)
+        if (needsLegacyRepair || needsStyleRestore) {
+          // Historical recovery needs proof of an author's original script/style, not
           // a replay of every current display rewrite. Test source and each rich
           // renderer independently; unmatched/changed implementations stay frozen.
           const richRules = (options.regexScripts || []).filter(rule => /<(?:script|style)\b/i.test(str(rule.replaceString)))
           for (const rules of [[], ...richRules.map(rule => [rule])]) {
             const recoveryOptions = {...options, regexScripts:rules}
             const candidate = projectCached(sourceText, projectionText, recoveryOptions, signatureOf(recoveryOptions))
-            repaired = repairLegacyTemplateDisplay(repaired, candidate)
+            if (needsLegacyRepair) repaired = repairLegacyTemplateDisplay(repaired, candidate)
+            if (needsStyleRestore) repaired = restoreDroppedLeadingStyles(repaired, candidate)
           }
         }
         const visible = visibleTemplateDisplay(repaired)
@@ -259,7 +313,7 @@ export function createReplyHistoryProjector({ maxCacheBytes = mobileScaled(16, 8
     const snapshot = structuredClone(options), signature = signatureOf(snapshot)
     return messages => projectHistory(messages, snapshot, signature)
   }
-  projectHistory.cacheStats = () => ({ entries: cache.size, estimatedBytes: bytes, hits, misses, copies })
+  projectHistory.cacheStats = () => ({ entries: cache.size, estimatedBytes: state.bytes, hits, misses, copies })
   return projectHistory
 }
 

@@ -5,7 +5,7 @@ import { cardOpeningChoices } from './card-openings.js'
 import { generateHelper, generateHelperRaw, defaultOrderedRawConfig } from './helper-generation.js'
 import { validateHelperGenerateConfig } from './helper-generation-prompts.js'
 import { openingPreviewPayload } from './opening-transport.js'
-import { projectTavernHelperScripts } from './tavern-helper-scripts.js'
+import { hasEnabledHelperScripts } from './tavern-helper-scripts.js'
 import { playerPersonas, selectPlayerPersona } from './player-personas.js'
 import { normalizeResourcePath } from './file-resources.js'
 
@@ -15,13 +15,13 @@ function str(value) {
 
 export function createCardOpeningRuntime({
   readCard, worldBooks, tavernExtensionSettings, readCardExtensions, tavernRemoteAssets,
-  helperGenerationPreset, callModel, readTavernSettings, requestPerformance, performanceDiagnostics, fullTemplateRuntime, writeGate, readCardImageProjection
+  helperGenerationPreset, callModel, resolveHelperModel, readTavernSettings, requestPerformance, performanceDiagnostics, fullTemplateRuntime, writeGate, readCardImageProjection
 }) {
   const openingPreparation = createOpeningPreparation({ readCard, worldBooks, extensionSettings: tavernExtensionSettings, trace: requestPerformance, writeGate, readCardImageProjection,
     // the card's extensions with its remote script assets pinned, as getCardOpenings reads them (openingSetup included)
     readRuntimeExtensions: async cardPath => { const extensions = await readCardExtensions(cardPath); return { ...extensions, ...await tavernRemoteAssets.pinExtensions(extensions) } },
     generateRaw: (config, context) => defaultOrderedRawConfig(config) ? openingGenerate(defaultOrderedRawConfig(config), context)
-      : generateHelperRaw(config, { ...context, callModel: opts => callModel({ ...opts, background: true, signal: context.signal }) }),
+      : generateHelperRaw(config, { ...context, resolveHelperModel, callModel: opts => callModel({ ...opts, background: true, signal: context.signal }) }),
     generate: (config, context) => openingGenerate(config, context)
   })
   async function openingGenerate(config, context) {
@@ -30,7 +30,7 @@ export function createCardOpeningRuntime({
     const activeSnapshot = config.preset_name && config.preset_name !== 'in_use'
       ? await helperGenerationPreset('in_use', context.presetSnapshot) : presetSnapshot
     context.signal?.throwIfAborted()
-    return generateHelper(config, { ...context, presetSnapshot, presetRegexScripts: activeSnapshot?.regexScripts || [],
+    return generateHelper(config, { ...context, resolveHelperModel, presetSnapshot, presetRegexScripts: activeSnapshot?.regexScripts || [],
       loadWorldbookTemplates: async () => ({ runtime: fullTemplateRuntime.forReadOnlyProjection(context.chat.sessionId),
         globalVariables: context.chat.macroState?.global, settings: context.templateSettings }),
       callModel: opts => callModel({ ...opts, background: true, signal: context.signal }) })
@@ -49,26 +49,32 @@ export function createCardOpeningRuntime({
       try { return await requestPerformance.stage(stage, operation) } finally { stages[stage] = Math.round(performance.now() - started); performanceDiagnostics.opening({ stage, durationMs: stages[stage] }) }
     }
     try {
-      const card = await timedStage('readCard', () => readCard(cardPath))
+      const [card, settings, cardExtensions] = await Promise.all([
+        timedStage('readCard', () => readCard(cardPath)),
+        readTavernSettings(),
+        timedStage('readExtensions', () => readCardExtensions(cardPath))
+      ])
       if (card === undefined) throw new Error('人物卡不存在: ' + cardPath)
-      const settings = await readTavernSettings()
       const library = playerPersonas(settings)
       const playerPersona = selectPlayerPersona(library, card.path || cardPath, playerPersonaId)
       const defaultPlayerName = playerPersona?.name || settings.defaultPlaySettings?.playerName || '你'
       const playerName = playerPersona?.name || str(userName).trim().slice(0, 80) || defaultPlayerName
-      const cardExtensions = await timedStage('readExtensions', () => readCardExtensions(cardPath))
+      const imageProjectionPromise = readCardImageProjection ? Promise.resolve(readCardImageProjection(card.path || cardPath)) : Promise.resolve(undefined)
       const extensions = { ...cardExtensions, ...await timedStage('resources', () => tavernRemoteAssets.pinExtensions(cardExtensions)) }
-      const previews = await timedStage('preview', () => projectCardOpeningPreviews({
-        card,
-        extensions,
-        userName: playerName,
-        personaName: playerPersona?.name,
-        presetRegexScripts: []
-      }))
-      const projectCardImages = await readCardImageProjection?.(card.path || cardPath)
+      const [previews, projectCardImages] = await Promise.all([
+        timedStage('preview', () => projectCardOpeningPreviews({
+          card,
+          extensions,
+          userName: playerName,
+          playerPersona,
+          personaName: playerPersona?.name,
+          presetRegexScripts: []
+        })),
+        imageProjectionPromise
+      ])
       if (projectCardImages) previews.openings = projectCardImages(previews.openings)
       const hasOpeningScript = opening => /<script\b/i.test(opening.projection.text) || opening.projection.parts.some(part => /<script\b/i.test(part.content || ''))
-      const hasHelperScripts = projectTavernHelperScripts(extensions.helperScripts).scripts.length > 0
+      const hasHelperScripts = hasEnabledHelperScripts(extensions.helperScripts)
       const interactive = hasHelperScripts || previews.openings.some(opening => opening.setup || hasOpeningScript(opening))
       const draftSettings = { card, extensions, projectCardImages, runtime: (extensions.mvuResources || []).some(item => item.enabled !== false), userName: playerName, playerPersona }
       const preparation = interactive ? await timedStage('prepare', () => openingPreparation.create(cardPath, draftSettings))
@@ -92,7 +98,7 @@ export function createCardOpeningRuntime({
         previewTransport: previewTransport === 'deferred-v1' ? previewTransport : undefined,
         openings: previews.openings,
         diagnostics: previews.diagnostics,
-        trustedCardMode: settings.trustedCardMode
+        trustedCardMode: settings.trustedCardMode !== false
       }
     } finally {
       console.info('[dsh-tavern.opening]', JSON.stringify({ success, durationMs: Math.round(performance.now() - startedAt), stages }))

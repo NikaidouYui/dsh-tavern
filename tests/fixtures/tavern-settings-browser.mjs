@@ -1,3 +1,4 @@
+import { readClientSource } from '../helpers/runtime-artifacts.mjs'
 import { readFile } from 'node:fs/promises'
 import { browserReactScript } from './browser-react.mjs'
 import { chromium } from 'playwright'
@@ -10,7 +11,7 @@ export async function openTavernSettings(t, { settings, respond, exposeModelSlot
   const executablePath = browserExecutable || process.env.PLAYWRIGHT_EXECUTABLE_PATH
   const browser = await chromium.launch({ headless: true, args: ['--mute-audio'], ...(executablePath ? { executablePath } : {}) })
   t.after(() => browser.close())
-  const page = await browser.newPage(contextOptions)
+  const page = await browser.newPage({ locale: 'zh-CN', ...contextOptions })
   page.setDefaultTimeout(5000)
   const calls = [], errors = []
   page.on('pageerror', error => errors.push(error.message))
@@ -40,7 +41,6 @@ export async function openTavernSettings(t, { settings, respond, exposeModelSlot
       else if (method === 'getWebSearchStatus') result = { provider: 'tavern-search', attempts: [] }
       else if (method === 'listPresets') result = { presets: [], activePresetPath: '' }
       else if (method === 'getPlayerPersonas') result = { playerPersonas: { items: [], defaultId: '', cardDefaults: {} } }
-      else if (method === 'getUserPreferenceProfile') result = { userProfile: { profiles: [], defaultProfileId: '' } }
       else if (method === 'getCandidatePreferences') result = { candidateDismissMode: 'after-fill' }
       else if (method === 'confirmSessionPatch') result = {}
       else if (method === 'getTavernModelCatalog') result = { modelCatalog: [] }
@@ -61,7 +61,7 @@ export async function openTavernSettings(t, { settings, respond, exposeModelSlot
   let script = await browserReactScript()
   script += `window.__ModuleLoader__={load(definition){window.client=definition.factory(name=>name==='react'?modules.react:{});}};`
   await page.addScriptTag({ content: script })
-  let source = await readFile(new URL('../../tavern-plugin/lib/client.js', import.meta.url), 'utf8')
+  let source = exposeModelSlotGroups ? await readClientSource() : await readFile(new URL('../../tavern-plugin/lib/client.js', import.meta.url), 'utf8')
   // the core's slot rows component, for a page that also mounts the stage's settings (they take it as an option)
   if (exposeModelSlotGroups) source = source.replace('function TavernModelSlotGroups({', 'window.__modelSlotGroups = TavernModelSlotGroups; function TavernModelSlotGroups({')
   await page.addScriptTag({ content: source })

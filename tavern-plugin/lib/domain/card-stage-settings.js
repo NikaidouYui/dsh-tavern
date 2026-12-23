@@ -1,7 +1,7 @@
 import cardStageModeProtocol from '../../packages/dsh-presentation-protocol/src/card-stage-mode.cjs'
 const {cardStageMode} = cardStageModeProtocol
 // Global stage toggles and card-owned visual/module preferences.
-import { DIRECTOR_DIMENSIONS, RETIRED_STAGE_SKINS, STAGE_TOGGLES, defaultAssetEngineSettings, validateNarratorSettings } from './asset-engine-settings.js'
+import { DIRECTOR_DIMENSIONS, RETIRED_STAGE_SKINS, STAGE_FOLLOWERS, STAGE_TOGGLES, defaultAssetEngineSettings, validateNarratorSettings } from './asset-engine-settings.js'
 import { resolveSwitch } from './mod-system.js'
 import { assetEntryEnabled, validateAssetRef } from '../../packages/dsh-presentation-protocol/src/asset-packs.js'
 import skinContract from '../../packages/dsh-presentation-protocol/src/stage-skin.cjs'
@@ -21,11 +21,15 @@ export function validateCardStage(value, path = '$.stage') {
   for (const key of switches) if (value[key] !== undefined) bool(value[key], path + '.' + key)
   // 基础设置's card layer (本卡开启 / 本卡关闭) of each four-state switch; a missing key follows the global switch.
   if (value.switches !== undefined) {
-    // Drop the retired reading and 入场演出 switches before strict validation.
-    delete value.switches.fullReading
-    delete value.switches.entrance
-    shape(value.switches, CARD_STAGE_SWITCHES, [], path + '.switches')
-    for (const [key, choice] of Object.entries(value.switches)) check(choice === 'on' || choice === 'off', path + '.switches.' + key)
+    // Drop the retired reading, 入场演出 and stage-kind switches (STAGE_FOLLOWERS) before strict validation: every write
+    // and import of the card leaves them out.
+    for (const key of ['fullReading', 'entrance', ...STAGE_FOLLOWERS]) delete value.switches[key]
+    // a layer left empty goes away (a missing layer follows the global switches)
+    if (value.switches && typeof value.switches === 'object' && !Object.keys(value.switches).length) delete value.switches
+    else {
+      shape(value.switches, CARD_STAGE_SWITCHES, [], path + '.switches')
+      for (const [key, choice] of Object.entries(value.switches)) check(choice === 'on' || choice === 'off', path + '.switches.' + key)
+    }
   }
   // 入场演出 is the card's opening setting only: a ref plays it, absent (or a stored null) is none.
   if (value.defaultEntrance !== undefined && value.defaultEntrance !== null) validateAssetRef(value.defaultEntrance, path + '.defaultEntrance', 'entrances')
@@ -94,16 +98,18 @@ export const CARD_STAGE_SWITCHES = Object.freeze([...STAGE_TOGGLES.filter(key =>
 // aggressive.
 export const AUTO_CAST_LEVELS = Object.freeze(['saving', 'balanced', 'aggressive'])
 const OLD_AUTO_CAST_LEVELS = Object.freeze({late:'balanced', eager:'balanced', all:'aggressive'})
-// Its parts, each a switch of its own under the main one (主人 11-22): sprites = 自动立绘 (a new person's 人设图 and 立绘),
-// voices = 自动配音 (a new person is given a library 通用声音). Those start on; automatic music is opt-in.
-export const AUTO_CAST_PARTS = Object.freeze(['sprites', 'voices', 'music'])
-export const AUTO_CAST_DEFAULTS = Object.freeze({enabled:false, level:'balanced', sprites:true, voices:true, music:false})
+// Its parts, each a switch of its own under the main one: sprites = 自动立绘 (a new person's 人设图 and 立绘),
+// voices = 自动配音 (a new person is given a library 通用声音), music = 自动 BGM (a missing BGM is generated, billed),
+// backgrounds = 自动背景 (a place with no fitting background gets one drawn, billed). BGM and backgrounds start off: most
+// stories never need them.
+export const AUTO_CAST_PARTS = Object.freeze(['sprites', 'voices', 'music', 'backgrounds'])
+export const AUTO_CAST_DEFAULTS = Object.freeze({enabled:false, level:'balanced', voiceScope:'prefer-local', sprites:true, voices:true, music:false, backgrounds:false})
 const autoCastLevelOf = level => OLD_AUTO_CAST_LEVELS[level] || level
 // The global layer's settings section in dsh-tavern's profile entry (settings-config.js declares it writable).
 export const AUTO_CAST_SECTION = 'tavern-auto-cast'
 // One layer of its settings: the global one (the stage's tavern-auto-cast section, enabled + level + parts) or a card's
 // stage.autoCast (level and parts; the card's switch is stage.switches.autoCast).
-export function validateAutoCastLayer(value, path, keys = ['level', ...AUTO_CAST_PARTS], { allowUnknownParts = false } = {}) {
+export function validateAutoCastLayer(value, path, keys = ['level', 'voiceScope', ...AUTO_CAST_PARTS], { allowUnknownParts = false } = {}) {
   if (allowUnknownParts) {
     check(object(value), path, 'Expected object')
     for (const [key, entry] of Object.entries(value)) {
@@ -115,6 +121,7 @@ export function validateAutoCastLayer(value, path, keys = ['level', ...AUTO_CAST
     shape(value, keys, [], path)
   }
   for (const key of ['enabled', ...AUTO_CAST_PARTS]) if (value[key] !== undefined) bool(value[key], path + '.' + key)
+  if (value.voiceScope !== undefined) check(['prefer-local','local-only','any'].includes(value.voiceScope), path + '.voiceScope')
   if (value.level !== undefined) check(AUTO_CAST_LEVELS.includes(autoCastLevelOf(value.level)), path + '.level')
   return value
 }
@@ -125,20 +132,20 @@ export function validateAutoCastLayer(value, path, keys = ['level', ...AUTO_CAST
 export function effectiveAutoCast(extension, global, dialogue) {
   const layer = {...AUTO_CAST_DEFAULTS, ...global}, card = extension?.stage || {}
   const enabled = dialogue === true && resolveSwitch(layer.enabled === true, card.switches?.autoCast)
-  return {enabled, level:autoCastLevelOf(card.autoCast?.level ?? layer.level),
+  return {enabled, voiceScope:card.autoCast?.voiceScope ?? layer.voiceScope, level:autoCastLevelOf(card.autoCast?.level ?? layer.level),
     ...Object.fromEntries(AUTO_CAST_PARTS.map(key => [key, enabled && (card.autoCast?.[key] ?? layer[key]) === true]))}
 }
 
-// The card layer of 对话气泡 / 舞台模式: the card's declaration as cardStageMode reads it (stage.enabled for both, or an
-// older card's dialogue / stage pair; 舞台模式 needs 对话气泡); no declaration = null, follow the global switch.
+// The card layer of 对话气泡 / 舞台模式: the card's declaration as cardStageMode reads it (stage.enabled for both, or each
+// of the dialogue / stage pair on its own); not declared = null, follow the global switch.
 export function cardStageChoice(stored, key) {
-  if (stored?.enabled === undefined && stored?.dialogue === undefined && stored?.stage === undefined) return null
-  return cardStageMode(stored)[key] ? 'on' : 'off'
+  const value = cardStageMode(stored)[key]
+  return value === null ? null : value ? 'on' : 'off'
 }
 
 // The one place a card's stage switches are decided: each resolves 本卡关闭 > 全局开启 > 本卡开启 > 全局关闭 (resolveSwitch,
-// the mods' own rule), then 舞台模式 needs 对话气泡 in effect. The stage's own kinds (BGM … 演出组合) need no gate here: without
-// the stage there is no stage snapshot (asset-runtime.js), and the panel greys them by the same effective state.
+// the mods' own rule); 对话气泡 and 舞台模式 are independent (主人 12-20). The stage's own kinds (BGM … 演出组合, STAGE_FOLLOWERS) have no
+// switch: each is 舞台模式 in effect. A retired stored switch of theirs is not read.
 export function effectiveCardStage(extension, engine) {
   const stored = extension?.stage || {}
   // read as stored: a card's stage is validated once, when it is written or imported, never on read.
@@ -147,7 +154,8 @@ export function effectiveCardStage(extension, engine) {
   const value = {widgets:false, ...stored, ...Object.fromEntries(STAGE_TOGGLES.map(key => [key, resolveSwitch(global[key], choice(key))]))}
   // an ordinary card (no dsh_tavern extension) never has 对话气泡 or 舞台模式, whatever the global switches say.
   value.dialogue &&= !!extension
-  value.stage &&= value.dialogue
+  value.stage &&= !!extension
+  for (const key of STAGE_FOLLOWERS) value[key] = value.stage
   return value
 }
 
@@ -176,8 +184,8 @@ export function cardEngineSettings(engine, extension) {
   // The director commands are global only (舞台模式 › 可用演出); a stored stage.dimensions is ignored. The audio kinds and
   // widgets follow the global switches / the card's 模组 gate as before.
   const dimensions = {...engine.dimensions, widgets:stage.widgets === true}
-  for (const [toggle, dimension] of [['performance','performance'], ['items','items'], ['music','music'], ['sfx','sfx'], ['ambience','soundscape'], ['widgets','widgets']]) {
-    dimensions[dimension] = stage[toggle] === true
+  for (const [kind, dimension] of [['performance','performance'], ['items','items'], ['music','music'], ['sfx','sfx'], ['ambience','soundscape']]) {
+    dimensions[dimension] = stage[kind] === true
   }
   return {...engine, stageToggles:Object.fromEntries(STAGE_TOGGLES.map(key => [key, stage[key]])), dimensions}
 }

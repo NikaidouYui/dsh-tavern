@@ -38,6 +38,12 @@ for (const [name, original, attempts = 1] of lifecycleCases) for (const rollback
       ['.dsh-tavern-local.json', JSON.stringify({ host: 'cli', dshHome: root })],
     ]) await writeFile(path.join(sourceRoot, file), value)
     for (const file of ['package.json', 'cordis.patch.yml', 'pnpm-workspace.yaml']) await writeFile(path.join(profile, file), '{}')
+    if (rollback) {
+      await mkdir(path.join(root, 'logs'))
+      await writeFile(path.join(root, 'logs/tavern.pid.json'), JSON.stringify({
+        pid: 41029, profile: 'tavern', port: 3087, startToken: '2026-12-19T12:00:00.000Z',
+      }))
+    }
     const select = `Object.fromEntries(Object.entries(process.env).filter(([key]) => ${proxyKey}.test(key)))`
     const installerFile = path.join(root, 'installer.mjs')
     const installerOutput = path.join(root, 'installer-env.json')
@@ -70,6 +76,23 @@ for (const [name, original, attempts = 1] of lifecycleCases) for (const rollback
       import { syncBuiltinESMExports } from 'node:module';
       import { readFileSync } from 'node:fs';
       import assert from 'node:assert/strict';
+      const fixturePid = 41029;
+      const originalKill = process.kill;
+      process.kill = (pid, signal) => pid === fixturePid && signal === 0 ? true : originalKill(pid, signal);
+      const originalSpawn = childProcess.spawnSync;
+      childProcess.spawnSync = (command, args, options) => {
+        const suffix = '--profile tavern --host 127.0.0.1 --port 3087 --no-open';
+        if (command === 'powershell.exe' && args.at(-2) === '-EncodedCommand' &&
+            Buffer.from(args.at(-1), 'base64').toString('utf16le').includes('ProcessId = ' + fixturePid)) {
+          const entry = ${JSON.stringify(path.join(root, 'runtime/node_modules/@deepseek-ai/dsh/lib/bin.js'))};
+          return { status: 0, stdout: JSON.stringify({ pid: fixturePid, command: 'node.exe "' + entry + '" ' + suffix, created: '2026-12-19T12:00:00.000Z' }) };
+        }
+        if (command === '/bin/ps' && args.includes(String(fixturePid))) {
+          const entry = ${JSON.stringify(path.join(root, 'runtime/bin/dsh'))};
+          return { status: 0, stdout: 'S Sat Dec 19 12:00:00 2026 node ' + entry + ' ' + suffix };
+        }
+        return originalSpawn(command, args, options);
+      };
       const originalExec = childProcess.execFileSync;
       childProcess.execFileSync = (command, args, options) => {
         if (command === 'reg') return '    ProxyEnable    REG_DWORD    0x1\\n    ProxyServer    REG_SZ    127.0.0.1:18997\\n';
@@ -155,3 +178,26 @@ for (const [name, original] of cases) {
     assert.deepEqual(canonical(JSON.parse(await readFile(output, 'utf8'))), canonical(original))
   })
 }
+
+test('refreshSystemProxy clears previously applied system proxy when disabled after startup', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'tavern-proxy-refresh-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const runner = path.join(root, 'run.mjs')
+  await writeFile(runner, `
+    import assert from 'node:assert/strict'
+    import { applySystemProxy, refreshSystemProxy } from ${JSON.stringify(new URL('../bin/system-proxy.mjs', import.meta.url).href)}
+    let enabled = true
+    const read = () => enabled ? '    ProxyEnable    REG_DWORD    0x1\\n    ProxyServer    REG_SZ    127.0.0.1:7890\\n' : '    ProxyEnable    REG_DWORD    0x0\\n'
+    const first = applySystemProxy(process.env, { platform: 'win32', exec: read })
+    assert.equal(first.source, 'system')
+    assert.equal(process.env.HTTPS_PROXY, 'http://127.0.0.1:7890')
+    enabled = false
+    const second = refreshSystemProxy(process.env, { platform: 'win32', exec: read, forceRefresh: true })
+    assert.equal(second.source, null)
+    assert.equal(process.env.HTTPS_PROXY, undefined)
+    assert.equal(process.env.HTTP_PROXY, undefined)
+    assert.equal(process.env.NODE_USE_ENV_PROXY, undefined)
+  `)
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !proxyKey.test(key) && !/^DSH_|^NODE_OPTIONS$/i.test(key)))
+  await execute(fixtureNode, [runner], { env, timeout: 15000 })
+})

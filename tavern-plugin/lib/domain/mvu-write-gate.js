@@ -1,4 +1,5 @@
 import { clampToLimit, describeMvuLimits, limitFailuresAt, limitsAt, parseMeter } from './mvu-limits.js'
+import { isDeltaOnlyPath, isProtectedMixedContainer, normalizeMvuClassification } from './mvu-classification.js'
 
 // The one check every write of MVU variables (stat_data) passes before it is saved:
 // path → owner → type, range and integer (the card's $meta.limits) → the rules' relations (a mod's constraints). Only the
@@ -43,12 +44,42 @@ export function operationPointers(operation) {
 // that appears or disappears with a whole object is walked into, so a new member's fields are checked too.
 const container = value => object(value) || Array.isArray(value)
 function changedLeaves(before, after, segments = [], out = []) {
-  if (sameValue(before, after)) return out
-  const walk = (container(before) || before === undefined) && (container(after) || after === undefined)
-    && !(container(before) && container(after) && Array.isArray(before) !== Array.isArray(after))
-  if (!walk) { out.push({ segments, before, after }); return out }
-  for (const key of new Set([...Object.keys(before || {}), ...Object.keys(after || {})])) {
-    if (key !== '$meta') changedLeaves(before?.[key], after?.[key], [...segments, key], out)
+  if (before === after || (Object.is(before, after))) return out
+  const bCont = container(before), aCont = container(after)
+  const walk = (bCont || before === undefined) && (aCont || after === undefined)
+    && !(bCont && aCont && Array.isArray(before) !== Array.isArray(after))
+  if (!walk) {
+    // Only compare primitive JSON equality (handles NaN/Infinity -> null, -0 === +0 already caught above).
+    if (!bCont && !aCont && JSON.stringify(before) === JSON.stringify(after)) return out
+    out.push({ segments: segments.slice(), before, after })
+    return out
+  }
+  if (Array.isArray(before) || Array.isArray(after)) {
+    const bArr = Array.isArray(before) ? before : []
+    const aArr = Array.isArray(after) ? after : []
+    const len = Math.max(bArr.length, aArr.length)
+    for (let i = 0; i < len; i++) {
+      segments.push(String(i))
+      changedLeaves(bArr[i], aArr[i], segments, out)
+      segments.pop()
+    }
+    return out
+  }
+  if (before) {
+    for (const key in before) {
+      if (key === '$meta' || !Object.hasOwn(before, key)) continue
+      segments.push(key)
+      changedLeaves(before[key], after ? after[key] : undefined, segments, out)
+      segments.pop()
+    }
+  }
+  if (after) {
+    for (const key in after) {
+      if (key === '$meta' || !Object.hasOwn(after, key) || (before && Object.hasOwn(before, key))) continue
+      segments.push(key)
+      changedLeaves(undefined, after[key], segments, out)
+      segments.pop()
+    }
   }
   return out
 }
@@ -64,18 +95,31 @@ function valueAt(root, segments) {
   return node
 }
 
+/** Array insertions and removals can shift any sibling, including nested paths. A move can shift both arrays. */
+function shiftedArrayPointers(operation, before, after) {
+  if (operation.op === 'replace' || operation.op === 'delta') return []
+  const targets = operation.op === 'move' ? [operation.from, operation.path] : [operation.path]
+  return targets.map(target => {
+    const pointer = variablesPointer(target)
+    return pointer.slice(0, pointer.lastIndexOf('/'))
+  }).filter(parent => {
+    const keys = pointerSegments(parent)
+    return Array.isArray(valueAt(before, keys)) || Array.isArray(valueAt(after, keys))
+  })
+}
+
 function setAt(root, segments, value) {
   let node = root
   for (const key of segments.slice(0, -1)) node = node[key]
   node[segments.at(-1)] = value
 }
 
-// Operations whose pointers overlap form one segment: JSON Patch applies a batch whole because a later operation may
-// build on an earlier one (create an object, then write into it; move; the same path twice).
-function segmentsOf(operations) {
+// Dependent operations stay in one segment, in submission order, so a retry cannot replay only part of the sequence.
+export function segmentMvuOperations(operations, before, after) {
   const parent = operations.map((_operation, index) => index)
   const find = index => parent[index] === index ? index : (parent[index] = find(parent[index]))
-  const pointers = operations.map(operationPointers)
+  const shifts = operations.map(operation => shiftedArrayPointers(operation, before, after))
+  const pointers = operations.map((operation, index) => [...operationPointers(operation), ...shifts[index]])
   for (let i = 0; i < operations.length; i++) for (let j = i + 1; j < operations.length; j++) {
     if (pointers[i].some(left => pointers[j].some(right => pathsOverlap(left, right)))) parent[find(j)] = find(i)
   }
@@ -83,16 +127,68 @@ function segmentsOf(operations) {
   operations.forEach((operation, index) => {
     const root = find(index)
     if (!groups.has(root)) groups.set(root, { id: 'segment-' + (groups.size + 1), operations: [], pointers: [], failures: [] })
-    groups.get(root).operations.push(operation)
-    groups.get(root).pointers.push(...pointers[index])
+    const group = groups.get(root)
+    group.operations.push(operation)
+    group.pointers.push(...pointers[index])
   })
   return [...groups.values()]
 }
 
-/** One gate per card: its limits, the rule-owned paths and a mod's constraints ({ check, settle?, describe? }). */
-export function createMvuWriteGate({ limits = [], ownedPaths = [], constraints = null } = {}) {
+/** One gate per card: its limits, the rule-owned paths, optional variable classification and a mod's constraints ({ check, settle?, describe? }). */
+export function createMvuWriteGate({ limits = [], ownedPaths = [], constraints = null, classification = null } = {}) {
   const owned = ownedPaths.map(variablesPointer)
   const isOwned = pointer => owned.some(path => pathsOverlap(pointer, path))
+  const normalizedClassification = normalizeMvuClassification(classification)
+
+  /**
+   * Check co-managed write contracts on background settlement operations before applying them:
+   * - Protected mixed container: reject whole-object replace/remove/move on containers with Code-only subpaths.
+   * - Delta-only co-managed path: reject absolute replace (must use op: "delta").
+   */
+  function checkOperationContracts(operations = [], { source = 'settlement', before, after } = {}) {
+    const segments = segmentMvuOperations(operations, before, after)
+    if (source !== 'settlement' || !normalizedClassification || !Array.isArray(operations) || !operations.length) {
+      return { failures: [], segments }
+    }
+    const failures = []
+    for (const operation of operations) {
+      const segment = segments.find(item => item.operations.includes(operation))
+      const pointers = operationPointers(operation)
+      let rejected = false
+      for (const pointer of pointers) {
+        if (['replace', 'remove', 'move'].includes(operation.op) && isProtectedMixedContainer(normalizedClassification, pointer)) {
+          const row = {
+            operation: operation.op,
+            path: pointer,
+            rule: 'code-container-split',
+            allowed: '容器内包含程序管理的子字段，请改为提交具体子路径（如 ' + pointer + '/子字段），禁止整对象 ' + operation.op,
+            message: pointer + ' 包含程序管理的子字段，禁止整对象 ' + operation.op + '；请改为提交需要修改的具体子路径',
+            ...(segment ? { segment: segment.id } : {})
+          }
+          failures.push(row)
+          segment?.failures.push(row)
+          rejected = true
+          break
+        }
+        if (operation.op === 'replace' && isDeltaOnlyPath(normalizedClassification, pointer)) {
+          const row = {
+            operation: operation.op,
+            path: pointer,
+            rule: 'delta-only',
+            allowed: '该字段由程序与剧情共同增减，仅接受 op="delta" 提交本轮净变化量，禁止用 replace 提交绝对值',
+            message: pointer + ' 由程序与剧情共同增减（deltaOnly），禁止用 replace 提交绝对值；请改用 op="delta" 提交本轮剧情净变化量',
+            ...(segment ? { segment: segment.id } : {})
+          }
+          failures.push(row)
+          segment?.failures.push(row)
+          rejected = true
+          break
+        }
+      }
+      if (rejected) continue
+    }
+    return { failures, segments }
+  }
 
   /**
    * before/after: variables ({ stat_data }). operations: the submitted operations, ruleOperations: the rule tools' (one
@@ -109,7 +205,7 @@ export function createMvuWriteGate({ limits = [], ownedPaths = [], constraints =
     const after = settled === written?.stat_data ? written : { ...written, stat_data: settled }
     const afterData = object(after?.stat_data) ? after.stat_data : {}
     const leaves = changedLeaves(beforeData, afterData)
-    const segments = segmentsOf(operations)
+    const segments = segmentMvuOperations(operations, before, after)
     const rules = ruleOperations.length ? { id: 'rules', operations: ruleOperations, pointers: ruleOperations.flatMap(operationPointers), failures: [] } : null
     const side = { id: 'side', operations: [], pointers: [], failures: [], warnings: [] }
     const owner = pointer => (rules && rules.pointers.some(item => pathsOverlap(pointer, item)) ? rules : null)
@@ -142,6 +238,15 @@ export function createMvuWriteGate({ limits = [], ownedPaths = [], constraints =
         break
       }
     }
+    if (source === 'settlement' && normalizedClassification && operations.length) {
+      const contracts = checkOperationContracts(operations, { source, before, after })
+      for (const failure of contracts.failures) {
+        const segment = segments.find(item => item.pointers.some(pointer => pathsOverlap(failure.path, pointer)))
+        const row = { ...failure, ...(segment ? { segment: segment.id } : {}) }
+        failures.push(row)
+        segment?.failures.push(row)
+      }
+    }
     const changed = leaves.map(leaf => pointerOf(leaf.segments))
     if (constraints && changed.length) {
       for (const failure of constraints.check({ before: beforeData, after: (corrected || after)?.stat_data || {}, changed, source }) || []) fail(failure.path, failure)
@@ -170,14 +275,10 @@ export function createMvuWriteGate({ limits = [], ownedPaths = [], constraints =
       const before = finalStep ? valueAt(baseline, segments) : undefined
       let prepared = value
       for (const limit of rules) {
-        if (limit.maxStep !== undefined && !finalStep) continue
-        const into = clampToLimit(limit, value, before)
-        if (into !== undefined && !sameValue(into, value)) {
-          clamped.push({ path, from: value, to: into })
-          prepared = into
-          break
-        }
+        const into = clampToLimit(limit, prepared, before)
+        if (into !== undefined) prepared = into
       }
+      if (!sameValue(prepared, value)) clamped.push({ path, from: value, to: prepared })
       if (typeof before === 'number' && prepared === before) unchanged.add(path)
       return prepared
     }
@@ -210,10 +311,10 @@ export function createMvuWriteGate({ limits = [], ownedPaths = [], constraints =
   }
 
   function describe() {
-    return [describeMvuLimits(limits), ...(constraints?.describe?.() || [])].filter(Boolean).join('\n')
+    return [describeMvuLimits(limits, normalizedClassification), ...(constraints?.describe?.() || [])].filter(Boolean).join('\n')
   }
 
-  return Object.freeze({ check, prepare, describe, owned: Object.freeze([...owned]) })
+  return Object.freeze({ check, checkOperationContracts, prepare, describe, owned: Object.freeze([...owned]) })
 }
 
 /**

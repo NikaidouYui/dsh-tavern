@@ -35,6 +35,92 @@ async function openCardDetail(page, cardPath) {
   }, cardPath)
 }
 
+test('人物卡库单标签排除可以切回包含，清空后不沿用排除', async t => {
+  const browser = await chromium.launch(browserOptions)
+  t.after(() => browser.close())
+  const tags = ['同人', '待玩']
+  const cards = tags.map((tag, i) => ({ path: `cards/${i}.json`, name: ['Alice', 'Bob'][i], tags: [tag] }))
+  for (const action of ['切回或', '菜单全部', '快捷全部', '取消最后一项']) await t.test(action, async sub => {
+    const page = await browser.newPage({ locale: 'zh-CN' })
+    sub.after(() => page.close())
+    page.setDefaultTimeout(3000)
+    await page.route('http://tavern.test/**', route => {
+      const method = new URL(route.request().url()).pathname.split('/').at(-1)
+      if (!method) return route.fulfill({ contentType: 'text/html', body: '<main></main>' })
+      return route.fulfill({ json: { ok: true, ...({ listCards: { cards }, getCardOrganization: { tags } }[method]) } })
+    })
+    await openCardDetail(page)
+    const filter = page.getByRole('button', { name: /^按标签筛选/ })
+    const tag = name => page.getByRole('menuitemcheckbox', { name, exact: true })
+    const option = name => page.getByRole('menuitemradio', { name, exact: true })
+    const visible = async (...names) => {
+      for (const { name } of cards) assert.equal(await page.getByRole('button', { name, exact: true }).isVisible(), names.includes(name), name)
+    }
+    await page.getByRole('button', { name: 'Alice', exact: true }).waitFor()
+    await filter.click()
+    await tag('同人').click()
+    await option('不满足所选条件（非）').click()
+    await visible('Bob')
+    if (action === '切回或') {
+      const any = option('满足任一条件（或）')
+      assert.ok(await any.isEnabled())
+      await any.click()
+      return visible('Alice')
+    }
+    if (action === '菜单全部') await option('全部').click()
+    if (action === '快捷全部') {
+      await page.keyboard.press('Escape')
+      await page.locator('.dsh-card-ui-pill').getByText('全部', { exact: true }).click()
+    }
+    if (action === '取消最后一项') await tag('同人').click()
+    await visible('Alice', 'Bob')
+    assert.equal(await filter.getAttribute('aria-label'), '按标签筛选：全部')
+    if (action !== '取消最后一项') await filter.click()
+    await tag('待玩').click()
+    await visible('Bob')
+  })
+})
+
+test('人物卡编辑遇到工作台修改：重新载入展示新值，明确重新应用才写入草稿', async t => {
+  const browser = await chromium.launch(browserOptions)
+  t.after(() => browser.close())
+  const page = await browser.newPage({ locale: 'zh-CN' })
+  page.setDefaultTimeout(5000)
+  const card = { path: 'cards/test.json', name: '示例', description: '原值', fileRevision: 1, tags: [] }
+  const writes = []
+  await page.route('http://tavern.test/**', async route => {
+    const method = new URL(route.request().url()).pathname.split('/').at(-1)
+    if (!method) return route.fulfill({ contentType: 'text/html', body: '<main></main>' })
+    if (method === 'updateCard') {
+      const args = route.request().postDataJSON()
+      writes.push(args.expectedFileRevision)
+      if (args.expectedFileRevision !== card.fileRevision) return route.fulfill({ json: { ok: false, errorCode: 'REVISION_CONFLICT', error: '内容已被修改' } })
+      Object.assign(card, args.patch)
+      card.fileRevision++
+    }
+    return route.fulfill({ json: { ok: true, card, cards: [card] } })
+  })
+  await openCardDetail(page, card.path)
+  const fold = page.locator('.dsh-card-fold').first()
+  await fold.locator('.dsh-card-fold-head').click()
+  await fold.locator('.dsh-card-fold-text').dblclick()
+  await fold.locator('textarea').fill('草稿')
+  card.description = '工作台'
+  card.fileRevision++
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('dsh-tavern-data-changed', { detail: { kinds: ['cards'], source: 'coordination' } })))
+  await page.getByText('这张人物卡在别处改过了').waitFor()
+  assert.equal(await fold.locator('textarea').inputValue(), '草稿')
+  await fold.locator('textarea').blur()
+  await page.getByText('内容已被修改', { exact: false }).waitFor()
+  await page.getByText('重新载入', { exact: true }).click()
+  await fold.getByText('工作台', { exact: true }).waitFor()
+  assert.equal(card.description, '工作台')
+  await page.getByText('重新应用', { exact: true }).click()
+  await fold.getByText('草稿', { exact: true }).waitFor()
+  assert.deepEqual(writes, [1, 2])
+  assert.equal(card.description, '草稿')
+})
+
 test('重命名人物卡修改详情和列表里的展示名，保留文件路径和角色名称', async t => {
   const fileName = '示例卡文件.json'
   const cardPath = 'cards/' + fileName
@@ -170,7 +256,20 @@ test('人物卡详情点击封面查看大图，独立的「开始游玩」按�
   assert.equal(await page.evaluate(() => window.startedCardPath), card.path)
 })
 
-test('封面右下角的上传：图片换封面并读回新图，PNG/JSON/DSHCARD 卡文件进入「更新人物卡」', async t => {
+// A real picture of `width` × `height` made by the page's canvas (PNG, or JPEG / WebP by `type`).
+const pagePicture = (page, width, height, type = 'image/png') => page.evaluate(async ([width, height, type]) => {
+  const canvas = Object.assign(document.createElement('canvas'), { width, height }), context = canvas.getContext('2d')
+  context.fillStyle = '#c33'; context.fillRect(0, 0, width, height); context.fillStyle = '#33c'; context.fillRect(0, 0, width / 2, height / 2)
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, type, 0.9))
+  return [...new Uint8Array(await blob.arrayBuffer())]
+}, [width, height, type]).then(bytes => Buffer.from(bytes))
+// The pixel size of an uploaded cover (setCardCover's base64), decoded by the page.
+const pictureSize = (page, base64) => page.evaluate(async base64 => {
+  const bitmap = await createImageBitmap(await (await fetch('data:application/octet-stream;base64,' + base64)).blob())
+  return [bitmap.width, bitmap.height]
+}, base64)
+
+test('封面右下角的上传：图片先进「调整封面」按 3:4 裁剪，确定才写入、取消不改，卡文件进入「更新人物卡」', async t => {
   const card = { path: 'cards/example.json', name: '示例角色', hasImage: true, tags: [] }
   const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=', 'base64')
   // a card PNG: the same picture with a chara text chunk before IEND (what 导入 reads as card data).
@@ -206,31 +305,85 @@ test('封面右下角的上传：图片换封面并读回新图，PNG/JSON/DSHCA
     assert.ok(uploadBox.x > coverBox.x + coverBox.width / 2 && uploadBox.y > coverBox.y + coverBox.height / 2, `upload sits in the bottom-right corner at ${width}px`)
     assert.ok(uploadBox.width >= 30 && uploadBox.width < coverBox.width / 3, `upload is a small tap target at ${width}px`)
   }
-  const pick = async (name, mimeType, buffer) => {
+  await page.setViewportSize({ width: 1100, height: 850 })
+  const pick = async (trigger, name, mimeType, buffer) => {
     const chooser = page.waitForEvent('filechooser')
-    await upload.click()
+    await trigger()
     await (await chooser).setFiles({ name, mimeType, buffer })
   }
-  // a picture (a PNG without card data, or a JPG) becomes the cover; the page reads the new cover again.
-  await pick('新封面.png', 'image/png', pngBytes)
+  const framer = page.getByRole('dialog', { name: '调整封面', exact: true })
+  const frame = framer.getByRole('group', { name: /调整图片/ })
+  const ready = async () => { await framer.waitFor(); await framer.locator('img').evaluate(img => img.decode()); await framer.getByRole('button', { name: '使用这张', exact: true }).and(page.locator(':enabled')).waitFor() }
+  const wide = await pagePicture(page, 300, 200), tall = await pagePicture(page, 150, 200, 'image/jpeg')
+  // a wide picture: the frame is 3:4 (the library's cover shape) inside the stage, the picture around it still visible.
+  await pick(() => upload.click(), '横图.png', 'image/png', wide)
+  await ready()
+  const [frameBox, stageBox] = await Promise.all([frame.boundingBox(), framer.locator('.ap-framer-stage').boundingBox()])
+  assert.ok(Math.abs(frameBox.width / frameBox.height - 3 / 4) < 0.01, `the frame is 3:4 (${frameBox.width}×${frameBox.height})`)
+  assert.ok(frameBox.width < stageBox.width && frameBox.height < stageBox.height, 'the frame leaves room for the picture around it')
+  // Esc cancels: nothing is written, the cover stays.
+  await page.keyboard.press('Escape')
+  await framer.waitFor({ state: 'detached' })
+  await pick(() => upload.click(), '横图.png', 'image/png', wide)
+  await ready()
+  await framer.getByRole('button', { name: '取消', exact: true }).click()
+  await framer.waitFor({ state: 'detached' })
+  assert.equal(covers.length, 0)
+  // Enter uses the frame: the middle 3:4 of the picture at its own pixels.
+  await pick(() => upload.click(), '横图.png', 'image/png', wide)
+  await ready()
+  await frame.focus()
+  await page.keyboard.press('Enter')
+  await framer.waitFor({ state: 'detached' })
   await page.waitForFunction(() => document.querySelector('.dsh-card-cover img')?.getAttribute('src').includes('&v='))
-  await pick('新封面.jpg', 'image/jpeg', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0]))
+  assert.deepEqual(await pictureSize(page, covers[0].image), [150, 200])
+  // already 3:4 and untouched: the file goes as it is; zoomed in with the slider: the smaller region is never enlarged.
+  await pick(() => upload.click(), '竖图.jpg', 'image/jpeg', tall)
+  await ready()
+  await framer.getByRole('button', { name: '使用这张', exact: true }).click()
+  await framer.waitFor({ state: 'detached' })
   await page.waitForFunction(() => document.querySelector('.dsh-card-cover img')?.getAttribute('src').endsWith('&v=2'))
-  assert.deepEqual(covers.map(args => [args.path, Buffer.from(args.image, 'base64').length]), [[card.path, pngBytes.length], [card.path, 6]])
-  assert.ok(images.some(search => search.endsWith('&v=2')), 'the new cover is fetched again')
-  // card files open 更新人物卡 with the file already chosen, never the cover write.
+  assert.ok(Buffer.from(covers[1].image, 'base64').equals(tall), 'an untouched 3:4 picture is uploaded as it is')
+  await pick(() => upload.click(), '竖图.jpg', 'image/jpeg', tall)
+  await ready()
+  const zoom = framer.getByRole('slider', { name: '缩放', exact: true })
+  await zoom.focus()
+  await page.keyboard.press('End')
+  assert.equal(await zoom.getAttribute('aria-valuetext'), '400%')
+  await page.keyboard.press('Enter')
+  await framer.waitFor({ state: 'detached' })
+  await page.waitForFunction(() => document.querySelector('.dsh-card-cover img')?.getAttribute('src').endsWith('&v=3'))
+  assert.deepEqual(await pictureSize(page, covers[2].image), [38, 50])
+  assert.ok(images.some(search => search.endsWith('&v=3')), 'the new cover is fetched again')
+  // card files open 更新人物卡 with the file already chosen, never the framer or the cover write.
   const dialog = page.getByRole('dialog', { name: '更新人物卡', exact: true })
   for (const [name, mimeType, buffer] of [['卡.png', 'image/png', cardPng], ['卡.json', 'application/json', Buffer.from('{"name":"示例角色"}')], ['卡.dshcard', 'application/zip', Buffer.from('PK\x03\x04')]]) {
-    await pick(name, mimeType, buffer)
+    await pick(() => upload.click(), name, mimeType, buffer)
     await dialog.waitFor()
     await dialog.getByText(name + ' · ', { exact: false }).waitFor()
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'detached' })
   }
-  assert.equal(covers.length, 2)
+  assert.equal(await framer.count(), 0)
+  assert.equal(covers.length, 3)
+  // 人物卡库's card menu (right click on the tile): 上传封面… right after 重命名, the same flow.
+  await page.getByRole('button', { name: '返回人物卡库', exact: true }).click()
+  await page.getByRole('button', { name: card.name, exact: true }).click({ button: 'right' })
+  const items = await page.getByRole('menuitem').allInnerTexts()
+  assert.equal(items[items.indexOf('重命名') + 1], '上传封面…')
+  await pick(() => page.getByRole('menuitem', { name: '上传封面…', exact: true }).click(), '横图.png', 'image/png', wide)
+  await ready()
+  await page.keyboard.press('Enter')
+  await framer.waitFor({ state: 'detached' })
+  await expectCovers(covers, 4)
+  assert.equal(covers[3].path, card.path)
+  assert.deepEqual(await pictureSize(page, covers[3].image), [150, 200])
   assert.deepEqual(errors, [])
 })
-test('人物卡文风参考在剧本下方，默认无参考，可选小说或沿用全局默认', async t => {
+async function expectCovers(covers, count) {
+  for (let i = 0; i < 50 && covers.length < count; i++) await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(covers.length, count)
+}test('人物卡文风参考在剧本下方，默认无参考，可选小说或沿用全局默认', async t => {
   const card = { path: 'cards/example.json', name: '示例角色', tags: [] }
   const script = { path: 'materials/剧本.txt', title: '剧本.txt', chunkCount: 8 }
   const novel = { path: 'materials/小说.txt', title: '小说.txt', boundCards: [{ path: 'cards/other.json' }] }
@@ -291,4 +444,152 @@ test('人物卡文风参考在剧本下方，默认无参考，可选小说或�
   await noneMenu.waitFor()
   assert.deepEqual(writes.at(-1), { cardPath: card.path, source: '' })
   assert.equal(await scriptMenu.count(), 1)
+})
+
+test('人物卡保存未完成时切换到另一张卡，迟到响应不会覆盖当前页面或错位重命名目标', async t => {
+  const alice = { path: 'cards/Alice.json', name: 'Alice', first_mes: 'Hello from Alice', alternate_greetings: [], tags: [] }
+  const bob = { path: 'cards/Bob.json', name: 'Bob', first_mes: 'Hello from Bob', alternate_greetings: [], tags: [] }
+  let resolveAliceSave
+  const aliceSaveGate = new Promise(resolve => { resolveAliceSave = resolve })
+  let aliceSaveSeen
+  const aliceSaveWait = new Promise(resolve => { aliceSaveSeen = resolve })
+  const requests = []
+  const errors = []
+
+  const browser = await chromium.launch(browserOptions)
+  t.after(() => browser.close())
+  const page = await browser.newPage({ locale: 'zh-CN' })
+  page.setDefaultTimeout(5000)
+  page.on('pageerror', error => errors.push(error.message))
+
+  await page.route('http://tavern.test/**', async route => {
+    const method = new URL(route.request().url()).pathname.split('/').at(-1)
+    if (!method) return route.fulfill({ contentType: 'text/html', body: '<main></main>' })
+    const args = route.request().postDataJSON() || {}
+    requests.push({ method, args })
+    if (method === 'listCards') return route.fulfill({ json: { ok: true, cards: [alice, bob] } })
+    if (method === 'getCard') {
+      const target = args.path === alice.path ? alice : bob
+      return route.fulfill({ json: { ok: true, card: target } })
+    }
+    if (method === 'updateCard') {
+      if (args.path === alice.path) {
+        aliceSaveSeen()
+        await aliceSaveGate
+        return route.fulfill({ json: { ok: true, card: { ...alice, ...args.patch } } })
+      }
+      return route.fulfill({ json: { ok: true, card: { ...bob, ...args.patch } } })
+    }
+    if (method === 'organizeCards') {
+      return route.fulfill({ json: { ok: true, groups: [] } })
+    }
+    return route.fulfill({ json: { ok: true } })
+  })
+
+  await openCardDetail(page, alice.path)
+  await page.locator('.dsh-card-detail .dsh-card-name').filter({ hasText: 'Alice' }).waitFor()
+  await page.locator('.dsh-card-fold-head', { hasText: '开场白' }).click()
+  await page.getByRole('button', { name: '编辑开场白', exact: true }).click()
+  const greetingInput = page.locator('.dsh-card-fold-body textarea')
+  await greetingInput.fill('Alice edited')
+  await greetingInput.blur()
+  await aliceSaveWait
+
+  // 立即返回列表并切换到 Bob
+  await page.getByRole('button', { name: '返回人物卡库', exact: true }).click()
+  await page.getByRole('button', { name: 'Bob', exact: true }).click()
+  await page.locator('.dsh-card-detail .dsh-card-name').filter({ hasText: 'Bob' }).waitFor()
+
+  // 放行 Alice 的迟到保存响应：页面应仍显示 Bob，重命名应针对 Bob
+  resolveAliceSave()
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(await page.locator('.dsh-card-detail .dsh-card-name-text').innerText(), 'Bob')
+
+  await page.locator('.dsh-card-fold-head', { hasText: '开场白' }).click()
+  assert.equal(await page.locator('.dsh-card-fold-text').innerText(), 'Hello from Bob')
+
+  await page.getByRole('button', { name: '重命名', exact: true }).click()
+  const renameDialog = page.getByRole('dialog', { name: '重命名人物卡', exact: true })
+  const renameInput = renameDialog.getByRole('textbox')
+  assert.equal(await renameInput.inputValue(), 'Bob')
+  await renameInput.fill('Bob Renamed')
+  const renamed = page.waitForResponse(resp => resp.url().endsWith('/organizeCards'))
+  await renameInput.press('Enter')
+  await renamed
+  const orgCall = requests.find(r => r.method === 'organizeCards')
+  assert.deepEqual(orgCall.args.paths, [bob.path])
+  assert.equal(orgCall.args.displayName, 'Bob Renamed')
+  assert.deepEqual(errors, [])
+})
+
+for (const reopen of [false, true]) test(reopen ? '保存期间退出并重开同一人物卡，读取和后续编辑等待上次写入' : '快速连续编辑两条备选开场白不会丢失前一次修改', async t => {
+  let stored = { path: 'cards/multi.json', name: '多开场白', first_mes: 'Main', alternate_greetings: ['Hi', 'Hello'], tags: [] }
+  let releaseFirst
+  const firstGate = new Promise(resolve => { releaseFirst = resolve })
+  let signalFirstSeen
+  const firstSeen = new Promise(resolve => { signalFirstSeen = resolve })
+  const updatePayloads = []
+  const errors = []
+
+  const browser = await chromium.launch(browserOptions)
+  t.after(() => browser.close())
+  const page = await browser.newPage({ locale: 'zh-CN' })
+  page.setDefaultTimeout(5000)
+  page.on('pageerror', error => errors.push(error.message))
+
+  await page.route('http://tavern.test/**', async route => {
+    const method = new URL(route.request().url()).pathname.split('/').at(-1)
+    if (!method) return route.fulfill({ contentType: 'text/html', body: '<main></main>' })
+    const args = route.request().postDataJSON() || {}
+    if (method === 'listCards') return route.fulfill({ json: { ok: true, cards: [stored] } })
+    if (method === 'getCard') return route.fulfill({ json: { ok: true, card: stored } })
+    if (method === 'updateCard') {
+      updatePayloads.push(args.patch.alternate_greetings)
+      if (updatePayloads.length === 1) {
+        signalFirstSeen()
+        await firstGate
+      }
+      stored = { ...stored, ...args.patch }
+      return route.fulfill({ json: { ok: true, card: stored } })
+    }
+    return route.fulfill({ json: { ok: true } })
+  })
+
+  await openCardDetail(page, stored.path)
+  await page.locator('.dsh-card-fold-head', { hasText: '备选 1' }).click()
+  await page.locator('.dsh-card-fold-head', { hasText: '备选 2' }).click()
+
+  // 编辑第一条并触发保存（保持第一条保存请求在途）
+  await page.getByRole('button', { name: '编辑备选 1', exact: true }).click()
+  const fold1 = page.locator('.dsh-card-fold').filter({ has: page.locator('.dsh-card-fold-label', { hasText: '备选 1' }) })
+  await fold1.locator('textarea').fill('FIRST')
+  await fold1.locator('textarea').blur()
+  await firstSeen
+
+  if (reopen) {
+    await page.getByRole('button', { name: '返回人物卡库', exact: true }).click()
+    await page.getByRole('button', { name: stored.name, exact: true }).click()
+    await page.getByRole('button', { name: '← 返回人物卡库', exact: true }).waitFor()
+    const read = page.waitForResponse(resp => resp.url().endsWith('/getCard'))
+    releaseFirst()
+    assert.deepEqual((await (await read).json()).card.alternate_greetings, ['FIRST', 'Hello'])
+    for (const label of ['备选 1', '备选 2']) await page.locator('.dsh-card-fold-head', { hasText: label }).click()
+  }
+
+  await page.getByRole('button', { name: '编辑备选 2', exact: true }).click()
+  const fold2 = page.locator('.dsh-card-fold').filter({ has: page.locator('.dsh-card-fold-label', { hasText: '备选 2' }) })
+  await fold2.locator('textarea').fill('SECOND')
+  const secondDone = page.waitForResponse(resp => resp.url().endsWith('/updateCard') && updatePayloads.length >= 2)
+  await fold2.locator('textarea').blur()
+
+  // 放行第一条保存，等待两条保存均完成
+  if (!reopen) releaseFirst()
+  await secondDone
+  await fold2.locator('.dsh-card-fold-text', { hasText: 'SECOND' }).waitFor()
+
+  assert.deepEqual(updatePayloads, [['FIRST', 'Hello'], ['FIRST', 'SECOND']])
+  assert.deepEqual(stored.alternate_greetings, ['FIRST', 'SECOND'])
+  assert.equal(await fold1.locator('.dsh-card-fold-text').innerText(), 'FIRST')
+  assert.equal(await fold2.locator('.dsh-card-fold-text').innerText(), 'SECOND')
+  assert.deepEqual(errors, [])
 })

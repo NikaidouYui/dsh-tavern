@@ -3,29 +3,38 @@ import { randomUUID } from 'node:crypto'
 import { readInstallerFailure, recordUpdateDiagnostic, readUpdateDiagnostics } from '../../bin/update-diagnostics.mjs'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
 import { createUpdateState } from '../../bin/update-state.mjs'
-import { verifyInstallationProcessesStopped } from '../../bin/installation-process.mjs'
+import { recoverAbandonedInstallation } from '../../bin/installation-process.mjs'
 import { readInstallationReceipt } from '../../bin/installation-receipt.mjs'
 import { findStandaloneDesktopService } from '../../bin/desktop-update-preflight.mjs'
 import installationState from '../../bin/installation-state.cjs'
 import desktopRuntime from '../../bin/official-desktop-runtime.cjs'
-import { applySystemProxy, describeProxy, withoutAppliedSystemProxy } from '../../bin/system-proxy.mjs'
+import downloadModule from '../../bin/download.cjs'
+import { appDependencyFingerprint, appDependencyFingerprintFromEntries } from '../../bin/dependency-fingerprint.mjs'
+import { applySystemProxy, describeProxy, refreshSystemProxy, withoutAppliedSystemProxy } from '../../bin/system-proxy.mjs'
+import { classifyDshVersion, compareDshVersions, dshRangeLabel, readHostCompatibility } from './domain/host-compatibility.js'
+
+const { inspectOfflineArchive, compareVersions, normalizeUpdateSource, distPointerUrl, fetchDistPointer, pinnedManifestUrls } = downloadModule
 
 const STATUS_FILE = 'update-status.json'
+const UPDATE_CONFIG_FILE = 'update-config.json'
+const CHECKED_MANIFEST_FILE = 'checked-manifest.json'
 const RELEASE_FILE = '.dsh-tavern-release.json'
+const UPDATE_SOURCES = new Set(['auto', 'github', 'cdn'])
 const RUNNING_TIMEOUT_MS = 15 * 60 * 1000
-// Matches the installation lock's stale-idle limit.
+// Present stalled progress separately from proof that the installation stopped.
 const ORPHAN_RECORD_MS = 60 * 60 * 1000
 const COMPARE_URL = 'https://api.github.com/repos/NikaidouYui/dsh-tavern/compare'
 const execFileAsync = promisify(execFile)
 const UPDATE_CHECK_POLICY = 6
 const BUSY_PHASES = new Set(['running', 'cancelling', 'blocked'])
 const CDN_METADATA_URL = 'https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json'
+const JSDELIVR_HOSTS = ['cdn.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net']
 const GITHUB_MANIFEST_URL = 'https://raw.githubusercontent.com/NikaidouYui/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json'
 const RUNTIME_FILES = new Set(['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.patch.yml', 'install.ps1', 'install.sh'])
 const RUNTIME_DIRECTORIES = ['android/', 'bin/', 'config/', 'presets/', 'tavern-plugin/', 'patches/']
@@ -57,7 +66,11 @@ function runtimePath(value) {
 
 async function compareCdnRuntime(sourceRoot, metadata) {
   if (!/^[0-9a-f]{40}$/i.test(String(metadata?.revision || ''))) throw new Error('jsDelivr 运行清单缺少有效提交号')
-  const files = Array.isArray(metadata?.files) ? metadata.files.map((file) => ({ path: runtimePath(file?.path), hash: String(file?.sha256 || '').toLowerCase() })).filter((file) => file.path && /^[0-9a-f]{64}$/.test(file.hash)) : []
+  const files = Array.isArray(metadata?.files) ? metadata.files.map((file) => ({
+    path: runtimePath(file?.path),
+    hash: String(file?.sha256 || '').toLowerCase(),
+    size: Number.isSafeInteger(file?.size) && file.size >= 0 ? file.size : null,
+  })).filter((file) => file.path && /^[0-9a-f]{64}$/.test(file.hash)) : []
   if (files.length === 0) throw new Error('jsDelivr 未返回运行文件清单')
   files.sort((left, right) => left.path.localeCompare(right.path))
   let matches = true
@@ -66,13 +79,17 @@ async function compareCdnRuntime(sourceRoot, metadata) {
   // Only the boolean is consumed; the first differing batch decides it.
   for (let offset = 0; matches && offset < files.length; offset += RUNTIME_COMPARE_BATCH_SIZE) {
     const batch = files.slice(offset, offset + RUNTIME_COMPARE_BATCH_SIZE)
-    const localHashes = await Promise.all(batch.map(async file => {
-      try { return createHash('sha256').update(await readFile(path.join(sourceRoot, ...file.path.split('/')))).digest('hex') } catch (error) {
+    const localMatches = await Promise.all(batch.map(async file => {
+      const target = path.join(sourceRoot, ...file.path.split('/'))
+      try {
+        if (file.size !== null && (await stat(target)).size !== file.size) return false
+        return createHash('sha256').update(await readFile(target)).digest('hex') === file.hash
+      } catch (error) {
         if (error?.code !== 'ENOENT') throw error
-        return ''
+        return false
       }
     }))
-    if (batch.some((file, index) => localHashes[index] !== file.hash)) matches = false
+    if (localMatches.some(ok => !ok)) matches = false
   }
   const version = String(metadata?.version || '')
   const releaseSequence = Number(metadata?.releaseSequence)
@@ -229,19 +246,69 @@ export function createApplicationUpdater(options) {
       throw error
     }
   }
-  const fetchGithubManifest = options.fetchGithubManifest || async function () {
+  const updateConfigPath = path.join(dataRoot, UPDATE_CONFIG_FILE)
+  function readConfiguredUpdateSource() {
+    try {
+      const saved = JSON.parse(readFileSync(updateConfigPath, 'utf8'))
+      const value = String(saved?.updateSource || '').trim().toLowerCase()
+      if (UPDATE_SOURCES.has(value)) return value
+    } catch {}
+    return ''
+  }
+  function resolveUpdateSource(override) {
+    const explicit = String(override || '').trim().toLowerCase()
+    if (UPDATE_SOURCES.has(explicit)) return explicit
+    const configured = readConfiguredUpdateSource()
+    if (configured) return configured
+    return normalizeUpdateSource(options.updateSource ?? process.env.DSH_TAVERN_UPDATE_SOURCE)
+  }
+  function persistUpdateSource(source) {
+    const normalized = String(source || '').trim().toLowerCase()
+    if (!UPDATE_SOURCES.has(normalized)) throw new Error(`不支持的更新源：${source}（可选：auto、github、cdn）`)
+    mkdirSync(dataRoot, { recursive: true })
+    const temporary = `${updateConfigPath}.${process.pid}.${randomUUID()}.tmp`
+    writeFileSync(temporary, `${JSON.stringify({ updateSource: normalized }, null, 2)}\n`, { mode: 0o600 })
+    renameSync(temporary, updateConfigPath)
+    return normalized
+  }
+  const customManifestFetchers = Boolean(options.fetchGithubManifest || options.fetchCdnMetadata || options.githubMetadataUrl || options.cdnMetadataUrl || process.env.DSH_TAVERN_GITHUB_METADATA_URL || process.env.DSH_TAVERN_CDN_METADATA_URL)
+  const fetchGithubManifest = options.fetchGithubManifest || async function (signal) {
+    const timeout = AbortSignal.timeout(8000)
     const response = await diagnosticFetch(options.githubMetadataUrl || process.env.DSH_TAVERN_GITHUB_METADATA_URL || GITHUB_MANIFEST_URL, {
-      cache: 'no-store', signal: AbortSignal.timeout(8000),
+      cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     }, 8000)
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     return response.json()
   }
-  const fetchCdnMetadata = options.fetchCdnMetadata || async function () {
-    const response = await diagnosticFetch(options.cdnMetadataUrl || process.env.DSH_TAVERN_CDN_METADATA_URL || CDN_METADATA_URL, {
-      cache: 'no-store', signal: AbortSignal.timeout(8000),
-    }, 8000)
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    return response.json()
+  const fetchCdnMetadata = options.fetchCdnMetadata || async function (signal) {
+    const primary = options.cdnMetadataUrl || process.env.DSH_TAVERN_CDN_METADATA_URL || CDN_METADATA_URL
+    let urls = [primary]
+    let usedPointer = false
+    try {
+      const parsed = new URL(primary)
+      if (!options.cdnMetadataUrl && !process.env.DSH_TAVERN_CDN_METADATA_URL && parsed.hostname === JSDELIVR_HOSTS[0]) {
+        const pointerEndpoint = options.distPointerUrl !== undefined ? options.distPointerUrl : distPointerUrl(primary)
+        const pointer = pointerEndpoint ? await fetchDistPointer(pointerEndpoint, { fetch: (u, init) => diagnosticFetch(u, init, 2500), signal, timeoutMs: 2500 }) : null
+        const pinned = pointer?.distCommit ? pinnedManifestUrls(primary, pointer.distCommit) : []
+        if (pinned.length) usedPointer = true
+        const branchNodes = JSDELIVR_HOSTS.map(host => { const each = new URL(parsed); each.hostname = host; return each.href })
+        urls = [...pinned, ...branchNodes]
+      }
+    } catch {}
+    const results = await Promise.allSettled(urls.map(async url => {
+      const timeout = AbortSignal.timeout(8000)
+      const response = await diagnosticFetch(url, {
+        cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      }, 8000)
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const json = await response.json()
+      if (!/^[0-9a-f]{40}$/i.test(String(json?.revision || ''))) throw new Error('jsDelivr 运行清单缺少有效提交号')
+      return { json, pinned: usedPointer && !url.includes('@runtime-archive-') }
+    }))
+    const valid = results.filter(item => item.status === 'fulfilled').map(item => item.value)
+    if (!valid.length) throw results[0]?.reason || new Error('jsDelivr 请求失败')
+    const best = valid.reduce((newest, item) => (Number(item.json?.releaseSequence) || 0) > (Number(newest.json?.releaseSequence) || 0) ? item : newest)
+    return Object.assign(best.json, best.pinned ? { __pinnedPointer: true } : {})
   }
   const compareCommits = options.compareCommits || async function (current, latest) {
     for (const root of [sourceRoot, path.join(dshHome, 'source-cache', 'dsh-tavern.git')]) {
@@ -322,25 +389,119 @@ export function createApplicationUpdater(options) {
   }
 
   let checkedManifest
-  async function versions(identity) {
+  const checkedManifestPath = path.join(dataRoot, CHECKED_MANIFEST_FILE)
+  function persistCheckedManifest(manifest) {
+    checkedManifest = manifest
+    if (!manifest || !/^[0-9a-f]{40}$/i.test(String(manifest.revision || ''))) return
+    try {
+      mkdirSync(dataRoot, { recursive: true })
+      const temporary = `${checkedManifestPath}.${process.pid}.${randomUUID()}.tmp`
+      writeFileSync(temporary, JSON.stringify(manifest), { mode: 0o600 })
+      renameSync(temporary, checkedManifestPath)
+    } catch { /* best-effort cache; in-memory copy still works */ }
+  }
+  function loadCheckedManifest(expectedCommit) {
+    if (checkedManifest && checkedManifest.revision?.toLowerCase() === String(expectedCommit || '').toLowerCase()) return checkedManifest
+    try {
+      const saved = JSON.parse(readFileSync(checkedManifestPath, 'utf8'))
+      if (saved && saved.revision?.toLowerCase() === String(expectedCommit || '').toLowerCase() && Array.isArray(saved.files) && saved.files.length > 0) {
+        checkedManifest = saved
+        return saved
+      }
+    } catch {}
+    return null
+  }
+  async function versions(identity, updateSource = resolveUpdateSource()) {
     const { currentVersion, currentCommit } = identity
     if (currentVersion === 'unknown') throw new Error('无法确认当前构建，请手动重新安装')
     if (currentVersion === '') throw new Error('版本信息不完整')
-    async function publishedVersion(checkSource, fetchManifest) {
-      const manifest = await fetchManifest()
-      const compared = await compareCdnRuntime(sourceRoot, manifest)
+    async function evaluateManifest(checkSource, manifest) {
+      // Skip hashing all ~1,900 files a second time when localIdentity already verified
+      // the local runtime manifest and remote points to the exact same revision.
+      const alreadyVerifiedSame = Boolean(identity.currentReleaseSequence)
+        && /^[0-9a-f]{40}$/i.test(String(manifest?.revision || ''))
+        && String(manifest.revision).toLowerCase() === String(currentCommit || '').toLowerCase()
+        && Array.isArray(manifest?.files) && manifest.files.length > 0
+      const compared = alreadyVerifiedSame
+        ? {
+            matches: true,
+            revision: manifest.revision,
+            version: String(manifest?.version || ''),
+            releaseSequence: Number.isSafeInteger(Number(manifest?.releaseSequence)) && Number(manifest?.releaseSequence) > 0 ? Number(manifest.releaseSequence) : null,
+            fileCount: manifest.files.length,
+          }
+        : await compareCdnRuntime(sourceRoot, manifest)
       record('manifest.comparison', { ...identity, latestVersion: compared.version, latestCommit: compared.revision,
-        latestReleaseSequence: compared.releaseSequence, matches: compared.matches, checkSource })
+        latestReleaseSequence: compared.releaseSequence, matches: compared.matches, checkSource, updateSource })
       const updateAvailable = !compared.matches && await relationTo(identity, compared)
-      checkedManifest = manifest
-      return { currentVersion, latestVersion: compared.version || 'unknown', currentCommit, latestCommit: compared.revision, checkSource, updateAvailable }
+      const cleanManifest = manifest?.__pinnedPointer ? (({ __pinnedPointer, ...rest }) => rest)(manifest) : manifest
+      persistCheckedManifest(cleanManifest)
+      return {
+        currentVersion, latestVersion: compared.version || 'unknown', currentCommit, latestCommit: compared.revision,
+        ...(compared.releaseSequence ? { latestReleaseSequence: compared.releaseSequence } : {}),
+        checkSource, updateAvailable,
+      }
+    }
+    async function publishedVersion(checkSource, fetchManifest) {
+      return evaluateManifest(checkSource, await fetchManifest())
+    }
+    if (updateSource === 'github') {
+      try {
+        return await publishedVersion('github-manifest', () => stage('github.manifest', fetchGithubManifest))
+      } catch (githubError) {
+        throw new Error(`GitHub 直连核实失败（${sanitizeUpdateError(githubError?.message || githubError)}）。请检查网络或代理设置，或在更新源中切换为「自动」或「CDN 加速」。`)
+      }
+    }
+    if (updateSource === 'cdn') {
+      try {
+        const cdnManifest = await stage('cdn.manifest', fetchCdnMetadata)
+        const published = await evaluateManifest(cdnManifest?.__pinnedPointer ? 'jsdelivr-pinned' : 'jsdelivr', cdnManifest)
+        return cdnManifest?.__pinnedPointer
+          ? published
+          : { ...published, checkWarning: '已使用 jsDelivr 发布清单，可能有缓存延迟。' }
+      } catch (cdnError) {
+        throw new Error(`jsDelivr 运行清单检查失败（${sanitizeUpdateError(cdnError?.message || cdnError)}）。请检查网络或切换更新源。`)
+      }
+    }
+    if (!customManifestFetchers) {
+      // Query GitHub raw (short timeout) and all jsDelivr nodes concurrently so blocked
+      // networks never sit through an 8s serial timeout before falling back to CDN.
+      const cdnController = new AbortController()
+      const githubPromise = stage('github.manifest', async () => {
+        const response = await diagnosticFetch(GITHUB_MANIFEST_URL, { cache: 'no-store', signal: AbortSignal.timeout(4500) }, 4500)
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        return response.json()
+      })
+      const cdnPromise = stage('cdn.manifest', () => fetchCdnMetadata(cdnController.signal))
+      // Prevent unhandled rejection if GitHub wins and aborts the CDN request.
+      cdnPromise.catch(() => {})
+      let githubError
+      try {
+        const githubManifest = await githubPromise
+        cdnController.abort()
+        return await evaluateManifest('github-manifest', githubManifest)
+      } catch (error) {
+        githubError = error
+      }
+      try {
+        const cdnManifest = await cdnPromise
+        const published = await evaluateManifest(cdnManifest?.__pinnedPointer ? 'jsdelivr-pinned' : 'jsdelivr', cdnManifest)
+        return cdnManifest?.__pinnedPointer
+          ? published
+          : { ...published, checkWarning: '已使用 jsDelivr 发布清单，可能有缓存延迟。' }
+      } catch (cdnError) {
+        throw new Error('暂时无法确认已发布版本：GitHub 运行清单（' + sanitizeUpdateError(githubError?.message || githubError) + '）；jsDelivr 运行清单（' + sanitizeUpdateError(cdnError?.message || cdnError) + '）')
+      }
     }
     let githubError
     try { return await publishedVersion('github-manifest', () => stage('github.manifest', fetchGithubManifest)) }
     catch (error) { githubError = error }
     try {
-      const published = await publishedVersion('jsdelivr', () => stage('cdn.manifest', fetchCdnMetadata))
-      return { ...published, checkWarning: '已使用 jsDelivr 发布清单，可能有缓存延迟。' }
+      const cdnManifest = await stage('cdn.manifest', fetchCdnMetadata)
+      const published = await evaluateManifest(cdnManifest?.__pinnedPointer ? 'jsdelivr-pinned' : 'jsdelivr', cdnManifest)
+      return cdnManifest?.__pinnedPointer
+        ? published
+        : { ...published, checkWarning: '已使用 jsDelivr 发布清单，可能有缓存延迟。' }
     } catch (cdnError) {
       throw new Error('暂时无法确认已发布版本：GitHub 运行清单（' + sanitizeUpdateError(githubError?.message || githubError) + '）；jsDelivr 运行清单（' + sanitizeUpdateError(cdnError?.message || cdnError) + '）')
     }
@@ -363,22 +524,18 @@ export function createApplicationUpdater(options) {
     const saved = await statusState.read()
     const installHost = await host()
     const current = saved === undefined ? undefined : { ...saved, host: installHost }
-    let owner = installationState.readInstallation(dshHome)
-    const processDirectory = owner && path.join(owner.lockDir, 'processes')
-    const supervisedAndroid = installHost === 'android' && owner?.supervised && existsSync(path.join(processDirectory, 'supervisor.json'))
-    if (owner?.supervised && owner.pid > 0 && !isProcessAlive(owner.pid)) {
-      const proof = await verifyInstallationProcessesStopped(processDirectory, supervisedAndroid ? { orphanedSupervisorPid: owner.pid } : {})
-      if (proof.safe) {
-        try {
-          installationState.releaseStoppedInstallation({ dshHome, attemptId: owner.attemptId, generation: owner.generation, processesVerifiedStopped: true })
-        } catch (error) {
-          if (error.code === 'INSTALLATION_OWNERSHIP_LOST') return statusWithIdentity(identity)
-          throw error
+    const owner = installationState.readInstallation(dshHome)
+    if (owner) {
+      try {
+        if (await recoverAbandonedInstallation(dshHome, owner)) {
+          if (current?.phase === 'completed' && current.attemptId === owner.attemptId) return { ...current, ...identity }
+          const interrupted = { phase: 'failed', attemptId: owner.attemptId, repairRequired: true, repairSince: now(), host: installHost, failedAt: now(), error: '更新已中断，已确认安装执行链停止，可以修复安装。' }
+          await writeStatus(interrupted, { expectedAttemptId: current?.attemptId })
+          return { ...interrupted, ...identity }
         }
-        if (current?.phase === 'completed' && current.attemptId === owner.attemptId) return { ...current, ...identity }
-        const interrupted = { phase: 'failed', attemptId: owner.attemptId, repairRequired: true, repairSince: now(), host: installHost, failedAt: now(), error: '更新已中断，已确认安装执行链停止，可以修复安装。' }
-        await writeStatus(interrupted, { expectedAttemptId: current?.attemptId })
-        return { ...interrupted, ...identity }
+      } catch (error) {
+        if (error.code === 'INSTALLATION_OWNERSHIP_LOST') return statusWithIdentity(identity)
+        if (!['INSTALLATION_UNSAFE', 'INSTALLATION_BUSY', 'INSTALLATION_STATE_BUSY'].includes(error.code)) throw error
       }
     }
     // Status must apply the same stale-lock rule as a new install would; otherwise a
@@ -386,14 +543,12 @@ export function createApplicationUpdater(options) {
     // A reservation is never adopted when the launched updater dies before its first
     // line of Tavern code; nothing inside it can report that, so say it here.
     const notAdopted = owner?.state === 'reserved' && owner.launcherPid > 1
-    // A supervised Android registry can contain live process groups whose leaders
-    // have exited. Preserve the lock while process-group verification is pending.
-    if (owner && !supervisedAndroid && installationState.reclaimStaleInstallation(dshHome, owner)) {
+    if (owner && installationState.reclaimStaleInstallation(dshHome, owner)) {
       if (current?.phase === 'completed' && current.attemptId === owner.attemptId) return { ...current, ...identity }
       if (notAdopted) record('updater.notadopted', { attemptId: owner.attemptId, launcherPid: owner.launcherPid, reservedForMs: now() - (Number(owner.startedAt) || now()) })
       const interrupted = { phase: 'failed', attemptId: owner.attemptId, repairRequired: true, repairSince: now(), host: await host(), failedAt: now(),
         error: notAdopted ? '更新进程启动后没有开始安装就退出了，已解除安装锁。可以重试；仍失败时请从外部终端运行安装命令。'
-          : '上次更新已中断（安装进程均已退出或超过 1 小时无进展），已解除安装锁，可以修复安装。' }
+          : '上次更新已中断，已解除残留安装锁，可以修复安装。' }
       await writeStatus(interrupted, { expectedAttemptId: current?.attemptId })
       return { ...interrupted, ...identity }
     }
@@ -488,30 +643,54 @@ export function createApplicationUpdater(options) {
     return { phase: 'idle', host: await host(), ...identity }
   }
 
-  async function status() {
-    return await statusWithIdentity(await localIdentity())
+  async function isGitCheckout(installHost) {
+    return installHost !== 'android' && await stat(path.join(sourceRoot, '.git')).then(() => true, () => false)
+  }
+  function gitCheckoutReason() {
+    return `此酒馆从 Git 仓库运行（${sourceRoot}），应用内更新不会更新它。请在仓库里用 git pull 更新，然后重新启动酒馆。`
   }
 
-  async function check() {
+  async function withGitCheckout(result) {
+    if (await isGitCheckout(result.host)) {
+      return { ...result, gitCheckout: true, inAppUpdateBlockedReason: gitCheckoutReason() }
+    }
+    return result
+  }
+
+  async function status() {
+    const result = await statusWithIdentity(await localIdentity())
+    return withGitCheckout({ ...result, updateSource: resolveUpdateSource() })
+  }
+
+  async function setUpdateSource(source) {
+    persistUpdateSource(source)
+    return await status()
+  }
+
+  async function check(checkOptions = {}) {
+    const refreshedProxy = refreshSystemProxy()
+    if (refreshedProxy?.source) record('proxy', { source: refreshedProxy.source, summary: refreshedProxy.summary ? refreshedProxy.summary.replace(/\/\/.*@/, '//') : undefined, note: describeProxy(refreshedProxy) })
     const identity = await localIdentity(true)
     record('identity', identity)
     const current = await statusWithIdentity(identity)
-    if (identity.pluginManaged) return current
+    const updateSource = resolveUpdateSource(checkOptions?.source)
+    if (identity.pluginManaged) return { ...current, updateSource }
     if (BUSY_PHASES.has(current.phase)) {
       throw new Error('更新正在进行，暂时无法重新检查')
     }
     const installHost = await host()
     let version
     try {
-      version = await versions(identity)
+      version = await versions(identity, updateSource)
     } catch (error) {
       const failed = {
         phase: 'check-failed', host: installHost, checkedAt: now(),
         ...(current.repairRequired ? { repairRequired: true, repairSince: current.repairSince || current.failedAt, attemptId: current.attemptId } : {}),
         currentVersion: current.currentVersion, currentCommit: current.currentCommit,
         error: `无法检查更新：${sanitizeUpdateError(error?.message || error)}`,
+        updateSource,
       }
-      return await writeStatus(failed, { expectedAttemptId: current.attemptId })
+      return withGitCheckout(await writeStatus(failed, { expectedAttemptId: current.attemptId }))
     }
     const checked = {
       checkPolicy: UPDATE_CHECK_POLICY,
@@ -521,12 +700,16 @@ export function createApplicationUpdater(options) {
       host: installHost, checkedAt: now(),
       currentVersion: version.currentVersion, latestVersion: version.latestVersion,
       currentCommit: version.currentCommit, latestCommit: version.latestCommit,
+      ...(version.latestReleaseSequence ? { latestReleaseSequence: version.latestReleaseSequence } : {}),
       checkSource: version.checkSource, checkWarning: version.checkWarning,
+      updateSource,
     }
-    return await writeStatus(checked, { expectedAttemptId: current.attemptId })
+    return withGitCheckout(await writeStatus(checked, { expectedAttemptId: current.attemptId }))
   }
 
-  async function start() {
+  async function start(startOptions = {}) {
+    const refreshedProxy = refreshSystemProxy()
+    if (refreshedProxy?.source) record('proxy', { source: refreshedProxy.source, summary: refreshedProxy.summary ? refreshedProxy.summary.replace(/\/\/.*@/, '//') : undefined, note: describeProxy(refreshedProxy) })
     const currentIdentity = await localIdentity()
     if (currentIdentity.pluginManaged) {
       throw new Error('请返回日常 Profile，通过酒馆启动器更新。')
@@ -558,6 +741,7 @@ export function createApplicationUpdater(options) {
       && current.checkPolicy === UPDATE_CHECK_POLICY
       && current.checkedForCommit === identity.currentCommit
       && /^[0-9a-f]{40}$/i.test(String(current.latestCommit || ''))
+    const updateSource = resolveUpdateSource(startOptions?.source)
     if (reuseCheck) {
       // Install the exact build shown beside the confirmation. Its age does not
       // weaken the identity check; a changed local commit still revalidates.
@@ -566,6 +750,7 @@ export function createApplicationUpdater(options) {
         latestVersion: String(current.latestVersion || 'unknown'),
         currentCommit: identity.currentCommit,
         latestCommit: current.latestCommit,
+        ...(Number.isSafeInteger(Number(current.latestReleaseSequence)) && Number(current.latestReleaseSequence) > 0 ? { latestReleaseSequence: Number(current.latestReleaseSequence) } : {}),
         updateAvailable: current.phase === 'update-available',
         checkSource: current.checkSource,
         checkWarning: current.checkWarning,
@@ -573,9 +758,9 @@ export function createApplicationUpdater(options) {
       record('check.reused', { checkedAt: current.checkedAt, latestCommit: current.latestCommit })
     } else {
       try {
-        version = await versions(identity)
+        version = await versions(identity, updateSource)
       } catch (error) {
-        const failed = { phase: 'failed', ...(current.repairRequired ? { repairRequired: true, repairSince: current.repairSince || current.failedAt, attemptId: current.attemptId } : {}), host: installHost, failedAt: now(), error: `无法检查最新版，尚未开始下载：${sanitizeUpdateError(error?.message || error)}` }
+        const failed = { phase: 'failed', ...(current.repairRequired ? { repairRequired: true, repairSince: current.repairSince || current.failedAt, attemptId: current.attemptId } : {}), host: installHost, failedAt: now(), error: `无法检查最新版，尚未开始下载：${sanitizeUpdateError(error?.message || error)}`, updateSource }
         await writeStatus(failed, { expectedAttemptId: current.attemptId })
         throw new Error(failed.error)
       }
@@ -616,8 +801,9 @@ export function createApplicationUpdater(options) {
       }),
     }
     try {
-      if (installHost !== 'android' && checkedManifest && checkedManifest.revision === version.latestCommit) {
-        lease.withOwnership(() => writeFileSync(path.join(lease.lockDir, 'runtime-manifest.json'), JSON.stringify(checkedManifest), { flag: 'wx', mode: 0o600 }))
+      const manifestToPin = installHost !== 'android' ? loadCheckedManifest(version.latestCommit) : null
+      if (manifestToPin) {
+        lease.withOwnership(() => writeFileSync(path.join(lease.lockDir, 'runtime-manifest.json'), JSON.stringify(manifestToPin), { flag: 'wx', mode: 0o600 }))
       }
       await writeStatus(running, { attemptId })
     } catch (error) {
@@ -647,6 +833,7 @@ export function createApplicationUpdater(options) {
           '--delay=800',
           ...(desktopPids.length === 2 ? ['--desktop-pids', desktopPids.join(',')] : []),
           ...(version.latestCommit ? ['--target-commit', version.latestCommit] : []),
+          ...(updateSource !== 'auto' ? ['--source', updateSource] : []),
         ]
     const args = platform === 'win32' && !gitSelfUpdate
       ? [path.join(sourceRoot, 'bin', 'dsh-tavern-update-helper.mjs'), execPath, ...updaterArgs]
@@ -679,11 +866,15 @@ export function createApplicationUpdater(options) {
           ? {
               ...launchEnvironment, ...gitSelfUpdateEnv, DSH_HOME: dshHome, ...(installHost === 'cli' ? { DSH_TAVERN_CLI_HOME: dshHome } : {}),
               ...(hostDependencyAnchor ? { DSH_TAVERN_HOST_DEPENDENCY_ANCHOR: hostDependencyAnchor } : {}),
+              ...(version.latestReleaseSequence ? { DSH_TAVERN_MIN_RELEASE_SEQUENCE: String(version.latestReleaseSequence) } : {}),
+              DSH_TAVERN_UPDATE_SOURCE: updateSource,
               ELECTRON_RUN_AS_NODE: '1',
             }
           : {
               ...launchEnvironment, ...gitSelfUpdateEnv, DSH_HOME: dshHome, ...(installHost === 'cli' ? { DSH_TAVERN_CLI_HOME: dshHome } : {}),
               ...(hostDependencyAnchor ? { DSH_TAVERN_HOST_DEPENDENCY_ANCHOR: hostDependencyAnchor } : {}),
+              ...(version.latestReleaseSequence ? { DSH_TAVERN_MIN_RELEASE_SEQUENCE: String(version.latestReleaseSequence) } : {}),
+              DSH_TAVERN_UPDATE_SOURCE: updateSource,
             },
       })
       let launcherPid = Number(child.pid)
@@ -712,11 +903,11 @@ export function createApplicationUpdater(options) {
         running.pid = childPid
         await writeStatus(value => ({ ...value, pid: childPid }), { attemptId, expectedAttemptId: attemptId, onlyIf: value => value?.phase === 'running' && !value?.supervisorReady })
       }
-      // An updater that dies before adopting the reservation otherwise leaves a pid:0
-      // lock that only the 1-hour idle limit clears; with its PID, status reclaims it.
+      // Record the updater PID so status can recover an unadopted reservation
+      // as soon as the launcher is known to have exited.
       record('updater.launched', { launcherPid, execPath, electronNode: Boolean(process.versions.electron) })
       if (Number.isSafeInteger(launcherPid) && launcherPid > 1) {
-        // Already adopted, or the lock is momentarily busy: the idle limit still applies.
+        // Adoption may have rotated the reservation's generation already.
         try { lease.update({ launcherPid }) } catch {}
       }
     } catch (error) {
@@ -728,6 +919,201 @@ export function createApplicationUpdater(options) {
       }
       // WMI may have created the updater even when its helper lost the reply.
       // Keep the reservation fenced on ambiguous launch failures.
+      const blocked = { ...running, phase: 'blocked', error: String(error?.message || error), repairRequired: true, repairSince: now() }
+      const owner = installationState.readInstallation(dshHome)
+      if (owner?.attemptId !== attemptId || owner.generation !== reservationGeneration) return await status()
+      lease.update({ unsafeToRetry: true, state: 'blocked' })
+      await writeStatus(blocked, { attemptId, expectedAttemptId: attemptId })
+      throw error
+    }
+    return await status()
+  }
+
+  async function inspectOffline(archivePath) {
+    if (!archivePath || typeof archivePath !== 'string') throw new Error('缺少离线安装包文件路径')
+    const info = await inspectOfflineArchive(archivePath)
+    const identity = await localIdentity(true)
+    const installHost = await host()
+    let relation = 'unknown'
+    if (identity.currentCommit && identity.currentCommit.toLowerCase() === info.revision.toLowerCase()) {
+      relation = 'reinstall'
+    } else if (info.releaseSequence && identity.currentReleaseSequence) {
+      relation = info.releaseSequence > identity.currentReleaseSequence ? 'upgrade'
+        : info.releaseSequence < identity.currentReleaseSequence ? 'downgrade' : 'reinstall'
+    } else if (identity.currentVersion && identity.currentVersion !== 'unknown') {
+      const cmp = compareVersions(info.version, identity.currentVersion)
+      relation = cmp > 0 ? 'upgrade' : cmp < 0 ? 'downgrade' : 'reinstall'
+    }
+    let compatible = true
+    let compatibilityReason = ''
+    if (info.compatibility) {
+      const policy = info.compatibility
+      const nodeVersion = String(options.nodeVersion || process.versions.node || '').replace(/^v/, '')
+      if (installHost === 'cli') {
+        const minNode = String(policy.minNodeVersion || '')
+        if (minNode && nodeVersion && compareDshVersions(nodeVersion, minNode) < 0) {
+          compatible = false
+          compatibilityReason = `该版本需要 Node.js ${minNode} 或更高版本，当前为 Node.js ${nodeVersion}。`
+        }
+      } else {
+        const currentDshVersion = String(options.currentDshVersion ?? readHostCompatibility().version ?? '')
+        if (currentDshVersion) {
+          const classified = classifyDshVersion(currentDshVersion, policy)
+          if (classified.status !== 'allowed') {
+            compatible = false
+            compatibilityReason = `${classified.reason}。该离线包支持的 DSH 版本：${dshRangeLabel(policy)}。`
+          }
+        }
+        const minNode = String(policy.minNodeVersion || '')
+        if (compatible && minNode && nodeVersion && compareDshVersions(nodeVersion, minNode) < 0) {
+          compatible = false
+          compatibilityReason = `该版本需要 Node.js ${minNode} 或更高版本，当前宿主为 Node.js ${nodeVersion}。`
+        }
+      }
+    }
+    const gitCheckout = await isGitCheckout(installHost)
+    if (compatible && gitCheckout) {
+      compatible = false
+      compatibilityReason = gitCheckoutReason()
+    }
+    const currentFp = appDependencyFingerprint(sourceRoot)
+    const nextFp = appDependencyFingerprintFromEntries(info.entries)
+    const depsChanged = !(currentFp && nextFp && currentFp === nextFp)
+    return {
+      version: info.version,
+      revision: info.revision,
+      releaseSequence: info.releaseSequence,
+      fileCount: info.fileCount,
+      currentVersion: identity.currentVersion,
+      currentCommit: identity.currentCommit,
+      relation,
+      compatible,
+      compatibilityReason,
+      ...(gitCheckout ? { gitCheckout: true } : {}),
+      depsChanged,
+      host: installHost,
+    }
+  }
+
+  async function startOffline(archivePath, { cleanupArchive = true } = {}) {
+    const currentIdentity = await localIdentity()
+    if (currentIdentity.pluginManaged) {
+      throw new Error('请返回日常 Profile，通过酒馆启动器更新。')
+    }
+    const installHost = await host()
+    if (installHost === 'next') throw new Error('请打开当前酒馆的「设置 → 酒馆启动器」导入离线包更新。')
+    if ((options.updateChannel ?? process.env.DSH_TAVERN_UPDATE_CHANNEL) === 'apk') {
+      throw new Error('安卓 APK 版请在启动页更新。')
+    }
+    if (await isGitCheckout(installHost)) {
+      throw new Error(gitCheckoutReason())
+    }
+    const identity = await localIdentity(true)
+    record('identity', identity)
+    const current = await statusWithIdentity(identity)
+    if (BUSY_PHASES.has(current.phase)) {
+      throw new Error('更新正在进行，请勿重复启动')
+    }
+    const inspected = await inspectOffline(archivePath)
+    if (!inspected.compatible) {
+      throw new Error(inspected.compatibilityReason || '当前宿主版本与该离线安装包不兼容，已停止升级。')
+    }
+    const desktopPids = installHost === 'desktop' ? (options.nativeDesktopPids ??
+      (process.versions.electron && typeof process.send === 'function' && process.ppid > 1
+        ? [process.pid, process.ppid] : [])) : []
+    const residual = platform === 'win32' && desktopPids.length === 2
+      ? await (options.findStandaloneDesktopService || findStandaloneDesktopService)({ dshHome, sourceRoot, executable: execPath })
+      : null
+    if (residual && !desktopPids.includes(residual.pid)) {
+      throw Object.assign(new Error(`独立酒馆后台（PID ${residual.pid}）仍在运行。请保存并等正在进行的请求结束，再在系统 PowerShell 运行 dsh-tavern stop --host desktop，然后重试更新。如果命令不可用，可以重启 Windows，再直接打开原生酒馆更新。`), { code: 'DSH_TAVERN_STANDALONE_RUNNING' })
+    }
+    const attemptId = randomUUID()
+    const lease = installationState.acquireInstallation({ dshHome, sourceRoot, statusFile: path.join(dataRoot, STATUS_FILE), attemptId, pid: 0, state: 'reserved' })
+    const reservationGeneration = lease.owner.generation
+    const running = {
+      phase: 'running', attemptId, host: installHost, startedAt: now(), cancellable: false,
+      currentVersion: identity.currentVersion, latestVersion: inspected.version,
+      currentCommit: identity.currentCommit, latestCommit: inspected.revision,
+      checkSource: 'offline-archive',
+    }
+    try {
+      await writeStatus(running, { attemptId })
+    } catch (error) {
+      lease.release()
+      throw error
+    }
+    const statusFile = path.join(dataRoot, STATUS_FILE)
+    const updaterArgs = [
+      path.join(sourceRoot, 'bin', 'dsh-tavern.mjs'),
+      'update',
+      '--host', installHost,
+      '--status-file', statusFile,
+      '--attempt-id', attemptId,
+      '--delay=800',
+      '--offline-archive', path.resolve(archivePath),
+      ...(cleanupArchive ? ['--cleanup-offline-archive'] : []),
+      ...(desktopPids.length === 2 ? ['--desktop-pids', desktopPids.join(',')] : []),
+      ...(inspected.revision ? ['--target-commit', inspected.revision] : []),
+    ]
+    const args = platform === 'win32'
+      ? [path.join(sourceRoot, 'bin', 'dsh-tavern-update-helper.mjs'), execPath, ...updaterArgs]
+      : updaterArgs
+    const launchEnvironment = withoutAppliedSystemProxy()
+    for (const key of Object.keys(launchEnvironment)) {
+      if (/^DSH_TAVERN_INSTALL_/i.test(key) || key === 'DSH_TAVERN_UPDATE_ATTEMPT') delete launchEnvironment[key]
+    }
+    let launchObserved = false
+    try {
+      const child = spawnProcess(execPath, args, {
+        cwd: dshHome,
+        detached: true,
+        windowsHide: true,
+        stdio: platform === 'win32' ? ['ignore', 'pipe', 'pipe'] : 'ignore',
+        env: process.versions.electron
+          ? {
+              ...launchEnvironment, DSH_HOME: dshHome, ...(installHost === 'cli' ? { DSH_TAVERN_CLI_HOME: dshHome } : {}),
+              ...(hostDependencyAnchor ? { DSH_TAVERN_HOST_DEPENDENCY_ANCHOR: hostDependencyAnchor } : {}),
+              ELECTRON_RUN_AS_NODE: '1',
+            }
+          : {
+              ...launchEnvironment, DSH_HOME: dshHome, ...(installHost === 'cli' ? { DSH_TAVERN_CLI_HOME: dshHome } : {}),
+              ...(hostDependencyAnchor ? { DSH_TAVERN_HOST_DEPENDENCY_ANCHOR: hostDependencyAnchor } : {}),
+            },
+      })
+      let launcherPid = Number(child.pid)
+      if (typeof child.once === 'function') {
+        await new Promise(function (resolve, reject) {
+          child.once('spawn', () => { launchObserved = true })
+          if (platform === 'win32') {
+            let launchError = '', launchOutput = ''
+            child.stdout?.on('data', chunk => { launchOutput = (launchOutput + chunk.toString('utf8')).slice(-200) })
+            child.stderr?.on('data', chunk => { launchError = (launchError + chunk.toString('utf8')).slice(-6000) })
+            child.once('close', code => {
+              launcherPid = Number(launchOutput.trim())
+              code === 0 ? resolve() : reject(new Error(sanitizeUpdateError(launchError.trim() || `Windows 更新器启动失败（退出码 ${code}）`)))
+            })
+          } else child.once('spawn', resolve)
+          child.once('error', reject)
+        })
+      }
+      launchObserved = true
+      child.unref()
+      const childPid = Number(child.pid)
+      if (platform !== 'win32' && Number.isInteger(childPid) && childPid > 0) {
+        running.pid = childPid
+        await writeStatus(value => ({ ...value, pid: childPid }), { attemptId, expectedAttemptId: attemptId, onlyIf: value => value?.phase === 'running' && !value?.supervisorReady })
+      }
+      record('updater.launched', { launcherPid, execPath, electronNode: Boolean(process.versions.electron), offline: true })
+      if (Number.isSafeInteger(launcherPid) && launcherPid > 1) {
+        try { lease.update({ launcherPid }) } catch {}
+      }
+    } catch (error) {
+      if (!launchObserved) {
+        const failed = { ...running, phase: 'failed', error: String(error?.message || error) }
+        await writeStatus(failed, { attemptId, expectedAttemptId: attemptId })
+        lease.release()
+        throw error
+      }
       const blocked = { ...running, phase: 'blocked', error: String(error?.message || error), repairRequired: true, repairSince: now() }
       const owner = installationState.readInstallation(dshHome)
       if (owner?.attemptId !== attemptId || owner.generation !== reservationGeneration) return await status()
@@ -750,16 +1136,25 @@ export function createApplicationUpdater(options) {
   // otherwise both read idle before either persists its running status.
   let actionInFlight = false
   function traced(action, operation) {
-    return async () => {
+    return async (...args) => {
       if (actionInFlight) throw new Error('检查或更新正在进行，请稍后重试')
       actionInFlight = true
       try {
         return await diagnosticContext.run(randomUUID(), () => stage(action, async () => {
           record('environment', { platform, arch: process.arch, nodeVersion: process.version, host: await host() })
-          return operation()
+          return operation(...args)
         }))
       } finally { actionInFlight = false }
     }
   }
-  return { check: traced('check', check), start: traced('start', start), cancel: traced('cancel', cancel), status, diagnostics: () => readUpdateDiagnostics(dataRoot) }
+  return {
+    check: traced('check', check),
+    start: traced('start', start),
+    setUpdateSource,
+    inspectOffline,
+    startOffline: traced('startOffline', startOffline),
+    cancel: traced('cancel', cancel),
+    status,
+    diagnostics: () => readUpdateDiagnostics(dataRoot),
+  }
 }

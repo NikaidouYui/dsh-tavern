@@ -58,9 +58,114 @@
   disabled: true
 - id: skill-office
   disabled: true
+- id: office-kit
+  disabled: true
+# Tavern uses its own presets (`tavern` and `tavern-background`) and hides the preset
+# switcher; disable unused upstream presets and host/UI services to cut startup RAM.
+- id: preset-standard
+  disabled: true
+- id: preset-ptc
+  disabled: true
+- id: preset-minimal
+  disabled: true
+- id: preset-cordis
+  disabled: true
+- id: otel
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
+- id: client-hmr
+  disabled: true
+- id: schedule
+  disabled: true
+- id: ui-schedule
+  disabled: true
+- id: goal
+  disabled: true
+- id: goal-round-driver
+  disabled: true
+- id: ui-goal
+  disabled: true
+- id: ptc-runtime
+  disabled: true
+- id: ui-workflow-run
+  disabled: true
+- id: mcp-manager
+  disabled: true
+- id: mcp-resources
+  disabled: true
+- id: mcp-account
+  disabled: true
+- id: workspace-changes
+  disabled: true
+- id: ui-deliverables
+  disabled: true
+- id: deliverable-file-references
+  disabled: true
+- id: terminal-controller
+  disabled: true
+- id: ui-sidebar-terminal
+  disabled: true
+- id: open-in-app
+  disabled: true
+- id: ui-open-in-app
+  disabled: true
+- id: message-feedback
+  disabled: true
+- id: ui-message-feedback
+  disabled: true
+- id: command-feedback
+  disabled: true
+- id: harness-dev-context
+  disabled: true
+- id: desktop-product-telemetry
+  disabled: true
+- id: product-analytics
+  disabled: true
+- id: workspace-dependencies
+  disabled: true
+- id: ui-sidebar-browser
+  disabled: true
+- id: ui-plan
+  disabled: true
+- id: ui-jobs
+  disabled: true
+- id: deepseek-chat-import
+  disabled: true
+# DSH 0.3.0-rc.1 enables personalized recommendations & action cards by default in dsh-web-app,
+# registering host-level skills and injecting recommendation cards below agent replies.
+# Disable them in Tavern; older DSH versions without these rows ignore disabled overrides cleanly.
+- id: action-cards
+  disabled: true
+- id: client-ui-action-cards
+  disabled: true
+- id: creation-recommendations
+  disabled: true
+- id: client-ui-creation-recommendations
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: client-ui-plugin-recommendations
+  disabled: true
+# DSH 0.3.0-rc.1 adds the Session panel (header toggle + chat aside), the Chat preset,
+# and CLI connector account rows by default in dsh-base / dsh-web-app.
+- id: ui-session-panel
+  disabled: true
+- id: preset-chat
+  disabled: true
+- id: cli-account
+  disabled: true
+- id: ui-connector-account
+  disabled: true
+# DSH 0.3.0-rc.4 enables Computer Use (`cua_run_code` + persistent PTC environment
+# reminders) by default on macOS/Windows via dsh-web-app/cua.patch.yml.
+# Tavern does not use CUA or PTC mode; disable both rows to avoid injecting
+# `cua_run_code` tools and `<system-reminder>` PTC notices into foreground/background agents.
+- id: ui-cua
+  disabled: true
+- id: cua-runtime
+  disabled: true
 - insert:
-    - id: tavern-cordis-inspect
-      name: dsh-tavern-plugin/cordis-inspect
     - id: dsh-tavern
       name: dsh-tavern-plugin
       inject:

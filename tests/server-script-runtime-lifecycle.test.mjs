@@ -2,10 +2,21 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {fork} from 'node:child_process'
 import {EventEmitter} from 'node:events'
-import {createServerScriptExecutor} from '../tavern-plugin/lib/domain/server-script-executor.js'
+import {mkdtemp, rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {createServerScriptExecutor, isServerScriptSessionBusy} from '../tavern-plugin/lib/domain/server-script-executor.js'
 import {createTavernScriptDispatch} from '../tavern-plugin/lib/domain/tavern-script-dispatch.js'
 import {registerTavernHttpRoutes} from '../tavern-plugin/lib/http/routes.js'
 import {createTemplateHandlers} from '../tavern-plugin/lib/rpc/template.js'
+import {createHelperHistoryAccess} from '../tavern-plugin/lib/domain/helper-history-access.js'
+import {createSessionResourceAccess} from '../tavern-plugin/lib/domain/session-resource-access.js'
+import {createSessionViewSync} from '../tavern-plugin/lib/domain/session-view-sync.js'
+import {createTavernScriptHostAdapter} from '../tavern-plugin/lib/domain/tavern-script-host-adapter.js'
+import {HELPER_MESSAGE_FIELDS, projectTavernHelperContext, projectTavernHelperWindow, STORY_OPENING_WINDOW} from '../tavern-plugin/lib/domain/tavern-helper-context.js'
+import {createChatJournalStore} from '../tavern-plugin/lib/domain/chat-journal-store.js'
+import {createChatPersistence} from '../tavern-plugin/lib/domain/chat-persistence.js'
+import {readRowsAt} from '../tavern-plugin/lib/domain/bounded-history.js'
 
 class FakeChild extends EventEmitter {
   constructor(){ super(); this.connected = true; this.sent = []; this.killed = false; this.stderr = { setEncoding(){}, on(){} } }
@@ -234,6 +245,256 @@ test('the card-script worker preserves response bytes, headers and empty status 
   })
 })
 
+test('the card-script worker applies view deltas and reads deferred worldbooks on demand', { timeout: 15_000 }, async t => {
+  const sessionId = 'fixture-session'
+  const requests = []
+  const worldbookReads = []
+  const reports = []
+  const synchronize = createSessionViewSync()
+  const resources = createSessionResourceAccess({ async read({ kind, revision }) {
+    worldbookReads.push(revision)
+    assert.equal(kind, 'worldbook')
+    return { name: 'Fixture book', entries: [{ uid: revision }] }
+  } })
+  let route, publish, revision = 1, sentDelta = false
+  registerTavernHttpRoutes({
+    ctx: { get: () => undefined }, str: String, runtimeReadiness: { ok: true },
+    exposeHandler: fn => { route = fn }, sessionResources: resources,
+    async dispatch(method, args) {
+      if (method === 'getSession') {
+        requests.push(args)
+        const view = {
+          chatId: 'fixture',
+          tavernHelper: {
+            chatId: 'fixture', messages: [], lifecycleRevision: 1, stateRevision: revision,
+            worldbook: { name: 'Fixture book', resourceAccess: resources.issue('fixture', revision, 'worldbook') }
+          },
+          tavernHelperScripts: [{ id: 'fixture', content: `
+            async function recordBook() {
+              const names = getWorldbookNames();
+              const book = await getWorldbook(names[0]);
+              await replaceVariables({uid: book[0].uid}, {type: 'chat'});
+            }
+            eventOn(tavern_events.GENERATION_ENDED, recordBook);
+            void replaceVariables({loaded: getWorldbookNames()}, {type: 'chat'});
+          ` }]
+        }
+        if (revision > 1) view.tavernHelper.messages = [{ message_id: 0, role: 'assistant', message: 'Generated' }]
+        const result = synchronize(sessionId, view, args.viewCursor, { revision })
+        sentDelta ||= result.viewDelta !== undefined
+        return result
+      }
+      if (method === 'claimTavernScriptWork') return { active: true, ready: args.ready, event: null }
+      if (method === 'updateTavernHelperVariables') reports.push(args.variables)
+      return {}
+    },
+  })
+  const executor = createServerScriptExecutor({
+    handle: route,
+    subscribeSignals: (_id, listener) => { publish = listener; return () => {} },
+    logger: { log(){}, warn(){}, error(){} },
+    spawn(file, args, options) {
+      return fork(file, args, { ...options, execArgv: ['--experimental-vm-modules'], env: { ...options.env, NODE_OPTIONS: process.env.NODE_OPTIONS } })
+    },
+  })
+  t.after(() => executor.dispose())
+  executor.demand(sessionId)
+  for (let attempt = 0; attempt < 100 && !reports.some(value => value.loaded); attempt++) await delay(50)
+  assert.deepEqual(reports.find(value => value.loaded)?.loaded, ['Fixture book'])
+  assert.deepEqual(worldbookReads, [], 'loading or listing names does not fetch entries')
+  assert.ok(requests.every(args => args.resourceSync === 1 && args.helperWorldbookSync === 1))
+
+  revision = 2
+  publish({ sessionId, kind: 'tavern-state', version: 2 })
+  for (let attempt = 0; attempt < 100 && !reports.some(value => value.uid); attempt++) await delay(50)
+  assert.ok(requests.some(args => typeof args.viewCursor === 'string'))
+  assert.equal(sentDelta, true)
+  assert.deepEqual(worldbookReads, [2])
+  assert.equal(reports.find(value => value.uid)?.uid, 2)
+})
+
+test('restricted card scripts synchronize a long save with bounded receipts and synchronous history reads', { timeout: 45_000 }, async t => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'script-history-'))
+  t.after(() => rm(dataRoot, { recursive: true, force: true }))
+  const persistence = createChatPersistence({ store: createChatJournalStore({ dataRoot, newConversations: true }) })
+  const count = 3000
+  const initial = await persistence.write({
+    id: 'audit', sessionId: 'audit', cardPath: 'card.json', mode: 'story', tavernHelperLifecycleRevision: 2,
+    messages: Array.from({ length: count }, (_, turn) => ({
+      role: 'assistant', turn: turn + 1, text: 'm' + turn, variables: [{ marker: turn }],
+      ...(turn === 14 ? { projectionText: 'projected' } : {})
+    }))
+  })
+  const historyReads = [], receipts = [], baselines = []
+  const saves = []
+  const readSlice = (id, indices, fields) => persistence.readSlice(id, indices, fields)
+  const readWindow = (id, limit, fields) => persistence.readWindow(id, { limit, fields, messageFields: HELPER_MESSAGE_FIELDS })
+  const access = createHelperHistoryAccess({
+    currentChat: async id => (await readSlice(id, [], ['id', 'sessionId', '_storageRevision']))?.chat,
+    read(id, range) {
+      historyReads.push({ id, ...range })
+      return persistence.readHelperContext(id, range)
+    }
+  })
+  const other = await persistence.write({ id: 'other', sessionId: 'other', mode: 'story', messages: [{ role: 'user', text: 'other' }] })
+  const foreign = access.issue({ chatId: 'other', revision: other._storageRevision, messageCount: 1 })
+  const initialAccess = access.issue({ chatId: 'audit', revision: initial._storageRevision, messageCount: count })
+  const adapter = createTavernScriptHostAdapter({
+    resolveChat() { assert.fail('a windowed variable write must not materialize the whole chat') },
+    resolveChatSlice: readSlice, resolveVariableWindow: readWindow, issueHelperHistoryAccess: access.issue,
+    resolveChatSliceAt: (id, revision, indices, fields) => readRowsAt(persistence.readWindow, id, revision, indices, fields),
+    patchChat: persistence.patch, writeChat() { assert.fail('a windowed write must use a patch') },
+    hasScripts: async () => true, readCard: async () => ({}), worldBooks: {}, scriptDispatch: {}
+  })
+  const handlers = createTemplateHandlers({ tavernScriptHostAdapter: adapter })
+  const report = Promise.withResolvers()
+  let handle
+  async function dispatch(method, args) {
+    if (method === 'getSession') {
+      const window = await readWindow('audit', STORY_OPENING_WINDOW)
+      return { view: { chatId: 'audit', historyWindow: {
+        onDemand: true, from: window.from, to: window.to, revision: window.revision, messageCount: count
+      }, tavernHelper: projectTavernHelperWindow(projectTavernHelperContext(window.chat), window, access.issue),
+      tavernHelperScripts: [{ id: 'bounded-variables', content: `
+        const save = variables => replaceVariables(variables, {type:'chat'});
+        const reject = (token, id) => {
+          try { window.__dshTavernReadHelperHistory(token, id); return false; }
+          catch (error) { return error instanceof Error && /History unavailable/.test(error.message); }
+        };
+        try {
+          const tail = getChatMessages(-1)[0].message;
+          await save({step:1});
+          const old = reject(${JSON.stringify(initialAccess.token)}, 0);
+          const other = reject(${JSON.stringify(foreign.token)}, 0);
+          const invalid = reject('invalid', 0);
+          const latest = getChatMessages(14)[0].message;
+          await save({step:2});
+          const duringMismatch = getChatMessages(15)[0].message;
+          await save({step:3});
+          const recovered = getChatMessages(15)[0].message;
+          const marker = getVariables({type:'message',message_id:15}).marker;
+          const api = SillyTavern.getContext(), chat = api.chat;
+          const row = chat[15];
+          const reflection = Array.isArray(chat) && Object.keys(chat).length === ${count}
+            && chat.at(15) === row && chat.slice(15, 16)[0] === row;
+          row.writer = {value: 1};
+          await api.saveChat();
+          const held = chat[15] === row && row.writer.value === 1;
+          await save({step:4, tail, latest, duringMismatch, recovered, marker, old, other, invalid, reflection, held,
+            isolated: typeof process === 'undefined' && typeof require === 'undefined'});
+        } catch (error) {
+          await save({error:String(error)});
+        }
+      ` }] } }
+    }
+    if (method === 'saveTavernChatData') {
+      assert.equal(args.historyWindowVersion, 1)
+      // Advance the head after the script read floor 15 and before it saves.
+      // The write must merge against its pinned floor and recover a missed revision.
+      await persistence.patch('audit', initial._storageRevision + 4, [
+        {op: 'set', path: ['messages', 15, 'tavernPluginData'], value: {otherWriter: 9}}
+      ])
+      const result = await handlers.saveTavernChatData(args)
+      saves.push(result)
+      return result
+    }
+    if (method === 'getTavernHelperContext') {
+      assert.equal(args.openingWindow, 1)
+      const window = await readWindow('audit', STORY_OPENING_WINDOW)
+      return {contextWindow: {
+        historyWindow: {onDemand: true, from: window.from, to: window.to, revision: window.revision, messageCount: count},
+        tavernHelper: projectTavernHelperWindow(projectTavernHelperContext(window.chat), window, access.issue)
+      }}
+    }
+    if (method === 'updateTavernHelperVariables') {
+      if (args.variables.error) {
+        report.reject(new Error(args.variables.error))
+        return {}
+      }
+      assert.equal(args.sessionId, 'audit')
+      if (args.variables.step === 1) assert.equal(historyReads.length, 0)
+      if (args.variables.step === 3) {
+        const head = (await readSlice('audit', [], ['_storageRevision'])).chat
+        await persistence.patch('audit', head._storageRevision, [
+          { op: 'set', path: ['messages', 15, 'text'], value: 'changed' },
+          { op: 'set', path: ['messages', 15, 'variables', 0], value: { marker: 150 } }
+        ])
+      }
+      const result = await handlers.updateTavernHelperVariables(args)
+      receipts.push(result)
+      baselines.push(args.contextBaseline)
+      if (args.variables.step === 4) report.resolve(args.variables)
+      return result
+    }
+    if (method === 'claimTavernScriptWork') return { active: true, ready: args.ready, event: null }
+    return {}
+  }
+  registerTavernHttpRoutes({
+    ctx: { get: () => undefined }, str: String, runtimeReadiness: { ok: true }, exposeHandler: fn => { handle = fn },
+    async dispatch(method, args) {
+      try { return await dispatch(method, args) }
+      catch (error) { report.reject(error); throw error }
+    }
+  })
+  let worker
+  const executor = createServerScriptExecutor({
+    handle, readHistory: access.readForSession, subscribeSignals: () => () => {},
+    logger: { log() {}, warn() {}, error(...messages) { report.reject(new Error(messages.join(' '))) } },
+    spawn(file, args, options) {
+      assert.ok(options.execArgv.includes('--permission') || options.execArgv.includes('--experimental-permission'))
+      assert.ok(options.execArgv.every(flag => !/^--allow-(child-process|fs-write|worker|net)/.test(flag)))
+      worker = fork(file, args, { ...options,
+        env: { ...options.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) }
+      })
+      let stderr = ''
+      worker.stderr.on('data', chunk => { stderr += chunk })
+      worker.once('exit', (code, signal) => report.reject(new Error(`Worker exited (${code ?? signal}): ${stderr}`)))
+      return worker
+    }
+  })
+  t.after(() => executor.dispose())
+  executor.demand('audit')
+  assert.deepEqual(await report.promise, { step: 4, tail: 'm2999', latest: 'projected', duringMismatch: 'm15',
+    recovered: 'changed', marker: 150, old: true, other: true, invalid: true, reflection: true, held: true, isolated: true })
+  assert.equal(saves.length, 1)
+  assert.equal(saves[0].context, undefined)
+  assert.deepEqual(saves[0].contextDelta.message.pluginData, {otherWriter: 9, writer: {value: 1}})
+  assert.ok(Buffer.byteLength(JSON.stringify(saves[0])) < 1024)
+  assert.equal(worker.exitCode, null)
+  assert.deepEqual(receipts.map(result => Boolean(result.contextDelta)), [true, true, false, true])
+  assert.equal(receipts.every(result => !result.context), true)
+  const { contextWindow } = receipts[2]
+  assert.deepEqual(contextWindow.tavernHelper.messages.map(row => row.message_id),
+    Array.from({ length: STORY_OPENING_WINDOW }, (_, i) => count - STORY_OPENING_WINDOW + i))
+  assert.equal(contextWindow.historyWindow.messageCount, count)
+  assert.ok(Buffer.byteLength(JSON.stringify(receipts[2])) < 4096)
+  assert.deepEqual(receipts.map(result => result.contextDelta?.historyAccess.revision ?? result.contextWindow.historyWindow.revision),
+    [initial._storageRevision + 1, initial._storageRevision + 2, initial._storageRevision + 4, initial._storageRevision + 7])
+  assert.deepEqual(baselines.map(baseline => baseline.stateRevision),
+    [initial._storageRevision, initial._storageRevision + 1, initial._storageRevision + 2, initial._storageRevision + 6])
+  assert.deepEqual(historyReads, [14, 15, 15].map((id, index) => ({
+    id: 'audit', from: id, to: id, revision: initial._storageRevision + [1, 2, 4][index]
+  })))
+  const current = await access.readForSession('audit', receipts[3].contextDelta.historyAccess.token, 15, 15)
+  assert.equal(current.messages[0].message, 'changed')
+  await assert.rejects(access.readForSession('audit', receipts[3].contextDelta.historyAccess.token, 0, 48), /range/)
+  await assert.rejects(access.readForSession('audit', foreign.token, 0, 0), /session/)
+  await assert.rejects(access.readForSession('audit', initialAccess.token, 0, 0), /revision/)
+  assert.equal((await access.read(initialAccess.token, 0, 0)).messages[0].message, 'm0',
+    'the existing browser endpoint can finish reading its displayed revision')
+  await persistence.patch('audit', current.revision, [
+    { op: 'set', path: ['tavernHelperLifecycleRevision'], value: 3 }
+  ])
+  const stale = await adapter.updateVariables('audit', { type: 'chat' }, { step: 5 }, 2, '', {
+    chatId: 'audit', stateRevision: current.revision, lifecycleRevision: 2, historyWindowVersion: 1
+  })
+  assert.equal(stale.updated, false)
+  assert.equal(stale.stale, true)
+  assert.equal(stale.contextWindow.tavernHelper.lifecycleRevision, 3)
+  assert.equal(stale.contextWindow.tavernHelper.chatVariables.step, 4)
+  t.diagnostic('3,000 floors: bounded receipt ' + Buffer.byteLength(JSON.stringify(receipts[2])) + ' bytes, 10 floors')
+})
+
 test('冷启动默认串行排队，高优先级会话先启动，取消或失败后顺延下一项', async t => {
   const children = []
   let clock = 0
@@ -409,8 +670,58 @@ test('桌面隐藏标签页冷启动与空闲轮询不拉起也不续命服务�
   await delay(25)
   assert.equal(serverScripts.has('tab-b'), false, '空闲隐藏页轮询不能阻止 reaper 回收服务端运行时')
 
-  // 4) 手机可见页（pageActive=false, pageVisible=true）仍主动预热服务端运行时
-  await handlers.claimTavernScriptWork({ sessionId: 'mobile-s', runtimeId: 'phone-1', ready: false, foreground: true, pageActive: false, pageVisible: true })
-  assert.equal(children.length, 2)
+  // 4) 手机可见页（pageActive=false, pageVisible=true）纯浏览空闲时不冷启动服务端运行时，仅在有待办时按需拉起
+  const idleMobile = await handlers.claimTavernScriptWork({ sessionId: 'mobile-s', runtimeId: 'phone-1', ready: false, foreground: true, pageActive: false, pageVisible: true })
+  assert.equal(idleMobile.active, false)
+  assert.equal(idleMobile.serverManaged, true)
+  assert.equal(children.length, 1, '空闲移动端浏览历史不应冷启动服务端运行时')
+
+  busySessions.add('mobile-s')
+  const busyMobile = await handlers.claimTavernScriptWork({ sessionId: 'mobile-s', runtimeId: 'phone-1', ready: false, foreground: true, pageActive: false, pageVisible: true })
+  assert.equal(busyMobile.active, false)
+  assert.equal(busyMobile.serverManaged, true)
+  assert.equal(children.length, 2, '移动端存在待办任务时按需拉起服务端运行时')
   assert.equal(children[1].sent[0].sessionId, 'mobile-s')
+  children[1].emit('message', { type: 'started', sessionId: 'mobile-s' })
+
+  // 移动端任务结束后，空闲轮询不能永续刷新 demandedAt，到期按 lingerMs 回收
+  busySessions.delete('mobile-s')
+  clock += 65_000
+  await handlers.claimTavernScriptWork({ sessionId: 'mobile-s', runtimeId: 'phone-1', ready: false, foreground: true, pageActive: false, pageVisible: true })
+  await delay(25)
+  assert.equal(serverScripts.has('mobile-s'), false, '移动端空闲轮询不应阻止 reaper 回收服务端运行时')
+})
+
+test('isServerScriptSessionBusy 仅对脚本/MVU 相关工作返回 true，忽略标题/润色/候选等无关后台任务', async () => {
+  const base = {
+    dispatchStatus: () => ({ busy: false }),
+    readState: async () => ({ id: 'c1', cardPath: 'cards/a.json' }),
+    pendingMvuSettlement: () => null,
+    backgroundActivity: () => ({ phase: 'idle', busy: false, role: '' }),
+    foregroundRunning: () => false,
+    hasCardScripts: async () => false
+  }
+  assert.equal(await isServerScriptSessionBusy('s1', base), false)
+  for (const role of ['candidate', 'polish', 'game-title', 'plugin-task', 'character-design']) {
+    assert.equal(await isServerScriptSessionBusy('s1', {
+      ...base,
+      backgroundActivity: () => ({ phase: 'running', busy: true, role })
+    }), false, `后台任务 ${role} 不应触发或保活卡脚本运行时`)
+  }
+  assert.equal(await isServerScriptSessionBusy('s1', { ...base, foregroundRunning: () => true }), false, '无脚本普通卡的前台回合不应拉起卡脚本运行时')
+  assert.equal(await isServerScriptSessionBusy('s1', { ...base, foregroundRunning: () => true, hasCardScripts: async () => true }), true)
+  assert.equal(await isServerScriptSessionBusy('s1', { ...base, backgroundActivity: () => ({ phase: 'pending', busy: false, role: 'settlement' }) }), true)
+  assert.equal(await isServerScriptSessionBusy('s1', { ...base, readState: async () => ({ mvu: { enabled: true, owner: 'official', openingInitialization: { status: 'pending' } } }) }), true)
+  assert.equal(await isServerScriptSessionBusy('s1', { ...base, pendingMvuSettlement: () => ({ hasSubmission: true, prepared: false }) }), true)
+  assert.equal(await isServerScriptSessionBusy('s1', { ...base, dispatchStatus: () => ({ busy: true }) }), true)
+})
+
+test('tavernScriptDispatch 在无就绪运行时派发事件时触发 onUnavailableDispatch 按需唤醒', async () => {
+  const demanded = []
+  const dispatch = createTavernScriptDispatch({
+    onUnavailableDispatch: sessionId => demanded.push(sessionId)
+  })
+  const result = await dispatch.dispatch('mobile-1', 'MESSAGE_RECEIVED', [1])
+  assert.equal(result.unavailable, true)
+  assert.deepEqual(demanded, ['mobile-1'])
 })

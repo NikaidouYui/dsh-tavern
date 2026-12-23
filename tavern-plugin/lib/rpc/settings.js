@@ -2,21 +2,23 @@ import { normalizeBackgroundModel, readBackgroundModelReasoning } from '../domai
 import { SYSTEM_PROMPT_NAMES } from '../prompt-catalog.js'
 import { normalizeDisabledForegroundTools } from '../domain/foreground-tools.js'
 import { canonicalTavernSkillName } from '../domain/tavern-skills.js'
-import { conversationUsesExpandedCandidates, normalizeConfiguredBackgroundTasks } from '../domain/tavern-settings.js'
+import { conversationUsesExpandedCandidates, conversationUsesStoryOutputToolCall, conversationUsesWhiteGlove, normalizeConfiguredBackgroundTasks } from '../domain/tavern-settings.js'
 import { createDamperSettings } from '../domain/damper-settings.js'
+import { applyModelPresetToConversation, findModelPreset, modelPresetSelections, normalizeModelPresetModels } from '../domain/model-presets.js'
 import {
   discoverVertexProject,
   normalizeVertexProject,
   vertexLocationFromBaseUrl,
   vertexProjectFromBaseUrl,
 } from '../domain/pi-ai-vertex-stream.js'
+import { parseNanoGptProvidersResponse } from '../domain/provider-routing.js'
 
-// Tavern settings, system prompts, user profile and background model requests.
+// Tavern settings, system prompts and background model requests.
 // `deps` carries the services ../index.js builds; dispatchMethod routes by method name.
 export function createSettingsHandlers(deps) {
   const { agentRegistry, autoChoices, chatForSession, chatHeaderForSession, conversationBackgroundSettings, groupOfMode,
-    llm, presentSystemPrompts, presentUserPreferenceProfile, readTavernSettings,
-    sessionActivity, str, syncBoundPlayerPersona, tavernModelCatalog, updateChat, updateTavernSettings, userPreferenceProfile } = deps
+    llm, presentSystemPrompts, readTavernSettings,
+    sessionActivity, str, syncBoundPlayerPersona, tavernModelCatalog, updateChat, updateTavernSettings } = deps
   // 叙事阻尼器的设置实现只有一份（../domain/damper-settings.js）：内置插件面板也走它。
   // 按调用时构造：只测其他设置的调用方不必带上这组依赖，缺依赖也在真正调用时才报错。
   let damperSettings = deps.damperSettings || null
@@ -24,7 +26,25 @@ export function createSettingsHandlers(deps) {
     readTavernSettings, updateTavernSettings, damper: deps.narrativeDamper, str
   }))
   let tavernSettingsPending = null
-  const retiredPreference = '长期偏好功能已废弃，历史内容仅供查看和导出'
+  function antigravityDiagnostics(settings) {
+    if (typeof deps.inspectAntigravityConfig !== 'function') return { status: 'unavailable', installed: false }
+    try {
+      return deps.inspectAntigravityConfig(settings)
+    } catch {
+      return { status: 'failed', installed: false }
+    }
+  }
+  // A saved preset names only models that resolve now; on apply, a slot whose module is off is still
+  // written (it is only a stored choice) and the rest are checked again.
+  async function checkPresetModels(models, requireSlots) {
+    const rows = requireSlots ? [] : await deps.slotDeclarations()
+    for (const { use, selection } of modelPresetSelections({ models })) {
+      if (use.field) await llm.resolveCallConfig(selection)
+      else if (requireSlots || rows.some(row => row.modId === use.modId && row.id === use.slotId)) {
+        await deps.checkSlotSelection({ modId: use.modId, slotId: use.slotId, selection })
+      }
+    }
+  }
   const handlers = {
     async getPlayerPersonas() {
       return { playerPersonas: (await readTavernSettings()).playerPersonas }
@@ -34,22 +54,6 @@ export function createSettingsHandlers(deps) {
       const { playerPersonas } = await updateTavernSettings({ playerPersona: { action, id, name, description, cardPath } })
       await syncBoundPlayerPersona?.(sessionId)
       return { playerPersonas }
-    },
-    async getUserPreferenceProfile(args) {
-      return { userProfile: presentUserPreferenceProfile(await userPreferenceProfile.read(args?.profileId)), currentConversation: null }
-    },
-    async manageUserPreferenceProfile(args) {
-      if (args?.action !== 'select') throw new Error(retiredPreference)
-      return { userProfile: presentUserPreferenceProfile(await userPreferenceProfile.read(args.profileId)) }
-    },
-    async updateUserPreferenceProfile() {
-      throw new Error(retiredPreference)
-    },
-    async setConversationUserProfileEnabled() {
-      throw new Error(retiredPreference)
-    },
-    async setUserPreferenceProfileDefaultEnabled() {
-      throw new Error(retiredPreference)
     },
     async getConversationBackgroundModel(args) {
       return conversationBackgroundSettings.read(args?.sessionId)
@@ -96,13 +100,22 @@ export function createSettingsHandlers(deps) {
       // Several surfaces read this at mount and the saved-settings event fans out to
       // four listeners at once; one shared read answers all of them.
       if (tavernSettingsPending === null) {
-        tavernSettingsPending = (async () => ({
-          bodyGenerationProviders: await deps.pluginApi?.bodyGenerators?.list(),
-          settings: await readTavernSettings(),
-          modModelSlots: await slotDeclarations(),
-          scoringCatalog: scoringCatalog(),
-          modelCatalog: await tavernModelCatalog()
-        }))()
+        tavernSettingsPending = (async () => {
+          const settings = await readTavernSettings()
+          return {
+            bodyGenerationProviders: await deps.pluginApi?.bodyGenerators?.list(),
+            settings,
+            modModelSlots: await slotDeclarations(),
+            scoringCatalog: scoringCatalog(),
+            // decision models are picked among the saved decision connections
+            decisionCatalog: Object.values(settings.decisionConnections || {}).map(({ provider, model }) => ({ provider, model })),
+            modelCatalog: await tavernModelCatalog(),
+            ...(typeof deps.providerBaseUrls === 'function'
+              ? { providerBaseUrls: deps.providerBaseUrls() }
+              : {}),
+            antigravityDiagnostics: antigravityDiagnostics(settings),
+          }
+        })()
         tavernSettingsPending.then(() => { tavernSettingsPending = null }, () => { tavernSettingsPending = null })
       }
       // Each caller gets its own tree: a response must never alias a shared read.
@@ -123,8 +136,55 @@ export function createSettingsHandlers(deps) {
         const settings = await updateTavernSettings(args && args.patch)
         if(args?.patch?.modModelSelection)modelSelectionChanged()
         if (!settings.candidateAutoGenerate) autoChoices.cancelAll()
-        return { settings }
+        if (args?.patch && Object.hasOwn(args.patch, 'antigravityDisableCompaction')) {
+          deps.syncAntigravityConfig?.(settings)
+          deps.notifyAntigravityConfigChanged?.()
+        }
+        return {
+          settings,
+          antigravityDiagnostics: antigravityDiagnostics(settings),
+        }
 
+    },
+    async saveModelPreset(args) {
+      const models = normalizeModelPresetModels(args?.models)
+      await checkPresetModels(models, true)
+      const id = args?.id === undefined ? {} : { id: str(args.id) }
+      return { settings: await updateTavernSettings({ modelPreset: { action: 'save', ...id, name: args?.name, models } }) }
+    },
+    async deleteModelPreset(args) {
+      return { settings: await updateTavernSettings({ modelPreset: { action: 'delete', id: str(args?.id) } }) }
+    },
+    // Applying is the only moment a preset matters: its uses go into the open game's own models and into
+    // the defaults new games copy. Other games keep theirs (conversation-models.js). `sessionId` is whatever
+    // the window shows behind 设置; only a play game takes the models, and `game` names it (null: defaults only).
+    async applyModelPreset(args) {
+      const preset = findModelPreset(await readTavernSettings(), str(args?.id))
+      await checkPresetModels(preset.models, false)
+      const sessionId = str(args?.sessionId)
+      const chat = sessionId === '' ? null : await chatForSession(sessionId)
+      const game = chat && groupOfMode(chat.mode) === 'play' ? { name: str(chat.cardName) || str(chat.title) } : null
+      if (game) {
+        let foreground = null
+        await updateChat(chat.id, current => {
+          const applied = applyModelPresetToConversation(current, preset)
+          foreground = applied.foreground
+          return applied.chat
+        }, { source: 'settings.apply-model-preset' })
+        if (foreground) await deps.selectStoryModel(sessionId, foreground)
+      }
+      const settings = await updateTavernSettings({ applyModelPreset: preset.id })
+      deps.modelSelectionChanged()
+      return { settings, game }
+    },
+    async applyAntigravityConfig(args) {
+      const settings = await deps.readTavernSettings()
+      deps.applyAntigravityRecommendedConfig?.(settings, args)
+      deps.notifyAntigravityConfigChanged?.()
+      return {
+        settings,
+        antigravityDiagnostics: antigravityDiagnostics(settings),
+      }
     },
     async getSystemPrompts(args) {
       return { systemPrompts: presentSystemPrompts(await readTavernSettings()) }
@@ -197,12 +257,17 @@ export function createSettingsHandlers(deps) {
           else warnings.push('本局预设源文件不可用，未更新默认预设')
         }
       }
+      const whiteGloveEnabled = deps.pluginApi?.writingPreparation?.hasAny?.()
+        ? Boolean(await deps.pluginApi.writingPreparation.forGame(sessionId).catch(() => null))
+        : conversationUsesWhiteGlove(chat, currentSettings.defaultPlaySettings?.whiteGloveEnabled)
       const patch = {
         defaultPlaySettings: {
           backgroundTasks: { foregroundCandidates: tasks.foregroundCandidates === true, preset: tasks.preset === true },
           candidateTabs: conversationUsesExpandedCandidates(chat, currentSettings.candidateTabs),
-          webSearchEnabled: chat.webSearchEnabled === true
+          webSearchEnabled: chat.webSearchEnabled === true,
+          whiteGloveEnabled
         },
+        storyOutputToolCall: conversationUsesStoryOutputToolCall(chat, currentSettings.storyOutputToolCall),
         defaultDisabledForegroundTools: disabledForegroundTools,
         defaultDisabledWritingSkills: disabledWritingSkills,
         defaultPluginGameSettings,
@@ -242,6 +307,8 @@ export function createSettingsHandlers(deps) {
         current.backgroundTasks = normalizeConfiguredBackgroundTasks(defaults.backgroundTasks)
         current.candidateTabs = defaults.candidateTabs
         current.webSearchEnabled = defaults.webSearchEnabled === true
+        current.whiteGloveEnabled = defaults.whiteGloveEnabled === true
+        delete current.storyOutputToolCall
         current.disabledForegroundTools = normalizeDisabledForegroundTools(settings.defaultDisabledForegroundTools)
         current.disabledWritingSkills = [...(settings.defaultDisabledWritingSkills || [])]
         return current
@@ -250,8 +317,8 @@ export function createSettingsHandlers(deps) {
       await deps.pluginApi?.resetGamePluginSettings?.(sessionId, settings.defaultPluginGameSettings || {})
       return { restored: true, warnings }
     },
-    async getNarrativeDamperSettings() {
-      return damperSettingsOf().read()
+    async getNarrativeDamperSettings(args) {
+      return damperSettingsOf().read({catalog:args?.catalog === true,usage:args?.usage === true})
     },
     async updateNarrativeDamperSettings(args) {
       return damperSettingsOf().update(args?.patch)
@@ -297,6 +364,41 @@ export function createSettingsHandlers(deps) {
         }
       }
       return { project: project || null, location: location || null }
+    },
+    async listNanoGptModelProviders(args = {}) {
+      const modelId = typeof args?.modelId === 'string' ? args.modelId.trim() : ''
+      if (!modelId || modelId.length > 240) throw new Error('模型标识无效')
+      const origin = typeof deps.nanoGptApiOrigin === 'string' && deps.nanoGptApiOrigin.trim()
+        ? deps.nanoGptApiOrigin.trim().replace(/\/+$/, '')
+        : 'https://nano-gpt.com'
+      const url = `${origin}/api/models/${encodeURIComponent(modelId)}/providers`
+      const fetchFn = deps.fetchImpl || globalThis.fetch
+      if (typeof fetchFn !== 'function') throw new Error('当前运行环境不支持网络请求')
+      const timeoutMs = Number.isFinite(deps.nanoGptTimeoutMs) && deps.nanoGptTimeoutMs > 0 ? deps.nanoGptTimeoutMs : 10000
+      let response
+      try {
+        response = await fetchFn(url, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+      } catch (error) {
+        if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+          throw new Error('拉取 NanoGPT 上游提供商列表超时，请稍后重试')
+        }
+        throw new Error(`拉取 NanoGPT 上游提供商列表失败：${error?.message || error}`)
+      }
+      if (!response.ok) {
+        if (response.status === 404) throw new Error(`NanoGPT 未找到模型「${modelId}」的上游提供商列表`)
+        throw new Error(`拉取 NanoGPT 上游提供商列表失败（HTTP ${response.status}）`)
+      }
+      let payload
+      try {
+        payload = await response.json()
+      } catch {
+        throw new Error('NanoGPT 返回了无法解析的上游提供商数据')
+      }
+      return parseNanoGptProvidersResponse(payload)
     },
   }
   handlers.getConversationBackgroundConfig = handlers.getConversationBackgroundModel

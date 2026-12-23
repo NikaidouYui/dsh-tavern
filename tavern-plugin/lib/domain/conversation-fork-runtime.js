@@ -143,7 +143,6 @@ export function createConversationForkRuntime({
     if (fork.workspace) fork.workspace.prepared = null
     if (Number(fork.lastCardSave?.turn) > turn) delete fork.lastCardSave
     delete fork.lastOpenedAt
-    delete fork.contextCompaction
     try {
       await conversationRegistry.publish(fork)
     } catch (error) {
@@ -163,7 +162,9 @@ export function createConversationForkRuntime({
     // Stable story identity covers unrelated writes between prepare and execute.
     // Legacy story requests and native atSeq forks retain their original fences.
     const sourceChanged = !(storyDirect && messageUid) && expectedRevision !== source._storageRevision
-    if (sourceChanged || (!storyDirect && expectedAtSeq !== atSeq)) throw new Error('源对话已变化，请重新选择' + verb + '位置')
+    if (sourceChanged || (!storyDirect && expectedAtSeq !== atSeq)) {
+      throw new Error(duplicate ? '源对话已变化，请重新复制会话' : '源对话已变化，请重新选择分叉位置')
+    }
     const targetId = str(targetSessionId)
     if (targetId === '' || await chatForSession(targetId) !== undefined) throw new Error(verb + '目标必须是尚未绑定对话的新 Session')
     let targetHandle
@@ -184,16 +185,36 @@ export function createConversationForkRuntime({
       // Imported rows may contain arbitrary turn labels. Bound how many synthetic
       // events a blank Session can write before publishing a new Chat for it.
       if (storyDirect && lastStoryTurn > 100_000) throw new Error(verb + '前缀的轮号超过原生上下文可重建范围')
-      const fork = forkConversationChat(state, { chatId: uid('chat'), sessionId: targetId, id: uid, now: Date.now, lastNativeTurn })
+      const fork = forkConversationChat(state, {
+        chatId: uid('chat'),
+        sessionId: targetId,
+        id: uid,
+        now: Date.now,
+        lastNativeTurn,
+        duplicate,
+        preserveNativeCommits: duplicate && !storyDirect,
+        preserveNativeSync: duplicate && !storyDirect,
+        turn,
+        atSeq: storyDirect ? undefined : atSeq,
+      })
       if (fork.compaction) {
         const trimmed = trimChatCompactionForTurn(fork.compaction, turn > 0 ? turn : lastStoryTurn, fork.messages)
         if (trimmed) fork.compaction = trimmed
         else delete fork.compaction
       }
-      fork.forkedFrom = { ...fork.forkedFrom, chatId: source.id, sessionId: source.sessionId, storageRevision: source._storageRevision,
-        stateChatId: state.id, stateRevision: state._storageRevision, turn, ...(storyDirect ? { messageIndex, atSeq: null } : { atSeq }), ...(duplicate ? { duplicate: true } : {}) }
+      fork.forkedFrom = {
+        ...fork.forkedFrom,
+        chatId: source.id,
+        sessionId: source.sessionId,
+        storageRevision: source._storageRevision,
+        stateChatId: state.id,
+        stateRevision: state._storageRevision,
+        turn,
+        ...(duplicate ? { kind: 'duplicate' } : {}),
+        ...(storyDirect ? { ...(messageIndex !== undefined ? { messageIndex } : {}), atSeq: null } : { atSeq }),
+      }
       if (storyDirect) {
-        fork.nativeSync = { status: 'stale', reason: '故事分叉等待原生上下文同步', at: Date.now() }
+        fork.nativeSync = { status: 'stale', reason: duplicate ? '完整复制等待原生上下文同步' : '故事分叉等待原生上下文同步', at: Date.now() }
         // Do not suppress opening recovery until the native prefix really exists.
         fork.nativeOpeningAppended = false
       }

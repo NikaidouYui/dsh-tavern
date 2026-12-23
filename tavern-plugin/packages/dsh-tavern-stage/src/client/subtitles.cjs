@@ -284,12 +284,7 @@ function useGalSubtitles(film, pages, page, identity, theme, textScales, active 
         const clone = measureNode.current || (measureNode.current = element.cloneNode(false));
         clone.removeAttribute("id"); clone.removeAttribute("aria-live"); clone.setAttribute("aria-hidden", "true");
         clone.className = element.className;
-        Object.assign(clone.style, { position: "fixed", left: "-100000px", top: "0", height: "auto", maxHeight: "none", minHeight: "0", boxSizing: "border-box", visibility: "hidden", overflow: "visible", pointerEvents: "none" });
-        // The typing indicator at its full inline width (on the stage it hangs past the line end with a negative margin).
-        const typingSlot = document.createElement("span");
-        typingSlot.className = "fork-gal-typing";
-        typingSlot.append(document.createElement("i"), document.createElement("i"), document.createElement("i"));
-        typingSlot.style.marginRight = "0";
+        Object.assign(clone.style, { position: "fixed", left: "-100000px", top: "0", height: "auto", maxHeight: "none", minHeight: "0", visibility: "hidden", overflow: "visible", pointerEvents: "none" });
         // Each probe only rewrites this text node: inserting or removing an element anywhere restyles the whole page (the
         // host's :has() rules), so the clone gets its children once per run, before it joins the document.
         const words = document.createTextNode("");
@@ -300,22 +295,20 @@ function useGalSubtitles(film, pages, page, identity, theme, textScales, active 
         }
         function run() {
             if (disposed || !active) return;
-            const width = element.clientWidth || element.getBoundingClientRect().width;
-            if (!width) return;
+            if (!element.clientWidth) return;
+            // clientWidth rounds up fractional boxes; the last glyph can then spill onto a fourth line.
+            const live = getComputedStyle(element), width = live.width;
             // A run where nothing it reads has changed since the last (the observer's first call, a resize or a stage-layout that
             // moved nothing) cuts the same cards: it stops before the clone joins the document. The transition label's room is
             // measured on the stage, so a page set with a transition always runs.
-            const live = getComputedStyle(element);
             const inputs = pages.some(item => item.kind === "transition") ? null : JSON.stringify([width, pageRef.current, live.font, live.letterSpacing, live.wordBreak,
                 live.overflowWrap, live.whiteSpace, live.padding, live.boxSizing, galPageLines(element, live, film), element.closest('.fork-gal-stage')?.dataset.fkSkinLayout]);
             if (inputs && inputs === ran) return;
             ran = inputs;
-            clone.style.width = width + "px";
-            // the last line keeps room for the typing indicator that
-            // follows the last glyph while the page streams; a full third line wrapped it onto a clipped fourth.
-            // Every card reserves it, so a paragraph read live and from history still has the same cards.
+            clone.style.boxSizing = live.boxSizing;
+            clone.style.width = width;
             words.data = "";
-            if (film) clone.replaceChildren(words); else clone.replaceChildren(words, typingSlot);
+            clone.replaceChildren(words);
             element.parentNode.appendChild(clone);
             try {
                 const style = getComputedStyle(clone), lineHeight = parseFloat(style.lineHeight);
@@ -339,8 +332,10 @@ function useGalSubtitles(film, pages, page, identity, theme, textScales, active 
                     if (!near(index)) return null;
                     const before = prev && prev.pageTexts[index], old = prev && prev.cards[index];
                     if (old && before === item.text) return old;
-                    // a settled page is split afresh: held cards are for the text still arriving, and the settled page is the one a later read gets.
-                    const hold = item.pending && old && typeof before === "string" ? galHeldCards(old, before, item.text, prev.pageShown[index]) : null;
+                    // The last chunk can also close a spoken line. Keep its displayed prefix just as on earlier chunks;
+                    // settled narration still splits afresh (its unfinished sentence was held back from the reader).
+                    const extendsLine = index === pageRef.current && item.kind === "line" && before && item.text.startsWith(before);
+                    const hold = (item.pending || extendsLine) && old && typeof before === "string" ? galHeldCards(old, before, item.text, prev.pageShown[index]) : null;
                     if (hold && hold.end > 0) return galSubtitleCards(item.text, fits(item), hold, limit);
                     return cache.get(item.text, width, font + ':' + lines + ':' + labelRoom + ':' + item.kind + ':' + limit, style.fontSize, () => galSubtitleCards(item.text, fits(item), null, limit));
                 }) };

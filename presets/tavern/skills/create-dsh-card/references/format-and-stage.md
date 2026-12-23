@@ -44,7 +44,7 @@
 
 **新卡只使用 `stage.enabled` 一个开关。** 它必须是布尔值。有素材、皮肤、openings、widgets、@bubble 或 galgame 插件，均不能替代此声明。
 
-旧卡未写 enabled 时保留原语义：dialogue:true 开气泡，dialogue:true 与 stage:true 同时存在才开完整舞台。旧的气泡专用卡仍能运行；新 enabled 字段一旦存在就优先于旧字段。界面保存本卡开关时写 enabled 并移除两个旧字段；只有「气泡开、舞台关」这一组合仍写成 dialogue:true、stage:false；改选「全局…」时三个字段都移除，跟随全局。
+`dsh_tavern.stage` 本身始终是对象，下面的开关都是它里面的键；写成 `"stage": false` 之类的布尔值会让这张卡的每次保存（包括世界书编辑）被拒绝。旧卡在 `stage` 对象里未写 enabled 时保留原语义：`stage.dialogue: true` 开气泡，`stage.dialogue` 与 `stage.stage` 都为 true 才开完整舞台。旧的气泡专用卡仍能运行；新 enabled 字段一旦存在就优先于旧字段。界面保存本卡开关时写 enabled 并移除两个旧字段；只有「气泡开、舞台关」这一组合仍写成 `"stage": {"dialogue": true, "stage": false}`；改选「全局…」时三个字段都移除，跟随全局。
 
 `.dshcard` 导入器仍接受 `dsh.json.defaults.stage: true` 快捷声明，将其转换为 enabled:true。新增卡优先显式填写卡片字段。不能只看发行版本号就保证旧版酒馆认识这个字段；遇到旧运行时应要求更新，或按用户明确要求另做旧格式兼容副本。
 
@@ -80,7 +80,7 @@ stage.defaultSkin 是这张卡唯一的皮肤值「使用皮肤」：随卡导�
 
 ## 随卡文本素材
 
-从「人物卡库 → 卡片详情 → ⋯ → 导出」选择 `.dshcard`。本卡绑定的剧本、专属文风小说与明确关闭文风参考的设置会自动随包。沿用全局默认的卡使用导入端自己的默认。工作台的 `tavern_assets_transfer` 生成素材库卡片 ZIP，交付绑定文本时使用人物卡库的导出入口。
+从「人物卡库 → 卡片详情 → ⋯ → 导出」选择 `.dshcard`。本卡绑定的剧本和专属文风小说会自动随包；默认「无参考」或「沿用全局默认」的普通导出不额外携带文风文件（备份导出可保留 `'global'` / `null`）。工作台的 `tavern_assets_transfer` 生成素材库卡片 ZIP，交付绑定文本时使用人物卡库的导出入口。
 
 `dsh.json.textAssets` 为可选字段，继续使用 `formatVersion: 1`。文本条目用 `{ "path", "title" }` 声明，正文取自剧本库工作版，每个文件为非空 UTF-8 文本，上限 64 MiB。
 
@@ -88,9 +88,10 @@ stage.defaultSkin 是这张卡唯一的皮肤值「使用皮肤」：随卡导�
 | --- | --- |
 | `script` | `assets/x_dsh_text/script.txt` |
 | `styleReference` | `assets/x_dsh_text/style-reference.txt` |
-| `styleReference: false` | 本卡关闭文风参考 |
+| `styleReference: "global"` | 本卡沿用全局默认文风参考 |
+| `styleReference: false` / `null` | 本卡无文风参考（兼容旧包写法） |
 
-缺省项在更新时保留接收端的既有绑定，新卡使用默认行为。导入预览会列出随卡文本，导入后在剧本库落地并恢复绑定。同名异文另存一份。核对专属文风时先启用文风参考插件。
+缺省项在更新时保留接收端的既有绑定，新卡默认「无参考」。导入预览会列出随卡文本，导入后在剧本库落地并恢复绑定。同名异文另存一份。文风参考已内化在剧本库中，导入后可在人物卡详情和剧本库直接核对。
 
 ## 卡包与验收
 

@@ -21,9 +21,9 @@ export function pendingMvuSettlementState(chat) {
 
 const SESSION_STATE_DIRECT_FIELDS = Object.freeze([
   'id', 'sessionId', '_storageRevision', 'mode', 'cardPath', 'cardContextRevision',
-  'backgroundConfigVersion', 'conversationFeaturesVersion', 'backgroundTasks', 'disabledWritingSkills',
+  'backgroundConfigVersion', 'conversationFeaturesVersion', 'modelSetVersion', 'backgroundTasks', 'disabledWritingSkills',
   'contextCompaction', 'updatedAt', 'timeline', 'candidateAgent', 'cardName', 'requestMode',
-  'statusBarPlacement', 'statusSections', 'webSearchEnabled', 'candidates', 'taskMailbox',
+  'statusBarPlacement', 'statusSections', 'webSearchEnabled', 'whiteGloveEnabled', 'candidates', 'taskMailbox',
   'regenInProgress', 'settleStatus', 'settleError', 'scriptState', 'ledger', 'ledgerTask',
   'hiddenDshErrorTurns', 'suppressedDshTurns', 'replacingDshTurns', 'failedRegenerationTarget',
   'regeneratedDshTurns', 'userInputEdits', 'lastCardSave', 'tavernHelperLifecycleRevision'
@@ -119,20 +119,20 @@ export function projectChatSessionState(chat, options = {}) {
 export function projectSessionMessage(message) {
   if (!message || typeof message !== 'object') return message
   return {
-    role: message.role, turn: message.turn, greeting: message.greeting,
+    role: copyJsonTree(message.role), turn: copyJsonTree(message.turn), greeting: copyJsonTree(message.greeting),
     ...(message.native === true ? { native: true } : {}),
     ...(message.placeholder === true ? { placeholder: true } : {}),
     ...(message.role === 'assistant' && message.greeting !== true ? {
       incomplete: message.incomplete === true,
       ...(message.incomplete === true || message.placeholder === true ? {
-        ...(message.messageUid ? { messageUid: message.messageUid } : {}),
-        ...(message.nativeAnchor?.turn !== undefined ? { nativeAnchor: { turn: message.nativeAnchor.turn } } : {})
+        ...(message.messageUid ? { messageUid: copyJsonTree(message.messageUid) } : {}),
+        ...(message.nativeAnchor?.turn !== undefined ? { nativeAnchor: { turn: copyJsonTree(message.nativeAnchor.turn) } } : {})
       } : {})
     } : {}),
-    ...(message.source?.rpcId ? { source: { rpcId: message.source.rpcId } } : {}),
-    ...(message.importSource ? {importSource:{operationId:message.importSource.operationId}} : {}),
-    ...(message.mvu ? {mvu:{receipt:message.mvu.receipt,diagnostics:message.mvu.diagnostics,
-      pending:message.mvu.pending,modified:message.mvu.modified}} : {})
+    ...(message.source?.rpcId ? { source: { rpcId: copyJsonTree(message.source.rpcId) } } : {}),
+    ...(message.importSource ? {importSource:{operationId:copyJsonTree(message.importSource.operationId)}} : {}),
+    ...(message.mvu ? {mvu:{receipt:copyJsonTree(message.mvu.receipt),diagnostics:copyJsonTree(message.mvu.diagnostics),
+      pending:copyJsonTree(message.mvu.pending),modified:copyJsonTree(message.mvu.modified)}} : {})
   }
 }
 
@@ -450,7 +450,7 @@ export function projectDisplayRuntimeState(chat, requestedTurn) {
     latestTurn = Math.max(latestTurn, Math.max(1, Number(message.turn) || 1))
     if (messageIndex < 0 && Math.max(1, Number(message.turn) || (message.greeting === true ? 1 : inferred)) === requestedTurn) messageIndex = index
   }
-  return structuredClone({
+  return copyJsonTree({
     id: chat.id, sessionId: chat.sessionId, mode: chat.mode, _storageRevision: chat._storageRevision,
     backgroundConfigVersion: chat.backgroundConfigVersion, conversationFeaturesVersion: chat.conversationFeaturesVersion,
     updatedAt: chat.updatedAt, messageIndex, latestTurn,
@@ -461,8 +461,8 @@ export function projectDisplayRuntimeState(chat, requestedTurn) {
 
 const BACKGROUND_CONFIG_DIRECT_FIELDS = Object.freeze([
   'id', 'sessionId', 'mode', 'backgroundConfigVersion', 'conversationFeaturesVersion',
-  'modModels', 'backgroundModelSelection', 'backgroundModelRevision', 'backgroundTasks',
-  'candidateTabs', 'webSearchEnabled', 'disabledForegroundTools', 'cardContextRevision'
+  'modModels', 'backgroundModelSelection', 'backgroundModelRevision', 'modelSetVersion', 'backgroundTasks',
+  'candidateTabs', 'webSearchEnabled', 'whiteGloveEnabled', 'storyOutputToolCall', 'disabledForegroundTools', 'cardContextRevision'
 ])
 
 export const backgroundConfigHeaderFields = Object.freeze([
@@ -478,7 +478,7 @@ export function projectChatBackgroundConfig(chat) {
   }
   selected.backgroundSessionStatus = chat.timeline?.participants?.background?.status
   if (chat.mvu) selected.mvu = { enabled: chat.mvu.enabled, owner: chat.mvu.owner }
-  return structuredClone(selected)
+  return copyJsonTree(selected)
 }
 
 export const settlementCheckpointHeaderFields = Object.freeze([
@@ -493,7 +493,7 @@ export function projectSettlementCheckpoint(chat, messageId, operationId) {
     || !chat.messages?.[messageId] || Object.values(chat.timeline.operations || {}).some(operation =>
       operation?.kind === 'body' && operation.status === 'foreground-completed')) return undefined
   const operation = chat.timeline.operations?.[operationId]
-  return { chat: structuredClone({
+  return { chat: copyJsonTree({
     id: chat.id, sessionId: chat.sessionId, _storageRevision: chat._storageRevision,
     tavernHelperLifecycleRevision: chat.tavernHelperLifecycleRevision,
     timeline: { schemaVersion: 1, branchId: chat.timeline.branchId, revision: chat.timeline.revision,
@@ -503,7 +503,7 @@ export function projectSettlementCheckpoint(chat, messageId, operationId) {
 }
 
 export const sceneImageHeaderFields = Object.freeze([
-  'id', 'sessionId', 'mode', 'backgroundConfigVersion', 'conversationFeaturesVersion'
+  'id', 'sessionId', 'mode', 'backgroundConfigVersion', 'conversationFeaturesVersion', 'modelSetVersion'
 ])
 
 // Scene identity needs story text, but never MVU snapshots, card data or display artifacts.
@@ -512,9 +512,10 @@ export function projectSceneImageState(chat) {
     id: chat.id, sessionId: chat.sessionId, mode: chat.mode,
     backgroundConfigVersion: chat.backgroundConfigVersion,
     conversationFeaturesVersion: chat.conversationFeaturesVersion,
+    ...(Object.hasOwn(chat, 'modelSetVersion') ? { modelSetVersion: chat.modelSetVersion } : {}),
     messages: (chat.messages || []).map(message => ({
       role: message.role, turn: message.turn, greeting: message.greeting,
-      text: message.text, sourceText: message.sourceText, swipeId: message.swipeId,
+      text: message.text, sourceText: message.sourceText, swipeId: message.swipeId, messageUid: message.messageUid,
       // Keep indices stable: only the active swipe participates in scene identity.
       swipes: Array.isArray(message.swipes) ? message.swipes.map((text, index) =>
         index === Math.max(0, Number(message.swipeId) || 0) ? text : null) : undefined

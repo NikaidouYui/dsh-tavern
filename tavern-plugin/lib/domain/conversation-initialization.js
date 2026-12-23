@@ -2,11 +2,11 @@ import { applyOpeningCommand } from './opening-command.js'
 import { ensureOpeningTurn, releaseOpeningTurn, sessionEvents, appendSessionEvent, withSurfaceEditTurn } from './session-events.js'
 import { nativeOpeningMessageId } from './native-opening.js'
 import { cardOpeningChoices } from './card-openings.js'
-import { isDisplayOnlyGreeting, projectOpeningGreeting } from './opening-greeting.js'
+import { isDisplayOnlyGreeting, openingMacroContext, projectOpeningGreeting } from './opening-greeting.js'
 import { projectOpeningCommit } from './runtime-content-projection.js'
 import { OFFICIAL_MVU_VERSION } from './official-mvu-assets.js'
 import { createScriptContinuity } from './script-continuity.js'
-import { normalizeBackgroundModel } from './background-model-selection.js'
+import { conversationModelDefaults } from './conversation-models.js'
 import { normalizeDisabledForegroundTools } from './foreground-tools.js'
 import { normalizeConfiguredBackgroundTasks, normalizeDefaultPluginGameSettings, normalizePlayDefaults } from './tavern-settings.js'
 import { createSessionOpeningChanges, openingIsIdle } from './session-opening.js'
@@ -35,7 +35,7 @@ export function createConversationInitialization(options) {
     return operation.finally(function () { if (pending.get(key) === operation) pending.delete(key) })
   }
 
-  const opening = createSessionOpeningChanges({ chats, cards, snapshots, native, scriptContinuity, serialize })
+  const opening = createSessionOpeningChanges({ chats, cards, snapshots, native, scriptContinuity, serialize, beforePlayerNameEdit: options.beforePlayerNameEdit })
 
   function newChat(card, mode) {
     const chatMode = mode === 'card' ? 'card' : (mode === 'script' ? 'script' : 'story')
@@ -57,10 +57,8 @@ export function createConversationInitialization(options) {
       runtimePresetSnapshot: null,
       cardContextSnapshot: '',
       cardContextSnapshotVersion: 0,
-      userProfileEnabled: false,
-      userProfileRevision: 0,
-      userProfileContextSnapshot: '',
       webSearchEnabled: false,
+      whiteGloveEnabled: false,
       backgroundModelSelection: null,
       macroState: { userName: '你', local: {}, global: {} },
       settleStatus: 'idle',
@@ -151,7 +149,7 @@ export function createConversationInitialization(options) {
       }
     }
     const greeting = projectOpeningGreeting({ card, choices: openingChoices, openingId: chatMode === 'card' ? '' : str(openingId),
-      macroState, extensions: openingExtensions, preset: runtimePresetSnapshot, usesMvu,
+      macroState, playerPersona, extensions: openingExtensions, preset: runtimePresetSnapshot, usesMvu,
       keepGreeting: preparation?.startCommand?.keepGreeting, timestamp: now() })
     // connectWorkspace 返回时，Agent 注册偶尔仍在异步完成。先等到原生会话可写，
     // 再落盘 Tavern 对话，避免失败时留下只有映射、没有原生开场白的半初始化记录。
@@ -176,11 +174,13 @@ export function createConversationInitialization(options) {
     // Sessions created by the retired edit experiment keep their cardEditContext.
     if (chatMode === 'card' && card !== null) chat.cardReferenceContext = { version: 1 }
     chat.webSearchEnabled = groupOfMode(chat.mode) === 'play' && defaults.webSearchEnabled
+    chat.whiteGloveEnabled = groupOfMode(chat.mode) === 'play' && defaults.whiteGloveEnabled
     if (groupOfMode(chat.mode) === 'play') {
       chat.candidateTabs = defaults.candidateTabs
     }
     chat.conversationFeaturesVersion = 1
-    chat.backgroundModelSelection = groupOfMode(chat.mode) === 'play' ? normalizeBackgroundModel(currentSettings.defaultBackgroundModel) : null
+    if (groupOfMode(chat.mode) === 'play') Object.assign(chat, conversationModelDefaults(currentSettings))
+    else chat.backgroundModelSelection = null
     chat.disabledWritingSkills = groupOfMode(chat.mode) === 'play' ? [...(currentSettings.defaultDisabledWritingSkills || [])] : []
     chat.disabledForegroundTools = groupOfMode(chat.mode) === 'play' ? normalizeDisabledForegroundTools(currentSettings.defaultDisabledForegroundTools) : []
     chat.backgroundConfigVersion = 1
@@ -283,6 +283,16 @@ export function createConversationInitialization(options) {
       }
     }
     await trace.stage('publish', () => chats.publish(chat))
+    // Only the branch that actually created and published a playable chat
+    // reaches here. Reopen, import draft, workbench and preview paths returned
+    // earlier, so registration never relies on message counts or page state.
+    if (hasSession && groupOfMode(chat.mode) === 'play') {
+      try {
+        options.onChatCreated?.({ sessionId: chat.sessionId || sessionId, chatId: chat.id })
+      } catch (error) {
+        logger.warn('dsh-tavern: 登记新聊天生命周期信号失败', error)
+      }
+    }
     if (group === 'play' && options.pluginDataStore?.updateSettings) {
       const defaultPluginValues = normalizeDefaultPluginGameSettings(currentSettings.defaultPluginGameSettings)
       if (Object.keys(defaultPluginValues).length > 0) {
@@ -296,8 +306,9 @@ export function createConversationInitialization(options) {
     if (hasSession) await trace.stage('nativeAppend', () => appendNativeOpening(sessionId, chat, card, openingTarget))
     // Match the client's first getSession resource contract. The startChat view
     // can then seed Helper iframes without a second RPC just for resource handles.
-    return await trace.stage('present', () => present(chat, card, preparedBook === undefined
+    const view = await trace.stage('present', () => present(chat, card, preparedBook === undefined
       ? { deferResources: true } : { worldBook: preparedBook, freshSnapshot: true, deferResources: true }))
+    return view
   }
 
 
@@ -306,9 +317,9 @@ export function createConversationInitialization(options) {
     if (typeof chat.openingText === 'string') return chat.openingText
     const greeting = Array.isArray(chat.messages) ? chat.messages.find(message => message && message.greeting === true && typeof message.text === 'string') : undefined
     if (greeting !== undefined) return greeting.text
-    const projection = projectOpeningCommit(card.first_mes, { charName: str(card && card.name), macroState: chat.macroState || {} })
+    const projection = projectOpeningCommit(card.first_mes, openingMacroContext(card, chat.macroState || {}, chat.playerPersona))
     Object.assign(chat.macroState || (chat.macroState = {}), projection.macroState)
-    return projection.renderedText
+    return projection.sessionText
   }
 
   function openingId(chat) { return nativeOpeningMessageId(chat.id) }
@@ -423,7 +434,7 @@ export function createConversationInitialization(options) {
       // Its empty save is indistinguishable from a discarded chooser.
       if (choices.length && choices.every(choice => choice.text.trim() !== '')) {
         const extensions = await cards.extensions(chat.cardPath, chat)
-        const greeting = projectOpeningGreeting({ card, choices, macroState: chat.macroState, extensions,
+        const greeting = projectOpeningGreeting({ card, choices, macroState: chat.macroState, playerPersona: chat.playerPersona, extensions,
           preset: chat.runtimePresetSnapshot, presetOverrides: chat.regexOverrides?.preset,
           usesMvu: chat.mvu?.enabled === true, timestamp: chat.createdAt || now() })
         if (isDisplayOnlyGreeting(greeting.row, greeting.nativeText)) {

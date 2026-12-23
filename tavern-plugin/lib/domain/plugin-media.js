@@ -1,11 +1,14 @@
+import { createSqliteMedia } from './plugin-media-sqlite.js'
 import { createHash, randomUUID } from 'node:crypto'
+import { registerWeakMemoryTrimmer } from './memory-budget.js'
 
 // Media that third-party plugins attach to a game turn. Tavern only stores and
 // shows them; each item is bound to one story text version (scene target key).
 const hash = value => createHash('sha256').update(String(value)).digest('hex')
 const KIND = /^(?:image|video|audio|[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,63})$/
 const STATUSES = new Set(['pending', 'ready', 'failed'])
-const MAX_ITEMS = 2000
+const DEFAULT_MAX_ITEMS = 50000
+const MAX_INDEX_CACHE_CHATS = 4
 const MAX_DATA_BYTES = 64 * 1024
 const MAX_ISSUED_PER_TURN = 20
 const MAX_TEXT = 500
@@ -104,11 +107,19 @@ function itemFields(input, base = {}) {
   const point = has('anchorPoint') ? input.anchorPoint : has('anchor') && fields.anchor !== base.anchor ? null : base.anchorPoint
   if (point == null && base.anchorPoint) fields.anchorPoint = null
   if (point != null) {
-    if (!Number.isSafeInteger(point.para) || point.para < 1) throw invalid('anchorPoint 需要有效段号')
-    fields.anchorPoint = { para: point.para }
-    if (point.part !== undefined || point.end !== undefined) {
-      if (!Number.isSafeInteger(point.part) || point.part < 0 || !Number.isSafeInteger(point.end) || point.end < 1) throw invalid('anchorPoint 需要有效的正文位置')
-      Object.assign(fields.anchorPoint, { part: point.part, end: point.end })
+    if (typeof point !== 'object' || Array.isArray(point)) throw invalid('anchorPoint 必须是对象')
+    if (!Number.isSafeInteger(point.para) || point.para < 0) throw invalid('anchorPoint 需要有效段号')
+    if (point.para === 0) {
+      const part = point.part === undefined ? 0 : point.part
+      const end = point.end === undefined ? 0 : point.end
+      if (!Number.isSafeInteger(part) || part < 0 || end !== 0) throw invalid('anchorPoint 开头锚点需要有效的正文位置')
+      fields.anchorPoint = { para: 0, part, end: 0 }
+    } else {
+      fields.anchorPoint = { para: point.para }
+      if (point.part !== undefined || point.end !== undefined) {
+        if (!Number.isSafeInteger(point.part) || point.part < 0 || !Number.isSafeInteger(point.end) || point.end < 1) throw invalid('anchorPoint 需要有效的正文位置')
+        Object.assign(fields.anchorPoint, { part: point.part, end: point.end })
+      }
     }
   }
   const data = has('data') ? pluginData(input.data) : base.data
@@ -129,7 +140,9 @@ export function pluginMediaSession(itemId) {
 
 export function publicPluginMedia(item, current) {
   return {
-    id: item.id, owner: item.owner, turn: item.turn, textVersion: item.key, kind: item.kind, status: item.status,
+    id: item.id, owner: item.owner, turn: item.turn, textVersion: item.key,
+    ...(item.streaming === true ? { streaming: true } : {}),
+    kind: item.kind, status: item.status,
     progress: item.progress, anchor: item.anchor, ...(item.anchorPoint && { anchorPoint: { ...item.anchorPoint } }), caption: item.caption, error: item.error,
     attachment: item.attachment ? { ...item.attachment } : null,
     activity: item.activity ? { ...item.activity } : null, actions: (item.actions || []).map(action => ({ ...action })), prompt: item.prompt || '',
@@ -151,20 +164,91 @@ export function removedPictures(item, version) {
   return history[Number(version)] ? [picture(history[Number(version)])] : []
 }
 
-export function createPluginMedia({ store, now = Date.now, id = randomUUID }) {
+export function createPluginMedia({ store, onMediaChange, onChatRemoved, now = Date.now, id = randomUUID, dataRoot, maxItems = DEFAULT_MAX_ITEMS }) {
+  const itemLimit = maxItems === Infinity || (Number.isSafeInteger(maxItems) && maxItems > 0) ? maxItems : DEFAULT_MAX_ITEMS
   const pathFor = chatId => 'plugin-media/' + hash(chatId) + '.json'
   const empty = () => ({ version: 1, items: [], issued: {} })
-  async function read(chatId) {
-    const value = await store.readJson(pathFor(chatId))
+  const sql = dataRoot && createSqliteMedia(dataRoot, store, pathFor)
+  // Small LRU of parsed + indexed chats so large (>1 MiB) media files do not re-read/parse
+  // disk on every turn query or image fetch after skipping profile-data-store's JSON cache.
+  const indexCache = new Map()
+  const writeSeq = new Map()
+  // Ephemeral streaming media keyed by sessionId; never persisted to disk.
+  const streamingBySession = new Map()
+  const MAX_STREAMING_PER_SESSION = 50
+  registerWeakMemoryTrimmer(indexCache, cache => cache.clear())
+
+  function normalizeState(value) {
     return value && value.version === 1 && Array.isArray(value.items) ? value : empty()
   }
-  async function update(chatId, change) {
+  function buildIndex(version, value) {
+    const byId = new Map()
+    const byTurn = new Map()
+    for (const item of value.items) {
+      byId.set(item.id, item)
+      let bucket = byTurn.get(item.turn)
+      if (!bucket) { bucket = []; byTurn.set(item.turn, bucket) }
+      bucket.push(item)
+    }
+    const turns = [...byTurn.keys()].sort((a, b) => a - b)
+    return { version, value, byId, byTurn, turns }
+  }
+  function rememberIndex(chatId, entry) {
+    if (!entry.version) { indexCache.delete(chatId); return }
+    indexCache.delete(chatId)
+    while (indexCache.size >= MAX_INDEX_CACHE_CHATS) {
+      const oldest = indexCache.keys().next().value
+      if (oldest === undefined) break
+      indexCache.delete(oldest)
+    }
+    indexCache.set(chatId, entry)
+  }
+  async function readIndex(chatId) {
+    const filePath = pathFor(chatId)
+    if (typeof store.version === 'function') {
+      const currentVersion = await store.version(filePath)
+      const cached = indexCache.get(chatId)
+      if (cached && cached.version === currentVersion) {
+        indexCache.delete(chatId)
+        indexCache.set(chatId, cached)
+        return cached
+      }
+      const value = normalizeState(await store.readJson(filePath))
+      const afterVersion = await store.version(filePath)
+      const entry = buildIndex(afterVersion, value)
+      if (afterVersion && afterVersion === currentVersion) rememberIndex(chatId, entry)
+      else indexCache.delete(chatId)
+      return entry
+    }
+    return buildIndex('', normalizeState(await store.readJson(filePath)))
+  }
+  async function read(chatId, scope) {
+    if (sql) return sql.read(chatId, scope)
+    return (await readIndex(chatId)).value
+  }
+  async function update(chatId, change, scope) {
+    if (sql) return sql.update(chatId, change, scope)
+    const filePath = pathFor(chatId)
+    const seq = (writeSeq.get(chatId) || 0) + 1
+    writeSeq.set(chatId, seq)
+    indexCache.delete(chatId)
     let result
-    await store.updateJson(pathFor(chatId), current => {
-      const value = current && current.version === 1 && Array.isArray(current.items) ? current : empty()
-      result = change(value)
-      return value
-    })
+    let updatedValue
+    try {
+      const stored = await store.updateJson(filePath, current => {
+        const value = normalizeState(current)
+        result = change(value)
+        updatedValue = value
+        return value
+      }, { compact: true })
+      const finalValue = stored && stored.version === 1 && Array.isArray(stored.items) ? stored : updatedValue
+      if (typeof store.version === 'function' && writeSeq.get(chatId) === seq && finalValue) {
+        const ver = await store.version(filePath)
+        if (ver && writeSeq.get(chatId) === seq) rememberIndex(chatId, buildIndex(ver, finalValue))
+      }
+    } finally {
+      if (writeSeq.get(chatId) === seq) writeSeq.delete(chatId)
+    }
     return result
   }
   // Versions known to be recorded, so repeated reads of a turn touch no file.
@@ -173,29 +257,37 @@ export function createPluginMedia({ store, now = Date.now, id = randomUUID }) {
   async function issue(chatId, turn, key) {
     const known = chatId + '\u0000' + turn + '\u0000' + key
     if (issuedKnown.has(known)) return
-    const current = await read(chatId)
+    const current = await read(chatId, { skipItems: true, issueTurn: turn })
     if (!(current.issued[turn] || []).includes(key)) {
       await update(chatId, value => {
         const keys = (value.issued[turn] || []).filter(item => item !== key)
         value.issued[turn] = [...keys, key].slice(-MAX_ISSUED_PER_TURN)
-      })
+      }, { skipItems: true, issueTurn: turn })
     }
     if (issuedKnown.size >= 5000) issuedKnown.clear()
     issuedKnown.add(known)
   }
+  function notify(chatId, id, record) {
+    // Only committed transitions reach observers. A notification failure cannot undo a write.
+    try {
+      onMediaChange?.({ chatId, sessionId: pluginMediaSession(id), id, kind: record?.kind, status: record?.status })
+    } catch {}
+  }
   async function attach({ chatId, sessionId, owner, turn, key, currentKey, item }) {
     const fields = itemFields(item)
-    return update(chatId, value => {
+    const result = await update(chatId, (value, count = value.items.length) => {
       if (key !== currentKey && !(value.issued[turn] || []).includes(key)) throw Object.assign(new Error('textVersion 不属于这一轮正文'), { code: 'TAVERN_PLUGIN_STALE_VERSION' })
-      if (value.items.length >= MAX_ITEMS) throw invalid('这一局的插件媒体已达上限（' + MAX_ITEMS + ' 项）')
+      if (count >= itemLimit) throw invalid('这一局的插件媒体已达上限（' + itemLimit + ' 项）')
       const at = now()
       const record = { id: pluginMediaId(sessionId, id()), owner, turn, key, ...fields, createdAt: at, updatedAt: at }
       value.items.push(record)
       return record
-    })
+    }, { skipItems: true, issueTurn: turn, countItems: Number.isFinite(itemLimit) })
+    notify(chatId, result.id, result)
+    return result
   }
   async function patch({ chatId, owner, itemId, changes }) {
-    return update(chatId, value => {
+    const result = await update(chatId, value => {
       const index = value.items.findIndex(item => item.id === itemId && item.owner === owner)
       if (index < 0) throw Object.assign(new Error('媒体项不存在或不属于本插件'), { code: 'TAVERN_PLUGIN_NOT_FOUND' })
       const blocked = ['id', 'owner', 'turn', 'textVersion', 'key'].find(key => Object.hasOwn(changes || {}, key))
@@ -208,19 +300,23 @@ export function createPluginMedia({ store, now = Date.now, id = randomUUID }) {
       }
       value.items[index] = next
       return next
-    })
+    }, { itemId })
+    notify(chatId, itemId, result)
+    return result
   }
   async function remove({ chatId, owner, itemId }) {
-    return update(chatId, value => {
+    const result = await update(chatId, value => {
       const before = value.items.length
       value.items = value.items.filter(item => !(item.id === itemId && item.owner === owner))
       return value.items.length !== before
-    })
+    }, { itemId })
+    if (result) notify(chatId, itemId)
+    return result
   }
   /** The player removes one picture of an item: an earlier version, or the current one (the latest
    * earlier version takes its place; with none left the item goes). Returns the item, or null when removed. */
   async function removeVersion({ chatId, itemId, version }) {
-    return update(chatId, value => {
+    const result = await update(chatId, value => {
       const index = value.items.findIndex(item => item.id === itemId)
       if (index < 0) throw Object.assign(new Error('媒体项不存在'), { code: 'TAVERN_PLUGIN_NOT_FOUND' })
       const item = value.items[index], history = [...(item.history || [])]
@@ -235,14 +331,22 @@ export function createPluginMedia({ store, now = Date.now, id = randomUUID }) {
         value.items[index] = { ...item, history, updatedAt: now() }
       }
       return value.items[index]
-    })
+    }, { itemId })
+    if (!result) notify(chatId, itemId)
+    return result
   }
   async function list({ chatId, owner, turn }) {
-    const value = await read(chatId)
-    return value.items.filter(item => (owner === undefined || item.owner === owner) && (turn === undefined || item.turn === turn))
+    if (sql) return sql.list(chatId, { owner, turn })
+    const index = await readIndex(chatId)
+    const source = turn === undefined ? index.value.items : (index.byTurn.get(turn) || [])
+    const matched = owner === undefined ? source : source.filter(item => item.owner === owner)
+    return matched.map(item => structuredClone(item))
   }
   async function find(chatId, itemId) {
-    return (await read(chatId)).items.find(item => item.id === itemId) || null
+    if (typeof itemId !== 'string' || !itemId) return null
+    if (sql) return (await sql.list(chatId, { itemId }))[0] || null
+    const item = (await readIndex(chatId)).byId.get(itemId)
+    return item ? structuredClone(item) : null
   }
   /** Carry a fork's visible media: items whose version maps into the new game get new ids there. */
   async function copyForFork({ sourceChatId, targetChatId, targetSessionId, keyMap }) {
@@ -269,16 +373,122 @@ export function createPluginMedia({ store, now = Date.now, id = randomUUID }) {
     await update(targetChatId, value => {
       value.items = items
       for (const item of items) value.issued[item.turn] = [item.key]
-    })
+    }, { skipItems: true, replace: true })
     return items.length
   }
+  /** Rebind currently visible items to new text versions after an edit (keyMap: 'turn\0oldKey' → newKey). */
+  async function rebindKeys({ chatId, keyMap }) {
+    if (!(keyMap instanceof Map) || !keyMap.size) return 0
+    const existingTurns = new Set(await turns(chatId))
+    if (!existingTurns.size) return 0
+    const active = new Map()
+    for (const [entry, nextKey] of keyMap) {
+      if (typeof entry !== 'string' || typeof nextKey !== 'string' || !nextKey) continue
+      const sep = entry.indexOf('\u0000')
+      if (sep <= 0) continue
+      const turn = Number(entry.slice(0, sep))
+      const oldKey = entry.slice(sep + 1)
+      if (!existingTurns.has(turn) || !oldKey || oldKey === nextKey) continue
+      active.set(entry, nextKey)
+    }
+    if (!active.size) return 0
+    const rememberIssued = entries => {
+      for (const [turn, nextKey] of entries) {
+        const known = chatId + '\u0000' + turn + '\u0000' + nextKey
+        if (issuedKnown.size >= 5000) issuedKnown.clear()
+        issuedKnown.add(known)
+      }
+    }
+    if (sql) {
+      const { moved, issued } = await sql.rebindKeys(chatId, active, MAX_ISSUED_PER_TURN)
+      if (issued.length) rememberIssued(issued)
+      return moved
+    }
+    const reboundIssued = []
+    const moved = await update(chatId, value => {
+      let count = 0
+      for (const item of value.items) {
+        const nextKey = active.get(item.turn + '\u0000' + item.key)
+        if (!nextKey || nextKey === item.key) continue
+        item.key = nextKey
+        count += 1
+        const keys = (value.issued[item.turn] || []).filter(entry => entry !== nextKey)
+        value.issued[item.turn] = [...keys, nextKey].slice(-MAX_ISSUED_PER_TURN)
+        reboundIssued.push([item.turn, nextKey])
+      }
+      return count
+    })
+    if (reboundIssued.length) rememberIssued(reboundIssued)
+    return moved
+  }
   /** Turns of a game that hold any plugin media, for building a fork's key map. */
-  async function turns(chatId) { return (await read(chatId)).items.map(item => item.turn) }
+  async function turns(chatId) {
+    if (sql) return sql.turns(chatId)
+    return [...(await readIndex(chatId)).turns]
+  }
   async function removeChat(chatId) {
-    await store.remove(pathFor(chatId))
+    indexCache.delete(chatId)
+    writeSeq.delete(chatId)
+    if (sql) await sql.remove(chatId)
+    else await store.remove(pathFor(chatId))
+    try { onChatRemoved?.(chatId) } catch {}
     for (const known of issuedKnown) if (known.startsWith(chatId + '\u0000')) issuedKnown.delete(known)
   }
-  return Object.freeze({ issue, attach, patch, remove, removeVersion, list, find, copyForFork, snapshot, importInto, turns, removeChat, pathFor })
+  function publishStreaming({ sessionId, owner, turn, item, itemId }) {
+    const key = String(sessionId || '')
+    if (!key) throw invalid('sessionId 不能为空')
+    if (!Number.isSafeInteger(turn) || turn < 1) throw invalid('turn 必须是正整数')
+    const current = streamingBySession.get(key) || []
+    // Prune stale streaming entries from the same owner on earlier turns.
+    const next = current.filter(entry => !(entry.owner === owner && entry.turn < turn))
+    const existingIndex = itemId !== undefined
+      ? next.findIndex(entry => entry.id === itemId && entry.owner === owner && entry.turn === turn)
+      : -1
+    const at = now()
+    if (existingIndex >= 0) {
+      const previous = next[existingIndex]
+      const updated = { ...previous, ...itemFields(item, previous), updatedAt: at }
+      next[existingIndex] = updated
+      streamingBySession.set(key, next)
+      return structuredClone(updated)
+    }
+    const fields = itemFields(item)
+    if (next.length >= MAX_STREAMING_PER_SESSION) throw invalid('本轮流式插件媒体已达上限（' + MAX_STREAMING_PER_SESSION + ' 项）')
+    const recordId = itemId !== undefined ? String(itemId) : 'stream:' + pluginMediaId(key, id())
+    const record = { id: recordId, owner, turn, key: null, streaming: true, ...fields, createdAt: at, updatedAt: at }
+    next.push(record)
+    streamingBySession.set(key, next)
+    return structuredClone(record)
+  }
+  function clearStreaming({ sessionId, owner, turn, itemId, fromTurn } = {}) {
+    const key = String(sessionId || '')
+    const current = streamingBySession.get(key)
+    if (!current || !current.length) return 0
+    const kept = current.filter(entry => {
+      if (owner !== undefined && entry.owner !== owner) return true
+      if (itemId !== undefined) return entry.id !== itemId
+      if (fromTurn !== undefined) return entry.turn < fromTurn
+      if (turn !== undefined) return entry.turn !== turn
+      return false
+    })
+    const removed = current.length - kept.length
+    if (!kept.length) streamingBySession.delete(key)
+    else if (removed > 0) streamingBySession.set(key, kept)
+    return removed
+  }
+  function listStreaming({ sessionId, owner, turn } = {}) {
+    const current = streamingBySession.get(String(sessionId || ''))
+    if (!current || !current.length) return []
+    return current
+      .filter(entry => (owner === undefined || entry.owner === owner) && (turn === undefined || entry.turn === turn))
+      .map(entry => structuredClone(entry))
+  }
+  function streamingTurns(sessionId) {
+    const current = streamingBySession.get(String(sessionId || ''))
+    if (!current || !current.length) return []
+    return [...new Set(current.map(entry => entry.turn))].sort((a, b) => a - b)
+  }
+  return Object.freeze({ issue, attach, patch, remove, removeVersion, list, find, copyForFork, snapshot, importInto, rebindKeys, turns, removeChat, pathFor, publishStreaming, clearStreaming, listStreaming, streamingTurns })
 }
 
 const FILE_MEDIA_TYPES = {

@@ -1,3 +1,20 @@
+// A detail page may unmount and reopen before its last write finishes.
+// Only the same resource waits. A rejected write must not strand the next read or save.
+function createLibraryWriteQueue() {
+	const tails = new Map();
+	function enqueue(key, write) {
+		const result = (tails.get(key) || Promise.resolve()).then(write);
+		const release = () => { if (tails.get(key) === tail) tails.delete(key); };
+		const tail = result.then(release, release);
+		tails.set(key, tail);
+		return result;
+	}
+	async function wait(key) {
+		while (tails.has(key)) await tails.get(key);
+	}
+	return { enqueue, wait };
+}
+
 function createCardLibraryRefreshModule(options) {
 	const settings = options || {};
 	const schedule = typeof settings.schedule === "function" ? settings.schedule : function (run, delay) { return window.setTimeout(run, delay); };
@@ -24,10 +41,11 @@ function createCardLibraryRefreshModule(options) {
 		return request;
 	}
 	function dispose() {
+		activeLoads.clear();
 		if (activationTimer !== null) cancel(activationTimer);
 		activationTimer = null;
 	}
-	return Object.freeze({ activate: activate, load: load, dispose: dispose });
+	return Object.freeze({ activate, load, invalidate: key => activeLoads.delete(String(key || "")), dispose });
 }
 
 function createWorldBookLibraryRefreshModule(options) {
@@ -82,28 +100,5 @@ function createWorldBookLibraryRefreshModule(options) {
 			if (typeof options.onBusyChange === "function") options.onBusyChange(false);
 			resolveIdle();
 		}
-	});
-}
-
-function createUserProfileRefreshModule(options) {
-	let epoch = 0;
-	let fingerprint = null;
-	const refresh = createWorldBookLibraryRefreshModule({
-		load: async function () {
-			const started = epoch;
-			return { started: started, value: await options.load() };
-		},
-		onValue: function (result) {
-			if (result.started !== epoch) return;
-			if (options.onSuccess) options.onSuccess();
-			const next = JSON.stringify([result.value.userProfile, result.value.currentConversation]);
-			if (next === fingerprint) return;
-			fingerprint = next;
-			options.onValue(result.value);
-		},
-		onError: options.onError
-	});
-	return Object.freeze({ request: refresh.request, whenIdle: refresh.whenIdle, dispose: refresh.dispose,
-		invalidate: function () { epoch++; fingerprint = null; }
 	});
 }

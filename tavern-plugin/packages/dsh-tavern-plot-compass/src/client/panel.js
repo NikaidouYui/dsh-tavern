@@ -427,17 +427,112 @@ function PcStatusBanner({ text, action }) {
     action || null)
 }
 
-function PcErrorBanner({ title, detail, closeLabel, onClose, actions }) {
+async function pcCopyTextToClipboard(text) {
+  const value = String(text || '')
+  if (!value) return false
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(value)
+      return true
+    }
+  } catch {}
+  if (typeof document !== 'undefined' && document.body && typeof document.execCommand === 'function') {
+    let area = null
+    try {
+      area = document.createElement('textarea')
+      area.value = value
+      area.setAttribute('readonly', '')
+      area.style.position = 'fixed'
+      area.style.top = '-9999px'
+      area.style.left = '-9999px'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      if (typeof area.focus === 'function') area.focus({ preventScroll: true })
+      area.select()
+      if (typeof area.setSelectionRange === 'function') area.setSelectionRange(0, value.length)
+      if (document.execCommand('copy')) return true
+    } catch {} finally {
+      if (area) area.remove()
+    }
+  }
+  return false
+}
+
+function pcStripInlineExcerpt(detail, hasRawOutput) {
+  const full = String(detail || '').trim()
+  if (!hasRawOutput || !full) return full
+  const match = full.match(/\n(?:模型原话摘要|思考摘要)：[\s\S]*$/)
+  if (match && typeof match.index === 'number') {
+    const head = full.slice(0, match.index).trim()
+    if (head) return head
+  }
+  return full
+}
+
+function PcRawOutputBlock({ rawOutput, rawOutputKind = 'text', onCopyRaw, maxPreviewChars = 240 }) {
+  const full = String(rawOutput || '').trim()
+  const [expanded, setExpanded] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const copyTimerRef = pcUseRef(null)
+  useEffect(() => {
+    setExpanded(false)
+    setCopied(false)
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [full])
+  if (!full) return null
+  const limit = Math.max(80, Number(maxPreviewChars) || 240)
+  const isLong = full.length > limit
+  const shown = !isLong || expanded ? full : (full.slice(0, limit).trimEnd() + '…')
+  const kindLabel = rawOutputKind === 'reasoning'
+    ? '模型思考过程'
+    : (rawOutputKind === 'tool_args' ? '工具原始入参' : '模型原始返回')
+
+  const handleCopy = async () => {
+    const ok = typeof onCopyRaw === 'function' ? await onCopyRaw(full) : await pcCopyTextToClipboard(full)
+    if (ok !== false) {
+      setCopied(true)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => { copyTimerRef.current = null; setCopied(false) }, 1800)
+    }
+  }
+
+  return h('div', { className: 'pc-alert-raw' },
+    h('div', { className: 'pc-alert-raw-head' },
+      h('span', { className: 'pc-alert-raw-label' }, `${kindLabel}（${full.length} 字）`),
+      h('div', { className: 'pc-alert-raw-actions' },
+        isLong ? h('button', {
+          type: 'button', className: 'pc-alert-raw-btn',
+          onClick: () => setExpanded(prev => !prev)
+        }, expanded ? '收起' : '展开全文') : null,
+        h('button', {
+          type: 'button', className: 'pc-alert-raw-btn',
+          onClick: handleCopy
+        }, copied ? '已复制' : '复制原始返回'))),
+    h('pre', { className: 'pc-alert-raw-body' + (rawOutputKind === 'tool_args' ? ' is-code' : '') }, shown))
+}
+
+function PcErrorBanner({ title, detail, rawOutput, rawOutputKind, onCopyRaw, closeLabel, onClose, actions }) {
+  const hasRaw = Boolean(String(rawOutput || '').trim())
+  const headlineDetail = pcStripInlineExcerpt(detail, hasRaw)
   return h('div', { className: 'pc-alert is-error', role: 'alert' },
     title
       ? h(Fragment, null,
           h('div', { className: 'pc-alert-head' },
             h('strong', { className: 'pc-alert-title' }, title),
             h(PcCloseBtn, { label: closeLabel, onClick: onClose })),
-          h('div', { className: 'pc-alert-body' }, h(PcErrorAlertText, { detail, maxSummaryChars: 220 })),
+          h('div', { className: 'pc-alert-body' },
+            h(PcErrorAlertText, { detail: headlineDetail, maxSummaryChars: 220 }),
+            hasRaw ? h(PcRawOutputBlock, { rawOutput, rawOutputKind, onCopyRaw, maxPreviewChars: 240 }) : null),
           actions ? h('div', { className: 'pc-alert-actions' }, actions) : null)
       : h('div', { className: 'pc-alert-head' },
-          h('div', { className: 'pc-alert-body' }, h(PcErrorAlertText, { detail, maxSummaryChars: 220 })),
+          h('div', { className: 'pc-alert-body' },
+            h(PcErrorAlertText, { detail: headlineDetail, maxSummaryChars: 220 }),
+            hasRaw ? h(PcRawOutputBlock, { rawOutput, rawOutputKind, onCopyRaw, maxPreviewChars: 240 }) : null),
           h(PcCloseBtn, { label: closeLabel, onClick: onClose })))
 }
 
@@ -490,6 +585,25 @@ function pcActiveGoal(compass) {
   if (!goal || typeof goal !== 'object' || !goal.enabled || !String(goal.text || '').trim()) return null
   const opt = PC_GOAL_HORIZON_OPTIONS.find(item => item.key === goal.horizon) || PC_GOAL_HORIZON_OPTIONS[0]
   return { enabled: true, horizon: opt.key, horizonLabel: opt.label, span: opt.span, text: String(goal.text).trim() }
+}
+
+function pcNormalizeGoalLimits(raw) {
+  const max = Number(raw && raw.maxLength)
+  const rec = Number(raw && raw.recommendedLength)
+  const maxLength = Number.isSafeInteger(max) && max > 0 ? max : PC_GOAL_MAX_LENGTH
+  const recommendedLength = Number.isSafeInteger(rec) && rec > 0 ? Math.min(rec, maxLength) : Math.min(PC_GOAL_RECOMMENDED_LENGTH, maxLength)
+  return { recommendedLength, maxLength }
+}
+
+function pcMeasureGoalLength(value) {
+  return String(value || '').replace(/\s+/g, ' ').trim().length
+}
+
+function pcEvalGoalLengthState(value, limits) {
+  const { recommendedLength, maxLength } = pcNormalizeGoalLimits(limits)
+  const length = pcMeasureGoalLength(value)
+  const level = length > maxLength ? 'over' : (length > recommendedLength ? 'warn' : 'ok')
+  return { length, recommendedLength, maxLength, level }
 }
 
 function pcStageTurns(step) {
@@ -642,7 +756,9 @@ async function pcCall(ui, name, args) {
 function pcInitialPanelState() {
   return {
     loaded: false, enabled: false, modelSelection: 'background', idleTimeoutSec: PC_IDLE_TIMEOUT_DEFAULT_SEC,
-    plotCompass: pcEmptyCompass(), plotCompassTask: { status: 'idle', scope: 'all', error: '' },
+    plotCompass: pcEmptyCompass(),
+    goalLimits: { recommendedLength: PC_GOAL_RECOMMENDED_LENGTH, maxLength: PC_GOAL_MAX_LENGTH },
+    plotCompassTask: { status: 'idle', scope: 'all', error: '' },
     debugLogs: [], chatStream: null, latestAssistantTurn: 0, novelBlueprints: [],
     novelBlueprintTask: { status: 'idle', blueprintId: '', title: '', progressText: '', error: '' },
     scriptLibraryAvailable: false
@@ -662,6 +778,7 @@ function pcMergeStatePayload(prev, data) {
     modelSelection: data.modelSelection || prev.modelSelection,
     idleTimeoutSec: typeof data.idleTimeoutSec === 'number' && data.idleTimeoutSec > 0 ? data.idleTimeoutSec : prev.idleTimeoutSec,
     plotCompass: data.plotCompass || prev.plotCompass,
+    goalLimits: data.goalLimits ? pcNormalizeGoalLimits(data.goalLimits) : prev.goalLimits,
     plotCompassTask: nextTask,
     debugLogs: Array.isArray(data.debugLogs) ? data.debugLogs : prev.debugLogs,
     chatStream: nextChatStream,
@@ -675,16 +792,29 @@ function pcMergeStatePayload(prev, data) {
 function usePlotCompassState(ui, gameId) {
   const id = gameId ? String(gameId) : ''
   const [state, setState] = useState(pcInitialPanelState)
+  const readStateRef = pcUseRef(null)
 
   useEffect(() => {
     if (!ui || !id) { setState(pcInitialPanelState()); return }
     let cancelled = false
+    let request = 0
     const applyPayload = data => {
       if (!cancelled && data && typeof data === 'object') setState(prev => pcMergeStatePayload(prev, data))
     }
-    pcCall(ui, 'plot-compass:state', { gameId: id }).then(applyPayload).catch(() => {
-      if (!cancelled) setState(prev => ({ ...prev, loaded: true }))
-    })
+    const readState = async () => {
+      const ownRequest = ++request
+      try {
+        const data = await pcCall(ui, 'plot-compass:state', { gameId: id })
+        if (cancelled || ownRequest !== request) return null
+        applyPayload(data)
+        return data
+      } catch {
+        if (!cancelled && ownRequest === request) setState(prev => ({ ...prev, loaded: true }))
+        return null
+      }
+    }
+    readStateRef.current = readState
+    void readState()
     const unsubState = typeof ui.watchState === 'function' ? ui.watchState(id, 'compass', applyPayload) : null
     const unsubChatStream = typeof ui.watchState === 'function'
       ? ui.watchState(id, 'chat-stream', streamData => {
@@ -696,23 +826,18 @@ function usePlotCompassState(ui, gameId) {
           if (typeof turnState.turn === 'number') {
             setState(prev => ({ ...prev, latestAssistantTurn: Math.max(prev.latestAssistantTurn || 0, Number(turnState.turn) || 0) }))
           }
-          if (turnState.settled) pcCall(ui, 'plot-compass:state', { gameId: id }).then(applyPayload).catch(() => {})
+          if (turnState.settled) void readState()
         }) : null
     return () => {
       cancelled = true
+      readStateRef.current = null
       if (typeof unsubState === 'function') unsubState()
       if (typeof unsubChatStream === 'function') unsubChatStream()
       if (typeof unsubTurn === 'function') unsubTurn()
     }
   }, [ui, id])
 
-  const refresh = () => {
-    if (!ui || !id) return Promise.resolve(null)
-    return pcCall(ui, 'plot-compass:state', { gameId: id }).then(data => {
-      if (data && typeof data === 'object') setState(prev => pcMergeStatePayload(prev, data))
-      return data
-    }).catch(() => null)
-  }
+  const refresh = () => readStateRef.current?.() ?? Promise.resolve(null)
 
   return { state, setState, refresh }
 }
@@ -830,9 +955,15 @@ function PlotCompassFailureBanner({ ui, gameId, state, refresh }) {
     if (!prev.ready) { trackerRef.current = { gameId: id, ready: true, taskSig, novelSig }; return }
     let nextAlert = null
     if (taskSig && taskSig !== prev.taskSig) {
-      nextAlert = { kind: 'task', scope: task.scope || 'all', title: pcTaskFailureTitle(task.scope), message: pcTaskFailureDetail(task), sig: taskSig }
+      nextAlert = {
+        kind: 'task', scope: task.scope || 'all', title: pcTaskFailureTitle(task.scope),
+        message: pcTaskFailureDetail(task), rawOutput: String(task.rawOutput || ''), rawOutputKind: String(task.rawOutputKind || ''), sig: taskSig
+      }
     } else if (novelSig && novelSig !== prev.novelSig) {
-      nextAlert = { kind: 'novel', scope: 'novel', title: (globalThis.__dshTavernT?.("plotCompassPanel.bfd6231d") ?? "小说拆书失败"), message: pcNovelFailureDetail(novelTask), sig: novelSig }
+      nextAlert = {
+        kind: 'novel', scope: 'novel', title: (globalThis.__dshTavernT?.("plotCompassPanel.bfd6231d") ?? "小说拆书失败"),
+        message: pcNovelFailureDetail(novelTask), rawOutput: String(novelTask.rawOutput || ''), rawOutputKind: String(novelTask.rawOutputKind || ''), sig: novelSig
+      }
     }
     trackerRef.current = { gameId: id, ready: true, taskSig, novelSig }
     if (nextAlert && !panelVisible) setActiveAlert(nextAlert)
@@ -859,7 +990,8 @@ function PlotCompassFailureBanner({ ui, gameId, state, refresh }) {
       h('span', { className: 'pc-floating-alert-title' }, h(PcCompassIcon, { size: 14 }), activeAlert.title),
       h(PcCloseBtn, { label: (globalThis.__dshTavernT?.("plotCompassPanel.61a8dcb8") ?? "关闭失败提示"), withTitle: false, onClick: () => setActiveAlert(null) })),
     h('div', { className: 'pc-floating-alert-body', key: activeAlert.sig || activeAlert.title },
-      h(PcErrorAlertText, { detail: activeAlert.message, maxSummaryChars: 180, msgClassName: 'pc-floating-alert-msg', msgTag: 'p' })),
+      h(PcErrorAlertText, { detail: pcStripInlineExcerpt(activeAlert.message, Boolean(String(activeAlert.rawOutput || '').trim())), maxSummaryChars: 180, msgClassName: 'pc-floating-alert-msg', msgTag: 'p' }),
+      activeAlert.rawOutput ? h(PcRawOutputBlock, { rawOutput: activeAlert.rawOutput, rawOutputKind: activeAlert.rawOutputKind, maxPreviewChars: 160 }) : null),
     h('div', { className: 'pc-floating-alert-actions' },
       activeAlert.kind === 'task' && activeAlert.scope !== 'chat'
         ? h('button', { type: 'button', className: 'pc-floating-alert-btn is-primary', disabled: retrying, onClick: handleRetry },
@@ -990,7 +1122,7 @@ function PlotCompassStatusSection({ ui, gameId }) {
     retryErr ? h('div', { className: 'dsh-tavern-compass-status-error', role: 'alert' },
       h(PcErrorAlertText, { detail: retryErr, maxSummaryChars: 220 })) : null,
     active.count > 0 || activeGoal ? h('div', { className: 'dsh-tavern-compass-funnel-items' },
-      activeGoal ? h('span', { className: 'dsh-tavern-compass-funnel-chip is-goal' }, (globalThis.__dshTavernT ? globalThis.__dshTavernT("plotCompassPanel.c174984d", { p0: activeGoal.horizonLabel, p1: activeGoal.text }) : ('🎯 ' + activeGoal.horizonLabel + '目标：' + activeGoal.text))) : null,
+      activeGoal ? h('span', { className: 'dsh-tavern-compass-funnel-chip is-goal', title: activeGoal.text }, (globalThis.__dshTavernT ? globalThis.__dshTavernT("plotCompassPanel.c174984d", { p0: activeGoal.horizonLabel, p1: activeGoal.text }) : ('🎯 ' + activeGoal.horizonLabel + '目标：' + activeGoal.text))) : null,
       active.shortTerm ? h('span', { className: 'dsh-tavern-compass-funnel-chip' }, (globalThis.__dshTavernT ? globalThis.__dshTavernT("plotCompassPanel.2a40ad81", { p0: active.shortTerm.title }) : ('今期：' + active.shortTerm.title))) : null,
       active.midTerm ? h('span', { className: 'dsh-tavern-compass-funnel-chip' }, (globalThis.__dshTavernT ? globalThis.__dshTavernT("plotCompassPanel.d5c9a466", { p0: active.midTerm.title }) : ('中期：' + active.midTerm.title))) : null,
       active.longTerm ? h('span', { className: 'dsh-tavern-compass-funnel-chip' }, (globalThis.__dshTavernT ? globalThis.__dshTavernT("plotCompassPanel.97e9f44c", { p0: active.longTerm.title }) : ('长期：' + active.longTerm.title))) : null) : null,
@@ -1253,6 +1385,8 @@ function PlotCompassPanel({ ui, gameId, visible = true, openTrace }) {
   const savedGoalHorizonOpt = PC_GOAL_HORIZON_OPTIONS.find(opt => opt.key === rawGoal.horizon) || PC_GOAL_HORIZON_OPTIONS[0]
   const activeGoal = pcActiveGoal(compass)
   const goalDraftHorizonOpt = PC_GOAL_HORIZON_OPTIONS.find(opt => opt.key === goalHorizonDraft) || PC_GOAL_HORIZON_OPTIONS[0]
+  const goalLimits = pcNormalizeGoalLimits(state.goalLimits)
+  const goalDraftLengthState = pcEvalGoalLengthState(goalTextDraft, goalLimits)
   const hasAnyRoutes = (compass.shortTerm?.length || 0) > 0 || (compass.midTerm?.length || 0) > 0 || (compass.longTerm?.length || 0) > 0
   const currentStrength = PC_STRENGTH_OPTIONS.some(opt => opt.key === compass.strength) ? compass.strength : 'guided'
   const currentStrengthOption = PC_STRENGTH_OPTIONS.find(opt => opt.key === currentStrength) || PC_STRENGTH_OPTIONS[1]
@@ -1564,14 +1698,21 @@ function PlotCompassPanel({ ui, gameId, visible = true, openTrace }) {
   async function copyDebugLog(entry) {
     const text = pcFormatDebugLogForCopy(entry)
     if (!text) return
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(text)
-        notify((globalThis.__dshTavernT?.("plotCompassPanel.20529e71") ?? "已复制完整调试日志到剪贴板。"))
-        return
-      }
-    } catch {}
+    if (await pcCopyTextToClipboard(text)) {
+      notify((globalThis.__dshTavernT?.("plotCompassPanel.20529e71") ?? "已复制完整调试日志到剪贴板。"))
+      return
+    }
     notify((globalThis.__dshTavernT?.("plotCompassPanel.000190a6") ?? "当前环境不支持自动复制，请直接展开日志内容手动复制。"), 'alert')
+  }
+
+  async function copyRawOutput(text) {
+    if (!text) return false
+    if (await pcCopyTextToClipboard(text)) {
+      notify('已复制模型原始返回到剪贴板。')
+      return true
+    }
+    notify('当前环境不支持自动复制，请展开原始返回手动复制。', 'alert')
+    return false
   }
 
   async function openTraceSession(traceId) {
@@ -1818,18 +1959,31 @@ function PlotCompassPanel({ ui, gameId, visible = true, openTrace }) {
     const trimmed = String(goalTextDraft || '').trim()
     if (!trimmed) { setLocalError((globalThis.__dshTavernT?.("plotCompassPanel.9df796fa") ?? "请先填写目标结果内容")); return }
     const opt = PC_GOAL_HORIZON_OPTIONS.find(item => item.key === goalHorizonDraft) || PC_GOAL_HORIZON_OPTIONS[0]
+    let savedText = trimmed
+    let truncationNotice = ''
     const ok = await runAction('goal', async () => {
-      applyCompassRes(await pcCall(ui, 'plot-compass:set-goal', { gameId: sessionId, text: trimmed, horizon: opt.key, enabled: true }))
+      const res = await pcCall(ui, 'plot-compass:set-goal', { gameId: sessionId, text: trimmed, horizon: opt.key, enabled: true })
+      applyCompassRes(res)
+      savedText = String(res?.plotCompass?.goal?.text || trimmed)
+      if (res?.truncated) {
+        const origLen = Number(res.originalLength) || pcMeasureGoalLength(trimmed)
+        const savedLen = Number(res.savedLength) || savedText.length
+        const maxLen = Number(res.maxLength) || goalLimits.maxLength
+        truncationNotice = '目标内容超长（' + origLen + ' 字），已截断到 ' + savedLen + ' 字（上限 ' + maxLen + ' 字）。'
+      }
       setEditingGoal(false)
       await refresh()
-      if (!(andRegenerate && !isRunning)) {
+      if (truncationNotice) {
+        notify(truncationNotice)
+      } else if (!(andRegenerate && !isRunning)) {
         notify((globalThis.__dshTavernT ? globalThis.__dshTavernT("plotCompassPanel.47e4098c", { p0: opt.label }) : ('已开启「' + opt.label + '」目标导向，后续生成的剧情树与正文推进将导向此结果。')))
       }
     }, { clearNotice: true })
     if (ok && andRegenerate && !isRunning) {
       setPanelTab('routes')
       setActiveHorizon(opt.key)
-      await runGenerate('all', (globalThis.__dshTavernT ? globalThis.__dshTavernT("plotCompassPanel.47b10770", { p0: opt.label, p1: trimmed }) : ('玩家已设定「' + opt.label + '」目标导向：「' + trimmed + '」。请围绕该目标结果生成并收束今期、中期、长期整棵剧情树，确保所有分支路线最终导向达成该目标结果。')))
+      await runGenerate('all', (globalThis.__dshTavernT ? globalThis.__dshTavernT("plotCompassPanel.47b10770", { p0: opt.label, p1: savedText }) : ('玩家已设定「' + opt.label + '」目标导向：「' + savedText + '」。请围绕该目标结果生成并收束今期、中期、长期整棵剧情树，确保所有分支路线最终导向达成该目标结果。')))
+      if (truncationNotice) notify(truncationNotice)
     }
   }
 
@@ -1932,6 +2086,13 @@ function PlotCompassPanel({ ui, gameId, visible = true, openTrace }) {
 
   function renderGoalBlock() {
     if (editingGoal) {
+      const lenState = goalDraftLengthState
+      const lengthStateClass = lenState.level === 'over' ? ' is-over' : (lenState.level === 'warn' ? ' is-warn' : '')
+      const lengthHintText = lenState.level === 'over'
+        ? ('已 ' + lenState.length + ' 字 · 超出 ' + lenState.maxLength + ' 字上限，保存时将截断到 ' + lenState.maxLength + ' 字')
+        : (lenState.level === 'warn'
+          ? ('已 ' + lenState.length + ' 字 · 超过 ' + lenState.recommendedLength + ' 字可能让模型偏离输出结构，建议压缩成「结果 + 可验证标志」')
+          : ('建议 ' + lenState.recommendedLength + ' 字以内（超出仍可保存，上限 ' + lenState.maxLength + ' 字）'))
       return h('div', { className: 'pc-goal-box', role: 'region', 'aria-label': (globalThis.__dshTavernT?.("plotCompassPanel.c6d33481") ?? "目标导向设置") },
         h(PcSegmented, {
           options: PC_GOAL_HORIZON_OPTIONS, value: goalDraftHorizonOpt.key, cols: 3, disabled: busyAction,
@@ -1939,12 +2100,16 @@ function PlotCompassPanel({ ui, gameId, visible = true, openTrace }) {
           onSelect: opt => setGoalHorizonDraft(opt.key),
           renderContent: opt => h(Fragment, null, h('span', { className: 'pc-tab-title' }, opt.label), h('small', null, opt.span))
         }),
-        h('input', {
-          type: 'text', className: 'pc-input', 'aria-label': (globalThis.__dshTavernT?.("plotCompassPanel.5566e5f4") ?? "目标结果内容"),
-          maxLength: 300, placeholder: goalDraftHorizonOpt.placeholder, value: goalTextDraft, disabled: Boolean(busyAction),
+        h('textarea', {
+          className: 'pc-textarea pc-goal-textarea', rows: 3,
+          'aria-label': (globalThis.__dshTavernT?.("plotCompassPanel.5566e5f4") ?? "目标结果内容"),
+          placeholder: goalDraftHorizonOpt.placeholder, value: goalTextDraft, disabled: Boolean(busyAction),
           onChange: e => setGoalTextDraft(e.target.value),
-          onKeyDown: e => { if (e.key === 'Enter' && !e.isComposing && goalTextDraft.trim()) { e.preventDefault(); saveGoal(!isRunning) } }
+          onKeyDown: e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing && goalTextDraft.trim()) { e.preventDefault(); saveGoal(!isRunning) } }
         }),
+        h('div', { className: 'pc-goal-length-bar' },
+          h('p', { className: 'pc-goal-length-hint' + lengthStateClass, role: lenState.level !== 'ok' ? 'status' : undefined }, lengthHintText),
+          h('span', { className: 'pc-goal-counter' + lengthStateClass, 'aria-label': '目标字数统计' }, lenState.length + ' / ' + lenState.maxLength)),
         h('p', { className: 'pc-hint' }, goalDraftHorizonOpt.hint),
         h('div', { className: 'pc-btn-row' },
           h(PcBtn, { small: true, primary: true, disabled: Boolean(busyAction) || isRunning || !goalTextDraft.trim(), title: (globalThis.__dshTavernT?.("plotCompassPanel.c3a31cc1") ?? "保存目标导向并立即推演导向该目标结果的整棵剧情树"), onClick: () => saveGoal(true) }, (globalThis.__dshTavernT?.("plotCompassPanel.6bf043cd") ?? "保存并推演剧情树")),
@@ -1958,6 +2123,9 @@ function PlotCompassPanel({ ui, gameId, visible = true, openTrace }) {
           h('div', { className: 'pc-badge-row' },
             h('strong', { style: { fontSize: '12px' } }, (globalThis.__dshTavernT?.("plotCompassPanel.d2de9c02") ?? "🎯 目标导向")),
             h(PcBadge, { tone: rawGoal.enabled ? 'ok' : 'off' }, savedGoalHorizonOpt.label + ' · ' + savedGoalHorizonOpt.span),
+            savedGoalText.length > goalLimits.recommendedLength
+              ? h(PcBadge, { tone: 'warn', title: '当前目标共 ' + savedGoalText.length + ' 字，超过建议长度 ' + goalLimits.recommendedLength + ' 字（仍已完整保存，上限 ' + goalLimits.maxLength + ' 字）' }, savedGoalText.length + ' 字')
+              : null,
             !rawGoal.enabled ? h(PcBadge, { tone: 'off' }, (globalThis.__dshTavernT?.("assetPackCatalogueUi.fcbae46b") ?? "已暂停")) : null),
           h('div', { className: 'pc-btn-row' },
             h(PcChip, { disabled: Boolean(busyAction), onClick: () => toggleGoalEnabled(!rawGoal.enabled) }, rawGoal.enabled ? (globalThis.__dshTavernT?.("common.130448bc") ?? "暂停") : (globalThis.__dshTavernT?.("common.d4e9ca3d") ?? "启用")),
@@ -2796,6 +2964,7 @@ function PlotCompassPanel({ ui, gameId, visible = true, openTrace }) {
           indicator === 'dot' ? h('span', { className: 'pc-tab-dot', 'aria-hidden': 'true' }) : (indicator ? h('span', { className: 'pc-tab-count' }, indicator) : null)))) : null,
       showTaskFailure ? h(PcErrorBanner, {
         title: pcTaskFailureTitle(task.scope), detail: pcTaskFailureDetail(task),
+        rawOutput: task.rawOutput, rawOutputKind: task.rawOutputKind, onCopyRaw: copyRawOutput,
         closeLabel: (globalThis.__dshTavernT?.("plotCompassPanel.61a8dcb8") ?? "关闭失败提示"),
         onClose: () => dismissFailure('task'),
         actions: h(Fragment, null,
@@ -2809,6 +2978,7 @@ function PlotCompassPanel({ ui, gameId, visible = true, openTrace }) {
       }) : null,
       showNovelFailure ? h(PcErrorBanner, {
         title: (globalThis.__dshTavernT?.("plotCompassPanel.bfd6231d") ?? "小说拆书失败"), detail: pcNovelFailureDetail(novelTask),
+        rawOutput: novelTask.rawOutput, rawOutputKind: novelTask.rawOutputKind, onCopyRaw: copyRawOutput,
         closeLabel: (globalThis.__dshTavernT?.("plotCompassPanel.5a1b4926") ?? "关闭拆书失败提示"),
         onClose: () => dismissFailure('novel'),
         actions: h(Fragment, null,

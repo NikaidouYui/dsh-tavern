@@ -37,7 +37,7 @@ async function runServiceFixture() {
     await Promise.all([load('./fixtures/plugin-host.mjs'), load('../tavern-plugin/lib/domain/game-save.js'),
       load('../tavern-plugin/lib/profile-data-store.js'), load('../tavern-plugin/lib/domain/scene-worldbook.js')])
 
-  const host = await createPluginHost()
+  const host = await createPluginHost({ withTools: true })
   const sessions = host.services.get('sessions')
   // Only the host's native Session service is adapted (as the existing save fixture does):
   // a Session here is its event log, which is all the fork path reads or flushes.
@@ -171,6 +171,12 @@ async function runServiceFixture() {
     const targetChat = await chatOf(target)
     assert.equal(targetChat.messages[2].messageUid, 'fork-world-source', '分叉保留世界来源行的永久 UID')
     assert.equal(targetChat.messages[2].variables[0].stat_data.gold, 10)
+    // 回归 #1963：无卡级 mvuVisibility 的故事分叉后，新回合前台读取变量 / 构建前台策略不会因 sessionProjection.visibility 缺失而中断
+    const readVariablesTool = host.registeredTools.get('tavern_read_variables')
+    assert.ok(readVariablesTool, '宿主已注册 tavern_read_variables 工具')
+    const readAfterFork = await readVariablesTool.execute({ action: 'read', path: '/gold' }, { agent: { session: { id: target } } })
+    assert.equal(readAfterFork.report.found, true)
+    assert.equal(readAfterFork.report.value, 10)
     const { createChatJournalStore } = await load('../tavern-plugin/lib/domain/chat-journal-store.js')
     const targetHead = await createChatJournalStore({ dataRoot: process.env.DSH_HOME + '/profile-data/tavern/data' })
       .readWindow(targetChat.id, { limit: 1 })
@@ -355,6 +361,14 @@ async function runServiceFixture() {
     assert.equal((await forkOf('session-e-fork')).messageIndex, 4)
     assert.equal((await forkOf('session-e-fork')).atSeq, null)
     evidence.editedTurnFallback = { messageIndex: editedPlan.messageIndex, messageCount: editedFork.fork.messageCount }
+    assert.deepEqual(await transcriptRows(source.sessionId), sourceRows)
+    const originalSession = sessions.get(source.sessionId)
+    originalSession.append = function (type, data, intent) {
+      this.events.push({ seq: this.events.length, type, data, ...intent })
+    }
+    await host.rpc('appendStoryRounds', { sessionId: source.sessionId, rounds: [{ user: '离开客栈', assistant: '走回大街' }] })
+    assert.equal((await transcriptRows(source.sessionId)).at(-1)[1], '走回大街')
+    assert.equal((await transcriptRows(target)).at(-1)[1], '她递来菜单')
 
     // ---- 复制完整会话路径：保留思维链/工具事件、末尾独立事件与 session/end-seed 校验、并发拦截及空日志回退 ----
     const dupRows = [row('assistant', '开场序幕', 0), row('user', '观察密室'), row('assistant', '发现机关', 1)]

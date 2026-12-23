@@ -1,7 +1,7 @@
 // Serialized into both execution environments. Native operations keep their host
 // transaction boundaries; unsupported library management uses a scoped local
 // compatibility library, rather than pretending to mutate native DSH resources.
-function installTavernHelperCompatibilityApi({ window: w, context, request, installPromptApi }) {
+function installTavernHelperCompatibilityApi({ window: w, context, request, installPromptApi, tavernEvents, resources }) {
     if (w.__dshTavernHelperCompatibility) return w.__dshTavernHelperCompatibility.refresh();
     const copy = value => {
         if (value === undefined) return undefined;
@@ -22,7 +22,7 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
             let saved;
             try { saved = JSON.parse(w.localStorage?.getItem(key) || '{}'); } catch (_) {}
             const store = Object.assign(Object.create(null), object(saved));
-            for (const name of ['books', 'characters', 'personas', 'presets', 'bindings', 'variables', 'scripts', 'audio', 'files', 'regexes']) {
+            for (const name of ['books', 'hostBooks', 'characters', 'personas', 'presets', 'bindings', 'variables', 'scripts', 'audio', 'files', 'regexes']) {
                 store[name] = Object.assign(Object.create(null), object(store[name]));
             }
             stores.set(key, store);
@@ -86,24 +86,42 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
                 effect: { sticky: null, cooldown: null, delay: null, ...copy(entry?.effect) } };
         });
     };
-    expose('getWorldbookNames', () => [...new Set([...(nativeBooks.getWorldbookNames?.() || []), ...Object.keys(library().books)])], 'hybrid', true);
-    expose('getWorldbook', async name => {
-        if (isNativeBook(name) && nativeBooks.getWorldbook) return nativeBooks.getWorldbook(nativeBookName() || name);
+    const hasHostWorldbookBridge = () => Boolean(typeof request === "function" && (state().hostWorldbookBridge === true || state().sessionId));
+    const isHostSyncedBook = key => hasHostWorldbookBridge() && Boolean(library().hostBooks[key] || state().chatWorldbook === key);
+    const isLocalWorldbook = key => own(library().books, key) && !isHostSyncedBook(key) && key !== nativeBookName();
+    const isHostBook = name => isNativeBook(name) || isHostSyncedBook(bookKey(name)) || (hasHostWorldbookBridge() && !isLocalWorldbook(bookKey(name)));
+    const hostBookName = name => bookKey(name);
+    expose("getWorldbookNames", () => [...new Set([...(nativeBooks.getWorldbookNames?.() || []), ...Object.keys(library().books), ...Object.keys(library().hostBooks), state().chatWorldbook].filter(Boolean))], "hybrid", true);
+    expose("getWorldbook", async name => {
+        if (isHostBook(name) && nativeBooks.getWorldbook) return nativeBooks.getWorldbook(hostBookName(name));
         return copy(library().books[bookKey(name)] || []);
-    }, 'hybrid', true);
-    expose('replaceWorldbook', async (name, entries) => {
-        if (isNativeBook(name) && nativeBooks.replaceWorldbook) return nativeBooks.replaceWorldbook(nativeBookName() || name, entries);
-        if (isNativeBook(name) && nativeBooks.updateWorldbookWith) return nativeBooks.updateWorldbookWith(nativeBookName() || name, () => entries);
-        library().books[bookKey(name)] = normalizeEntries(entries); save();
-    }, 'hybrid', true);
-    expose('updateWorldbookWith', async (name, updater) => {
-        if (isNativeBook(name) && nativeBooks.updateWorldbookWith) return nativeBooks.updateWorldbookWith(nativeBookName() || name, updater);
+    }, "hybrid", true);
+    expose("replaceWorldbook", async (name, entries) => {
+        if (isHostBook(name) && nativeBooks.replaceWorldbook) return nativeBooks.replaceWorldbook(hostBookName(name), entries);
+        if (isHostBook(name) && nativeBooks.updateWorldbookWith) return nativeBooks.updateWorldbookWith(hostBookName(name), () => entries);
+        library().books[bookKey(name)] = normalizeEntries(entries);
+        save();
+    }, "hybrid", true);
+    expose("updateWorldbookWith", async (name, updater) => {
+        if (isHostBook(name) && nativeBooks.updateWorldbookWith) return nativeBooks.updateWorldbookWith(hostBookName(name), updater);
         return await update(await w.getWorldbook(name), updater, async next => { await w.replaceWorldbook(name, next); return await w.getWorldbook(name); });
-    }, 'hybrid', true);
-    expose('createWorldbook', async (name, entries = []) => {
-        if (w.getWorldbookNames().includes(bookKey(name))) return false;
-        library().books[bookKey(name)] = normalizeEntries(entries); save(); return true;
-    });
+    }, "hybrid", true);
+    expose("createWorldbook", async (name, entries = []) => {
+        const key = bookKey(name);
+        if (w.getWorldbookNames().includes(key)) return false;
+        const normalized = normalizeEntries(entries);
+        if (hasHostWorldbookBridge()) {
+            const res = await request("createTavernHelperWorldbook", { name: key, entries: normalized });
+            if (res?.stale) throw new Error("聊天已变化，世界书未创建");
+            if (!res?.created && !res?.existed) throw new Error("世界书未创建");
+            library().hostBooks[key] = true;
+            save();
+            return res.created;
+        }
+        library().books[key] = normalized;
+        save();
+        return true;
+    }, "hybrid", true);
     expose('createOrReplaceWorldbook', async (name, entries = []) => {
         if (!w.getWorldbookNames().includes(bookKey(name))) return w.createWorldbook(name, entries);
         await w.replaceWorldbook(name, entries); return true;
@@ -112,6 +130,7 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
         const key = bookKey(name), books = library().books;
         if (!own(books, key)) return false;
         delete books[key];
+        if (library().hostBooks) delete library().hostBooks[key];
         const bindings = library().bindings;
         for (const binding of Object.values(bindings)) {
             if (binding && typeof binding === 'object') {
@@ -142,34 +161,110 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
         });
         return { worldbook, deleted_entries: deleted };
     }, 'hybrid', true);
+    const nativeRebindCharWorldbooks = typeof w.rebindCharWorldbooks === 'function' ? w.rebindCharWorldbooks : null;
     const charBindingKey = name => 'character:' + String(!name || name === 'current' ? state().characterName || 'current' : name);
     expose('getCharWorldbookNames', name => copy(library().bindings[charBindingKey(name)] || nativeBooks.getCharWorldbookNames?.(name) || { primary: nativeBookName(), additional: [] }), 'hybrid', true);
-    expose('rebindCharWorldbooks', async (name, binding) => { library().bindings[charBindingKey(name)] = { primary: null, additional: [], ...copy(binding) }; save(); });
+    expose('rebindCharWorldbooks', async (name, binding) => {
+        const next = { primary: null, additional: [], ...copy(binding) };
+        const names = [next.primary, ...list(next.additional)].filter(v => typeof v === 'string' && v.trim());
+        const isCurrent = !name || name === 'current' || name === state().characterName;
+        const usesLocalOnly = names.some(bookName => Object.hasOwn(library().books, bookName) && !isHostSyncedBook(bookName));
+        if (nativeRebindCharWorldbooks && isCurrent && !usesLocalOnly) {
+            const persisted = await nativeRebindCharWorldbooks(name, next);
+            library().bindings[charBindingKey(name)] = copy(persisted || next);
+            save();
+            return copy(persisted || next);
+        }
+        library().bindings[charBindingKey(name)] = next;
+        save();
+        return copy(next);
+    }, 'hybrid', true);
     expose('getGlobalWorldbookNames', () => copy(library().bindings.global || []), 'local', true);
     expose('rebindGlobalWorldbooks', async names => { library().bindings.global = copy(list(names)); save(); });
-    expose('getChatWorldbookName', () => library().bindings.chat || null, 'local', true);
-    expose('rebindChatWorldbook', async (_chat, name) => { library().bindings.chat = name == null ? null : String(name); save(); });
-    expose('getOrCreateChatWorldbook', async (_chat, name) => {
-        if (w.getChatWorldbookName('current')) return w.getChatWorldbookName('current');
-        const selected = name || 'Chat ' + uuid(); await w.createWorldbook(selected); await w.rebindChatWorldbook('current', selected); return selected;
+    expose("getChatWorldbookName", () => {
+        if (hasHostWorldbookBridge()) return state().chatWorldbook || null;
+        return library().bindings.chat || null;
+    }, "hybrid", true);
+    expose("rebindChatWorldbook", async (_chat, name) => {
+        const nextName = name == null ? null : String(name);
+        if (hasHostWorldbookBridge()) {
+            const result = await request("rebindTavernHelperWorldbooks", { binding: { mode: "chat", chatWorldbook: nextName } });
+            if (!result?.updated || result.stale) throw new Error("聊天已变化，世界书未重绑");
+            state().chatWorldbook = result.chatWorldbook;
+            return;
+        }
+        library().bindings.chat = nextName;
+        save();
+    }, "hybrid", true);
+    expose("getOrCreateChatWorldbook", async (_chat, name) => {
+        const current = w.getChatWorldbookName("current");
+        if (current) return current;
+        const selected = name || "Chat " + uuid();
+        if (isLocalWorldbook(selected) && hasHostWorldbookBridge()) {
+            const res = await request("createTavernHelperWorldbook", { name: selected, entries: copy(library().books[selected]) });
+            if (!res?.created) throw new Error("本地世界书未能保存到宿主");
+            library().hostBooks[selected] = true;
+            save();
+        } else await w.createWorldbook(selected);
+        await w.rebindChatWorldbook("current", selected);
+        return w.getChatWorldbookName("current");
     });
 
-    const legacy = e => ({ uid: e.uid, comment: e.name, content: e.content, enabled: e.enabled,
+    const FORMAL_WORLDBOOK_ENTRY_FIELDS = new Set(['uid', 'comment', 'content', 'enabled', 'type', 'keys', 'filters', 'logic', 'scan_depth',
+        'position', 'depth', 'order', 'probability', 'exclude_recursion', 'prevent_recursion', 'sticky', 'cooldown', 'delay',
+        'strategy', 'recursion', 'effect', 'extra']);
+    // Legacy fields must win over stale look-alikes kept in `extra`. The
+    // previous spread order let an unknown old key overwrite the mapped value.
+    const legacy = e => ({ ...copy(e.extra || {}), uid: e.uid, comment: e.name, content: e.content, enabled: e.enabled,
         type: e.strategy?.type || 'selective', keys: copy(e.strategy?.keys || []), filters: copy(e.strategy?.keys_secondary?.keys || []),
         logic: e.strategy?.keys_secondary?.logic || 'and_any', scan_depth: e.strategy?.scan_depth ?? 'same_as_global',
         position: e.position?.type === 'at_depth' ? 'at_depth_as_' + (e.position.role || 'system') : e.position?.type || 'after_character_definition',
         depth: e.position?.depth ?? null, order: e.position?.order ?? 100, probability: e.probability ?? 100,
         exclude_recursion: e.recursion?.prevent_incoming || false, prevent_recursion: e.recursion?.prevent_outgoing || false,
-        sticky: e.effect?.sticky ?? null, cooldown: e.effect?.cooldown ?? null, delay: e.effect?.delay ?? null, ...copy(e.extra) });
+        sticky: e.effect?.sticky ?? null, cooldown: e.effect?.cooldown ?? null, delay: e.effect?.delay ?? null });
     function modern(e, previous = {}) {
         const atDepth = /^at_depth_as_(system|assistant|user)$/.exec(e.position || '');
+        const extra = {};
+        for (const [key, value] of Object.entries({ ...copy(previous.extra || {}), ...copy(e.extra || {}) })) {
+            if (!FORMAL_WORLDBOOK_ENTRY_FIELDS.has(key)) extra[key] = copy(value);
+        }
+        for (const [key, value] of Object.entries(copy(e || {}))) {
+            if (!FORMAL_WORLDBOOK_ENTRY_FIELDS.has(key)) extra[key] = value;
+        }
         return { ...previous, uid: e.uid ?? previous.uid, name: e.comment ?? previous.name ?? '', content: e.content ?? previous.content ?? '', enabled: e.enabled ?? previous.enabled ?? true,
             probability: e.probability ?? previous.probability ?? 100,
             strategy: { ...previous.strategy, type: e.type ?? previous.strategy?.type ?? 'selective', keys: e.keys ?? previous.strategy?.keys ?? [],
                 keys_secondary: { logic: e.logic ?? previous.strategy?.keys_secondary?.logic ?? 'and_any', keys: e.filters ?? previous.strategy?.keys_secondary?.keys ?? [] }, scan_depth: e.scan_depth ?? previous.strategy?.scan_depth ?? 'same_as_global' },
             position: { ...previous.position, type: atDepth ? 'at_depth' : e.position ?? previous.position?.type ?? 'after_character_definition', role: atDepth?.[1] || previous.position?.role || 'system', depth: e.depth ?? previous.position?.depth ?? 0, order: e.order ?? previous.position?.order ?? 100 },
             recursion: { ...previous.recursion, prevent_incoming: e.exclude_recursion ?? previous.recursion?.prevent_incoming ?? false, prevent_outgoing: e.prevent_recursion ?? previous.recursion?.prevent_outgoing ?? false },
-            effect: { sticky: e.sticky ?? previous.effect?.sticky ?? null, cooldown: e.cooldown ?? previous.effect?.cooldown ?? null, delay: e.delay ?? previous.effect?.delay ?? null }, extra: { ...previous.extra, ...copy(e) } };
+            effect: { sticky: e.sticky ?? previous.effect?.sticky ?? null, cooldown: e.cooldown ?? previous.effect?.cooldown ?? null, delay: e.delay ?? previous.effect?.delay ?? null }, extra };
+    }
+    function readLocalWorldInfo(name) {
+        if (!isLocalWorldbook(name)) throw new Error("找不到本地世界书");
+        const entries = {};
+        for (const entry of library().books[name]) {
+            const uid = Number(entry.uid);
+            if (!Number.isSafeInteger(uid) || uid < 0 || own(entries, uid)) throw new Error("世界书条目编号无效或重复");
+            const row = legacy(entry);
+            entries[uid] = { ...row, uid, key: copy(row.keys) };
+        }
+        return { name, entries };
+    }
+    function saveLocalWorldInfo(name, document, baseline) {
+        const current = readLocalWorldInfo(name);
+        if (JSON.stringify(current) !== JSON.stringify(baseline)) throw new Error("世界书已被其他操作修改，请重新读取后重试");
+        if (!document.entries || Array.isArray(document.entries) || typeof document.entries !== "object") throw new Error("世界书 entries 必须是对象");
+        const patches = Object.entries(document.entries);
+        if (patches.some(([key, entry]) => !Number.isSafeInteger(entry?.uid) || String(entry.uid) !== key || !own(current.entries, key))
+            || patches.length !== Object.keys(current.entries).length) throw new Error("聊天世界书的新增或删除请使用 TavernHelper 世界书 API");
+        library().books[name] = library().books[name].map(entry => {
+            const patch = { ...document.entries[Number(entry.uid)], uid: entry.uid };
+            if (JSON.stringify(patch.key) !== JSON.stringify(current.entries[Number(entry.uid)].key)) patch.keys = patch.key;
+            delete patch.key;
+            return modern(patch, entry);
+        });
+        save();
+        return readLocalWorldInfo(name);
     }
     expose('getLorebooks', () => w.getWorldbookNames(), 'hybrid', true);
     expose('createLorebook', name => w.createWorldbook(name));
@@ -242,19 +337,30 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
         return raw.data || raw;
     };
     const currentCharacterName = () => state().characterName || nativeCharacter().name || null;
-    const currentCharacterId = () => state().character?.avatar || (currentCharacterName() ? currentCharacterName() + '.png' : null);
+    const legacyCharacterId = () => {
+        const name = currentCharacterName();
+        return name ? name + '.png' : null;
+    };
+    // The ST view already resolves avatar and card path, including deferred card reads.
+    const currentCharacterId = () => w.SillyTavern?.characters?.[0]?.avatar
+        || state().character?.avatar || state().character?.path || legacyCharacterId();
+    const isCurrentCharacter = key => key === currentCharacterName() || key === legacyCharacterId() || key === currentCharacterId();
     const characterKey = name => !name || name === 'current' ? currentCharacterName() || 'current' : String(name);
-    function characterRecord(name) {
+    function characterRecord(name, format) {
         const key = characterKey(name), store = library().characters;
         const stored = store[key] || Object.values(store).find(c => c.avatar === key || c.name === key);
-        const raw = stored || (key === currentCharacterName() || key === currentCharacterId() ? nativeCharacter() : {});
-        return { avatar: raw.avatar || key.replace(/\.png$/, '') + '.png', version: raw.version || raw.character_version || '', creator: raw.creator || '', creator_notes: raw.creator_notes || '', worldbook: raw.worldbook ?? raw.character_book?.name ?? nativeBookName(), description: raw.description || '', first_messages: raw.first_messages || [raw.first_mes || '', ...list(raw.alternate_greetings)],
+        const current = !stored && isCurrentCharacter(key);
+        const raw = stored || (current ? nativeCharacter() : {});
+        const avatar = raw.avatar || (current && legacyCharacterId()) || key.replace(/\.png$/, '') + '.png';
+        const record = { avatar, version: raw.version || raw.character_version || '', creator: raw.creator || '', creator_notes: raw.creator_notes || '', worldbook: raw.worldbook ?? raw.character_book?.name ?? nativeBookName(), description: raw.description || '', first_messages: raw.first_messages || [raw.first_mes || '', ...list(raw.alternate_greetings)],
             extensions: { ...copy(raw.extensions), tavern_helper: { scripts: [], variables: {}, ...copy(raw.extensions?.tavern_helper) } }, ...copy(raw) };
+        const result = format === 'charData' ? { ...record, name: raw.name || key.replace(/\.png$/, ''), data: record } : record;
+        return format && current && resources ? resources.exposeCharacterScripts(result, state().characterScriptAccess) : result;
     }
     expose('getCharacterNames', () => [...new Set([currentCharacterName(), ...Object.keys(library().characters)].filter(Boolean))]);
     expose('getCharacterIds', () => w.getCharacterNames().map(name => characterRecord(name).avatar));
     expose('getCurrentCharacterId', currentCharacterId);
-    expose('getCharacter', async name => copy(characterRecord(name)));
+    expose('getCharacter', async name => characterRecord(name, 'character'));
     expose('createCharacter', async (name, value) => { if (w.getCharacterNames().includes(name) || w.getCharacterIds().includes(name)) return false; library().characters[name] = { ...characterRecord(name), ...copy(value) }; save(); return true; });
     expose('createOrReplaceCharacter', async (name, value) => { library().characters[characterKey(name)] = { ...characterRecord(name), ...copy(value) }; save(); return true; });
     expose('replaceCharacter', async (name, value) => { await w.createOrReplaceCharacter(name, value); });
@@ -262,8 +368,8 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
     expose('deleteCharacter', async name => { const key = characterKey(name), exists = own(library().characters, key); delete library().characters[key]; save(); return exists; });
     expose('getCharData', name => {
         const key = characterKey(name);
-        if (!w.getCharacterNames().includes(key) && !w.getCharacterIds().includes(key)) return null;
-        const raw = characterRecord(name); return { ...copy(raw), name: raw.name || key.replace(/\.png$/, ''), data: copy(raw) };
+        if (!isCurrentCharacter(key) && !w.getCharacterNames().includes(key) && !w.getCharacterIds().includes(key)) return null;
+        return characterRecord(name, 'charData');
     }, 'hybrid', true);
     expose('getCharAvatarPath', name => w.getCharData(name)?.avatar || null);
     expose('getChatHistoryBrief', async () => state().chatId ? [{ file_name: state().chatId, chat_items: state().messages?.length || 0 }] : []);
@@ -281,8 +387,14 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
     }
     constant('RawCharacter', RawCharacter);
 
-    const personaKey = name => !name || name === 'current' ? state().playerName || (globalThis.__dshTavernT?.("common.5630b886") ?? "你") : String(name);
+    const currentUserName = () => {
+        const current = state();
+        const custom = typeof current.chatVariables?.playerName === 'string' ? current.chatVariables.playerName.trim() : '';
+        return String(custom || current.playerName || w.SillyTavern?.getContext?.()?.name1 || (globalThis.__dshTavernT?.("common.5630b886") ?? "你"));
+    };
+    const personaKey = name => !name || name === 'current' ? currentUserName() : String(name);
     const personaRecord = name => ({ avatar_id: personaKey(name) + '.png', avatar: personaKey(name) + '.png', name: personaKey(name), title: '', description: '', position: 0, depth: 2, role: 0, lorebook: '', connections: [], is_default: false, ...copy(library().personas[personaKey(name)]) });
+    expose('getUserName', currentUserName);
     expose('getPersonaNames', () => [...new Set([personaKey('current'), ...Object.keys(library().personas)])]);
     expose('getPersonaIds', () => w.getPersonaNames().map(name => personaRecord(name).avatar_id));
     expose('getCurrentPersonaName', () => personaKey('current'));
@@ -333,7 +445,8 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
         const groups = state().regexScripts || (state().regexScripts = {});
         groups[type] = list(regexes).map(r => ({ ...copy(r), name: r.script_name || '', findRegex: r.find_regex || '', replaceString: r.replace_string || '',
             trimStrings: r.trim_strings || [], placement: [r.source?.user_input && 1, r.source?.ai_output && 2, r.source?.slash_command && 3, r.source?.world_info && 5, r.source?.reasoning && 6].filter(Boolean),
-            markdownOnly: r.destination?.display === true, promptOnly: r.destination?.prompt === true, minDepth: r.min_depth, maxDepth: r.max_depth }));
+            markdownOnly: r.destination?.display === true, promptOnly: r.destination?.prompt === true, runOnEdit: r.run_on_edit === true || r.runOnEdit === true,
+            substituteRegex: (r.substitute_regex ?? r.substituteRegex) ?? 0, minDepth: r.min_depth, maxDepth: r.max_depth }));
         save();
     }, 'hybrid', true);
     expose('updateTavernRegexesWith', (updater, option) => update(w.getTavernRegexes(option), updater, async next => { await w.replaceTavernRegexes(next, option); return w.getTavernRegexes(option); }), 'hybrid', true);
@@ -341,8 +454,10 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
         try {
             const raw = JSON.parse(String(content)); if (!raw?.findRegex) return false;
             const current = w.getTavernRegexes({ type: 'global' });
+            const placements = list(raw.placement).map(Number);
             current.push({ id: uuid(), script_name: String(filename), enabled: raw.disabled !== true, find_regex: raw.findRegex, replace_string: raw.replaceString || '', trim_strings: raw.trimStrings || [],
-                source: { user_input: list(raw.placement).includes(1), ai_output: list(raw.placement).includes(2) }, destination: { display: !!raw.markdownOnly, prompt: !!raw.promptOnly }, run_on_edit: !!raw.runOnEdit, min_depth: raw.minDepth ?? null, max_depth: raw.maxDepth ?? null });
+                source: { user_input: placements.includes(1), ai_output: placements.includes(2), slash_command: placements.includes(3), world_info: placements.includes(5), reasoning: placements.includes(6) },
+                destination: { display: !!raw.markdownOnly, prompt: !!raw.promptOnly }, run_on_edit: !!raw.runOnEdit, substitute_regex: (raw.substituteRegex ?? raw.substitute_regex) ?? 0, min_depth: raw.minDepth ?? null, max_depth: raw.maxDepth ?? null });
             // This legacy API is synchronous; changes are visible immediately and
             // the missing native writer falls back to the local registry.
             void w.replaceTavernRegexes(current, { type: 'global' }); return true;
@@ -376,7 +491,13 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
     w.addEventListener?.('pagehide', () => { for (const player of players.values()) player.pause(); }, { once: true });
 
     const scriptType = option => option?.type || 'character';
-    expose('getScriptTrees', option => copy(library().scripts[scriptType(option)] || (scriptType(option) === 'character' ? nativeCharacter().extensions?.tavern_helper?.scripts : []) || []));
+    expose('getScriptTrees', option => {
+        const type = scriptType(option), override = library().scripts[type];
+        if (override || type !== 'character') return copy(override || []);
+        const access = state().characterScriptAccess;
+        return copy(resources ? resources.characterScripts(access ? null : nativeCharacter(), access)
+            : nativeCharacter().extensions?.tavern_helper?.scripts || []);
+    });
     expose('replaceScriptTrees', (trees, option) => { library().scripts[scriptType(option)] = copy(list(trees)); save(); });
     expose('updateScriptTreesWith', (updater, option) => update(w.getScriptTrees(option), updater, next => { w.replaceScriptTrees(next, option); return w.getScriptTrees(option); }));
     expose('getScriptId', () => String(state().scriptId || 'message-' + (w.getCurrentMessageId?.() ?? 0)));
@@ -400,11 +521,19 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
     expose('registerMacroLike', (regex, replacer) => { macros.set(String(regex), { regex, replacer }); return { unregister: () => macros.delete(String(regex)) }; });
     expose('unregisterMacroLike', regex => { macros.delete(String(regex)); });
     const substitute = w.substitudeMacros;
-    if (substitute) expose('substitudeMacros', (...args) => {
-        let text = substitute.apply(w, args);
-        for (const entry of macros.values()) text = text.replace(entry.regex, (...match) => entry.replacer(args[1] || {}, ...match));
-        return text;
-    }, 'hybrid', true);
+    if (substitute) {
+        const enhancedSubstitute = (...args) => {
+            let text = substitute.apply(w, args);
+            for (const entry of macros.values()) text = text.replace(entry.regex, (...match) => entry.replacer(args[1] || {}, ...match));
+            if (typeof w.__dshTavernExpandCustomMacros === 'function') text = w.__dshTavernExpandCustomMacros(text);
+            return text;
+        };
+        expose('substitudeMacros', enhancedSubstitute, 'hybrid', true);
+        expose('substituteMacros', enhancedSubstitute, 'hybrid', true);
+    }
+
+    // @include st-compat/slash-commands.js
+    if (typeof installStSlashCommands === "function") installStSlashCommands({ window: w, fallbackTriggerSlash: w.triggerSlash, request });
 
     expose('getProxyPresetNames', () => []);
     expose('getModelList', async config => {
@@ -444,7 +573,7 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
     expose('importRawChat', async () => { warn('importRawChat'); return response({ success: false, error: 'Native chat import requires the host importer' }, 501); });
 
     constant('builtin', {
-        addOneMessage: () => { warn('builtin.addOneMessage'); }, copyText: text => { const promise = w.navigator?.clipboard?.writeText(String(text)); promise?.catch?.(() => {}); },
+        addOneMessage: () => { warn('builtin.addOneMessage'); }, copyText: text => { void copyTavernText(String(text), w); },
         duringGenerating: () => !!state().generating, getImageTokenCost: async () => 0, getVideoTokenCost: async () => 0,
         parseRegexFromString: value => { try { const m = /^\/([\s\S]*)\/([a-z]*)$/.exec(value); return m ? new RegExp(m[1], m[2]) : new RegExp(value); } catch (_) { return null; } },
         promptManager: { messages: [], getPromptCollection: () => ({ collection: w.getPreset('in_use').prompts }) },
@@ -452,9 +581,98 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
         reloadEditor() {}, reloadEditorDebounced() {}, renderMarkdown: text => w.marked?.parse?.(String(text)) || String(text), renderPromptManager() {}, renderPromptManagerDebounced() {},
         saveSettings: async () => { save(); }, uuidv4: uuid
     });
-    // Fill event names absent from the native host without changing its existing dispatch strings.
-    w.tavern_events = Object.assign({"APP_READY":"app_ready","EXTRAS_CONNECTED":"extras_connected","MESSAGE_SWIPED":"message_swiped","MESSAGE_SENT":"message_sent","MESSAGE_RECEIVED":"message_received","MESSAGE_EDITED":"message_edited","MESSAGE_DELETED":"message_deleted","MESSAGE_UPDATED":"message_updated","MESSAGE_FILE_EMBEDDED":"message_file_embedded","MESSAGE_REASONING_EDITED":"message_reasoning_edited","MESSAGE_REASONING_DELETED":"message_reasoning_deleted","MESSAGE_SWIPE_DELETED":"message_swipe_deleted","MORE_MESSAGES_LOADED":"more_messages_loaded","IMPERSONATE_READY":"impersonate_ready","CHAT_CHANGED":"chat_id_changed","GENERATION_AFTER_COMMANDS":"GENERATION_AFTER_COMMANDS","GENERATION_STARTED":"generation_started","GENERATION_STOPPED":"generation_stopped","GENERATION_ENDED":"generation_ended","SD_PROMPT_PROCESSING":"sd_prompt_processing","EXTENSIONS_FIRST_LOAD":"extensions_first_load","EXTENSION_SETTINGS_LOADED":"extension_settings_loaded","SETTINGS_LOADED":"settings_loaded","SETTINGS_UPDATED":"settings_updated","MOVABLE_PANELS_RESET":"movable_panels_reset","SETTINGS_LOADED_BEFORE":"settings_loaded_before","SETTINGS_LOADED_AFTER":"settings_loaded_after","CHATCOMPLETION_SOURCE_CHANGED":"chatcompletion_source_changed","CHATCOMPLETION_MODEL_CHANGED":"chatcompletion_model_changed","OAI_PRESET_CHANGED_BEFORE":"oai_preset_changed_before","OAI_PRESET_CHANGED_AFTER":"oai_preset_changed_after","OAI_PRESET_EXPORT_READY":"oai_preset_export_ready","OAI_PRESET_IMPORT_READY":"oai_preset_import_ready","WORLDINFO_SETTINGS_UPDATED":"worldinfo_settings_updated","WORLDINFO_UPDATED":"worldinfo_updated","CHARACTER_EDITOR_OPENED":"character_editor_opened","CHARACTER_EDITED":"character_edited","CHARACTER_PAGE_LOADED":"character_page_loaded","USER_MESSAGE_RENDERED":"user_message_rendered","CHARACTER_MESSAGE_RENDERED":"character_message_rendered","FORCE_SET_BACKGROUND":"force_set_background","CHAT_DELETED":"chat_deleted","CHAT_CREATED":"chat_created","GENERATE_BEFORE_COMBINE_PROMPTS":"generate_before_combine_prompts","GENERATE_AFTER_COMBINE_PROMPTS":"generate_after_combine_prompts","GENERATE_AFTER_DATA":"generate_after_data","WORLD_INFO_ACTIVATED":"world_info_activated","TEXT_COMPLETION_SETTINGS_READY":"text_completion_settings_ready","CHAT_COMPLETION_SETTINGS_READY":"chat_completion_settings_ready","CHAT_COMPLETION_PROMPT_READY":"chat_completion_prompt_ready","CHARACTER_FIRST_MESSAGE_SELECTED":"character_first_message_selected","CHARACTER_DELETED":"characterDeleted","CHARACTER_DUPLICATED":"character_duplicated","CHARACTER_RENAMED":"character_renamed","CHARACTER_RENAMED_IN_PAST_CHAT":"character_renamed_in_past_chat","SMOOTH_STREAM_TOKEN_RECEIVED":"stream_token_received","STREAM_TOKEN_RECEIVED":"stream_token_received","STREAM_REASONING_DONE":"stream_reasoning_done","FILE_ATTACHMENT_DELETED":"file_attachment_deleted","WORLDINFO_FORCE_ACTIVATE":"worldinfo_force_activate","OPEN_CHARACTER_LIBRARY":"open_character_library","ONLINE_STATUS_CHANGED":"online_status_changed","IMAGE_SWIPED":"image_swiped","CONNECTION_PROFILE_LOADED":"connection_profile_loaded","CONNECTION_PROFILE_CREATED":"connection_profile_created","CONNECTION_PROFILE_DELETED":"connection_profile_deleted","CONNECTION_PROFILE_UPDATED":"connection_profile_updated","TOOL_CALLS_PERFORMED":"tool_calls_performed","TOOL_CALLS_RENDERED":"tool_calls_rendered","CHARACTER_MANAGEMENT_DROPDOWN":"charManagementDropdown","SECRET_WRITTEN":"secret_written","SECRET_DELETED":"secret_deleted","SECRET_ROTATED":"secret_rotated","SECRET_EDITED":"secret_edited","PRESET_CHANGED":"preset_changed","PRESET_DELETED":"preset_deleted","PRESET_RENAMED":"preset_renamed","PRESET_RENAMED_BEFORE":"preset_renamed_before","MAIN_API_CHANGED":"main_api_changed","WORLDINFO_ENTRIES_LOADED":"worldinfo_entries_loaded","WORLDINFO_SCAN_DONE":"worldinfo_scan_done","MEDIA_ATTACHMENT_DELETED":"media_attachment_deleted","state":"none","direction":"left"}, w.tavern_events || {});
+    // Preserve canonical ST_TAVERN_EVENTS without duplicating event strings.
+    const baseEvents = tavernEvents && typeof tavernEvents === 'object'
+        ? tavernEvents
+        : (typeof ST_TAVERN_EVENTS === 'object' && ST_TAVERN_EVENTS ? ST_TAVERN_EVENTS : null);
+    w.tavern_events = Object.assign({}, baseEvents || {}, w.tavern_events || {});
     constant('tavern_events', w.tavern_events);
+    constant('_th_impl', {
+        _log(name, level, ...args) {
+            const method = ['error', 'warn', 'info', 'debug', 'log'].includes(String(level || '').toLowerCase())
+                ? String(level).toLowerCase()
+                : 'log';
+            const fn = w.console && typeof w.console[method] === 'function' ? w.console[method] : w.console?.log;
+            if (typeof fn === 'function') fn.call(w.console, '[' + String(name || 'TavernHelper') + ']', ...args);
+        },
+        writeExtensionField: async (characterId, key, value) => {
+            const ctx = w.SillyTavern?.getContext?.() || w.SillyTavern;
+            if (ctx && typeof ctx.writeExtensionField === 'function') {
+                return await ctx.writeExtensionField(characterId, key, value);
+            }
+            return false;
+        },
+    });
+    const boundFrameCleanups = new WeakMap();
+    function trackBoundListener(frameWin, stop) {
+        if (!frameWin || frameWin === w || typeof stop !== 'function' || typeof frameWin.addEventListener !== 'function') return;
+        let cleanups = boundFrameCleanups.get(frameWin);
+        if (!cleanups) {
+            cleanups = new Set();
+            boundFrameCleanups.set(frameWin, cleanups);
+            const flush = () => {
+                for (const fn of Array.from(cleanups)) {
+                    try { fn(); } catch (_) {}
+                }
+                cleanups.clear();
+            };
+            frameWin.addEventListener('pagehide', flush, { once: true });
+            frameWin.addEventListener('unload', flush, { once: true });
+        }
+        cleanups.add(stop);
+    }
+    function wrapBoundEventRegister(methodName) {
+        return function (...args) {
+            const fn = w[methodName];
+            if (typeof fn !== 'function') return undefined;
+            const handle = fn.apply(w, args);
+            if (handle && typeof handle.stop === 'function') trackBoundListener(this, handle.stop);
+            else if (typeof w.eventRemoveListener === 'function' && args.length >= 2) {
+                trackBoundListener(this, () => w.eventRemoveListener(args[0], args[1]));
+            }
+            return handle;
+        };
+    }
+    const boundHelperApi = {
+        _getIframeName() {
+            const name = this && (this.name || this.__TH_IFRAME_ID);
+            if (name) return String(name);
+            return typeof w.getIframeName === 'function' ? w.getIframeName() : '';
+        },
+        _getMessageId(iframeName) {
+            const raw = iframeName !== undefined
+                ? String(iframeName || '')
+                : String((this && (this.name || this.__TH_IFRAME_ID)) || '');
+            const match = /^TH-message--(-?\d+)--/.exec(raw);
+            if (match) return Number(match[1]);
+            if (typeof w.getMessageId === 'function') return w.getMessageId(iframeName);
+            return typeof w.getCurrentMessageId === 'function' ? w.getCurrentMessageId() : 0;
+        },
+        _getCurrentMessageId() {
+            return boundHelperApi._getMessageId.call(this);
+        },
+        _getScriptId() {
+            const raw = String((this && (this.name || this.__TH_IFRAME_ID)) || '');
+            if (raw) return raw;
+            return typeof w.getScriptId === 'function' ? w.getScriptId() : '';
+        },
+        _getScriptName() {
+            return boundHelperApi._getScriptId.call(this);
+        },
+        _reloadIframe() {
+            if (this && this.location && typeof this.location.reload === 'function') this.location.reload();
+            else if (typeof w.reloadIframe === 'function') w.reloadIframe();
+        },
+        _eventOn: wrapBoundEventRegister('eventOn'),
+        _eventOnce: wrapBoundEventRegister('eventOnce'),
+        _eventMakeLast: wrapBoundEventRegister('eventMakeLast'),
+        _eventMakeFirst: wrapBoundEventRegister('eventMakeFirst'),
+        _eventRemoveListener(...args) { return typeof w.eventRemoveListener === 'function' ? w.eventRemoveListener(...args) : undefined; },
+        _eventClearEvent(...args) { return typeof w.eventClearEvent === 'function' ? w.eventClearEvent(...args) : undefined; },
+        _eventClearListener(...args) { return typeof w.eventClearListener === 'function' ? w.eventClearListener(...args) : undefined; },
+        _eventClearAll() { return typeof w.eventClearAll === 'function' ? w.eventClearAll() : undefined; },
+    };
+    constant('_bind', boundHelperApi);
     // Expose explicit status, never a catch-all Proxy claiming arbitrary APIs.
     const bookWrappers = Object.fromEntries(['getWorldbook', 'updateWorldbookWith', 'getCharWorldbookNames', 'getGlobalWorldbookNames', 'getChatWorldbookName'].map(name => [name, w[name]]));
     function refresh() {
@@ -467,5 +685,5 @@ function installTavernHelperCompatibilityApi({ window: w, context, request, inst
         for (const name of exported) Object.defineProperty(namespace, name, { configurable: true, enumerable: true,
             get: () => w[name], set: value => { w[name] = value; } });
     }
-    Object.defineProperty(w, '__dshTavernHelperCompatibility', { configurable: true, value: { modes, save, refresh } });
+    Object.defineProperty(w, '__dshTavernHelperCompatibility', { configurable: true, value: { modes, save, refresh, isLocalWorldbook, readLocalWorldInfo, saveLocalWorldInfo } });
 }

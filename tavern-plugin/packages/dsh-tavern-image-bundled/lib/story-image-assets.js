@@ -1,14 +1,15 @@
 import { createPromptEntrySearch, promptEntryShelf } from './prompt-entry-catalog.js'
+import { GALGAME_STYLE_PRESETS, resolveStylePreset } from './prompt-presets.js'
 
 const string = { type: 'string' }
 export const findImageAssets = {
   name: 'find_image_assets',
-  description: '按需查当前卡人物与服装、画风或本地视觉词条（visual）。视觉词条可查镜头、光线、人物特征等，按本次模型写法选用。一次可查多项。',
+  description: '按需查当前卡人物与服装、画风、本地视觉词条（visual）或本局历史插图（history）。历史可查“最近”、第几轮、画面关键词或图片 ID，返回提示词记录。一次可查多项。',
   parameters: {
     type: 'object', additionalProperties: false, required: ['queries'],
     properties: { queries: { type: 'array', minItems: 1, maxItems: 4, items: {
       type: 'object', additionalProperties: false, required: ['kind', 'query'],
-      properties: { kind: { type: 'string', enum: ['character', 'style', 'visual'] }, query: string,
+      properties: { kind: { type: 'string', enum: ['character', 'style', 'visual', 'history'] }, query: string,
         after: { type: 'integer', minimum: 1, description: '查人物时可提供目标段号，优先返回该段已登记的舞台穿着。' } },
     } } },
   },
@@ -36,24 +37,58 @@ function rank(rows, value) {
   const query = normalize(value)
   const terms = [...new Set(words(query))]
   if (!terms.length) return []
-  return rows.map(({ names, detail, value }) => {
-    const score = (names.includes(query) ? 100 : names.some(n => n.includes(query)) ? 24 : 0)
-      + terms.filter(t => names.some(n => n.includes(t))).length * 4
-      + terms.filter(t => detail.includes(t)).length
-    return { value, score }
-  }).filter(row => row.score > 0).sort((a, b) => b.score - a.score).slice(0, 5).map(({ value }) => value)
+  // Keep the best five in input order on ties. Large common-name matches need no full sort.
+  const best = []
+  for (const { names, detail, value } of rows) {
+    let score = names.includes(query) ? 100 : names.some(name => name.includes(query)) ? 24 : 0
+    for (const term of terms) {
+      if (names.some(name => name.includes(term))) score += 4
+      if (detail.includes(term)) score++
+    }
+    if (!score || (best.length === 5 && score <= best[4].score)) continue
+    const at = best.findIndex(row => row.score < score)
+    best.splice(at < 0 ? best.length : at, 0, { value, score })
+    if (best.length > 5) best.pop()
+  }
+  return best.map(row => row.value)
 }
 
-export function createStoryImageAssets({ definitions, config, paragraphs, outfitsFor, wearing, styleLocked = false, promptMode, entryGroups = [] }) {
+export function createStoryImageAssets({ definitions, config, paragraphs, outfitsFor, wearing, styleLocked = false, promptMode, entryGroups = [],
+  history, allowHistoryReference = false }) {
+  const availableImages = new Set()
   const styles = (config.stylePresets || []).filter(row => row?.id && row.enabled !== false)
+  for (const preset of GALGAME_STYLE_PRESETS) {
+    const id = 'builtin:' + preset.id
+    if (!styles.some(style => style.id === id)) styles.push(resolveStylePreset(config, id, 'story'))
+  }
   const knownStyle = id => !styleLocked && styles.find(row => row.id === id)
   let visualSearch, styleRows
+
+  // A history update publishes a new character array. Reuse aliases and face text
+  // between tool calls, but always ask the stage about the requested paragraph.
+  let indexedCharacters, rows
+  function characterIndex(characters) {
+    if (characters === indexedCharacters) return rows
+    rows = characters.filter(row => row.enabled !== false).map(row => {
+      const aliases = String(row.match || '').split(/[,，、\n]/).map(name => name.trim()).filter(Boolean).slice(0, 6)
+      const face = String(row.imagePrompt ?? row.traits?.face ?? '').slice(0, 320)
+      return searchable([row.id, row.name, ...aliases], face, { row, aliases, face })
+    })
+    indexedCharacters = characters
+    return rows
+  }
+
   async function lookup(args) {
     if (!Array.isArray(args?.queries) || !args.queries.length || args.queries.length > 4) throw Error('一次可提供 1–4 条查询')
-    let scoped, people
+    let scoped
     return Promise.all(args.queries.map(async item => {
       const { kind, query, after } = item ?? {}
       if (typeof query !== 'string' || !query.trim() || query.length > 120) return { error: '关键词需为 1–120 字' }
+      if (kind === 'history') {
+        const matches = history?.(query.trim()) || []
+        if (allowHistoryReference) for (const job of matches) availableImages.add(job.id)
+        return { kind, query, matches, canReference: allowHistoryReference }
+      }
       if (kind === 'visual') {
         if (!visualSearch) {
           const story = normalize(paragraphs.map(row => row.text).join('\n'))
@@ -76,15 +111,11 @@ export function createStoryImageAssets({ definitions, config, paragraphs, outfit
           { id: row.id, name: row.name, hint: String(row.artist ?? '').slice(0, 160), current: row.id === config.activePreset }))
         return { kind, query, matches: rank(styleRows, query) }
       }
-      if (kind !== 'character') return { error: 'kind 可填 character、style 或 visual' }
+      if (kind !== 'character') return { error: 'kind 可填 character、style、visual 或 history' }
       const paragraph = after === undefined ? null : paragraphs.find(row => row.para === after)
       if (after !== undefined && !paragraph) return { error: 'after 应为当前正文的段号' }
       scoped ??= definitions()
-      people ??= scoped.characters.filter(row => row.enabled !== false).map(row => {
-        const aliases = String(row.match || '').split(/[,，、\n]/).map(name => name.trim()).filter(Boolean).slice(0, 6)
-        const face = String(row.imagePrompt ?? row.traits?.face ?? '').slice(0, 320)
-        return searchable([row.id, row.name, ...aliases], face, { row, aliases, face })
-      })
+      const people = characterIndex(scoped.characters)
       const matches = rank(people, query).map(({ row, aliases, face }) => ({
         id: row.id, name: row.name, aliases, face, current: row.current?.outfit || '', hasReference: Boolean(row.referenceImage?.id),
         outfits: outfitsFor(row, scoped).filter(o => o.enabled !== false).slice(0, 8)
@@ -101,13 +132,39 @@ export function createStoryImageAssets({ definitions, config, paragraphs, outfit
       return { kind, query, ...(paragraph && { after }), matches }
     }))
   }
-  return { lookup, knownStyle, styles }
+  return { lookup, knownStyle, styles, canReference: id => availableImages.has(id) }
+}
+
+export function searchStoryImages(recentJobs, gameId, turn, query) {
+  if (!gameId || !Number.isSafeInteger(Number(turn)) || Number(turn) < 1) return []
+  const needle = normalize(query)
+  const round = needle.match(/^第?\s*(\d+)\s*轮?$/)
+  const prompt = job => String(job.params?.rawTag || job.params?.tag || job.positive || '')
+  const matches = recentJobs(job => {
+    if (job.gameId !== gameId || !job.turn || job.turn > turn || job.source === 'card' || job.trashedAt
+      || !job.file || !job.byteLength || job.state !== 'done') return false
+    if (round) return Number(round[1]) === job.turn
+    return needle === '最近' || needle === 'recent' || job.id === needle
+      || [job.label, prompt(job), job.params?.artist, job.promptTemplate?.name].some(value => normalize(value).includes(needle))
+  }, 5)
+  return matches.map(job => ({
+    id: job.id, turn: job.turn, parentJobId: job.parentJobId, label: job.label,
+    prompt: prompt(job).slice(0, job.id === needle ? 2400 : 320), style: String(job.params?.artist || '').slice(0, 240),
+    references: job.referenceSnapshot?.references?.map(ref => ({ index: ref.index, label: ref.label })),
+  }))
 }
 
 export function readStoryDrawing(input, read, assets) {
   if (!assets) return read(input)
-  const { styleId, ...drawing } = typeof input === 'string' ? JSON.parse(input) : input ?? {}
+  const { styleId, historyReference, ...drawing } = typeof input === 'string' ? JSON.parse(input) : input ?? {}
   const plan = read(drawing)
+  if (historyReference !== undefined) {
+    const { id, purpose } = historyReference || {}
+    if (!assets.canReference(id) || !['人物特征', '服装', '画风', '构图'].includes(purpose)) {
+      throw new Error('请先查 history，使用 canReference 为真时返回的图片 ID，并指定人物特征、服装、画风或构图')
+    }
+    plan.call.historyReference = { id, purpose }
+  }
   if (styleId !== undefined) {
     const style = typeof styleId === 'string' && assets.knownStyle(styleId.trim())
     if (style) plan.call.styleId = style.id

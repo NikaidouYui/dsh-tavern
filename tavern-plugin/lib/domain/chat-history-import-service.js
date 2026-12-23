@@ -44,8 +44,8 @@ function assertImportedWorldbook(projected) {
 
 export function createChatHistoryImportService({ initialization, cards, worldBooks, store, chats, native, planner, projectWorldBookTemplates, projectForegroundWorldbook, drafts }) {
   const pending = new Map()
-  async function inspect(input) {
-    const parsed = parseChatHistory(input.text)
+  async function inspect(input, legacyJournal = false) {
+    const parsed = parseChatHistory(input.text, { legacyJournal })
     const card = await cards.read(input.cardPath)
     if (!card) throw new Error('人物卡不存在，请重新选择')
     if (input.rescue) return { parsed, card, worldBook: null, incompatible: false }
@@ -53,7 +53,14 @@ export function createChatHistoryImportService({ initialization, cards, worldBoo
     let initialVariables, initialError = ''
     try { initialVariables = importInitialVariables(card, worldBook) } catch (error) { initialError = error.message }
     const incompatible = parsed.hasMvu && initialVariables !== undefined && parsed.messages.some(m => m.variables && incompatibleState(initialVariables.stat_data, m.variables.stat_data))
-    return { parsed, card, worldBook, initialVariables, initialError, incompatible }
+    // Parsing already carries each valid snapshot forward. Only the leading gap lacks state.
+    const first = !input.textOnly && parsed.hasMvu ? parsed.messages.findIndex(m => m.variables) : -1
+    const fallback = first > 0 && !initialVariables ? parsed.messages[first] : undefined
+    if (fallback) {
+      const source = fallback.stateFromTruncatedHistory ? '已裁剪历史中' : `第 ${fallback.stateSourceLine} 行`
+      parsed.warnings.push(`无法读取人物卡初值，前 ${first} 条消息将用${source}的 MVU 快照回填，状态可能提前`)
+    } else if (first > 0) parsed.warnings.push(`前 ${first} 条消息缺少 MVU 快照，将使用人物卡初值`)
+    return { parsed, card, worldBook, initialVariables, initialError, incompatible, fallback }
   }
   async function preview(input) {
     const result = await inspect(input)
@@ -67,11 +74,12 @@ export function createChatHistoryImportService({ initialization, cards, worldBoo
   async function perform(input) {
     input = { ...input, operationId: normalizeOperationId(input.operationId) }
     if (!/^[a-zA-Z0-9-]{8,100}$/.test(input.operationId || '') || !input.sessionId) throw new Error('导入操作或 Session 标识无效')
-    const { parsed, card, worldBook, initialVariables, initialError, incompatible } = await inspect(input)
-    if (incompatible && !input.textOnly) throw new Error('变量结构与人物卡不兼容，请换卡或选择仅导入正文')
-    const identity = createHash('sha256').update(JSON.stringify([input.cardPath, parsed.digest, input.textOnly === true, input.userName || parsed.userName, input.rescue || null])).digest('hex')
     const path = 'chat-imports/' + input.operationId + '.json'
     let journal = await store.readJson(path)
+    const { parsed, card, worldBook, initialVariables, initialError, incompatible, fallback } = await inspect(input, journal?.version === 1)
+    if (incompatible && !input.textOnly) throw new Error('变量结构与人物卡不兼容，请换卡或选择仅导入正文')
+    const identity = createHash('sha256').update(JSON.stringify([input.cardPath, parsed.digest, input.textOnly === true, input.userName || parsed.userName, input.rescue || null])).digest('hex')
+    const resumingWrites = journal?.status === 'writing'
     if (journal && (journal.identity !== identity || journal.sessionId !== input.sessionId)) throw new Error('同一导入操作不能更换人物卡、内容或 Session')
     const existing = await chats.resolve(input.sessionId)
     if (existing) {
@@ -80,6 +88,7 @@ export function createChatHistoryImportService({ initialization, cards, worldBoo
     }
     if (!journal) {
       const chat = await initialization.prepareImport({ cardPath: input.cardPath, sessionId: input.sessionId, userName: input.userName || parsed.userName })
+      if (!input.rescue && chat.mvu?.enabled && !initialVariables && (input.textOnly || !parsed.hasMvu)) throw new Error(initialError || '无法读取这张 MVU 卡的初始变量，请补充有效快照后重试')
       // Frames are built before this draft is published under its Session, so world book
       // templates cannot resolve it by session id yet. The host holds it only while frames
       // are built and releases it, with its template runtime, before anything is written.
@@ -92,9 +101,8 @@ export function createChatHistoryImportService({ initialization, cards, worldBoo
         chat.scriptState = null
         chat.backgroundTasks = { ...chat.backgroundTasks, variables: Boolean(input.rescue.mvuSnapshot) }
       }
-      if (!input.rescue && chat.mvu?.enabled && (input.textOnly || parsed.messages.some(m => !m.variables)) && !initialVariables) throw new Error(initialError || '无法读取这张 MVU 卡的初始变量，请补充有效快照后重试')
       const plan = await buildImportedConversation(chat, parsed, {
-        operationId: input.operationId, fileName: input.fileName, initialVariables, textOnly: input.textOnly === true,
+        operationId: input.operationId, fileName: input.fileName, initialVariables, fallback, textOnly: input.textOnly === true,
         prepareFrame: async ({ chat, turn, userText }) => {
           if (input.rescue) return { text: '以下是从损坏存档迁入的剧情文字，仅作为历史参考。' + rescueHistoryNotice(input.rescue) }
 
@@ -139,7 +147,7 @@ export function createChatHistoryImportService({ initialization, cards, worldBoo
       if (input.saveHash) plan.chat.importedSave = { ...(plan.chat.importedSave || {}),
         sourceHash: String(input.saveHash), ...(input.saveFormat ? { format: String(input.saveFormat) } : {}) }
       const checkpointInputs = plan.chat.timeline.checkpoints.map(c => ({ id: c.id, messageCount: c.importMessageCount, before: c.importBefore }))
-      journal = { version: 1, identity, sessionId: input.sessionId, status: 'writing', plan, checkpointInputs }
+      journal = { version: 2, identity, sessionId: input.sessionId, status: 'writing', plan, checkpointInputs }
       await store.writeJson(path, journal)
     }
     if (journal.plan) {
@@ -148,21 +156,38 @@ export function createChatHistoryImportService({ initialization, cards, worldBoo
       //
       // 这一圈里每一步都会写整份前缀，journal 又带着整个 plan（含全部消息）：每轮都回写
       // journal 就是「轮数 × 整档大小」的落盘，一段几十轮的迁移在手机上光这一步就要好几秒。
-      // 修订号在内存里传递，journal 只在整圈跑完后写一次；崩在中途只会让下次重做存档点。
+      // 修订号在内存里传递，journal 只在整圈跑完后写一次。中断时，未发布的
+      // Chat 已经保存了连续的检查点，按本次导入的身份与消息前缀核对后接着写。
       let revision = Number(journal.plan.chat._storageRevision) || 0
+      const head = resumingWrites ? await chats.read(journal.plan.chat.id) : undefined
+      if (head && head._storageRevision > revision + journal.plan.chat.timeline.checkpoints.length) {
+        throw new Error('导入期间对话已变化，拒绝覆盖现有进度')
+      }
       for (const checkpoint of journal.plan.chat.timeline.checkpoints) {
         if (checkpoint.beforeRevision !== undefined && await chats.readRevision(journal.plan.chat.id, checkpoint.beforeRevision)) continue
         const savedInput = journal.checkpointInputs.find(c => c.id === checkpoint.id)
-        const before = { ...structuredClone(journal.plan.chat), ...structuredClone(savedInput.before),
-          messages: structuredClone(journal.plan.chat.messages.slice(0, savedInput.messageCount)),
-          _storageRevision: revision }
-        before.timeline.checkpoints = []
-        delete before.participants
-        const saved = await chats.write(before, { source: 'chat-import.checkpoint' })
-        checkpoint.beforeRevision = saved._storageRevision
+        if (head && revision < head._storageRevision) {
+          const prior = revision + 1 === head._storageRevision ? head : await chats.readRevision(journal.plan.chat.id, revision + 1)
+          if (!prior || prior._storageRevision !== revision + 1 || prior.sessionId !== input.sessionId ||
+            prior.importHistory?.operationId !== input.operationId || prior.importHistory?.digest !== parsed.digest ||
+            prior.timeline?.checkpoints?.length !== 0 || prior.messages?.length !== savedInput.messageCount ||
+            prior.messages.some((row, index) => row.role !== journal.plan.chat.messages[index].role ||
+              row.text !== journal.plan.chat.messages[index].text)) {
+            throw new Error('导入检查点与当前对话不一致，拒绝覆盖现有进度')
+          }
+          revision = prior._storageRevision
+        } else {
+          const before = { ...structuredClone(journal.plan.chat), ...structuredClone(savedInput.before),
+            messages: structuredClone(journal.plan.chat.messages.slice(0, savedInput.messageCount)),
+            _storageRevision: revision }
+          before.timeline.checkpoints = []
+          delete before.participants
+          const saved = await chats.write(before, { source: 'chat-import.checkpoint' })
+          revision = saved._storageRevision
+        }
+        checkpoint.beforeRevision = revision
         delete checkpoint.importBefore
         delete checkpoint.importMessageCount
-        revision = Number(saved._storageRevision) || revision
         journal.plan.chat._storageRevision = revision
       }
       journal.status = 'prepared'
@@ -175,7 +200,7 @@ export function createChatHistoryImportService({ initialization, cards, worldBoo
     // 续跑（存档点早就写完）才会缺这个数字；刚跑完这一圈时它已经在上面跟到了最后一份修订。
     if (!Number.isSafeInteger(journal.plan.chat._storageRevision)) journal.plan.chat._storageRevision = (await chats.read(journal.plan.chat.id))?._storageRevision || 0
     await chats.publish(journal.plan.chat)
-    await store.writeJson(path, { version: 1, identity, sessionId: input.sessionId, status: 'ready' })
+    await store.writeJson(path, { version: journal.version, identity, sessionId: input.sessionId, status: 'ready' })
     return { sessionId: input.sessionId, mode: journal.plan.chat.mode || 'story' }
   }
   function importPrepared(input) {

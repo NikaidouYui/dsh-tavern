@@ -18,21 +18,44 @@ PKG=io.github.flizzywine.dshtavern.bionic
 DEVICE_ROOT=/data/user/0/$PKG/files/t
 VERSION_CODE=${VERSION_CODE:-5}
 VERSION_NAME=${VERSION_NAME:-0.5.0-proto+$(git -C "$REPO" rev-parse --short HEAD)}
+WITH_AGY=${WITH_AGY:-0}
+if [ -z "${APK_ABIS:-}" ]; then
+  if [ "$WITH_AGY" = 1 ]; then APK_ABIS="aarch64:arm64-v8a"; else APK_ABIS="aarch64:arm64-v8a x86_64:x86_64"; fi
+fi
 TERMUX=$REPO/output/native-proto
 mkdir -p "$OUT"
 
-# 1) Termux 的 node（每个 ABI 一份），改名进 jniLibs
+# 1) Termux 的 node（每个 ABI 一份），改名进 jniLibs；WITH_AGY=1 时同步打入 glibc + agy
 rm -rf "$OUT/jniLibs"
-for pair in aarch64:arm64-v8a x86_64:x86_64; do
+for pair in $APK_ABIS; do
   arch=${pair%%:*}; abi=${pair#*:}
-  [ -x "$TERMUX/termux-$arch/usr/bin/node" ] || python3 "$HERE/fetch-termux-node.py" --arch "$arch" --out "$TERMUX/termux-$arch"
+  if [ "${REFRESH_TERMUX_NODE:-0}" = 1 ] || ! python3 "$HERE/fetch-termux-node.py" --verify-dir "$TERMUX/termux-$arch" >/dev/null 2>&1; then
+    python3 "$HERE/fetch-termux-node.py" --arch "$arch" --out "$TERMUX/termux-$arch"
+  fi
   python3 "$HERE/pack-jnilibs.py" "$TERMUX/termux-$arch/usr" "$OUT/jniLibs/$abi" >/dev/null
+  if [ "$WITH_AGY" = 1 ]; then
+    LOCAL_AGY_ARG=()
+    if [ "$arch" = "x86_64" ] && [ -n "${LOCAL_AGY_X86_64:-}" ]; then
+      LOCAL_AGY_ARG=(--local-agy "$LOCAL_AGY_X86_64")
+    elif [ "$arch" = "aarch64" ] && [ -n "${LOCAL_AGY_AARCH64:-}" ]; then
+      LOCAL_AGY_ARG=(--local-agy "$LOCAL_AGY_AARCH64")
+    fi
+    python3 "$HERE/fetch-agy.py" --arch "$arch" --cache "$TERMUX/agy-cache" --out "$OUT/jniLibs/$abi" \
+      --resolv-path "/data/data/$PKG/r" "${LOCAL_AGY_ARG[@]}"
+  fi
 done
 
 # 2) 载荷：DSH 运行时 + profile + 源码，路径改写到应用数据目录
 # REUSE_PAYLOAD=1：只改了 Java/清单时跳过最慢的这一步。
 if [ "${REUSE_PAYLOAD:-0}" = 1 ] && [ -f "$OUT/payload/payload.tar.gz" ]; then echo "复用已有载荷"; else
-PAYLOAD_SKIP_NATIVE=1 PAYLOAD_MOBILE_LAYOUT=${PAYLOAD_MOBILE_LAYOUT:-$REPO/node_modules/dsh-web-mobile} bash "$HERE/stage-payload.sh" "$TERMUX/termux-x86_64/usr" "$SRC" "$DSH_HOME" "$OUT/payload" "$DEVICE_ROOT"
+FIRST_PAIR=${APK_ABIS%% *}
+FIRST_ARCH=${FIRST_PAIR%%:*}
+MOBILE_FALLBACK=${PAYLOAD_MOBILE_LAYOUT:-}
+if [ -z "$MOBILE_FALLBACK" ] && ! grep -q "dsh-web-mobile" "$DSH_HOME/profiles/tavern/pnpm-lock.yaml" 2>/dev/null; then
+  MOBILE_FALLBACK="$REPO/tavern-plugin/packages/dsh-web-mobile"
+fi
+WITH_AGY="$WITH_AGY" PAYLOAD_SKIP_NATIVE=1 PAYLOAD_MOBILE_LAYOUT="$MOBILE_FALLBACK" \
+  bash "$HERE/stage-payload.sh" "$TERMUX/termux-$FIRST_ARCH/usr" "$SRC" "$DSH_HOME" "$OUT/payload" "$DEVICE_ROOT"
 fi
 
 # 3) Java → dex
@@ -55,6 +78,8 @@ fi
 # 4) 清单 → 基础包；再用 zip 加 dex、jniLibs、载荷（载荷不压缩：已是 gzip，且 openFd 要求 STORED）
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest "$MANIFEST" -R "$OUT/res.zip" --auto-add-overlay \
   --min-sdk-version 30 --target-sdk-version 35 --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
+rm -rf "$OUT/assets"; mkdir -p "$OUT/assets"
+if [ -d "$HERE/app/assets" ]; then cp -f "$HERE/app/assets/"* "$OUT/assets/"; fi
 python3 - "$OUT" <<'PY'
 import os, shutil, sys, zipfile
 out = sys.argv[1]
@@ -66,6 +91,14 @@ with zipfile.ZipFile(f'{out}/unsigned.apk', 'a') as z:
             z.write(f'{out}/jniLibs/{abi}/{name}', f'lib/{abi}/{name}', zipfile.ZIP_DEFLATED)
     z.write(f'{out}/payload/payload.tar.gz', 'assets/payload.bin', zipfile.ZIP_STORED)
     z.write(f'{out}/payload/payload-source.json', 'assets/payload-source.json', zipfile.ZIP_DEFLATED)
+    if os.path.isfile(f'{out}/payload/payload-runtime.json'):
+        z.write(f'{out}/payload/payload-runtime.json', 'assets/payload-runtime.json', zipfile.ZIP_DEFLATED)
+    if os.path.isfile(f'{out}/payload/payload-agy-link.json'):
+        z.write(f'{out}/payload/payload-agy-link.json', 'assets/payload-agy-link.json', zipfile.ZIP_DEFLATED)
+    assets = f'{out}/assets'
+    if os.path.isdir(assets):
+        for name in sorted(os.listdir(assets)):
+            z.write(f'{assets}/{name}', f'assets/{name}', zipfile.ZIP_DEFLATED)
 PY
 
 # 5) 对齐 + 签名（默认调试签名；RELEASE=1 用发布密钥）

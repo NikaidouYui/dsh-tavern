@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import path from 'node:path'
 import { promptSection } from '../domain/prompt-section.js'
 import { createModelStreamProgress } from '../domain/model-stream-progress.js'
 import { assertFrozenStageRequest } from '../domain/stage-shared-context.js'
 import { createImportContextPreparation, needsImportContextPreparation } from '../domain/import-context-preparation.js'
-import { createStoryCompactionRequest, nativelyRetainedRounds, retainRecentStoryRounds, storyVolumeMerge, storyVolumePlan, usesStoryCompaction } from '../domain/story-compaction.js'
+import { createStoryCompactionRequest, nativelyRetainedRounds, replaceCompactionDirective, retainRecentStoryRounds, storyVolumeMerge, storyVolumePlan, usesStoryCompaction } from '../domain/story-compaction.js'
 import { installCompactionRequestProjection } from '../domain/compaction-request.js'
 import { installPrefixBoundReasoningProjection } from '../domain/prefix-bound-reasoning.js'
 import { omitEmptyProviderContent, sanitizeProviderSurrogates } from '../domain/provider-message-content.js'
@@ -19,11 +20,12 @@ import { STORY_CONTEXT_TOOL_NAME, STORY_SUBMIT_TOOL_NAME } from '../domain/story
 import { isAutoToolOnlyModel, runWithToolProtocolDirective } from '../domain/tool-protocol-enforcement.js'
 import { attachWireEscape, runWithWireEscape, wireEscapeModeOf } from '../domain/wire-unicode-escape.js'
 import { isTurnInput } from '../domain/session-turn-input.js'
-import { createToolReplyStreamTracker } from '../domain/tool-reply-stream-parser.js'
+import { createToolReplyStreamTracker, parsePartialToolReplyJson } from '../domain/tool-reply-stream-parser.js'
 import { projectWritingPreparationRequest, PURE_WRITING_REQUEST, WRITING_PREPARATION_REQUEST } from '../domain/pure-writing-request.js'
 import { filterPlayMessages, installPlayContextPolicy } from '../domain/play-request-policy.js'
-import { hasPlaySkillContext, projectPlaySkillMessages } from '../domain/play-skill-context.js'
+import { hasPlaySkillContext, projectPlaySkillMessages, publishPlaySkillCatalog } from '../domain/play-skill-context.js'
 import { USE_SKILL_TOOL } from '../domain/foreground-tools.js'
+import { ANTIGRAVITY_ADAPTED_REQUEST, createAntigravityAdapterState, getAntigravityCacheMeta, projectAntigravityRequest } from '../domain/antigravity-request-adapter.js'
 
 // Prompt prose source. Keys are stable; interpolation arguments are data.
 export const PROMPT_PROSE = Object.freeze({
@@ -64,6 +66,11 @@ function writingPreparationStreamFilter(receiveVariableReply) {
       }
     }
     if (isText) return null
+    if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call' && !(typeof chunk.block.id === 'string' && chunk.block.id.trim())) {
+      // Use the completed block: OpenAI-compatible streams can supply the ID after the first delta.
+      // DSH uses this ID for the call, its persisted receipt, and the next provider request.
+      return { ...chunk, block: { ...chunk.block, id: 'call_' + randomUUID().replaceAll('-', '') } }
+    }
     if (chunk.type !== 'finish' || !Array.isArray(chunk.replayState?.blocks)) return chunk
     const textBlocks = [...textByIndex.values()]
     if (!textBlocks.some(Boolean)) return chunk
@@ -82,7 +89,11 @@ export function registerModelStreamHooks({
   chatHeaderForSession,
   compactionModel,
   ctx,
+  dataRoot,
+  antigravityAdapterState: sharedAntigravityAdapterState,
+  antigravitySettings,
   foregroundStrategies,
+  foregroundWorldbookLimit,
   fullTemplateRuntime,
   modelRequestLog,
   modelSelection,
@@ -103,6 +114,9 @@ export function registerModelStreamHooks({
   worldbookRecallLog,
   openReplyObservers,
 }) {
+  const antigravityAdapterState = sharedAntigravityAdapterState || createAntigravityAdapterState({
+    lineageFile: dataRoot ? path.join(dataRoot, 'antigravity-lineage.json') : '',
+  })
   const importContextPreparation = createImportContextPreparation({
     readChat: chatForSession, readHeader: chatHeaderForSession, updateChat,
     getSession: id => sessionStore.get(id) || agentRegistry.get(id)?.session,
@@ -115,7 +129,17 @@ export function registerModelStreamHooks({
       // The host's fixed four-characters/token estimate underprices CJK text.
       // Use a conservative Unicode floor for this one-time admission check.
       const text = (message.content || []).map(block => block.text || JSON.stringify(block)).join('')
-      const nonAscii = [...text].filter(char => char.codePointAt(0) > 127).length
+      let nonAscii = 0
+      for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i)
+        if (code > 127) {
+          nonAscii++
+          if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+            const next = text.charCodeAt(i + 1)
+            if (next >= 0xDC00 && next <= 0xDFFF) i++
+          }
+        }
+      }
       return Math.max(native, Math.ceil((text.length - nonAscii) / 4) + nonAscii * 2 + 8)
     }
   })
@@ -143,6 +167,14 @@ export function registerModelStreamHooks({
     readHeader: id => (sessionStore.get(id) || agentRegistry.get(id)?.session)?.header
   }))
   installCompactionRequestProjection(ctx, ownsSession, async request => {
+    const background = backgroundAgentRunner.requestContext(request.sessionId)
+    if (background?.task === 'compaction') return { request: applyCompactionModel(request, background.selection) }
+    const prompt = background?.compactionPrompt
+    if (prompt) {
+      const projected = replaceCompactionDirective(request, prompt)
+      delete projected.system
+      return { request: projected }
+    }
     // 前台对话压缩优先使用全局设置的专用压缩模型；后台 Agent 保持各自任务模型。
     const foreground = !backgroundAgentRunner.owns(request.sessionId)
     let routed = foreground && typeof compactionModel === 'function'
@@ -242,6 +274,7 @@ export function registerModelStreamHooks({
     return ''
   }
   ctx.on('llm/stream', function (options, next) {
+    if (requestHandledBy(options, ANTIGRAVITY_ADAPTED_REQUEST)) return next()
     const sessionId = str(options && options.sessionId)
     const coordinates = requestCoordinates.get(sessionId)
     if (coordinates !== undefined) {
@@ -281,7 +314,13 @@ export function registerModelStreamHooks({
       ])
       const renderTemplate = !pureWriting || (!writingPreparation && Boolean(chat?.runtimePresetSnapshot))
       if (renderTemplate && !director && chat && ['story', 'script'].includes(chat.mode) && options.purpose === undefined && chat.requestMode !== 'sillytavern' && !requestHandledBy(options, 'full-template')) {
-        const projected = await fullTemplateRuntime.forSession(ownerSessionId).projectRequestProjection({ messages: options.messages, system: options.system, model: options.model })
+        // Skill Markdown is literal, including any examples of template code.
+        const skillMessage = pureWriting && options.messages.find(message => message.source?.trace?.writingSkills)
+        const messages = skillMessage ? options.messages.map(message => message === skillMessage
+          ? { ...message, content: [] } : message) : options.messages
+        const projected = await fullTemplateRuntime.forSession(ownerSessionId).projectRequestProjection({ messages, system: options.system, model: options.model })
+        if (skillMessage) projected.messages = projected.messages.map(message => message.id === skillMessage.id
+          ? { ...message, content: [...skillMessage.content, ...message.content] } : message)
         yield * ctx.llm.stream(markRequestHandled({ ...options, ...projected }, 'full-template'))
         return
       }
@@ -299,10 +338,12 @@ export function registerModelStreamHooks({
         if (!requestHandledBy(options, surface)) {
           // Retired tool calls can still be present in resumed native sessions.
           let messages = omitToolCalls(options.messages, block => block.name === RETIRED_POSTURE_TOOL)
-          if (hasPlaySkillContext(messages)) {
+          const publishCatalog = !background && toolEnabled
+          if (publishCatalog || hasPlaySkillContext(messages)) {
             const skills = await playSkillsFor?.(backgroundContext?.parentSessionId || child?.parentSessionId || sessionId,
               undefined, background ? 'background' : 'foreground') || []
             messages = projectPlaySkillMessages(messages, skills, toolEnabled, toolName)
+            if (publishCatalog) messages = publishPlaySkillCatalog(messages, skills)
           }
           const tools = options.tools?.some(tool => tool.name === RETIRED_POSTURE_TOOL)
             ? options.tools.filter(tool => tool.name !== RETIRED_POSTURE_TOOL) : options.tools
@@ -320,6 +361,8 @@ export function registerModelStreamHooks({
         : options
       const cleaned = sanitizeProviderSurrogates(baseCleaned)
       if (cleaned !== options) { yield * ctx.llm.stream(cleaned); return }
+      const limited = foregroundWorldbookLimit?.projectRequest(options)
+      if (limited) { yield * ctx.llm.stream(limited); return }
       if (!director && !requestHandledBy(options, 'plugin-request-rewriter') && requestRewriters?.active) {
         const scope = options.purpose === 'compaction' ? 'compaction'
           : backgroundContext ? 'background'
@@ -369,18 +412,43 @@ export function registerModelStreamHooks({
               : {})
           })
         : null
+      // Only Tavern's own requests may be projected. A plain DSH coding session that happens to
+      // run on the antigravity provider must reach dsh-agy-link byte-for-byte unchanged.
+      const isTavernOwned = Boolean(game || backgroundContext || child || requestHandledBy(options, 'compaction-projection'))
+      const agyConfig = isTavernOwned && typeof antigravitySettings === 'function' ? antigravitySettings() : undefined
+      const foregroundSystemSections = !backgroundContext && !child && options.purpose === undefined
+        ? foregroundStrategies.systemSectionsFor?.(sessionId, options.system)
+        : undefined
+      const antigravityAdapted = isTavernOwned
+        ? projectAntigravityRequest(options, antigravityAdapterState, {
+            ctx,
+            isTavernGame: Boolean(game && ['story', 'script', 'card'].includes(game.mode)),
+            // A background Agent / child session reads native DSH compaction; its prompt must keep
+            // the host's own English summary contract instead of Tavern's Chinese one.
+            isBackgroundAgent: Boolean(backgroundContext || child),
+            ...(foregroundSystemSections?.length ? { systemSections: foregroundSystemSections } : {}),
+            ...(agyConfig && typeof agyConfig === 'object' ? agyConfig : {}),
+          })
+        : options
+      const antigravityCache = antigravityAdapted !== options ? getAntigravityCacheMeta(antigravityAdapted) : null
+      const wireEscapeMode = wireEscapeModeOf(options)
+      const stream = runWithWireEscape(wireEscapeMode, () => runWithToolProtocolDirective(activeDirective, () =>
+        antigravityAdapted !== options
+          ? ctx.llm.stream(markRequestHandled(antigravityAdapted, ANTIGRAVITY_ADAPTED_REQUEST))
+          : next()
+      ))
       let requestRecord = null
       if (child && (options.purpose === undefined || options.purpose === 'compaction')) requestRecord = await modelRequestLog.record({
         chat: child.chat, context: { scope: 'background', task: options.purpose === 'compaction' ? 'compaction' : 'subagent',
-          turn: await latestLoggedTurn(child.chat.id) }, coordinates: {}, options })
+          turn: await latestLoggedTurn(child.chat.id) }, coordinates: {}, options, ...(antigravityCache ? { antigravityCache } : {}) })
       // Dev diagnostics: the summary request actually sent (after routing and story projection).
       else if (options.purpose === 'compaction' && requestHandledBy(options, 'compaction-projection') && chat !== undefined && ['story', 'script', 'card'].includes(chat.mode)) {
         const turn = backgroundContext ? Number(backgroundContext.turn) || 0 : await latestLoggedTurn(chat.id)
-        requestRecord = await modelRequestLog.record({ chat, context: { ...backgroundContext, task: 'compaction', turn }, coordinates: { turn }, options })
+        requestRecord = await modelRequestLog.record({ chat, context: { ...backgroundContext, task: 'compaction', turn }, coordinates: { turn }, options, ...(antigravityCache ? { antigravityCache } : {}) })
       } else if (options.purpose === undefined && chat !== undefined && ['story', 'script', 'card'].includes(chat.mode)) {
         const coordinates = requestCoordinates.get(sessionId) || {}
-        const systemSections = !backgroundContext ? foregroundStrategies.systemSectionsFor?.(sessionId, options.system) : undefined
-        requestRecord = await modelRequestLog.record({ chat, context: backgroundContext, coordinates, options, ...(systemSections?.length ? { systemSections } : {}) })
+        const systemSections = foregroundSystemSections ?? (!backgroundContext ? foregroundStrategies.systemSectionsFor?.(sessionId, options.system) : undefined)
+        requestRecord = await modelRequestLog.record({ chat, context: backgroundContext, coordinates, options, ...(systemSections?.length ? { systemSections } : {}), ...(antigravityCache ? { antigravityCache } : {}) })
         if (!backgroundContext && ['story', 'script'].includes(chat.mode)) {
           // Evidence only: scanning a multi-MB request must not delay the first token.
           // Calling an async function directly still runs its synchronous prefix here:
@@ -430,8 +498,6 @@ export function registerModelStreamHooks({
         && chat && ['story', 'script'].includes(chat.mode) && !activeDirective?.storyOutputToolCall
         ? replyStreamRewriters?.pick()
         : null
-      const wireEscapeMode = wireEscapeModeOf(options)
-      const stream = runWithWireEscape(wireEscapeMode, () => runWithToolProtocolDirective(activeDirective, () => next()))
       const rewriteContext = {
         sessionId: ownerSessionId,
         chatId: chat?.id,
@@ -523,6 +589,16 @@ export function registerModelStreamHooks({
             if (extracted.matched && extracted.contentDelta !== '') {
               toolStreamedText += extracted.contentDelta
               replyObserver?.append(extracted.contentDelta)
+            }
+          }
+          if (chunk && chunk.type === 'block-end' && chunk.block?.type === 'tool-call' && chunk.block.name === STORY_SUBMIT_TOOL_NAME && toolStreamedText === '') {
+            const rawArgs = typeof chunk.block.arguments === 'string'
+              ? chunk.block.arguments
+              : (chunk.block.arguments && typeof chunk.block.arguments === 'object' ? JSON.stringify(chunk.block.arguments) : '')
+            const content = parsePartialToolReplyJson(rawArgs).content
+            if (content !== '') {
+              toolStreamedText = content
+              replyObserver?.append(content)
             }
           }
           if (chunk && chunk.type === 'finish') {

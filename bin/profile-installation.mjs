@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import installationState from './installation-state.cjs'
 import { recordInstallationReceipt } from './installation-receipt.mjs'
 import { assertRuntimeDependencies } from './runtime-dependencies.mjs'
+import { canReuseProfileDependencies, profileDependencyFingerprint, writeProfileDependencyStamp } from './dependency-fingerprint.mjs'
 import { createUpdateState } from './update-state.mjs'
 import { recordUpdateDiagnostic } from './update-diagnostics.mjs'
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -14,17 +15,19 @@ import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stopService } from './service-lifecycle.mjs'
 import { installCliRuntime, migrateCliHome } from './cli-runtime.mjs'
-import { adaptedDshVersion, minNodeVersion, extractDshVersion, assertCompatibleDshVersion, dshCompatibilityNotice } from './dsh-compatibility.mjs'
+import { adaptedDshVersion, minNodeVersion, extractDshVersion, assertCompatibleDshVersion, dshCompatibilityNotice, isKeepCliRuntime } from './dsh-compatibility.mjs'
 import { patchThemeFontLimit } from './theme-font-limit.mjs'
 import { patchChatAnswerStep } from './chat-answer-step-patch.mjs'
 import { patchChatReasoningFold } from './chat-reasoning-fold-patch.mjs'
 import { patchSettingsModelsEndpoints, SETTINGS_MODELS_PATCHED_VERSION } from './settings-models-endpoints-patch.mjs'
 import { patchChatToolReplyStream } from './chat-tool-reply-stream-patch.mjs'
+import { patchChatStreamBatch } from './chat-stream-batch-patch.mjs'
+import { patchChatTurnUsageTiming } from './chat-turn-usage-timing-patch.mjs'
 import { patchHideContinue } from './hide-continue-patch.mjs'
 import { patchDeepSeekStreamOption } from './deepseek-stream-option-patch.mjs'
 import { patchDeepSeekStreamTimeout, patchPiAiStreamTimeout } from './llm-stream-timeout-patch.mjs'
 import { patchPiAiDeveloperRole } from './pi-ai-developer-role-patch.mjs'
-import { patchPiAiGoogleStopReason, patchPiAiGoogleToolMode, patchPiAiNonStream, patchPiAiOpenAIStore } from './pi-ai-nonstream-patch.mjs'
+import { patchPiAiGoogleStopReason, patchPiAiGoogleToolMode, patchPiAiNonStream, patchPiAiOpenAIStore, patchPiAiRequestPayload } from './pi-ai-nonstream-patch.mjs'
 import { patchPiAiVertexStream, resolveVertexProject } from './pi-ai-vertex-stream-patch.mjs'
 import { patchWebViewportMeta } from './web-viewport-patch.mjs'
 import { installPluginDependencies, resolveHostAnchor, resolveHostDependencies } from './plugin-dependencies.mjs'
@@ -39,7 +42,7 @@ import { ensureSidebarDefaults } from './launcher-settings.mjs'
 import { assertProfileBundlesLoad } from './profile-bundle-check.mjs'
 import { nextUpdatePreparation } from './prepared-next-profile.mjs'
 import { swap as swapApp, rollback as rollbackApp, commit as commitApp } from './staged-app-install.mjs'
-import { INSTALL_HOSTS, SOURCE_ROOT, DSH_ROOT, BACKUP_ROOT, writeInstallationFile, LEGACY_DSH_ROOT, CLI_RUNTIME_ROOT, RUNTIME_HOST, argsBeforeOptionTerminator, PROFILE_DIR, LOG_DIR, SCRIPT_PATH, PROFILE, RELEASE_FILE, DEFAULT_COMMIT_URL, REQUIRED_SOURCE_FILES, findDshCommand, pinnedDesktopDsh, requireCommand, run, runInstallCommand, runInstallDsh } from './launcher-environment.mjs'
+import { INSTALL_HOSTS, SOURCE_ROOT, DSH_ROOT, BACKUP_ROOT, persistInstallationFile, LEGACY_DSH_ROOT, CLI_RUNTIME_ROOT, RUNTIME_HOST, argsBeforeOptionTerminator, PROFILE_DIR, LOG_DIR, SCRIPT_PATH, PROFILE, RELEASE_FILE, DEFAULT_COMMIT_URL, REQUIRED_SOURCE_FILES, findDshCommand, pinnedDesktopDsh, requireCommand, run, runInstallCommand, runInstallDsh } from './launcher-environment.mjs'
 
 // Own installation transaction and legacy-source discovery. Desktop never installs a CLI shim.
 export { extractDshVersion } from './dsh-compatibility.mjs'
@@ -324,10 +327,17 @@ async function installProfileOwned(host, { attemptId, runInstall, runDsh, guiRoo
   const preparingForPid = publishGate ? Number(process.env.DSH_TAVERN_PREPARING_DESKTOP_PID) : undefined
   if (publishGate && (!Number.isInteger(preparingForPid) || preparingForPid <= 1)) throw Error('缺少正在准备安装的桌面进程。')
   requireCommand('node', `请安装 Node.js ${minNodeVersion} 或更高版本`)
-  if (host === 'cli') assertCompatibleDshVersion(adaptedDshVersion, host)
+  if (host === 'cli' && !isKeepCliRuntime()) assertCompatibleDshVersion(adaptedDshVersion, host)
   requireCommand('pnpm', '请运行 npm install -g pnpm')
   verifySource()
-  if (host === 'cli' && existsSync(path.join(LOG_DIR, 'tavern.pid.json'))) await stopService()
+  if (existsSync(path.join(LOG_DIR, 'tavern.pid.json'))) {
+    if (host === 'cli') await stopService()
+    else if (host === 'desktop' || host === 'next') {
+      try { await stopService({ onlyRecorded: true }) } catch (error) {
+        console.warn(`停止已有独立酒馆服务失败（继续安装）：${error?.message || error}`)
+      }
+    }
+  }
   if (host === 'cli' && migrateCliHome({ source: LEGACY_DSH_ROOT, target: DSH_ROOT })) {
     console.log(`已复制旧 CLI 配置与游戏数据到 ${DSH_ROOT}；原数据保持不变。`)
   }
@@ -381,7 +391,12 @@ async function installProfileOwned(host, { attemptId, runInstall, runDsh, guiRoo
     try {
       const bundledPlugin = installBundledSceneImagePlugin({ sourceRoot: SOURCE_ROOT, dataRoot, profileDir: PROFILE_DIR })
       if (bundledPlugin.action === 'installed') console.log(`已内置剧情生图插件 ${bundledPlugin.version}：${bundledPlugin.target}`)
-      else if (bundledPlugin.action === 'upgraded') console.log(`已把剧情生图插件从 ${bundledPlugin.installedVersion} 升级到 ${bundledPlugin.version}：${bundledPlugin.target}`)
+      else if (bundledPlugin.action === 'upgraded') {
+        const detail = bundledPlugin.installedVersion && bundledPlugin.installedVersion !== bundledPlugin.version
+          ? `从 ${bundledPlugin.installedVersion} 升级到 ${bundledPlugin.version}`
+          : `已同步最新副本（${bundledPlugin.version}）`
+        console.log(`已同步剧情生图插件：${detail}：${bundledPlugin.target}`)
+      }
       else console.log(`内置剧情生图插件：${bundledPlugin.reason || bundledPlugin.action}`)
       if (bundledPlugin.hint) console.warn('[Tavern 插件] ' + bundledPlugin.hint)
     } catch (error) {
@@ -414,26 +429,78 @@ async function installProfileOwned(host, { attemptId, runInstall, runDsh, guiRoo
       const patches = syncProfileDependencyPatches({ sourceRoot: SOURCE_ROOT, profileDir, workspaceText })
       // pnpm keeps an existing link whose target text matches, so untraversable Windows links
       // (they stop the desktop host at startup) must be replaced before it runs.
+      const repairedLinks = []
       for (const directory of [profileDir, bridge?.refreshOnly || publishGate ? null : bridge?.desktopStage].filter(Boolean)) {
-        for (const link of repairDirectoryLinksSync(path.join(directory, 'node_modules'))) console.log(`已修复无法访问的依赖链接：${link}`)
+        for (const link of repairDirectoryLinksSync(path.join(directory, 'node_modules'))) {
+          repairedLinks.push(link)
+          console.log(`已修复无法访问的依赖链接：${link}`)
+        }
+      }
+      const runPnpmWithFallback = async (args, { cwd, label }) => {
+        try {
+          await runInstall('pnpm', args, { cwd, label })
+        } catch (error) {
+          if (error.unsafeToRetry || process.env.DSH_TAVERN_NPM_REGISTRY) throw error
+          const fallbackRegistry = 'https://registry.npmjs.org'
+          console.warn(`默认镜像源安装依赖失败，正在切换官方源 ${fallbackRegistry} 重试：${error?.message || error}`)
+          await runInstall('pnpm', args, {
+            cwd, label: `${label}（官方源重试）`,
+            env: { npm_config_registry: fallbackRegistry, pnpm_config_registry: fallbackRegistry },
+          })
+        }
       }
       // This generated profile changes dependencies and patch settings on upgrade.
-      // Its previous lockfile is not the source repository's frozen lockfile.
-      await runInstall('pnpm', ['install', '--no-frozen-lockfile', '--prefer-offline'], { cwd: profileDir })
-      if (host === 'desktop') await runInstall('node', [path.join(SOURCE_ROOT, 'bin', 'validate-desktop-profile.mjs')], { label: '验证桌面版配置', timeoutMs: 60_000 })
-      else {
-        await runDsh(dsh, ['--profile', PROFILE, '--dump-config'], { host, timeoutMs: 60_000,
-          ...(prepared ? { env: { DSH_HOME: prepared.stageHome } } : {}) })
-        // --dump-config passes even when DSH would skip a bundle at boot; the desktop validator already checks this.
-        await assertProfileBundlesLoad({ dsh, host, profileDir, managedBundles: configuration.manifest.dshTavern.managedBundles })
+      // Its previous lockfile is not the source repository's frozen lockfile, and may
+      // reference transitive packages resolved with minimum-release-age=0 during install.
+      const installProfileDeps = () => runPnpmWithFallback(
+        ['install', '--no-frozen-lockfile', '--prefer-offline', '--config.minimum-release-age=0'],
+        { cwd: profileDir, label: '安装 Profile 依赖' },
+      )
+      const profileReuse = !prepared && repairedLinks.length === 0
+        ? canReuseProfileDependencies({ profileDir, manifest: configuration.manifest, workspaceText })
+        : { ok: false, fingerprint: profileDependencyFingerprint({ manifest: configuration.manifest, workspaceText, profileDir }) }
+      let skippedProfileInstall = false
+      if (profileReuse.ok) {
+        skippedProfileInstall = true
+        console.log('已复用现有 Profile 依赖，跳过重复安装。')
+      } else {
+        await installProfileDeps()
       }
-      // --dump-config never imports the plugin; a partial node_modules would only fail after restart.
-      assertRuntimeDependencies(SOURCE_ROOT)
-      if (host === 'desktop' || host === 'next') {
-        await runInstall('node', [path.join(SOURCE_ROOT, 'bin', 'validate-desktop-startup.mjs'), profileDir, host], {
-          label: '验证桌面酒馆启动', timeoutMs: 120_000,
-        })
+      const validateProfileAndStartup = async () => {
+        if (host === 'desktop') await runInstall('node', [path.join(SOURCE_ROOT, 'bin', 'validate-desktop-profile.mjs')], { label: '验证桌面版配置', timeoutMs: 60_000 })
+        else {
+          await runDsh(dsh, ['--profile', PROFILE, '--dump-config'], { host, timeoutMs: 60_000,
+            ...(prepared ? { env: { DSH_HOME: prepared.stageHome } } : {}) })
+          // --dump-config passes even when DSH would skip a bundle at boot; the desktop validator already checks this.
+          await assertProfileBundlesLoad({ dsh, host, profileDir, managedBundles: configuration.manifest.dshTavern.managedBundles })
+        }
+        // --dump-config never imports the plugin; a partial node_modules would only fail after restart.
+        assertRuntimeDependencies(SOURCE_ROOT)
+        if (host === 'desktop' || host === 'next') {
+          await runInstall('node', [path.join(SOURCE_ROOT, 'bin', 'validate-desktop-startup.mjs'), profileDir, host], {
+            label: '验证桌面酒馆启动', timeoutMs: 120_000,
+          })
+        }
       }
+      try {
+        await validateProfileAndStartup()
+      } catch (error) {
+        const reusedAppDeps = process.env.DSH_TAVERN_REUSED_APP_DEPS === '1'
+        if (error.unsafeToRetry || (!skippedProfileInstall && !reusedAppDeps)) throw error
+        console.warn(`复用本地依赖后验证未通过，正在自动补装依赖并重新验证：${error?.message || error}`)
+        if (reusedAppDeps) {
+          await runPnpmWithFallback(
+            ['install', '--frozen-lockfile', '--prefer-offline', '--config.minimum-release-age=0'],
+            { cwd: SOURCE_ROOT, label: '补装程序依赖' },
+          )
+        }
+        if (skippedProfileInstall) {
+          await installProfileDeps()
+          skippedProfileInstall = false
+        }
+        await validateProfileAndStartup()
+      }
+      if (!prepared) writeProfileDependencyStamp(profileDir, profileReuse.fingerprint)
       ensureSidebarDefaults()
       const [theme] = resolveHostDependencies({ dsh, host, requiredExports: { '@deepseek-ai/dsh-client-ui-theme': null } })
       // 0.2.0-rc.2 适配：桌面把 dsh-client-ui-theme 打进 app.asar（只读归档），纯 Node 既读不到
@@ -458,7 +525,20 @@ async function installProfileOwned(host, { attemptId, runInstall, runDsh, guiRoo
         const toolStreamed = patchChatToolReplyStream(chat.directory)
         if (toolStreamed === null) console.log('当前 DSH 的对话界面与工具流式预览补丁不符，已跳过。')
         else if (toolStreamed) console.log('已启用 submit_story 工具调用期间的思维链与正文实时流式显示。')
+        const turnTiming = patchChatTurnUsageTiming(chat.directory)
+        if (turnTiming === null) console.log('当前 DSH 的对话界面与本轮用量计时补丁不符，已跳过。')
+        else if (turnTiming) console.log('已为 DSH 本轮用量浮层加上总时长与首 token 延迟。')
       }
+      // 会话流每个 chunk 都会走一次 store 更新；在慢设备上把连续的瞬态 chunk
+      // 合并到一次提交，避免每个分片都触发一整轮 React 渲染和排版。
+      try {
+        const [sessionController] = resolveHostDependencies({ dsh, host, requiredExports: { '@deepseek-ai/dsh-api-session-controller': null } })
+        if (sessionController && !isAsarPath(sessionController.directory)) {
+          const batched = patchChatStreamBatch(sessionController.directory)
+          if (batched === null) console.log('当前 DSH 的会话流式分片合并补丁不符，已跳过。')
+          else if (batched) console.log('已启用 DSH 会话流式分片合并，减少流式渲染提交。')
+        }
+      } catch (error) { console.log(`会话流式分片合并补丁没有打上：${error?.message ?? error}`) }
       // 「继续生成」是 dsh 0.2.2-rc.5 起的主按钮：上一轮以 429/超时等可续错误收尾、输入框
       // 又为空时它顶替发送键，点它会提交一条空的 retry 消息、重跑上一轮。酒馆不需要这个入口。
       try {
@@ -508,6 +588,9 @@ async function installProfileOwned(host, { attemptId, runInstall, runDsh, guiRoo
         const patched = patchPiAiNonStream({ adapterDirectory: piAi.adapter.directory, sdkDirectory: piAi.sdkDirectory })
         if (patched === null) console.log('当前 DSH 的 pi-ai 适配器与非流式补丁不符，已跳过；非流式仍在响应完成后一次性显示。')
         else if (patched) console.log('已为 pi-ai 的 OpenAI 兼容模型启用上游非流式请求。')
+        const payloadPatched = patchPiAiRequestPayload({ adapterDirectory: piAi.adapter.directory })
+        if (payloadPatched === null) console.log('当前 DSH 的 pi-ai 适配器与请求体路由补丁不符，已跳过（NanoGPT 单选上游将自动降级使用 X-Provider 请求头）。')
+        else if (payloadPatched) console.log('已为 pi-ai 适配器启用模型级上游提供商路由透传（llm-pi-ai/request-payload）。')
         const store = patchPiAiOpenAIStore({ sdkDirectory: piAi.sdkDirectory })
         if (store === null) console.log('当前 DSH 的 pi-ai 与 store 字段补丁不符，已跳过；OpenAI 兼容渠道可在 compat 里设 supportsStore: false。')
         else if (store) console.log('已让 pi-ai 的 OpenAI 兼容渠道只在声明支持时发送 store 字段。')
@@ -584,9 +667,14 @@ async function installProfileOwned(host, { attemptId, runInstall, runDsh, guiRoo
       console.warn(`未能记录安装提交号，不影响本次安装：${String(error?.message || error)}`)
     }
 
-    writeInstallationFile({ host, dshHome: DSH_ROOT }, path.join(publishedSource, '.dsh-tavern-local.json'))
+    const markerPersisted = persistInstallationFile({ host, dshHome: DSH_ROOT,
+      desktopExecutable: host === 'desktop' ? process.env.DSH_DESKTOP_APP_EXECUTABLE : undefined, sourceRoot: publishedSource })
+    if (!markerPersisted) {
+      console.log(`本次通过 DSH_TAVERN_CLI_HOME 安装到 ${DSH_ROOT}，保留源码目录原有的默认安装位置；后续运行请继续设置 DSH_TAVERN_CLI_HOME=${DSH_ROOT}。`)
+    }
     runtime?.commit()
-    const receipt = await recordInstallationReceipt({ sourceRoot: publishedSource, dshHome: DSH_ROOT, host, attemptId, bridgeUpdateId: bridge?.bridgeUpdateId })
+    const receipt = await recordInstallationReceipt({ sourceRoot: publishedSource, dshHome: DSH_ROOT, host, attemptId,
+      bridgeUpdateId: bridge?.bridgeUpdateId, isolatedCli: !markerPersisted })
     bridge?.commit()
     published = true
     if (prepared) commitApp(prepared.app, { retainPrevious: true })

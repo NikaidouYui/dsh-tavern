@@ -2,13 +2,15 @@ import { isCompactionCheckpointMessage } from './compaction-checkpoint.js'
 import { inputKind } from './session-turn-input.js'
 import { promptSection } from './prompt-section.js'
 import { withCurrentWorldbook } from './session-stable-prefix.js'
-import { runtimePresetPhaseMessages } from './runtime-preset-lifecycle.js'
+import { normalizeRuntimeRequestRoles, runtimePresetPhaseMessages } from './runtime-preset-lifecycle.js'
 import { STORY_SUBMIT_TOOL_NAME } from './story-tool-submission.js'
 import { stripWritingSystemReminders, writingRequestMessages } from './writing-system-reminders.js'
+import { stripInitVarBlocks } from './reply-presentation.js'
 import receipts from './writing-material-receipts.cjs'
 
 export const PURE_WRITING_REQUEST = 'pure-writing'
 export const WRITING_PREPARATION_REQUEST = 'writing-preparation'
+export const WRITING_SKILL_TOOL = 'load_writing_skill'
 
 const KEEP_FIXED_SECTIONS = new Set([
   'tavern:system-append',
@@ -21,7 +23,7 @@ const KEEP_FIXED_SECTIONS = new Set([
 const SKIP_CONTEXT_PLAN_SECTIONS = new Set(['world-book-title-hints', 'variable-update'])
 const { tavernIsWritingInjection, tavernWithoutPrivateWritingReceipts, tavernWritingReceiptSections } = receipts
 
-export function pureWritingTools(tools, { allowSubmitStory = true } = {}) {
+export function pureWritingTools(tools, { allowSubmitStory = false } = {}) {
   if (!allowSubmitStory) return []
   return (tools || []).filter(tool => tool?.name === STORY_SUBMIT_TOOL_NAME)
 }
@@ -33,16 +35,20 @@ export function pureWritingFixedSections(sections, frame) {
   return typeof prefix === 'string' ? withCurrentWorldbook(fixed, prefix) : fixed
 }
 
-/** Keep the native story history, including prose carried over by compaction. */
+/** Keep only pure story history (player inputs, compaction summaries, assistant prose) so prior white-glove injections never break prefix cache. */
 function writingConversation(messages) {
   return (messages || []).flatMap(message => {
     if (message?.role === 'user') {
-      if (!inputKind(message) && !isCompactionCheckpointMessage(message) && !tavernIsWritingInjection(message)) return []
-      const visible = tavernWithoutPrivateWritingReceipts(message)
-      return visible?.content?.length ? [visible] : []
+      if (!inputKind(message) && !isCompactionCheckpointMessage(message)) return []
+      return message?.content?.length ? [message] : []
     }
     if (message?.role !== 'assistant' || !(message.source?.kind === 'model' || !message.source)) return []
-    const content = (message.content || []).filter(block => block.type === 'text')
+    const content = (message.content || [])
+      .filter(block => block.type === 'text')
+      .map(block => {
+        const cleaned = stripInitVarBlocks(block.text)
+        return cleaned === block.text ? block : { ...block, text: cleaned }
+      })
     if (!content.some(block => block.text?.trim())) return []
     const { id, role } = message
     const source = message.source && { kind: 'model', provider: message.source.provider, model: message.source.model }
@@ -73,9 +79,15 @@ export function pureWritingSystemSections(fixedSections, frame, back = []) {
   const hasAutomaticWorldbook = Boolean(frame.source?.worldBook?.automaticContext && String(frame.source.worldBook.automaticContext).trim())
   for (const item of frame.contributions || []) {
     const source = item?.source || {}
-    if (!item?.text || source.writingReference === true) continue
+    if (!item?.text || source.writingReference === true || source.stage === 'debug-directive') continue
     if (source.stage === 'runtime-preset') {
-      sections.push({ name: 'tavern:runtime-preset-middle', text: item.text, ...(source.role ? { role: source.role } : {}) })
+      sections.push({
+        name: 'tavern:runtime-preset-middle',
+        text: item.text,
+        ...(source.role ? { role: source.role } : {}),
+        ...(source.entryId ? { entryId: source.entryId } : {}),
+        ...(source.entryName ? { entryName: source.entryName } : {})
+      })
     } else if (source.stage === 'context-plan') {
       if (SKIP_CONTEXT_PLAN_SECTIONS.has(source.sectionKind)) continue
       if (source.sectionKind === 'world-book' && hasAutomaticWorldbook) continue
@@ -87,7 +99,17 @@ export function pureWritingSystemSections(fixedSections, frame, back = []) {
     }
   }
   for (const entry of back) {
-    if (entry?.content) sections.push({ name: 'tavern:runtime-preset-back', text: entry.content, ...(entry.role ? { role: entry.role } : {}) })
+    if (entry?.content) {
+      const entryId = entry.id || entry.entryKey || entry.identifier || ''
+      const entryName = entry.name || ''
+      sections.push({
+        name: 'tavern:runtime-preset-back',
+        text: entry.content,
+        ...(entry.role ? { role: entry.role } : {}),
+        ...(entryId ? { entryId } : {}),
+        ...(entryName ? { entryName } : {})
+      })
+    }
   }
   return sections.filter(section => Boolean(section.text))
 }
@@ -110,9 +132,11 @@ export function pureWritingContext(system, messages, sections) {
     const middle = sections.filter(section => section.name === 'tavern:runtime-preset-middle')
     const back = sections.filter(section => section.name === 'tavern:runtime-preset-back')
     if (middle.length || back.length) {
-      const presetPhase = entries => ({ entries: entries.map(({ text, role }) => ({
+      const presetPhase = entries => ({ entries: entries.map(({ text, role, entryId, entryName }) => ({
         role: role === 'system' || role === 'assistant' || role === 'user' ? role : 'user',
-        content: stripWritingSystemReminders(text)
+        content: stripWritingSystemReminders(text),
+        ...(entryId ? { id: entryId } : {}),
+        ...(entryName ? { name: entryName } : {})
       })) })
       context.foregroundPreset = {
         middle: presetPhase(middle),
@@ -147,7 +171,11 @@ export function projectWritingPreparationRequest(request, context) {
   // already carries previous receipts, so replay only this task's native calls.
   const start = request.messages.findLastIndex(message => message.source?.kind === 'plugin:dsh-tavern'
     && message.source.form === 'writing-preparation-task')
-  const task = writingRequestMessages(request.messages.slice(Math.max(0, start)).filter(message => message.role !== 'system'))
+  const current = request.messages.slice(Math.max(0, start)).filter(message => message.role !== 'system')
+  const skillCalls = new Set(current.flatMap(message => (Array.isArray(message.content) ? message.content : []).flatMap(block =>
+    block.type === 'tool-call' && block.name === WRITING_SKILL_TOOL ? [block.id] : [])))
+  const task = current.flatMap(message => message.role === 'tool' && skillCalls.has(message.toolCallId ?? message.source?.callId)
+    ? [message] : writingRequestMessages([message]))
   const preparation = start >= 0 && task[0]?.role === 'user' && Array.isArray(task[0].content) && context.preparation
   const messages = structuredClone(preparation ? writingPreparationHistory(context.messages) : context.messages)
   if (preparation?.snapshot) {
@@ -156,7 +184,22 @@ export function projectWritingPreparationRequest(request, context) {
   }
   if (context.automaticWorldbook) messages.push(context.automaticWorldbook)
   if (context.worldbookTitleHints) messages.push(context.worldbookTitleHints)
+  const skillMessage = writingSkillInjection(task[0]?.id, context.invokedSkills)
+  if (skillMessage) messages.push(skillMessage)
   return { ...request, system: preparation ? preparation.system : context.system, messages: [...messages, ...task] }
+}
+
+export function writingSkillInjection(id, skills) {
+  if (!skills?.length) return undefined
+  return {
+    id: id + ':writing-skills',
+    role: 'user',
+    content: skills.map(({ text }) => ({ type: 'text', text })),
+    source: {
+      kind: 'plugin:dsh-tavern-pure-writer', form: 'inject',
+      trace: { writingSkills: skills.map(({ name, path }) => ({ name, path })) }
+    }
+  }
 }
 
 export function pureWritingInjection(frame, material) {
@@ -170,16 +213,22 @@ export function pureWritingInjection(frame, material) {
   }
 }
 
-export function projectPureWritingRequest(request, { context, injection, frame, allowSubmitStory = true }) {
-  const messages = structuredClone(context.messages)
+export function projectPureWritingRequest(request, { context, injection, skillInjection, frame, allowSubmitStory = false }) {
+  // Strip any historical white-glove injections from history so the current turn's injection
+  // is always appended at the tail and never mutates or shifts cached history prefixes.
+  const messages = structuredClone(context.messages).filter(message => !tavernIsWritingInjection(message))
   const preset = context.foregroundPreset
   if (preset) messages.push(...runtimePresetPhaseMessages(preset, 'middle'))
   if (injection) messages.push(injection)
+  if (skillInjection) messages.push(skillInjection)
   const referenceText = (frame?.contributions || []).filter(item => item.source?.writingReference === true)
     .map(item => item.text).join('\n\n')
   if (referenceText) messages.push(pureWritingInjection({ ...frame, frameId: frame.frameId + ':reference' }, referenceText))
   if (preset) messages.push(...runtimePresetPhaseMessages(preset, 'back'))
+  const debugDirectiveText = (frame?.contributions || []).filter(item => item.source?.stage === 'debug-directive')
+    .map(item => item.text).join('\n\n')
+  if (debugDirectiveText) messages.push(pureWritingInjection({ ...frame, frameId: frame.frameId + ':debug-directive' }, debugDirectiveText))
   // Existing host protocol choices refer to the tool list that was replaced.
   const { toolChoice, ...base } = request
-  return { ...base, system: preset?.system ?? context.system, messages, tools: pureWritingTools(request.tools, { allowSubmitStory }) }
+  return { ...base, system: preset?.system ?? context.system, messages: normalizeRuntimeRequestRoles(messages), tools: pureWritingTools(request.tools, { allowSubmitStory }) }
 }

@@ -1,7 +1,7 @@
+export const DEFAULT_DRAW_STRATEGY = 'original'
+
 export const drawStrategyOptions = Object.freeze([
-  { id: 'state', label: '均衡 · 全文状态追踪' },
-  { id: 'candidates', label: '构图 · 候选镜头精选' },
-  { id: 'verified', label: '精校 · 双轮分镜复核' },
-  { id: 'direct', label: '极速 · 正文直接定格' },
   { id: 'original', label: '原版 DSHT · 文本规划' },
+  { id: 'director', label: '导演 · 构图与互动' },
+  { id: 'candidates', label: '选镜 · 挑选剧情瞬间' },
 ])

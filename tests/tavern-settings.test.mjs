@@ -44,8 +44,11 @@ test('本局默认模板保存、恢复与新局继承覆盖全部本局设置�
     storyGenerationMode: 'plugin-tool-call',
     storyGenerationProvider: 'global:body',
     storyPluginOutputRegex: false,
-    defaultBodyGeneration: { mode: 'plugin-direct', provider: 'legacy:body', hostRegex: true }
+    defaultBodyGeneration: { mode: 'plugin-direct', provider: 'legacy:body', hostRegex: true },
+    defaultPlaySettings: { worldbookStrategy: 'legacy' }
   }
+  assert.equal(Object.hasOwn(presentTavernSettings(settingsDoc, {}).defaultPlaySettings, 'worldbookStrategy'), false)
+  assert.equal(settingsDoc.defaultPlaySettings.worldbookStrategy, 'legacy', 'reading does not rewrite old settings')
   assert.equal(presentTavernSettings(settingsDoc, {}).defaultPlaySettings.backgroundTasks.styleReference, undefined)
   const optedIn = applyTavernSettingsPatch(settingsDoc, { defaultPlaySettings: { backgroundTasks: { styleReference: true } } })
   assert.equal(presentTavernSettings(optedIn, {}).defaultPlaySettings.backgroundTasks.styleReference, undefined)
@@ -76,6 +79,8 @@ test('本局默认模板保存、恢复与新局继承覆盖全部本局设置�
       backgroundTasks: { variables: true, posture: false, foregroundCandidates: true, preset: true },
       candidateTabs: false,
       webSearchEnabled: true,
+      whiteGloveEnabled: true,
+      storyOutputToolCall: true,
       storyGenerationMode: 'plugin-direct',
       storyGenerationProvider: 'gen:one',
       storyPluginOutputRegex: true,
@@ -100,6 +105,7 @@ test('本局默认模板保存、恢复与新局继承覆盖全部本局设置�
       cardContextRevision: 1,
       backgroundModelSelection: null,
       backgroundTasks: { variables: true, posture: true, styleReference: true },
+      worldbookStrategy: 'plugin.example_strategy',
       webSearchEnabled: false,
       disabledForegroundTools: [],
       disabledWritingSkills: [],
@@ -146,19 +152,6 @@ test('本局默认模板保存、恢复与新局继承覆盖全部本局设置�
         return { presetPath: p, presetName: presets.get(p).title, regexScripts: [] }
       }
     },
-    userPreferenceProfile: {
-      read: async () => ({
-        profileId: defaultProfileId || 'default',
-        defaultEnabled: Boolean(defaultProfileId),
-        defaultProfileId,
-        profiles: [{ id: 'p1', name: '偏好一', hasConfirmed: true, confirmedRevision: 2 }]
-      }),
-      manage: async ({ action, profileId }) => {
-        if (action === 'default') defaultProfileId = profileId
-        return {}
-      },
-      stableContext: async id => id === 'p1' ? { profileId: 'p1', revision: 2, text: '[偏好正文]' } : null
-    },
     pluginApi: {
       gamePlugins: async () => ({
         settings: [
@@ -178,6 +171,7 @@ test('本局默认模板保存、恢复与新局继承覆盖全部本局设置�
   assert.equal(defaultProfileId, 'previous-default')
   assert.equal(chatsBySession.get('s1').userProfileContextSnapshot, '[偏好正文]')
   const savedSettings = await readTavernSettings()
+  assert.equal(Object.hasOwn(settingsDoc.defaultPlaySettings, 'worldbookStrategy'), false)
   assert.equal(savedSettings.defaultPlaySettings.playerName, '你')
   assert.equal(Object.hasOwn(savedSettings.defaultPlaySettings.backgroundTasks, 'posture'), false)
   assert.equal(savedSettings.defaultPlaySettings.backgroundTasks.styleReference, undefined)
@@ -198,13 +192,15 @@ test('本局默认模板保存、恢复与新局继承覆盖全部本局设置�
   assert.equal(restoreRes.restored, true)
   assert.deepEqual(restoreRes.warnings, [])
   const restored = chatsBySession.get('s2')
+  assert.equal(restored.worldbookStrategy, 'plugin.example_strategy')
   assert.equal(restored.macroState.userName, '你')
   assert.equal(restored.runtimePresetPath, 'presets/reborn.json')
   assert.equal(restored.userProfileEnabled, false)
   assert.equal(restored.userProfileId, 'default')
   assert.equal(restored.userProfileContextSnapshot, '')
-  await assert.rejects(handlers.setConversationUserProfileEnabled({ sessionId: 's2', enabled: true }), /已废弃/)
-  await assert.rejects(handlers.manageUserPreferenceProfile({ action: 'default', profileId: 'p1' }), /已废弃/)
+  assert.equal(handlers.getUserPreferenceProfile, undefined)
+  assert.equal(handlers.setConversationUserProfileEnabled, undefined)
+  assert.equal(handlers.manageUserPreferenceProfile, undefined)
   assert.equal(defaultProfileId, 'previous-default')
   assert.deepEqual(restored.backgroundModelSelection, { provider: 'reapi', model: 'deepseek/deepseek-v4.1', reasoningEffort: 'high' })
   assert.equal(Object.hasOwn(restored.backgroundTasks, 'posture'), false)
@@ -213,6 +209,9 @@ test('本局默认模板保存、恢复与新局继承覆盖全部本局设置�
   assert.equal(restored.backgroundTasks.preset, true)
   assert.equal(restored.candidateTabs, false)
   assert.equal(restored.webSearchEnabled, true)
+  assert.equal(restored.whiteGloveEnabled, true)
+  assert.equal(restored.storyOutputToolCall, undefined)
+  assert.equal(savedSettings.storyOutputToolCall, true)
   assert.equal(restored.storyGenerationMode, undefined)
   assert.equal(restored.storyGenerationProvider, undefined)
   assert.equal(restored.storyPluginOutputRegex, undefined)
@@ -256,6 +255,7 @@ test('本局默认模板保存、恢复与新局继承覆盖全部本局设置�
   assert.equal(publishedChat.backgroundTasks.preset, true)
   assert.equal(publishedChat.candidateTabs, false)
   assert.equal(publishedChat.webSearchEnabled, true)
+  assert.equal(publishedChat.whiteGloveEnabled, true)
   assert.deepEqual(publishedChat.disabledForegroundTools, ['web_fetch', 'tavern_recall_history'])
   assert.deepEqual(publishedChat.disabledWritingSkills, ['slow-burn'])
   assert.equal(publishedChat.storyGenerationMode, undefined)

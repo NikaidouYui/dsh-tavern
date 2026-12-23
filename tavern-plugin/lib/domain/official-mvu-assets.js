@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { gzipSync } from 'node:zlib'
 import { redactMvuLoadError } from './mvu-diagnostics.js'
 
 export const OFFICIAL_MVU_VERSION = Object.freeze({
   repository: 'https://github.com/MagicalAstrogy/MagVarUpdate',
   commit: '0a730cd4a9b99689d1135a49b542c780b977c24c',
   upstreamBundleSha256: '3b510787a95c7a51523dcbbb2beff5f13b3bd069abf973dec1fdb1f21eeea61f',
-  bundleSha256: 'bf7fb5c06246ad923a6ce5ab122c2eb178dc410ea8511be0efa7cf41cbff191c',
+  bundleSha256: '03a55d792fa4df968586a624f02901be6eef898d3209a4b0fe7a890844074f8b',
   assetUrl: '/api/dsh-tavern/vendor/magvarupdate/bundle.js'
 })
 
@@ -58,7 +59,7 @@ export function createOfficialMvuBundleReader({ read = readFile } = {}) {
             throw new Error('本地官方 MVU 产物校验失败：期望 ' + OFFICIAL_MVU_VERSION.bundleSha256 + '，实际 ' + actual)
           }
           Object.assign(diagnostic, { phase: 'verified', completedAt: Date.now(), durationMs: Date.now() - startedAt })
-          return Object.freeze({ body: canonicalBody, mediaType: 'text/javascript; charset=utf-8',
+          return Object.freeze({ body: canonicalBody, gzip: gzipSync(canonicalBody, { level: 6 }), mediaType: 'text/javascript; charset=utf-8',
             etag: '"sha256-' + canonical + '"', commit: OFFICIAL_MVU_VERSION.commit, sha256: canonical })
         }).catch(error => {
           if (diagnostic.phase !== 'verify-failed') Object.assign(diagnostic, { phase: 'read-failed', errorCode: String(error.code || 'READ_FAILED').slice(0, 80) })

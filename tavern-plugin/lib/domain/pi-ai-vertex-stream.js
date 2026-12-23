@@ -57,7 +57,7 @@ const THINKING_LEVEL_IMAGE_LITE = {
 // 一律 404。因此只要知道 project，就把 global 段写成显式 collection URL。
 export const VERTEX_GLOBAL_LOCATION = 'global'
 export const VERTEX_TEMPLATE_BASE_URL = 'https://{location}-aiplatform.googleapis.com'
-const VERTEX_GLOBAL_ONLY_MODEL = /^gemini-(?:[3-9]|[1-9]\d)/
+const VERTEX_GLOBAL_ONLY_MODEL = /^gemini-(?:[3-9]|[1-9]\d|helium\b)/
 
 /** A project id or project number as Vertex accepts it in a resource name. */
 export function normalizeVertexProject(value) {
@@ -203,6 +203,7 @@ export const LATEST_GOOGLE_VERTEX_MODELS = Object.freeze({
   'chat:gemini-4-carbon': vertexModel('gemini-4-carbon', 'Gemini 4 Carbon', { input: 2, output: 10, cacheRead: 0.1 }, { thinkingLevelMap: THINKING_LEVEL_LOW_HIGH }),
   'chat:gemini-4-hydrogen': vertexModel('gemini-4-hydrogen', 'Gemini 4 Hydrogen', { input: 2, output: 10, cacheRead: 0.1 }, { thinkingLevelMap: THINKING_LEVEL_LOW_HIGH }),
   'chat:gemini-4-neon': vertexModel('gemini-4-neon', 'Gemini 4 Neon', { input: 2, output: 10, cacheRead: 0.1 }, { thinkingLevelMap: THINKING_LEVEL_LOW_HIGH }),
+  'chat:gemini-helium': vertexModel('gemini-helium', 'Gemini Helium', { input: 1.5, output: 7.5, cacheRead: 0.075 }, { thinkingLevelMap: THINKING_LEVEL_LOW_HIGH }),
 })
 
 /**
@@ -232,6 +233,7 @@ export function vertexUsesThinkingLevel(model) {
   return (
     /gemini-3(?:\.\d+)?-(?:pro|flash)/.test(id) ||
     /gemini-(?:[4-9]|[1-9]\d)/.test(id) ||
+    /(?:^|\/)gemini-helium\b/.test(id) ||
     id === 'gemini-flash-latest' ||
     id === 'gemini-flash-lite-latest' ||
     /gemma-?4/.test(id)
@@ -244,6 +246,7 @@ export function vertexResolveThinkingLevel(model, level) {
   const mapped = model?.thinkingLevelMap?.[level]
   const resolved = typeof mapped === 'string' ? mapped.toLowerCase() : level
   if (resolved === 'minimal' || resolved === 'low' || resolved === 'medium' || resolved === 'high') return resolved
+  if (typeof mapped === 'string' && resolved === 'xhigh') return 'xhigh'
   if (level === 'xhigh' || level === 'max') return 'high'
   return 'low'
 }
@@ -264,6 +267,7 @@ export function vertexDisabledThinkingConfig(model) {
 export function supportsVertexStreamFunctionCallArguments(modelId) {
   if (typeof modelId !== 'string') return false
   const id = modelId.trim().toLowerCase()
+  if (id === 'gemini-helium' || id.startsWith('gemini-helium-')) return true
   const match = id.match(/^gemini(?:-live)?-(\d+)(?:\.(\d+))?/)
   if (!match) return false
   const major = Number.parseInt(match[1], 10)
@@ -616,13 +620,31 @@ function replaceOnce(text, from, to) {
   return text.slice(0, first) + to + text.slice(first + from.length)
 }
 
+function replaceInjectedFunction(text, name, latestSource) {
+  const pattern = new RegExp(`function ${name}\\([^)]*\\)\\s*\\{[\\s\\S]*?\\n\\}`, 'g')
+  const matches = [...text.matchAll(pattern)]
+  if (matches.length !== 1) return null
+  const match = matches[0]
+  if (match[0] === latestSource) return text
+  return text.slice(0, match.index) + latestSource + text.slice(match.index + match[0].length)
+}
+
 export function patchPiAiGoogleVertexSource(source) {
   const text = String(source)
   const alreadyPatched = text.includes(PI_AI_VERTEX_STREAM_MARKER)
-  // A runtime patched by an older dsh-tavern carries the marker but not the thinking
-  // helpers, so "marker present" alone cannot mean "done": that is exactly how an
-  // installed pi-ai kept sending `thinkingBudget` to Gemini 4 after an upgrade.
-  if (alreadyPatched && text.includes('vertexUsesThinkingLevel')) return { status: 'patched', text }
+  // A runtime patched by an older dsh-tavern carries the marker but may carry an older
+  // helper body (missing thinking helpers or newer non-numeric Gemini 4 ids like `gemini-helium`).
+  if (alreadyPatched && text.includes('vertexUsesThinkingLevel')) {
+    let upgraded = text
+    for (const [name, fn] of [
+      ['supportsVertexStreamFunctionCallArguments', supportsVertexStreamFunctionCallArguments],
+      ['vertexUsesThinkingLevel', vertexUsesThinkingLevel],
+    ]) {
+      const next = replaceInjectedFunction(upgraded, name, fn.toString())
+      if (next !== null) upgraded = next
+    }
+    return upgraded === text ? { status: 'patched', text } : { status: 'applied', text: upgraded }
+  }
   let patched = text
 
   const replacements = [
@@ -722,7 +744,11 @@ export function patchPiAiGoogleVertexSource(source) {
 
 export function patchPiAiGoogleSharedSource(source) {
   const text = String(source)
-  if (text.includes(PI_AI_GOOGLE_SHARED_MODELS_MARKER) || text.includes('/gemini-(?:[4-9]|[1-9]\\d)/.test(id)')) {
+  if (
+    text.includes(PI_AI_GOOGLE_SHARED_MODELS_MARKER) ||
+    text.includes('/gemini-(?:[4-9]|[1-9]\\d)/.test(id)') ||
+    /export\s+function\s+usesGoogleThinkingLevel\b[\s\S]*?\(\s*getGeminiMajorVersion\s*\(\s*id\s*\)\s*\?\?\s*0\s*\)\s*>=\s*4/.test(text)
+  ) {
     return { status: 'patched', text }
   }
   const from = '    /gemini-3(?:\\.\\d+)?-(?:pro|flash)/.test(id) ||\n        id === "gemini-flash-latest" ||'
@@ -730,6 +756,54 @@ export function patchPiAiGoogleSharedSource(source) {
   const patched = replaceOnce(text, from, to)
   if (patched === null) return { status: 'unmatched', text }
   return { status: 'applied', text: patched }
+}
+
+// Models removed from upstream `@earendil-works/pi-ai` starting at 1.8.0.
+// Do not backfill them into >= 1.8.0 catalogs, while still keeping older pi-ai compatible.
+const PI_AI_180_REMOVED_VERTEX_MODELS = new Set([
+  'chat:gemini-2.5-flash',
+  'chat:gemini-2.5-flash-lite',
+  'chat:gemini-2.5-pro',
+  'chat:gemini-3.1-flash-lite-image',
+])
+
+function isPiAiAtLeast180(sdkVersion, existing) {
+  if (typeof sdkVersion === 'string') {
+    const match = sdkVersion.trim().match(/^(\d+)\.(\d+)\./)
+    if (match) {
+      const major = Number.parseInt(match[1], 10)
+      const minor = Number.parseInt(match[2], 10)
+      return major > 1 || (major === 1 && minor >= 8)
+    }
+  }
+  // When sdkVersion is not passed, infer >= 1.8.0 if the catalog already carries
+  // Gemini 3/4 models and contains none of the four models removed in 1.8.0.
+  const keys = Object.keys(existing)
+  if (keys.length === 0) return false
+  if (keys.some(key => PI_AI_180_REMOVED_VERTEX_MODELS.has(key))) return false
+  return keys.some(key => /^chat:gemini-(?:[3-9]|[1-9]\d)/.test(key))
+}
+
+function mergeThinkingLevelMap(existingMap, templateMap) {
+  const hasExisting = existingMap && typeof existingMap === 'object' && !Array.isArray(existingMap)
+  const hasTemplate = templateMap && typeof templateMap === 'object' && !Array.isArray(templateMap)
+  if (!hasExisting) return hasTemplate ? { ...templateMap } : undefined
+  const merged = hasTemplate ? { ...templateMap } : {}
+  // Preserve every upstream-declared entry: keep non-empty levels (e.g. xhigh: "xhigh")
+  // and do not overwrite upstream-declared nulls (e.g. minimal: null on gemini-3.7/3.8-flash).
+  for (const [level, value] of Object.entries(existingMap)) {
+    if (value !== undefined) merged[level] = value
+  }
+  return merged
+}
+
+function mergeVertexModelEntry(existingEntry, templateModel) {
+  if (!existingEntry || typeof existingEntry !== 'object') return structuredClone(templateModel)
+  const mergedThinking = mergeThinkingLevelMap(existingEntry.thinkingLevelMap, templateModel.thinkingLevelMap)
+  const merged = { ...existingEntry, ...templateModel }
+  if (mergedThinking !== undefined) merged.thinkingLevelMap = mergedThinking
+  else delete merged.thinkingLevelMap
+  return merged
 }
 
 export function patchPiAiGoogleVertexModelsJson(source, options = {}) {
@@ -752,12 +826,15 @@ export function patchPiAiGoogleVertexModelsJson(source, options = {}) {
       if (preserved) { effectiveProject = preserved; break }
     }
   }
+  const skipRemoved = isPiAiAtLeast180(options.sdkVersion, existing)
   const models = vertexModelsWithGlobalBaseUrl(effectiveProject)
   let changed = false
   const next = { ...existing }
   for (const [key, model] of Object.entries(models)) {
-    if (!existing[key] || !isDeepStrictEqual(existing[key], model)) {
-      next[key] = structuredClone(model)
+    if (skipRemoved && PI_AI_180_REMOVED_VERTEX_MODELS.has(key) && !existing[key]) continue
+    const merged = mergeVertexModelEntry(existing[key], model)
+    if (!existing[key] || !isDeepStrictEqual(existing[key], merged)) {
+      next[key] = structuredClone(merged)
       changed = true
     }
   }

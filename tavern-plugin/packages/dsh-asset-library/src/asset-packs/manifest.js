@@ -1,5 +1,5 @@
 export { ASSET_KINDS } from '../shared/asset-pack-refs.js'
-export const BUNDLE_KINDS = Object.freeze(['live2d', 'spine', 'widget', 'skin', 'performance', 'entrance', 'video'])
+export const BUNDLE_KINDS = Object.freeze(['live2d', 'spine', 'widget', 'skin', 'performance', 'entrance', 'video', 'other'])
 import { assertJson, check, shape, text, integer, bool, oneOf, version, array, unique, extensions, record, relativePath, validateUuid, validateShortId, validateHash, ASSET_KINDS } from './common.js'
 import { validateFiles } from './hash.js'
 import { validateCopiedFrom } from './copied-from.js'
@@ -18,6 +18,8 @@ import entranceContract from '../shared/stage-entrance.cjs'
 import videoContract from '../shared/stage-video.cjs'
 // Canonical extensions only. Signatures/decoding and transport budgets belong to P1.
 export const BLOB_MIME_TYPES = Object.freeze({ png: 'image/png', webp: 'image/webp', jpeg: 'image/jpeg', mp3: 'audio/mpeg', ogg: 'audio/ogg', wav: 'audio/wav', m4a: 'audio/mp4', flac: 'audio/flac' })
+// The inert files a bundle serves, by extension (its media lease, a card plugin's 其他 folder); a bundle kind may add its own.
+export const BUNDLE_FILE_TYPES = Object.freeze({ json: 'application/json', png: 'image/png', webp: 'image/webp', jpg: 'image/jpeg', jpeg: 'image/jpeg', wav: 'audio/wav', mp3: 'audio/mpeg', ogg: 'audio/ogg', m4a: 'audio/mp4', flac: 'audio/flac' })
 export function validateBlob(value, path = '$') {
   assertJson(value)
   shape(value, ['ext', 'mime', 'size'], ['ext', 'mime', 'size'], path)
@@ -39,7 +41,7 @@ export function validateRecallWhen(value, path) {
     else check(Number.isFinite(row[ops[0]]), p + '.' + ops[0], 'Compare with a number')
   })
 }
-const UNRECALLED_KINDS = ['directions', 'skins', 'entrances', 'videos', 'items']
+const UNRECALLED_KINDS = ['directions', 'skins', 'entrances', 'videos', 'other', 'items']
 export function validateRecall(value, path = '$', minKeywordLength = 2, {when = false} = {}) {
   assertJson(value)
   // 优先级 is gone; an old `priority` is UNKNOWN_FIELD (ingress strips it once, recall-priority.js).
@@ -93,6 +95,8 @@ export function validateAsset(value, path = '$') {
   if (value.kind === 'entrances') check(value.recall.mode === 'constant', path + '.recall', 'An entrance is blue (always) or off')
   // a 视频 is played where another entry references it - on (蓝灯) or off, never recalled by words.
   if (value.kind === 'videos') check(value.recall.mode === 'constant' && value.recall.keywords.length === 0, path + '.recall', 'A video is on or off; it has no keywords')
+  // a 其他 folder is read by its card's plugin (on) or not (off); the director never sees it, so it has no keywords or note.
+  if (value.kind === 'other') check(value.recall.mode === 'constant' && value.recall.keywords.length === 0 && value.directorNote === '', path + '.recall', 'An other entry is on or off; it has no keywords or director note')
   if (value.variants !== undefined) validateAssetVariants(value.kind,value.variants,value.kind === 'audience' ? (_kind,content) => validateAudienceContent(content) : validateAssetContent,path + '.variants')
   else validateAssetContent(value.kind,Object.fromEntries(contentFields(value.kind).filter(key=>Object.hasOwn(value,key)).map(key=>[key,value[key]])),path)
   return value
@@ -135,6 +139,13 @@ export function validateAssetContent(kind, content, path = '$') {
   if (PENDING_MEDIA_KINDS.includes(kind) && value.pendingMedia !== undefined) { bool(value.pendingMedia,path+'.pendingMedia'); check(!value.pendingMedia || value.media === null,path+'.pendingMedia') }
   if (value.kind === 'backgrounds') {
     if (value.stageTheme !== undefined) widgetTheme.validateStageTheme(value.stageTheme)
+    // 分层光照: a depth map (near bright), a normal map (camera space, OpenGL colours) and an optional glow mask (windows, lamps),
+    // each aligned with this picture; the stage lights the picture by them (stage-relight.md).
+    if (value.relight !== undefined) {
+      shape(value.relight, ['depth', 'normal', 'glow'], ['depth', 'normal'], path + '.relight')
+      for (const key of ['depth', 'normal', 'glow']) if (value.relight[key] !== undefined) validateHash(value.relight[key], path + '.relight.' + key)
+      check(value.media !== null, path + '.relight', 'Relight maps belong to a picture')
+    }
   }
   if (value.usage !== undefined) text(value.usage, path + '.usage', 300, 0)
   if (value.tags !== undefined) { array(value.tags, path + '.tags', 32); value.tags.forEach(t => text(t, path + '.tags', 80)) }
@@ -167,6 +178,8 @@ export function validateAssetContent(kind, content, path = '$') {
     validateShortId(value.bundleKey, path + '.bundleKey'); relativePath(value.entry, path + '.entry')
     check(value.entry.endsWith('.json'), path + '.entry', 'Declarative entry must be JSON')
   }
+  // a 其他 folder's entry is any one of its files: the card's plugin reads them by path, never through the entry.
+  if (value.kind === 'other') { validateShortId(value.bundleKey, path + '.bundleKey'); relativePath(value.entry, path + '.entry') }
   if (value.kind === 'widgets') {
     if (value.settingsDefaults !== undefined) widgetContract.stageWidgetSettingsMap(value.settingsDefaults)
     validateShortId(value.bundleKey, path + '.bundleKey'); relativePath(value.entry, path + '.entry')
@@ -263,8 +276,8 @@ export function validatePackManifest(value, path = '$') {
     if (asset.skin !== undefined) check(value.assets.some(row => row.kind === 'skins' && row.id === asset.skin), path + '.assets', 'Missing skin entry: ' + asset.skin, 'MISSING_DEPENDENCY')
     for (const {hash,type} of assetContentMedia(asset)) blobRef(hash,type)
     for (const content of assetContents(asset)) {
-      if (['skins','performances','widgets'].includes(asset.kind)) {
-        const kind = {skins:'skin',performances:'performance',widgets:'widget'}[asset.kind]
+      if (['skins','performances','widgets','other'].includes(asset.kind)) {
+        const kind = {skins:'skin',performances:'performance',widgets:'widget',other:'other'}[asset.kind]
         check(value.bundles[content.bundleKey]?.kind === kind && value.bundles[content.bundleKey].entry === content.entry,path+'.assets','Missing '+kind+' bundle','MISSING_DEPENDENCY')
       }
       // An entrance bundle's entry is its first media file.

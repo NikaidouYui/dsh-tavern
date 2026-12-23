@@ -7,7 +7,7 @@ import {modStageTurn} from '../../../../lib/domain/mods/stage-contributions.js'
 import {judgeMaterial,selectJudgeRecall} from './stage-judge-recall.js'
 import { assetPackDigest } from './stage-asset-pack-catalogue.js'
 import { canonicalJson } from '../../../dsh-presentation-protocol/src/asset-pack-json.js'
-import { captureStageTarget } from '../../../../lib/domain/stage-incremental.js'
+import { captureStageTarget, stageTargetPrefixBytes } from '../../../../lib/domain/stage-incremental.js'
 import { createStageHistoryCache, isPerformanceChainBoundary } from './stage-history-cache.js'
 import { freezeJson, isImmutableJson } from '../../../../lib/domain/freeze-json.js'
 import { sceneTarget } from '../../../../lib/domain/scene-illustration.js'
@@ -17,13 +17,12 @@ import { cleanDirectorUnits } from './stage-director-text.js'
 import { projectAgentMessageText } from '../../../../lib/domain/runtime-content-projection.js'
 import { stagePageIndex } from '../../../../src/client/stage-page-index.cjs'
 import { prepareStageItems, settledStatData, finalizeStageItems, coreItemIntents } from './stage-items.js'
-import { prepareAssetPackDirector, assetPackDirectorCatalogue, buildAssetPackRequest, nameModSections, nameModCommands, runAssetPackDirector, readAssetPackRecord, readAssetPackPreview, ASSET_PACK_RECORD_FIELD as RECORD, ASSET_PACK_DRAFT_FIELD as DRAFT } from './stage-asset-pack-director.js'
+import { prepareAssetPackDirector, assetPackDirectorCatalogue, buildAssetPackRequest, nameModSections, nameModCommands, runAssetPackDirector, readAssetPackRecord, readAssetPackPreview, foldAssetPackEntries, ASSET_PACK_RECORD_FIELD as RECORD, ASSET_PACK_DRAFT_FIELD as DRAFT } from './stage-asset-pack-director.js'
 import { createStreamingPackDirector } from './stage-streaming-pack.js'
 import { readPluginScene, pluginSceneRefs, pluginSceneCast, pluginSceneRecall, pluginSceneOps, applyPluginScene, rebindPluginScene } from './stage-plugin-scene.js'
 const sceneRefused = (message, code = 'STAGE_SCENE_INVALID') => Object.assign(new Error(message), {code})
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { cardGreetings, messageOpeningId, resolveOpeningScene } from './stage-opening-scene.js'
-import { musicFreshness, recentMusicStarts } from './auto-music.js'
 import { ASSET_PACK_FORMAT } from '../../../dsh-presentation-protocol/src/asset-packs.js'
 import {modCorrectionSourceMatches} from '../../../../lib/domain/mods/stage-corrections.js'
 import modProjection from '../../../../src/client/mod-projection.cjs'
@@ -91,11 +90,75 @@ function playerInputBefore(chat, index, raw) {
 }
 
 // Directors write their round into the save beside the game's other work (writer below).
+// The committed stage records of a chat through message index (the performance chain since its last boundary), each checked
+// against its source: {previous, current, records}. Also read by the background settlement's 自动素材 (auto-asset-settlement.js).
+export function stageRecordsThrough(chat, index) {
+  let previous = null, current = null
+  let records = []
+  const accepted = []
+  const limit = Math.min(index, (chat.messages?.length || 0) - 1)
+  const prefix = createHash('sha256').update('[')
+  for (let i = 0; i <= limit; i++) {
+    const message = chat.messages[i]
+    current = null
+    const raw = message?.[RECORD]
+    if (raw) {
+      const record = readAssetPackRecord(raw), target = record.binding.target
+      const prefixDigest = prefix.copy().update(']').digest('hex')
+      if (target.sourceKey === captureStageTarget(chat, i, prefixDigest).sourceKey && target.predecessorDigest === (previous?.digest || null)) {
+        previous = current = record
+        if (isPerformanceChainBoundary(record)) records = []
+        records.push(record)
+        accepted.push(record)
+      }
+    }
+    if (i < limit) {
+      if (i) prefix.update(',')
+      prefix.update(stageTargetPrefixBytes(message))
+    }
+  }
+  if (index > limit) current = null
+  // accepted: every accepted record through index, across performance boundaries.
+  return {previous, current, records, accepted}
+}
+
+// What the stage shows after the chat's latest round, for the background settlement's 自动素材: the end of the last accepted
+// record, else the greeting's opening scene (a greeting's record is derived, stored only with state image pools; a failed
+// round has none). records: every accepted record, for the recent music starts. opening(greeting) → that greeting's opening
+// state (openingStateOf; null: the card has no stage assets).
+export function settledStage(chat, opening) {
+  const {previous, accepted} = stageRecordsThrough(chat, chat.messages.length - 1)
+  const greeting = chat.messages.find(message => message.greeting === true)
+  const state = previous?.end ?? (greeting && opening ? opening(greeting) : null)
+  return {state, records:accepted}
+}
+// The director and settlement resolve the same greeting against the card's asset snapshot.
+const openingOf = (assets, message) => resolveOpeningScene(assets, messageOpeningId(message, cardGreetings(assets.raw)))
+export const openingStateOf = assets => assets ? greeting => openingOf(assets, greeting).state : null
+
+// A game node's new lines (plugin-game-mode.js gameNodeLines: {speaker?, text, emotion?}) as the round's prose the director
+// reads: a speaker's line in the stage's bubble format, narration as its own paragraph.
+export function gameNodeProse(lines) {
+  const field = value => String(value).replace(/[|｜\r\n]+/g, ' ').trim()
+  return lines.map(line => {
+    const text = String(line.text).replace(/\s*\r?\n\s*/g, ' ').trim()
+    return line.speaker ? '@bubble:' + field(line.speaker) + '|' + field(line.speaker) + '|' + field(line.emotion || '') + '|[' + text + ']' : text
+  }).join('\n\n')
+}
+// The end of a game node's record as the page reads it beside the lease (plugin-game-mode.js view().stage): its digest
+// (the lease projection's key), and the music, weather and held screen look the lease follows where the card gives none.
+export function gameNodeStage(record) {
+  const state = foldAssetPackEntries(readAssetPackRecord(record))
+  return {digest:record.digest, music:state.music || null, weather:state.weather || 'none', screen:state.screen || null}
+}
+
 export function createStageDirector(deps) {
   // an asset's 出现条件 (recall.when) on the card's variables as last settled before the round (core's one reader).
   const settledCondition = (chat,index) => {const variables = settledStatData(chat,index);return when => deps.conditionHolds?.(when,variables) === true}
   const jobs = new Map(), failures = new Map(), tasks = new Set(), versions = new Map(), listeners = new Set(), openingAssets = new Map()
   const streams = new Map(), streamStarts = new Map(), judgeResults = new Map(), retryPreparations = new Map(), openingCommits = new Map()
+  // directors at work on game nodes (directGameNode): the game owns their record, so they are only stopped and drained here
+  const games = new Set()
   const historyCache = createStageHistoryCache({readChanges:deps.readChanges,readRecords:deps.readRecords})
   // A sealed round's read-only observation by the frozen chat view it was read from (stage-chat-cache shares one view per
   // revision): one page's requests (presentation, phone, timer, their authority checks) read the round once. The key holds
@@ -120,6 +183,7 @@ export function createStageDirector(deps) {
     return options.sinceRevision === version.revision ? {unchanged:true,revision:version.revision} : {...body,revision:version.revision}
   }
   function stopAll() {
+    for (const job of games) job.controller.abort(new Error('舞台导演已卸载'))
     for (const job of [...jobs.values(), ...streams.values()]) {
       stop(job)
       if (!job.finishing && streams.get(key({id:job.chatId},job.turn)) === job) dropStream(job)
@@ -133,6 +197,7 @@ export function createStageDirector(deps) {
   function activity(chat) {
     const job = [...jobs.values(), ...streams.values()].find(job => job.chatId === chat.id && job.sessionId === chat.sessionId
       && (job.controller ? !job.controller.signal.aborted : job.pack && !['cancelled','failed','settled'].includes(job.pack.kernel.snapshot().phase)))
+      || [...games].find(job => job.chatId === chat.id && !job.controller.signal.aborted)
     return job ? {operationId:job.stopId, busy:true, phase:'running', role:'stage-director'} : null
   }
   // A stopped director is silent (as upstream): the round keeps what was saved, records no
@@ -149,54 +214,44 @@ export function createStageDirector(deps) {
     for (const job of [...jobs.values(), ...streams.values()]) if (job.sessionId === chat.sessionId && (turn === undefined || job.turn === Number(turn))) stop(job)
   }
   const live = () => !disposed
-  function observe(chat, {metadataOnly = false} = {}) {
+  function observe(chat, {metadataOnly = false, history = null} = {}) {
     deps.mods?.observe(chat,{metadataOnly})
     for (const job of streams.values()) if (job.sessionId === chat.sessionId) {
       const op = chat.timeline?.operations?.[job.operationId]
       const index = metadataOnly ? -1 : messageIndex(chat, job.turn)
-      if (chat.id !== job.chatId || chat.cardPath !== job.cardPath || chat.timeline?.branchId !== job.branchId || !op || ['cancelled','failed','stale','interrupted'].includes(op.status) || index >= 0 && recordAt(chat,index)) {
+      const hasRecord = index >= 0 && (history && index < history.rows.length ? Boolean(history.identity(index)) : Boolean(recordAt(chat, index)))
+      if (chat.id !== job.chatId || chat.cardPath !== job.cardPath || chat.timeline?.branchId !== job.branchId || !op || ['cancelled','failed','stale','interrupted'].includes(op.status) || hasRecord) {
         stop(job); dropStream(job)
       }
     }
     for (const job of jobs.values()) if (job.sessionId === chat.sessionId) {
       try {
-        const target = metadataOnly ? {...job.target, branchId:chat.timeline.branchId, revision:chat.timeline.revision} : targetAt(chat, messageIndex(chat, job.turn))
+        const target = metadataOnly ? {...job.target, branchId:chat.timeline.branchId, revision:chat.timeline.revision} : targetAt(chat, messageIndex(chat, job.turn), history)
         if (chat.id !== job.chatId || chat.cardPath !== job.cardPath || chat.regenInProgress
           || canonicalJson(withoutRevision(target)) !== canonicalJson(withoutRevision(job.target))
-          || !metadataOnly && job.fence && proseFence(chat,job.turn) !== job.fence) stop(job,sourceChanged())
+          || !metadataOnly && job.fence && proseFence(chat,job.turn,history) !== job.fence) stop(job,sourceChanged())
       } catch { stop(job,sourceChanged()) }
     }
   }
   // records: the accepted chain from its last performance boundary, the only part a performance fold reads.
   function recordsThrough(chat, index, history) {
-    if (history) return history.at(index)
-    let previous = null, current = null
-    let records = []
-    for (let i = 0; i <= index; i++) {
-      current = null
-      const raw = chat.messages[i]?.[RECORD]
-      if (!raw) continue
-      const record = readAssetPackRecord(raw), target = record.binding.target
-      if (target.sourceKey !== captureStageTarget(chat,i).sourceKey || target.predecessorDigest !== (previous?.digest || null)) continue
-      previous = current = record
-      if (isPerformanceChainBoundary(record)) records = []
-      records.push(record)
-    }
-    return {previous, current, records}
+    return history ? history.at(index) : stageRecordsThrough(chat, index)
   }
   const recordAt = (chat, index, history) => recordsThrough(chat,index,history).current
   const predecessor = (chat, index, history) => recordsThrough(chat,index - 1,history).previous
-  const targetAt = (chat, index) => ({...captureStageTarget(chat,index), predecessorDigest:predecessor(chat,index)?.digest || null})
+  const targetAt = (chat, index, history) => history && index >= 0 && index < history.rows.length
+    ? {...history.target(index, chat), predecessorDigest:history.predecessorDigest(index)}
+    : {...captureStageTarget(chat,index), predecessorDigest:predecessor(chat,index)?.digest || null}
   // The round's prose fence (upstream 666519157): its body operation finished and unchanged, on
   // the same branch, the round still the latest, and its scene (this reply, its swipe, the story
   // before it and the stage it continues from) as directed. Not the timeline revision: choices,
   // the ledger or a character design move it without touching the text.
-  function proseFence(chat, turn) {
+  function proseFence(chat, turn, history = null) {
     const index = messageIndex(chat,turn)
     if (index < 0 || chat.regenInProgress || latestTurn(chat) !== turn) return null
     const operation = Object.values(chat.timeline?.operations || {}).findLast(op => op.kind === 'body' && Number(op.turn) === turn)
     if (operation && !['foreground-completed','completed'].includes(operation.status)) return null
-    return canonicalJson({cardPath:chat.cardPath,target:withoutRevision(targetAt(chat,index)),
+    return canonicalJson({cardPath:chat.cardPath,target:withoutRevision(targetAt(chat,index,history)),
       generation:chat.messages[index].stageDirectionGeneration || 0,operation:operation?.id || null})
   }
   // The director's writes, beside settlement and every other task: no background task, no story
@@ -242,7 +297,6 @@ export function createStageDirector(deps) {
     value.catch(() => { if (openingAssets.get(cardPath)?.value === value) openingAssets.delete(cardPath) })
     return value
   }
-  const openingOf = (assets, message) => resolveOpeningScene(assets, messageOpeningId(message, cardGreetings(assets.raw)))
   async function openingRecord(chat, turn, index, round, persist = false) {
     const assets = await openingSnapshot(chat.cardPath)
     if (!assets) return {status:'off'}
@@ -295,9 +349,10 @@ export function createStageDirector(deps) {
   async function directorSelection(choice, chat) {
     return deps.selection ? deps.selection(chat) : choice && typeof choice === 'object' ? choice : await deps.foreground(chat)
   }
-  // 借用形象 (stage-stand-in.js) of the chat's card: {standInLooks: by name, standInPacks: the lent figures' pack snapshots};
-  // none without 自动素材.
-  const standInLooks = async chat => await deps.standInLooks?.(chat) || {}
+  // What 自动素材 may make for the chat's card this turn: {music: 自动 BGM, backgrounds: 自动背景 (made by the
+  // background settlement, auto-asset-settlement.js), actors: new people cast, on stage once a picture of their own lands}. The director's tool offers
+  // those kinds even with nothing installed (offeredDimensions), so what they make is directed from the next round.
+  const automaticAssets = async chat => await deps.automaticAssets?.(chat) || {}
   // snapshot: the assets a streaming director started with, so its final window directs from the same ones.
   // recall: entry and figure keys the preparation offers whatever the round's text recalls (a plugin's change of scene names them).
   async function prepare(chat, turn, {signal, preview = true, authorityOnly = false, retryPreparation, capturePreparation, streamingBaseline, hostOnly = false, display, snapshot, recall} = {}) {
@@ -308,19 +363,20 @@ export function createStageDirector(deps) {
     const record = predecessor(chat, index), greeting = !record && chat.messages.slice(0, index).findLast(m => m.role === 'assistant' && m.greeting === true)
     const engine = structuredClone(assets.engine)
     engine.directorModel = hostOnly ? null : await directorSelection(engine.directorModel, chat)
-    if (!hostOnly && deps.judgeConfig) engine.judge = await deps.judgeConfig(chat)
+    if (!hostOnly && deps.judgeConfig) engine.judge = await deps.judgeConfig(engine.judge, chat.sessionId)
     if (!hostOnly && !engine.directorModel) throw new Error('No director model selected')
     const info = hostOnly ? null : await deps.modelInfo?.(engine.directorModel)
     const judgeConfigured = !hostOnly && judgeEnabled(engine.judge)
     let mods=hostOnly ? undefined : await deps.mods?.prepare(chat,turn,{target,preview:true,isCurrent:live})
-    const input = {...assets,activeStageSkin:deps.activeStageSkin, modTurn:modStageTurn(chat,turn), playerName:chat.macroState?.userName, ...await standInLooks(chat), playerInput:playerInputBefore(chat,index,assets.raw), stateSource:await deps.stateSource?.(chat,assets.raw), ...(mods ? {mods,modPrompts:mods.fragments} : {}), items:prepareStageItems(assets.raw,chat,index), condition:settledCondition(chat,index), engine, target, units, imageUnits:displayUnits, pageIndex, generation:chat.messages[index].stageDirectionGeneration || 0, predecessor:recordsThrough(chat,index - 1).records, modelInfo:info, record:streamingBaseline ? undefined : record, ...(streamingBaseline ? {baseline:streamingBaseline,continuation:true} : {}), opening:greeting ? openingOf(assets, greeting).state : undefined}
+    const automatic = hostOnly ? {} : await automaticAssets(chat)
+    const input = {...assets,automatic,activeStageSkin:deps.activeStageSkin, modTurn:modStageTurn(chat,turn), playerName:chat.macroState?.userName, playerInput:playerInputBefore(chat,index,assets.raw), stateSource:await deps.stateSource?.(chat,assets.raw), ...(mods ? {mods,modPrompts:mods.fragments} : {}), items:prepareStageItems(assets.raw,chat,index), condition:settledCondition(chat,index), engine, target, units, imageUnits:displayUnits, pageIndex, generation:chat.messages[index].stageDirectionGeneration || 0, predecessor:recordsThrough(chat,index - 1).records, modelInfo:info, record:streamingBaseline ? undefined : record, ...(streamingBaseline ? {baseline:streamingBaseline,continuation:true} : {}), opening:greeting ? openingOf(assets, greeting).state : undefined}
     let prepared = prepareAssetPackDirector(input), judge, judgeResult, judgeRecall
     // Retry keeps decisions, not authority: rebuild bindings/proofs against the current source and assets.
     const scope = JSON.stringify([chat.cardPath,target.branchId,target.sourceKey,prepared.binding.unitsDigest,engine.judge])
     const reused = retryPreparation?.scope === scope ? retryPreparation : null
     if (!authorityOnly && prepared && deps.judge && judgeConfigured) {
       const questions = prepared.judgeQuestions
-      const request = {material:judgeMaterial(engine.judge.preamble,units),questions:questions.map(({id,text}) => ({id,text}))}
+      const request = {material:judgeMaterial(engine.judge.preamble,units),questions}
       judge = deps.judge.preview(request,engine.judge)
       const inputKey = assetPackDigest({request,config:engine.judge,target:target.sourceKey,revision:assets.engine.judge,generation:input.generation})
       const saved = chat.messages[index][RECORD]?.stats?.judge
@@ -328,7 +384,7 @@ export function createStageDirector(deps) {
       if (saved?.inputKey === inputKey) hit = saved
       if (reused?.judgeResult) hit = {...reused.judgeResult,inputKey}
       else if (!preview) {
-        const probabilities = await deps.judge.judge({...request,sessionId:chat.sessionId})
+        const probabilities = await deps.judge.judge({...request,sessionId:chat.sessionId},engine.judge)
         hit = {inputKey,probabilities:probabilities ? [...probabilities] : null}
         judgeResults.set(chat.id,hit)
       }
@@ -347,7 +403,7 @@ export function createStageDirector(deps) {
     if (mods?.selection) preparation.modSelection = mods.selection
     capturePreparation?.(preparation)
     if (mods || judgeRecall) prepared=prepareAssetPackDirector({...input,mods,modPrompts:mods?.fragments || [],judgeRecall})
-    return {prepared, mods, judge, judgeResult, current:live, index, target, hostOnly}
+    return {prepared, mods, judge, judgeResult, current:live, index, target, hostOnly, automatic}
   }
   // stream identity is admitted only from a running host body operation.
   async function beginStream(chat, turn) {
@@ -372,7 +428,7 @@ export function createStageDirector(deps) {
       if (!assets) return null
       const engine = structuredClone(assets.engine)
       engine.directorModel = await directorSelection(engine.directorModel, chat)
-      if (deps.judgeConfig) engine.judge = await deps.judgeConfig(chat)
+      if (deps.judgeConfig) engine.judge = await deps.judgeConfig(engine.judge, chat.sessionId)
       if (!engine.directorModel) return null
       // the host stream hook supplies the same immutable persisted read as observers.
       const history = isImmutableJson(chat) ? await historyCache.read(chat) : undefined
@@ -390,8 +446,9 @@ export function createStageDirector(deps) {
       const modMemo = new Map()
       try {
         const mods = await deps.mods?.prepare(chat,turn,{target,preview:true,isCurrent:current,streamSource:streamSource(''),memo:modMemo})
-        const input = {...assets,activeStageSkin:deps.activeStageSkin,playerName:chat.macroState?.userName,playerInput:playerInputBefore(chat,chat.messages.length,assets.raw),stateSource:await deps.stateSource?.(chat,assets.raw),...(mods ? {mods} : {}),items:prepareStageItems(assets.raw,chat,chat.messages.length),condition:settledCondition(chat,chat.messages.length),engine,target,record,predecessor:recordsThrough(chat,chat.messages.length - 1,history).records,
-          opening:greeting ? openingOf(assets,greeting).state : undefined,modelInfo:await deps.modelInfo?.(engine.directorModel)}
+        const automatic = await automaticAssets(chat)
+        const input = {...assets,automatic,activeStageSkin:deps.activeStageSkin,playerName:chat.macroState?.userName,playerInput:playerInputBefore(chat,chat.messages.length,assets.raw),stateSource:await deps.stateSource?.(chat,assets.raw),...(mods ? {mods} : {}),items:prepareStageItems(assets.raw,chat,chat.messages.length),condition:settledCondition(chat,chat.messages.length),engine,target,record,predecessor:recordsThrough(chat,chat.messages.length - 1,history).records,
+          opening:greeting ? await greetingEnd(assets, chat, greeting) : undefined,modelInfo:await deps.modelInfo?.(engine.directorModel)}
         job.pack = createStreamingPackDirector({input,twoChunks:true,identity:{sessionId:chat.sessionId,branchId:job.branchId,bodyOperationId:operation.id,nativeTurn:turn},
           current, openConversation:deps.openConversation,
           async prepareWindow({source,carried,signal,committed}) {
@@ -406,16 +463,16 @@ export function createStageDirector(deps) {
             // Only the judge questions need a full preparation before the final one; the mods read the catalogue.
             let judgeRecall, catalogue
             if (deps.judge && judgeEnabled(engine.judge)) {
-              const prepared = prepareAssetPackDirector({...source,...await standInLooks(chat),mods:windowMods,modPrompts:windowMods?.fragments || []})
+              const prepared = prepareAssetPackDirector({...source,mods:windowMods,modPrompts:windowMods?.fragments || []})
               const questions = prepared.judgeQuestions
-              const probabilities = await deps.judge.judge({sessionId:chat.sessionId,material:judgeMaterial(engine.judge.preamble,source.units),questions:questions.map(({id,text}) => ({id,text}))})
+              const probabilities = await deps.judge.judge({sessionId:chat.sessionId,material:judgeMaterial(engine.judge.preamble,source.units),questions},engine.judge)
               judgeRecall = selectJudgeRecall(questions,probabilities,engine.judge)
             }
             if (!current() || signal.aborted) throw expired()
             if (deps.mods) catalogue = assetPackDirectorCatalogue({...source,mods:windowMods,judgeRecall})
             windowMods = await deps.mods?.prepare(chat,turn,{...options,assetCatalogue:catalogue})
             // a person cast while this reply streams is in no snapshot yet: the look they were lent comes from 自动素材 per window
-            const prepared = prepareAssetPackDirector({...source,...await standInLooks(chat),mods:windowMods,modPrompts:windowMods?.fragments || [],judgeRecall})
+            const prepared = prepareAssetPackDirector({...source,mods:windowMods,modPrompts:windowMods?.fragments || [],judgeRecall})
             return {prepared,mods:windowMods}
           },
           runAgent:({preparation,...request}) => {
@@ -685,13 +742,18 @@ export function createStageDirector(deps) {
   // observation never starts or resumes a task, including the latest turn.
   async function get(chat, turn, config, options = {}) {
     if (!options.readOnly) return getValue(chat, turn, config, options)
+    const active = [...jobs.values(),...streams.values()].filter(job=>job.sessionId===chat.sessionId)
     // Active task cancellation inspects other turns too; it needs the complete task input.
-    if (stageReadScope(chat) && [...jobs.values(),...streams.values()].some(job=>job.sessionId===chat.sessionId)) chat = await deps.readChat(chat.sessionId)
+    if (stageReadScope(chat) && active.length) chat = await deps.readChat(chat.sessionId)
     turn ||= latestTurn(chat)
-    observe(chat,{metadataOnly:!!stageReadScope(chat)})
-    deps.mods?.recover?.(chat,turn)
     const measure = (name, operation) => deps.trace ? deps.trace.stage(name,operation) : operation()
     const index = messageIndex(chat, turn)
+    const observeIndex = active.length && !stageReadScope(chat)
+      ? Math.max(index, ...active.map(job => messageIndex(chat, job.turn)))
+      : -1
+    let history = observeIndex >= 0 ? await measure('direction.historyIdentity', () => historyCache.read(chat, observeIndex)) : null
+    observe(chat,{metadataOnly:!!stageReadScope(chat), history})
+    deps.mods?.recover?.(chat,turn)
     // A chain-only view restores its own round and the earlier rounds it names, never another floor's identity row.
     if (index >= 0 && stageReadIdentityOnly(chat,index)) throw Object.assign(new Error('This stage view does not carry round ' + turn),{code:'STAGE_HISTORY_UNLOADED'})
     const items = await deps.itemsEnabled?.(chat) !== false
@@ -705,7 +767,7 @@ export function createStageDirector(deps) {
       known.predecessor ||= known.loadPredecessor()
       return {...result,predecessor:await known.predecessor}
     }
-    const history = await measure('direction.historyIdentity', () => historyCache.read(chat,index))
+    history ||= await measure('direction.historyIdentity', () => historyCache.read(chat,index))
     // The round's own record, or the predecessor whose end an undirected round shows (one sub-path read when thin).
     if (index >= 0) await measure('direction.historyRecord', () => history.load(chat,index))
     const stream = streams.get(key(chat,turn))
@@ -840,20 +902,65 @@ export function createStageDirector(deps) {
     publish({sessionId:chat.sessionId, turn})
     return {applied:true, changed:true}
   }
-  async function musicView(chat) {
+  // A game node (plugin-game-mode.js, a game declaring director: true): the same director over the node's new lines as
+  // its round. It reads the card's assets, model and recall as a story round does; the record is returned, not written:
+  // the game keeps it on its node. previous: the record of the last earlier node that has one (the chain it continues).
+  // No mods, items or 自动素材 here: those follow a story round's settlement, which a game node does not have.
+  // signal: the game stops it when a newer node is committed or the game seeks (stage-state.md); null when stopped.
+  async function directGameNode(chat, {key:gameKey, frameId, lines, previous, signal}) {
+    if (disposed || !chat?.cardPath || !lines?.length || !await deps.assets.hasBindings(chat.cardPath)) return null
     const assets = await deps.assets.snapshot(chat.cardPath)
-    if (!assets) return null
-    const history = await historyCache.read(chat)
-    const records = await history.recentRecords(chat, musicFreshness.recentRounds)
-    const greeting = !records.length && chat.messages.findLast(m => m.role === 'assistant' && m.greeting)
-    const baseline = records.at(-1)?.end ?? (greeting ? openingOf(assets, greeting).state : undefined)
-    const catalogue = assetPackDirectorCatalogue({...assets, units:[], baseline, activeStageSkin:deps.activeStageSkin,
-      condition:settledCondition(chat,chat.messages.length)})
-    const music = catalogue.rows.filter(row => row.ref.kind === 'music' && (!row.excluded || row.excluded === 'no-trigger'))
-    return {music, current:baseline?.music ?? null, usage:recentMusicStarts(records)}
+    if (!assets || signal.aborted) return null
+    const round = roundBody([{kind:'markdown',text:gameNodeProse(lines)}],{chatId:chat.id,branchId:chat.timeline?.branchId,turn:0})
+    const {units, pageIndex} = roundUnits(round)
+    const engine = structuredClone(assets.engine)
+    engine.directorModel = await directorSelection(engine.directorModel, chat)
+    if (!engine.directorModel || signal.aborted) return null
+    if (deps.judgeConfig) engine.judge = await deps.judgeConfig(engine.judge, chat.sessionId)
+    const record = previous ? readAssetPackRecord(previous) : null
+    const greeting = !record && chat.messages.findLast(m => m.role === 'assistant' && m.greeting === true)
+    const target = {chatId:chat.id, sessionId:chat.sessionId, game:{key:gameKey, frameId}, branchId:chat.timeline?.branchId || 'game', revision:0,
+      sourceKey:assetPackDigest(['game', chat.id, gameKey, frameId]), sourceDigest:assetPackDigest(units), predecessorDigest:record?.digest || null}
+    const input = {...assets, automatic:{}, activeStageSkin:deps.activeStageSkin, playerName:chat.macroState?.userName, stateSource:await deps.stateSource?.(chat,assets.raw),
+      condition:settledCondition(chat,chat.messages.length), engine, target, units, imageUnits:round.displayUnits, pageIndex,
+      predecessor:record ? [record] : [], modelInfo:await deps.modelInfo?.(engine.directorModel), record:record || undefined,
+      opening:greeting ? openingOf(assets, greeting).state : undefined}
+    let prepared = prepareAssetPackDirector(input)
+    if (!prepared || signal.aborted) return null
+    if (deps.judge && judgeEnabled(engine.judge)) {
+      const questions = prepared.judgeQuestions
+      const probabilities = await deps.judge.judge({sessionId:chat.sessionId,material:judgeMaterial(engine.judge.preamble,units),questions},engine.judge)
+      prepared = prepareAssetPackDirector({...input, judgeRecall:selectJudgeRecall(questions,probabilities,engine.judge)})
+    }
+    const controller = new AbortController(), stopId = 'director:' + (++revision)
+    const job = {chatId:chat.id, sessionId:chat.sessionId, game:frameId, stopId, controller}
+    const stopped = () => controller.abort(signal.reason)
+    signal.addEventListener('abort', stopped, {once:true})
+    games.add(job)
+    const promise = (async () => {
+      try {
+        if (signal.aborted) return null
+        const generate = trace => runAssetPackDirector({prepared, signal:controller.signal, trace, generation:0,
+          getCurrentBinding:() => !disposed && !controller.signal.aborted ? prepared.binding : null,
+          runAgent:request => deps.runAgent({...request, sessionId:chat.sessionId, turn:latestTurn(chat)})})
+        const generated = deps.trace ? await deps.trace.run('stage-director', stopId, generate) : await generate()
+        generated.isCurrent()
+        deps.log?.({kind:'game-director', sessionId:chat.sessionId, game:gameKey, frameId, calls:generated.effect.stats?.calls || 0})
+        return generated.effect
+      } catch (error) {
+        deps.log?.({kind:controller.signal.aborted ? 'director-stopped' : 'director-failure', sessionId:chat.sessionId, game:gameKey, frameId, error:String(error?.message || error)})
+        return null
+      } finally {
+        signal.removeEventListener('abort', stopped)
+        games.delete(job)
+      }
+    })()
+    tasks.add(promise)
+    promise.finally(() => tasks.delete(promise))
+    return promise
   }
   async function drain() {await Promise.all([...streamStarts.values()]); await Promise.all([...streams.values()].map(job => job.pack?.kernel.drain())); await Promise.all([...tasks])}
-  return {get, modPerformances, preview, retry, observe, drain, beginStream, activity, cancel, musicView, placePluginScene,
+  return {get, modPerformances, preview, retry, observe, drain, beginStream, activity, cancel, placePluginScene, directGameNode,
     pendingCount: () => tasks.size + streamStarts.size + retryPreparations.size,
     // Offline migrations use the same input assembler; never run an agent.
     async prepareSnapshot(chat,turn,{authorityOnly = false} = {}) { return (await prepare(chat,turn,{authorityOnly}))?.prepared },

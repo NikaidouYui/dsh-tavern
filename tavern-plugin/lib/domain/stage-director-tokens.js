@@ -1,15 +1,7 @@
-// deterministic offline estimate, not a model tokenizer or a provider bill.
-export function estimateDirectorTokens(text) {
-  let halfTokens = 0
-  const pieces = String(text ?? '').match(/[A-Za-z]+|[0-9]+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|\r?\n|[^\p{L}\p{N}\s]+|[^\s]/gu) || []
-  for (const piece of pieces) {
-    if (/^[A-Za-z]+$/.test(piece)) halfTokens += 2 * Math.ceil(piece.length / 4)
-    else if (/^[0-9]+$/.test(piece)) halfTokens += 2 * Math.ceil(piece.length / 3)
-    else if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u.test(piece)) halfTokens += 3
-    else halfTokens += 2 * Math.ceil([...piece].length / 2)
-  }
-  return Math.ceil(halfTokens / 2)
-}
+import { estimateRequestTokens } from './request-cache-diff.js'
+
+// Keep alias export for stage package consumers without an extra wrapper function.
+export { estimateRequestTokens as estimateDirectorTokens }
 
 export function directorPromptTokens(prompt, tool) {
   const seen = new Set()
@@ -18,10 +10,10 @@ export function directorPromptTokens(prompt, tool) {
     const prefix = seen.has(section.role) ? '\n\n' : ''
     seen.add(section.role)
     const wireText = prefix + section.title + ':\n' + section.text
-    return { ...section, tokens: estimateDirectorTokens(wireText) }
+    return { ...section, tokens: estimateRequestTokens(wireText) }
   })
   // Include tool name/description framing once; the pretty parameters are display-only.
-  sections.push({ key: 'tool-schema', title: 'Tool schema', text: JSON.stringify(tool.parameters, null, 2), tokens: estimateDirectorTokens(JSON.stringify(tool)) })
+  sections.push({ key: 'tool-schema', title: 'Tool schema', text: JSON.stringify(tool.parameters, null, 2), tokens: estimateRequestTokens(JSON.stringify(tool)) })
   return { sections, totalTokens: sections.reduce((sum, section) => sum + section.tokens, 0), tokenEstimate: { method: 'cjk-word-pieces-v1', approximate: true } }
 }
 

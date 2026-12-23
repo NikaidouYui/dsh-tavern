@@ -5,7 +5,15 @@ import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { createPluginMedia, pluginMediaRange, pluginMediaSession, slicePluginMediaStream, pluginFileMediaType } from '../tavern-plugin/lib/domain/plugin-media.js'
 import { createTavernPluginApi, TAVERN_PLUGIN_API_VERSION } from '../tavern-plugin/lib/plugin-api.js'
-import { loaderOrigin } from '../tavern-plugin/lib/domain/user-plugins.js'
+import { createPluginTurnReader } from '../tavern-plugin/lib/domain/plugin-turns.js'
+import { loaderOrigin, runningUserPlugins } from '../tavern-plugin/lib/domain/user-plugins.js'
+import { createPluginApiBridge } from '../tavern-plugin/lib/host/plugin-api-bridge.js'
+import { createHistoryRecall } from '../tavern-plugin/lib/domain/history-recall.js'
+import { compactChatHistory } from '../tavern-plugin/lib/domain/chat-compaction.js'
+import { createOptionalStage } from '../tavern-plugin/lib/optional-stage.js'
+import { defaultAssetEngineSettings } from '../tavern-plugin/lib/domain/asset-engine-settings.js'
+import { createAssetRuntime } from '../tavern-plugin/packages/dsh-tavern-stage/lib/asset-runtime.js'
+import { projectStageLease } from '../tavern-plugin/packages/dsh-tavern-stage/lib/domain/stage-lease-projection.js'
 import { createContextPlanner } from '../tavern-plugin/lib/domain/context-planner.js'
 import { createPluginData } from '../tavern-plugin/lib/domain/plugin-data.js'
 import { createSettingsHandlers } from '../tavern-plugin/lib/rpc/settings.js'
@@ -15,6 +23,8 @@ import { projectPureWritingRequest } from '../tavern-plugin/lib/domain/pure-writ
 import { projectPriorWritingReferences, projectWithoutStyleReference } from '../tavern-plugin/lib/domain/style-reference-request.js'
 import { createPluginBodyGeneration } from '../tavern-plugin/lib/domain/plugin-body-generation.js'
 import * as stcontext from '../tavern-plugin/packages/dsh-tavern-STcontext/index.mjs'
+
+import { bubbleInstructionPreview, VOICE_TEXT_INSTRUCTIONS } from '../tavern-plugin/lib/domain/dialogue-bubbles.js'
 
 function memoryStore() {
   const files = new Map()
@@ -467,9 +477,9 @@ test('provider APIs：capabilities、克隆输入、卡绑定筛选与 Cordis �
   } })
   await tick()
   assert.equal(tavern.apiVersion, TAVERN_PLUGIN_API_VERSION)
-  assert.deepEqual(tavern.capabilities, { settlementTasksOnReply: 1, turnParagraphs: 1, gameMode: 1, hostBehavior: 1, controlInput: 1, workbenchTask: 1, workbenchModeTab: 1, mvuSettlementProvider: 1, worldbookStrategy: 1,
-    worldbookStaticSelection: 1, worldbookStrategyControl: 1, galleryProvider: 1, pricingProvider: 1, imageModels: 1, imageLibrary: 1,
-    bodyGeneration: 1, bodyProjection: 1, stContractService: 1, guideSource: 1, requestRewriter: 1 })
+  assert.deepEqual(tavern.capabilities, { settlementTasksOnReply: 1, settlementToolRequired: 1, turnParagraphs: 1, gameMode: 1, gameModeAgentConversation: 1, gameModeHandoff: 1, hostBehavior: 1, controlInput: 1, workbenchTask: 1, workbenchModeTab: 1, mvuSettlementProvider: 1, mvuController: 1, playerAction: 1, worldbookStrategy: 1,
+    worldbookStaticSelection: 1, worldbookStrategyControl: 1, worldbookGate: 1, galleryProvider: 1, pricingProvider: 1, imageModels: 1, imageLibrary: 1,
+    bodyGeneration: 1, bodyProjection: 1, stContractService: 1, guideSource: 1, requestRewriter: 1, memberUndo: 1, streamingMedia: 1 })
   assert.equal(Object.isFrozen(tavern.capabilities), true)
   assert.equal(tavern.mvuProviderRegistered, undefined, 'registration guard is internal, not a plugin service method')
   assert.equal(h.api.mvuProviderRegistered('card-provider'), true)
@@ -661,11 +671,12 @@ test('tavern 服务 v2：本轮上下文、世界书来源、结算说明与结�
   assert.throws(() => tavern.settlementTool({ name: 'posture_submit', description: 'x', parameters: { type: 'object' }, execute() {} }), /Tavern 自己的工具/)
   assert.throws(() => tavern.settlementTool({ name: 'anchor_submit', description: 'x', parameters: { type: 'object' }, execute() {} }), /已被注册/)
   assert.throws(() => tavern.settlementTool({ name: 'Bad-Name', description: 'x', parameters: { type: 'object' }, execute() {} }), /工具名/)
+  assert.throws(() => tavern.settlementTool({ name: 'req_bad', description: 'x', parameters: { type: 'object' }, required: 'yes', execute() {} }), /required/)
   // Parameter names a provider would refuse are refused here, naming the tool and the key, not by Claude's 400 for every game.
   assert.throws(() => tavern.settlementTool({ name: 'trust_submit', description: 'x', parameters: { type: 'object', properties: { 抵达地点: { type: 'string' } } }, execute() {} }), /trust_submit 的参数名「抵达地点」.*description/)
   assert.throws(() => tavern.settlementTool({ name: 'trust_submit', description: 'x', parameters: { type: 'object', properties: { list: { type: 'array', items: { type: 'object', properties: { 'next step': { type: 'string' } } } } } }, execute() {} }), /「next step」（parameters\.properties\.list\.items\.properties）/)
   assert.throws(() => tavern.settlementTool({ name: 'trust_submit', description: 'x', parameters: { type: 'object', properties: { ['k'.repeat(65)]: { type: 'string' } } }, execute() {} }), /参数名/)
-  assert.deepEqual(h.api.settlement.tools().map(tool => tool.name), ['anchor_submit'], 'a refused tool is not registered')
+  assert.deepEqual((await h.api.settlement.tools({ gameId: 'game-1', turn: 4 })).map(tool => tool.name), ['anchor_submit'], 'a refused tool is not registered')
 
   const context = await h.api.turnContext({ gameId: 'game-1', turn: 4, input: '推门' })
   assert.deepEqual(context.map(section => [section.name, section.worldbook === true, section.text]), [
@@ -673,13 +684,12 @@ test('tavern 服务 v2：本轮上下文、世界书来源、结算说明与结�
     ['tavern-plugin:memory-plugin:session', true, '[支线] 与推门有关的线索']
   ], 'the failing section is skipped, the others stay')
 
-  assert.deepEqual(h.api.settlement.tools().map(tool => tool.name), ['anchor_submit'])
   assert.deepEqual((await h.api.settlement.sections({ gameId: 'game-1', turn: 4 })).map(section => section.text), ['第 4 轮请记录叙事锚点'])
   const call = h.api.settlement.calls({ gameId: 'game-1', turn: 4 })
-  const availability = () => h.api.settlement.toolNames({ gameId: 'game-1', turn: 4 })
-  assert.deepEqual(await availability(), { available: ['anchor_submit'], unavailable: [] })
+  const availability = async () => (await h.api.settlement.tools({ gameId: 'game-1', turn: 4 })).map(tool => tool.name)
+  assert.deepEqual(await availability(), ['anchor_submit'])
   enabled = false
-  assert.deepEqual(await availability(), { available: [], unavailable: ['anchor_submit'] })
+  assert.deepEqual(await availability(), [])
   assert.match(JSON.parse(await call('anchor_submit', { text: '关闭后' })).error, /未启用/)
   assert.deepEqual(calls, [])
   enabled = true
@@ -697,26 +707,48 @@ test('tavern 服务 v2：本轮上下文、世界书来源、结算说明与结�
   await fiber.dispose()
   await tick()
   assert.deepEqual(await h.api.turnContext({ gameId: 'game-1', turn: 4, input: '推门' }), [])
-  assert.deepEqual(h.api.settlement.tools(), [])
+  assert.deepEqual(await availability(), [])
   assert.deepEqual(await h.api.compactionNotes({ gameId: 'game-1' }), [])
   assert.match(JSON.parse(await call('anchor_submit', {})).error, /不可用/)
 })
 
-test('a settlement tool of another card plugin is refused with a hint to use the listed tools', { skip: !cordis }, async t => {
-  const cards = { 'game-a': '/cards/a.json', 'game-b': '/cards/b.json' }
+test('卡内插件的结算工具只出现在它那张卡的局里，全局插件的工具每局都有', { skip: !cordis }, async t => {
+  const cards = { 'game-a': '/cards/a.json', 'game-b': '/cards/b.json', 'game-c': '/cards/c.json' }
+  let aEnabled = false
   const h = await harness(t, {
-    cardScope: async () => new Map([['card-a', { cards: ['/cards/a.json'] }], ['card-b', { cards: ['/cards/b.json'] }]]),
+    cardScope: async () => new Map([['card-a', { cards: aEnabled ? ['/cards/a.json'] : [] }], ['card-b', { cards: ['/cards/b.json'] }]]),
     resolveGame: async sessionId => cards[sessionId] ? { chatId: 'chat-' + sessionId, sessionId } : null,
     cardPathOf: async sessionId => cards[sessionId] ?? null
   })
   const tool = name => ({ name, description: name, parameters: { type: 'object' }, execute: async () => ({ ok: true }) })
-  await h.root.plugin({ name: 'card-a', inject: ['tavern'], apply(ctx) { ctx.tavern.settlementTool(tool('alpha_trust')) } })
+  await h.root.plugin({ name: 'card-a', inject: ['tavern'], apply(ctx) {
+    ctx.tavern.settlementTool({ ...tool('alpha_trust'), wanted: () => true, required: true })
+    ctx.tavern.settlementSection({ name: 'trust', text: '记录信任' })
+  } })
   await h.root.plugin({ name: 'card-b', inject: ['tavern'], apply(ctx) { ctx.tavern.settlementTool(tool('beta_trust')) } })
+  await h.root.plugin({ name: 'global-memory', inject: ['tavern'], apply(ctx) { ctx.tavern.settlementTool(tool('memory_submit')) } })
   await tick()
-  const call = h.api.settlement.calls({ gameId: 'game-a', turn: 1 })
-  assert.match(JSON.parse(await call('beta_trust', {})).error, /不在本局生效.*以结算任务里列出的可用插件工具为准/)
-  assert.deepEqual(JSON.parse(await call('alpha_trust', {})), { ok: true })
+  const context = gameId => ({ gameId, turn: 1 })
+  const names = async gameId => (await h.api.settlement.tools(context(gameId))).map(entry => entry.name)
+  const call = h.api.settlement.calls(context('game-a'))
+  for (const enabled of [false, true, false, true]) {
+    aEnabled = enabled
+    assert.deepEqual(await names('game-a'), enabled ? ['alpha_trust', 'memory_submit'] : ['memory_submit'])
+    const required = async gameId => (await h.api.settlement.tools(context(gameId))).filter(tool => tool.required).map(tool => tool.name)
+    assert.deepEqual(await required('game-a'), enabled ? ['alpha_trust'] : [])
+    assert.deepEqual(await required('game-c'), [])
+    assert.deepEqual(await names('game-b'), ['beta_trust', 'memory_submit'])
+    assert.deepEqual(await names('game-c'), ['memory_submit'])
+    assert.deepEqual([await required('game-a'), await required('game-c')], [enabled ? ['alpha_trust'] : [], []], 'the task text marks the required tools among those offered')
+    assert.equal(await h.api.settlement.wanted(context('game-a')), enabled)
+    assert.equal(await h.api.settlement.wanted(context('game-b')), false)
+    assert.deepEqual((await h.api.settlement.sections(context('game-a'))).map(note => note.text), enabled ? ['记录信任'] : [])
+    assert.match(JSON.parse(await call('beta_trust', {})).error, /不在本局生效.*以结算任务里列出的可用插件工具为准/)
+    if (enabled) assert.deepEqual(JSON.parse(await call('alpha_trust', {})), { ok: true })
+    else assert.match(JSON.parse(await call('alpha_trust', {})).error, /不在本局生效/)
+  }
 })
+
 test('插件存档数据：按轮数据绑定正文版本，回退与重新生成后自然读不到旧版本，撤销后恢复；整局数据不随剧情变', { skip: !cordis }, async t => {
   const store = memoryStore()
   // The story line: turn -> the text version currently shown.
@@ -800,7 +832,6 @@ test('插件轮次读取：真实存储下与生图共用正文版本，未结�
   const { createChatPersistence } = await import('../tavern-plugin/lib/domain/chat-persistence.js')
   const { sceneTarget } = await import('../tavern-plugin/lib/domain/scene-illustration.js')
   const { createSceneWorldbooks, bindSceneWorldbook } = await import('../tavern-plugin/lib/domain/scene-worldbook.js')
-  const { createPluginTurnReader } = await import('../tavern-plugin/lib/domain/plugin-turns.js')
   const root = await mkdtemp(join(tmpdir(), 'plugin-turns-'))
   t.after(() => rm(root, { force: true, recursive: true }))
   const db = createChatPersistence({ store: createChatJournalStore({ dataRoot: root, newConversations: true }) })
@@ -1418,32 +1449,6 @@ test('玩家删图只通知图的主人，带上被删每张图的插件数据�
   assert.deepEqual(heard.other, [], '别的插件听不到')
 })
 
-test('台账整理替换：交回的增量先过校验；不合格、出错或放弃时退回 Tavern 自己整理；停止后台时中止', { skip: !cordis }, async t => {
-  const h = await harness(t)
-  let mode = 'ok', seen
-  await h.root.plugin({ name: 'ledger-plugin', inject: ['tavern'], apply(ctx) {
-    ctx.tavern.replaceLedger({ async consolidate(input) {
-      seen = input
-      if (mode === 'throw') throw new Error('炸了')
-      if (mode === 'decline') return null
-      if (mode === 'wait') return await new Promise((_, reject) => input.signal.addEventListener('abort', () => reject(input.signal.reason)))
-      return { delta: mode === 'bad' ? { npcs: { update: [{ name: '无名' }] } } : { items: { add: [{ name: '钥匙', qty: 1 }] } } }
-    } })
-  } })
-  await tick()
-  const input = { gameId: 'game-1', from: 1, through: 2, text: '正文', ledger: { items: [] }, rules: '规则', tool: { name: 'ledger_submit' },
-    apply: delta => { if (delta.npcs) throw new Error('不能更新尚未登记的条目：无名') } }
-  assert.deepEqual(await h.api.replaceLedger(input), { owner: 'ledger-plugin', delta: { items: { add: [{ name: '钥匙', qty: 1 }] } } })
-  assert.deepEqual([seen.from, seen.through, seen.text, seen.rules, seen.tool.name, typeof seen.apply], [1, 2, '正文', '规则', 'ledger_submit', 'undefined'], '插件拿不到 apply')
-  for (mode of ['bad', 'throw', 'decline']) assert.equal(await h.api.replaceLedger(input), null, mode)
-  assert.deepEqual(h.errors().map(error => error.message), ['炸了', '不能更新尚未登记的条目：无名'])
-  mode = 'wait'
-  const running = h.api.replaceLedger(input)
-  await tick()
-  assert.equal(h.api.stopTasks('game-1'), true)
-  await assert.rejects(running, /停止了台账整理/)
-})
-
 test('插件成员可以有自己的前缀：系统提示词和工具固定在成员上，任务只送一条工单、不能再带工具；工具调用回到插件', { skip: !cordis }, async t => {
   const { listMembers, pluginMemberPrefix } = await import('../tavern-plugin/lib/domain/background-members.js')
   const requests = [], rolled = []
@@ -1511,6 +1516,209 @@ test('独立插件任务的原生历史召回只读本局已完成正文，版�
   assert.equal((await tavern.runTask(task)).text, '普通任务')
   assert.match((await tavern.runTask({ ...task, historyRecall })).text, /正文版本已不是当前显示的版本/)
   await assert.rejects(tavern.runTask({ ...task, historyRecall }), /正文版本已不是当前显示的版本/)
+})
+
+test('公开插件论坛读取使用已发表正文、当前摘要和本插件的稀疏记录', async t => {
+  const gameId = 'forum-game'
+  const chat = { id: 'forum-chat', mode: 'story', sessionId: gameId, _storageRevision: 1, timeline: { branchId: 'main' }, messages: [
+    { role: 'assistant', turn: 1, text: '开场。', greeting: true, messageUid: 'opening' },
+    { role: 'user', text: '指令里才有的凶手是甲。' },
+    { role: 'assistant', turn: 2, text: '铜铃响了。', sourceText: '未展示原稿：锆石王冠。', projectionText: '铜铃响了。', messageUid: 'bell' },
+    { role: 'user', text: '继续。' },
+    { role: 'assistant', turn: 3, text: '秘道石碑。', tavernHidden: true },
+    { role: 'assistant', turn: 4, text: '候选赤铜盾。', placeholder: true, regenerationDiscarded: true },
+    { role: 'assistant', turn: 5, text: '她推开门。', messageUid: 'door' }
+  ] }
+  const target = turn => {
+    const row = chat.messages.find(row => row.role === 'assistant' && row.turn === turn)
+    return row ? { key: `v${turn}`, messageUid: row.messageUid } : null
+  }
+  let summary = { sessionId: gameId, turn: 5, key: 'v5', settled: true }
+  let afterModel, afterSlice, afterKeys, afterSummaryRead, lastSlice, lastRequest
+  const data = createPluginData({ store: memoryStore() })
+  const historyRecall = createHistoryRecall()
+  for (const [name, origin] of [['forum-plugin', 'global'], ['other-forum', 'global'], ['card-forum', 'card']]) {
+    runningUserPlugins.set(name, { runtimeName: name, origin })
+    t.after(() => runningUserPlugins.delete(name))
+  }
+  const { pluginApi } = createPluginApiBridge({
+    ctx: { get() {} }, dataRoot: process.cwd(), backgroundTools: [], presetLibrary: {}, playWorldbooks: {},
+    cardPlugins: { scope: async () => new Map([['card-forum', { cards: ['own'] }]]) },
+    pluginData: data, historyRecall, historyRecallChat: async () => chat,
+    pluginTurns: {
+      resolveGame: async id => ({ chatId: chat.id, sessionId: id }), readTurnState: async () => summary,
+      readLatestSettledTurn: async () => summary, currentKey: async (_id, turn) => target(turn)?.key ?? null,
+      currentTarget: async (_id, turn) => target(turn),
+      async currentTargets(_id, turns) {
+        const targets = new Map(turns.map(turn => [turn, target(turn)]))
+        afterKeys?.()
+        return targets
+      },
+    },
+    async readOnlyChatForSession() {
+      const snapshot = structuredClone(chat)
+      afterSummaryRead?.()
+      return snapshot
+    },
+    chatHeaderForSession: async () => ({ ...chat, cardPath: 'own' }),
+    sessionStateForSession: async () => chat, pluginTurnRegexScripts: async () => [],
+    async chatSliceForSession(_id, indices) {
+      lastSlice = indices
+      const result = { chat: { ...chat, messages: indices.map(index => chat.messages[index]) } }
+      afterSlice?.()
+      return result
+    },
+    agentRegistry: new Map(), getBackgroundTasks: () => ({ activity: () => null }),
+    taskStateReader: { forSession: async () => null }, getStoryContext: () => { throw new Error('独立任务不需要剧情上下文') },
+    backgroundAgentRunner: { async run(request) {
+      lastRequest = request
+      const args = JSON.parse(request.taskText)
+      const text = await request.onToolCall({ name: 'tavern_recall_history', arguments: args })
+      afterModel?.()
+      await request.validateResult?.()
+      return { text }
+    } },
+  })
+  const as = name => Object.assign(Object.create(pluginApi.service), { ctx: { fiber: { name } } })
+  const tavern = as('forum-plugin'), other = as('other-forum')
+  const { turn, textVersion } = await tavern.getTurnState({ gameId })
+  const anchor = { gameId, turn, textVersion }
+  const published = { turn, textVersion, source: 'published' }
+  const lookup = (args, historyRecall = published) => tavern.runTask({ ...anchor, taskName: 'forum', system: '你是读者',
+    prompt: JSON.stringify(args), historyRecall, selection: { provider: 'fixture', model: 'fixture' } }).then(({ text }) => text)
+  const [floor] = await tavern.getHistory({ gameId, from: 2, to: 2 })
+  assert.equal(tavern.capabilities.taskPublishedHistoryRecall, 1)
+  const match = await lookup({ query: '铜铃 锆石王冠' })
+  assert.match(match, /铜铃响了/)
+  assert.match(match, /至少逐字包含一个查询关键词/)
+  assert.doesNotMatch(match, /措辞相近|锆石王冠。/)
+  assert.ok(lastSlice.every(index => chat.messages[index].role === 'assistant'))
+  for (const query of ['凶手是甲', '铜铃王冠', '锆石王冠', '秘道石碑', '赤铜盾']) {
+    assert.match(await lookup({ query }), /没有找到相关历史正文/)
+  }
+  assert.match(await lookup({ turn: 2, radius: 0 }), new RegExp(floor.text))
+  assert.doesNotMatch(await lookup({ turn: 2, radius: 0 }), /凶手是甲|锆石王冠/)
+  assert.match(await lookup({ query: '凶手是甲' }, { turn, textVersion }), /凶手是甲/)
+  assert.equal(lastRequest.ownPrefix, true)
+  assert.equal(lastRequest.system, '你是读者')
+  assert.deepEqual(lastRequest.messages, [])
+  assert.deepEqual(lastRequest.tools.map(tool => tool.name), ['tavern_recall_history'])
+
+  assert.deepEqual(await tavern.getStorySummaries(anchor), [])
+  const compacted = await compactChatHistory({ chat, retainRounds: 1, streamSummary: async () => '含导演指令的摘要' })
+  chat.compaction = compacted.compaction
+  chat._storageRevision++
+  const [volume] = await tavern.getStorySummaries(anchor)
+  assert.equal(volume.visibility, 'may-include-private-context')
+  assert.equal(volume.throughTurn, 2)
+  assert.match(volume.text, /含导演指令的摘要/)
+  assert.match(await lookup({ query: '导演指令' }), /没有找到相关历史正文/)
+  await assert.rejects(as('card-forum').getStorySummaries(anchor), { code: 'TAVERN_PLUGIN_SCOPE' })
+
+  for (const at of [1, 2, 5]) await tavern.saveTurnData({ gameId, turn: at, data: { at } })
+  await other.saveTurnData({ gameId, turn: 3, data: { private: true } })
+  const { records, nextCursor } = await tavern.listTurnData({ ...anchor, limit: 1 })
+  assert.deepEqual(records, [{ turn: 5, textVersion: 'v5', data: { at: 5 } }])
+  assert.deepEqual(await tavern.listTurnData({ ...anchor, cursor: nextCursor }), {
+    records: [{ turn: 2, textVersion: 'v2', data: { at: 2 } }, { turn: 1, textVersion: 'v1', data: { at: 1 } }], nextCursor: null
+  })
+  await assert.rejects(other.listTurnData({ ...anchor, cursor: nextCursor }), { code: 'TAVERN_PLUGIN_STALE_VERSION' })
+  await assert.rejects(tavern.listTurnData({ ...anchor, gameId: 'fork', cursor: nextCursor }), { code: 'TAVERN_PLUGIN_STALE_VERSION' })
+  assert.deepEqual(await tavern.readTurnData({ gameId, turn: 4 }), { turn: 2, textVersion: 'v2', data: { at: 2 } })
+
+  const stale = { code: 'TAVERN_PLUGIN_STALE_VERSION' }
+  afterSummaryRead = () => { chat._storageRevision++ }
+  await assert.rejects(tavern.getStorySummaries(anchor), stale)
+  afterSummaryRead = null
+  afterKeys = () => { chat._storageRevision++ }
+  await assert.rejects(tavern.listTurnData(anchor), stale)
+  afterKeys = null
+  await assert.rejects(tavern.listTurnData({ ...anchor, cursor: nextCursor }), stale)
+  afterModel = () => { chat.timeline.branchId = 'branch-after-rollback' }
+  await assert.rejects(lookup({ turn: 2, radius: 0 }), stale)
+  afterModel = null
+  afterSlice = () => {
+    chat.messages[2] = { ...chat.messages[2], projectionText: '新正文：银铃响了。' }
+    chat._storageRevision++
+  }
+  await assert.rejects(lookup({ query: '铜铃' }), stale)
+  afterSlice = null
+  assert.match(await lookup({ query: '银铃' }), /银铃响了/)
+  assert.deepEqual(await tavern.getStorySummaries(anchor), [])
+  chat.messages.length = 3
+  summary = { ...summary, turn: 2, key: 'v2' }
+  await assert.rejects(tavern.getStorySummaries(anchor), stale)
+  const rolledBack = await tavern.listTurnData({ gameId, turn: 2, textVersion: 'v2' })
+  assert.deepEqual(rolledBack.records.map(record => record.turn), [2, 1])
+})
+
+test('插件分页用原生楼层身份区分同文重走，撤销回退恢复旧记录', async t => {
+  const { mkdtemp, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { createChatJournalStore } = await import('../tavern-plugin/lib/domain/chat-journal-store.js')
+  const { createChatPersistence } = await import('../tavern-plugin/lib/domain/chat-persistence.js')
+  const root = await mkdtemp(join(tmpdir(), 'forum-floor-data-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const store = createChatJournalStore({ dataRoot: root, newConversations: true })
+  t.after(() => store.closeAll())
+  const db = createChatPersistence({ store })
+  const id = 'floor-save', gameId = 'floor-game', owner = 'forum-floor-reader'
+  const first = { role: 'assistant', turn: 1, greeting: true, text: '序章', messageUid: 'opening' }
+  const input = { role: 'user', text: '继续', messageUid: 'input-original' }
+  const reply = { role: 'assistant', turn: 2, text: '铜铃响了。', messageUid: 'reply-original' }
+  const initial = { id, sessionId: gameId, mode: 'story', settleStatus: 'done', messages: [first, input, reply], timeline: { branchId: 'original' } }
+  let chat = await db.write(initial)
+  const header = async (_id, fields) => (await db.readSlice(id, [], [...new Set(['id', 'sessionId', 'mode', ...fields])]))?.chat
+  const reader = createPluginTurnReader({
+    sessionState: () => db.readSessionState(id), sceneState: (_id, turns) => db.readSceneImageState(id, { turns }), header
+  })
+  const data = createPluginData({ store: memoryStore() })
+  const { pluginApi } = createPluginApiBridge({
+    ctx: { get: name => name === 'loader' ? { locate: () => 'forum-fixture' } : undefined },
+    dataRoot: root, backgroundTools: [], presetLibrary: {}, playWorldbooks: {},
+    pluginTurns: reader, pluginData: data, chatHeaderForSession: header,
+    cardPlugins: { scope: async () => new Map() }, taskStateReader: { forSession: async () => null }, agentRegistry: new Map(),
+  })
+  const tavern = Object.assign(Object.create(pluginApi.service), { ctx: { fiber: { name: owner } } })
+  const anchor = async () => {
+    const { turn, textVersion } = await tavern.getTurnState({ gameId })
+    return { gameId, turn, textVersion }
+  }
+  const page = async () => (await tavern.listTurnData(await anchor())).records
+  const originalAnchor = await anchor()
+  assert.equal(originalAnchor.turn, 2)
+  const oldPost = { turn: 2, textVersion: originalAnchor.textVersion, data: '旧分支的帖子' }
+  await data.saveTurn({ chatId: id, owner, turn: 2, key: oldPost.textVersion, data: '升级前保存的帖子' })
+  assert.equal((await tavern.readTurnData({ gameId, turn: 2 })).data, '升级前保存的帖子')
+  assert.deepEqual(await page(), [])
+  const savedOpening = await tavern.saveTurnData({ gameId, turn: 1, data: '共享开场' })
+  const sharedPost = { ...savedOpening, data: '共享开场' }
+  await tavern.saveTurnData({ gameId, ...oldPost })
+  assert.deepEqual(await page(), [oldPost, sharedPost])
+  const { nextCursor } = await tavern.listTurnData({ ...originalAnchor, limit: 1 })
+  assert.deepEqual((await tavern.listTurnData({ ...originalAnchor, cursor: nextCursor })).records, [sharedPost])
+
+  // Persist the same row snapshots that rollback and undo select, then read through the host API.
+  const select = async (messages, branchId) => { chat = await db.write({ ...chat, messages, timeline: { branchId } }) }
+  await select([first], 'rewound')
+  assert.deepEqual(await page(), [sharedPost])
+  await select(initial.messages, 'undone')
+  assert.deepEqual(await page(), [oldPost, sharedPost])
+  await select([first], 'rewound-again')
+  await select([first, { ...input, messageUid: 'input-replayed' }, { ...reply, messageUid: 'reply-replayed' }], 'replayed')
+  assert.deepEqual(await anchor(), originalAnchor, '新旧楼层共享正文键，但不是同一楼层')
+  await assert.rejects(tavern.listTurnData({ ...originalAnchor, cursor: nextCursor }), { code: 'TAVERN_PLUGIN_STALE_VERSION' })
+  assert.deepEqual(await page(), [sharedPost])
+  assert.deepEqual(await tavern.readTurnData({ gameId, turn: 2 }), sharedPost)
+  const newPost = { ...oldPost, data: '新分支的帖子' }
+  await tavern.saveTurnData({ gameId, ...newPost })
+  assert.deepEqual(await page(), [newPost, sharedPost])
+  await tavern.saveTurnData({ gameId, turn: 2, textVersion: oldPost.textVersion, data: null })
+  assert.deepEqual(await page(), [sharedPost])
+  assert.deepEqual(await tavern.readTurnData({ gameId, turn: 2 }), sharedPost)
+  await select(initial.messages, 'original-selected')
+  assert.deepEqual(await page(), [oldPost, sharedPost], '显式清空新楼层不影响旧楼层记录')
 })
 
 test('runTask ephemeral 选项校验并向常驻成员会话传递 ephemeralTurn', { skip: !cordis }, async t => {
@@ -1793,6 +2001,108 @@ test('beforeImagePlan / beforeImageGenerate: the host’s 自动素材 releases 
   await tavern.beforeImagePlan({ gameId: 'g', turn: 4 })
   assert.equal(asked.length, 3)
 })
+test('玩法借用配音：卡内插件只查询本卡局，人物选择不变', { skip: !cordis }, async t => {
+  const own = '/cards/werewolf', other = '/cards/other', requests = []
+  const h = await harness(t, {
+    cardScope: async () => new Map([['werewolf-voice', {cards:[own]}]]),
+    cardPathOf: async id => id === 'werewolf' ? own : other,
+    resolveGame: async id => ({sessionId:id}),
+    stageVoiceLanguage: async (path, args) => { requests.push({path,...args}); return args.figure === null ? null : 'ja' },
+  })
+  let tavern
+  await h.root.plugin({name:'werewolf-voice', inject:['tavern'], apply(ctx) { tavern = ctx.tavern }})
+  const figure = {packId:'11111111-1111-4111-8111-111111111111', figureId:'22222222-2222-4222-8222-222222222222'}
+  const line = {gameId:'werewolf', speaker:' 小夜 '}
+  assert.equal(await tavern.getStageVoiceLanguage({...line, figure}), 'ja')
+  assert.equal(await tavern.getStageVoiceLanguage(line), 'ja')
+  assert.equal(await tavern.getStageVoiceLanguage({...line, figure:null}), null)
+  await assert.rejects(tavern.getStageVoiceLanguage({...line, figure:{packId:figure.packId}}), /人物引用/)
+  await assert.rejects(tavern.getStageVoiceLanguage({...line, gameId:'other'}), {code:'TAVERN_PLUGIN_SCOPE'})
+  assert.deepEqual(requests, [figure, undefined, null].map(figure => ({path:own, speaker:'小夜', figure})))
+})
+
+test('玩法配音共享普通气泡正文规则，仅日语追加按同桌全名确认称呼读音的指令', { skip: !cordis }, async t => {
+  const own = '/cards/own', requests = []
+  const h = await harness(t, {
+    cardScope: async () => new Map([['voice-prompt', {cards:[own]}]]),
+    cardPathOf: async id => id === 'own' ? own : '/cards/other',
+    resolveGame: async id => ({sessionId:id}),
+    stageVoiceLanguage: async (path, {speaker, figure}) => {
+      requests.push({path, speaker, figure})
+      return figure === null ? null : speaker === 'Mira' ? 'ja' : 'en'
+    },
+  })
+  let tavern
+  await h.root.plugin({name:'voice-prompt', inject:['tavern'], apply(ctx) { tavern = ctx.tavern }})
+  const figure = {packId:'pack', figureId:'mira'}, line = {gameId:'own', speaker:' Mira '}
+  const {language, instructions} = await tavern.getStageVoicePrompt({...line, figure})
+  assert.equal(language, 'ja')
+  assert.match(instructions, /personal names.*hiragana or katakana/)
+  assert.doesNotMatch(instructions, /@bubble|\[Voice language:|\{sighs\}/)
+  const bubble = bubbleInstructionPreview({enabled:true, voice:{enabled:true}, characters:[
+    {alias:'mira', name:'Mira', ref:figure, voice:'sample', voiceLang:'ja'},
+  ]}).sections.find(section => section.key === 'voice').text
+  assert.ok(bubble.endsWith('\n' + VOICE_TEXT_INSTRUCTIONS + '\n</voiced_bubbles>'))
+  assert.equal(instructions, [
+    VOICE_TEXT_INSTRUCTIONS,
+    '- For Japanese voiceText, identify the original character by their full name in the cast. First silently confirm how the full name is pronounced in the original work. For a given name or nickname, write only that form in kana, keeping any honorific. Do not guess the reading of an isolated kanji.',
+    '- Write natural spoken Japanese: choose forms of address (さん, くん, せんぱい, せんせい, etc.) to suit the character and relationship, not by reading Chinese titles like 同学 as kanji.',
+  ].join('\n'))
+
+  assert.deepEqual(await tavern.getStageVoicePrompt({...line, speaker:'Ren'}), {language:'en', instructions:VOICE_TEXT_INSTRUCTIONS})
+  assert.equal(await tavern.getStageVoicePrompt({...line, figure:null}), null)
+  await assert.rejects(tavern.getStageVoicePrompt({...line, figure:{packId:'pack'}}), /人物引用/)
+  await assert.rejects(tavern.getStageVoicePrompt({...line, gameId:'other'}), {code:'TAVERN_PLUGIN_SCOPE'})
+  assert.deepEqual(requests, [
+    {path:own, speaker:'Mira', figure},
+    {path:own, speaker:'Ren', figure:undefined},
+    {path:own, speaker:'Mira', figure:null},
+  ])
+})
+
+test('玩法配音的同桌名字按读音词典附上读法：睦是むつみ、祥子是さきこ，不靠模型自己猜', { skip: !cordis }, async t => {
+  const own = '/cards/own', asked = []
+  const dictionary = {ja:[{form:'若叶睦', reading:'わかばむつみ'}, {form:'睦', reading:'むつみ'}, {form:'祥子', reading:'さきこ'}], en:[]}
+  const h = await harness(t, {
+    cardScope: async () => new Map([['voice-names', {cards:[own]}]]),
+    cardPathOf: async () => own,
+    resolveGame: async id => ({sessionId:id}),
+    stageVoiceLanguage: async (path, {speaker}) => speaker === 'Ren' ? 'en' : 'ja',
+    voiceNameReadings: async (names, language) => { asked.push({names, language}); return dictionary[language] },
+  })
+  let tavern
+  await h.root.plugin({name:'voice-names', inject:['tavern'], apply(ctx) { tavern = ctx.tavern }})
+  const line = {gameId:'own', speaker:'丰川祥子', names:[' 若叶睦 ', '丰川祥子', '长崎素世']}
+  const {language, instructions} = await tavern.getStageVoicePrompt(line)
+  assert.equal(language, 'ja')
+  assert.ok(instructions.endsWith('\n- Names as the reading dictionary reads them: 若叶睦 = わかばむつみ; 睦 = むつみ; 祥子 = さきこ. In voice text, write these names with exactly these readings; a given name or nickname takes its own part of the reading, keeping any honorific.'))
+  assert.deepEqual(asked, [{names:['若叶睦', '丰川祥子', '长崎素世'], language:'ja'}])
+  // nothing in the dictionary, or no names: the rules alone.
+  assert.deepEqual(await tavern.getStageVoicePrompt({...line, speaker:'Ren'}), {language:'en', instructions:VOICE_TEXT_INSTRUCTIONS})
+  assert.doesNotMatch((await tavern.getStageVoicePrompt({gameId:'own', speaker:'丰川祥子'})).instructions, /reading dictionary/)
+  assert.equal(asked.length, 2)
+  for (const names of ['若叶睦', [''], Array(25).fill('睦'), ['x'.repeat(41)]]) await assert.rejects(tavern.getStageVoicePrompt({...line, names}), /names/)
+})
+
+test('玩法借用按名字找人：同一张卡的局可查询，保留找不到人的空位', { skip: !cordis }, async t => {
+  const own = '/cards/own', ref = {packId:'pack', figureId:'figure'}
+  const h = await harness(t, {
+    cardScope: async () => new Map([['lease-cast', {cards:[own]}]]),
+    cardPathOf: async id => id === 'own' ? own : '/cards/other',
+    resolveGame: async id => ({sessionId:id}),
+    resolveStageFigures: async (names, cardPath) => {
+      assert.equal(cardPath, own)
+      return names.map(name => name === '小夜' ? ref : null)
+    },
+  })
+  let tavern
+  await h.root.plugin({name:'lease-cast', inject:['tavern'], apply(ctx) { tavern = ctx.tavern }})
+  const names = [' 小夜 ', '陌生人']
+  assert.deepEqual(await tavern.resolveStageFigures({gameId:'own', names}), [ref, null])
+  await assert.rejects(tavern.resolveStageFigures({gameId:'other', names}), {code:'TAVERN_PLUGIN_SCOPE'})
+  await assert.rejects(tavern.resolveStageFigures({gameId:'own', names:[' ']}), /名字/)
+})
+
 test('决策模型开放接口：capability 探测、卡内作用域限制、全链路判定与错误码映射', { skip: !cordis }, async t => {
   const { createNarrativeDamper, defaultNarrativeDamperConfig } = await import('../tavern-plugin/lib/domain/narrative-damper.js')
 
@@ -2287,4 +2597,157 @@ test('薄开放接口（诊断与世界书写入）：会话解析、模型请�
   await assert.rejects(cardApi.updateWorldbook({ card: 'cards/b.json', name: '越权' }), { code: 'TAVERN_PLUGIN_SCOPE' })
   await assert.rejects(globalApi.updateWorldbook({ path: 'worldbooks/lore.json' }), TypeError)
   assert.equal(wbUpdates.length, 2)
+})
+
+test('玩法配音经宿主桥按手选副本查询，与舞台一致；缺声、缺人或缺包不借同名原件', async t => {
+  const speaker = 'Mira', name = 'voice-bridge-test'
+  const packs = ['en', 'ja'].map((language, i) => {
+    const id = `00000000-0000-4000-8000-00000000000${i}`
+    return {
+      manifest: {id, name:id, assets:[], figures:['m'], voiceLibrary:{voices:{v:{language}}}},
+      figures: {m:{id:'m', name:speaker, enabled:true, aliases:[], outfits:[], voice:{voice:'v'}}},
+    }
+  })
+  const [source, copy] = packs.map(pack => ({packId:pack.manifest.id, figureId:'m'}))
+  packs[1].figures.m.extensions = {dsh_tavern:{copiedFrom:source}}
+  const library = {apiVersion:2, listPacks:async () => packs, getPackSnapshot:async () => packs[0]}
+  const extension = {schemaVersion:1, stage:{enabled:true}, assetBindings:{boundPackIds:[source.packId]}}
+  const assetRuntime = createAssetRuntime({
+    ctx: {inject() {}, get:key => key === 'assetLibrary' ? library : undefined},
+    engineSettings: {read:() => ({values:defaultAssetEngineSettings()}), subscribe:() => () => {}},
+    readWorkspace: async () => ({raw:{extensions:{dsh_tavern:extension}}}),
+  })
+  const stageRuntime = await createOptionalStage({}, {load:async () => ({
+    createStageRuntime: () => ({assets:{assetRuntime}, requests() {}, dispose:() => assetRuntime.dispose()}),
+  })})
+  t.after(() => stageRuntime.dispose())
+  stageRuntime.requests({}, {})
+  runningUserPlugins.set(name, {runtimeName:name, origin:'card'})
+  t.after(() => runningUserPlugins.delete(name))
+  const { pluginApi } = createPluginApiBridge({
+    ctx:{get() {}}, dataRoot:process.cwd(), stageRuntime, backgroundTools:[], presetLibrary:{}, playWorldbooks:{},
+    cardPlugins:{scope:async () => new Map([[name, {cards:['own']}]])},
+    chatHeaderForSession:async id => ({cardPath:id}), pluginTurns:{resolveGame:async id => ({sessionId:id})},
+  })
+  const tavern = Object.assign(Object.create(pluginApi.service), {ctx:{fiber:{name}}})
+  const prompt = figure => tavern.getStageVoicePrompt({gameId:'own', speaker, figure})
+  const consumer = {allowedPackIds:[], presentation:{extension, figureRows:async () => [], character:async () => null, scene:async () => null}}
+  async function check(language, issue) {
+    const result = await prompt(copy)
+    const {lent, issues} = await projectStageLease({consumer, names:[speaker], figures:{[speaker]:copy}, libraryRows:assetRuntime.leaseLibraryRowsNow})
+    assert.deepEqual(lent.map(row => row.ref), issue === 'figure' ? [] : [copy])
+    assert.equal(issues?.[0]?.kind, issue)
+    assert.equal(lent[0]?.voice?.language ?? null, language)
+    if (language) assert.equal(result.language, language)
+    else assert.equal(result, null)
+    assert.equal((await prompt()).language, 'en')
+  }
+  await check('ja')
+  delete packs[1].manifest.voiceLibrary.voices.v
+  assetRuntime.invalidate()
+  await check(null, 'voice')
+  packs[1].manifest.figures = []
+  packs[1].figures = {}
+  assetRuntime.invalidate()
+  await check(null, 'figure')
+  packs.pop()
+  assetRuntime.invalidate()
+  await check(null, 'figure')
+})
+
+test('玩法配音共享普通气泡正文规则，仅日语追加按角色全名确认称呼读音的指令', { skip: !cordis }, async t => {
+  const own = '/cards/own', requests = []
+  const h = await harness(t, {
+    cardScope: async () => new Map([['voice-prompt', {cards:[own]}]]),
+    cardPathOf: async id => id === 'own' ? own : '/cards/other',
+    resolveGame: async id => ({sessionId:id}),
+    stageVoiceLanguage: async (path, {speaker, figure}) => {
+      requests.push({path, speaker, figure})
+      return figure === null ? null : speaker === 'Mira' ? 'ja' : 'en'
+    },
+  })
+  let tavern
+  await h.root.plugin({name:'voice-prompt', inject:['tavern'], apply(ctx) { tavern = ctx.tavern }})
+  const figure = {packId:'pack', figureId:'mira'}, line = {gameId:'own', speaker:' Mira '}
+  const {language, instructions} = await tavern.getStageVoicePrompt({...line, figure})
+  assert.equal(language, 'ja')
+  assert.match(instructions, /personal names.*hiragana or katakana/)
+  assert.doesNotMatch(instructions, /@bubble|\[Voice language:|\{sighs\}/)
+  const bubble = bubbleInstructionPreview({enabled:true, voice:{enabled:true}, characters:[
+    {alias:'mira', name:'Mira', ref:figure, voice:'sample', voiceLang:'ja'},
+  ]}).sections.find(section => section.key === 'voice').text
+  assert.ok(bubble.endsWith('\n' + VOICE_TEXT_INSTRUCTIONS + '\n</voiced_bubbles>'))
+  assert.equal(instructions, [
+    VOICE_TEXT_INSTRUCTIONS,
+    '- For Japanese voiceText, identify the original character by their full name in the cast. First silently confirm how the full name is pronounced in the original work. For a given name or nickname, write only that form in kana, keeping any honorific. Do not guess the reading of an isolated kanji.',
+    '- Write natural spoken Japanese: choose forms of address (さん, くん, せんぱい, せんせい, etc.) to suit the character and relationship, not by reading Chinese titles like 同学 as kanji.',
+  ].join('\n'))
+
+  assert.deepEqual(await tavern.getStageVoicePrompt({...line, speaker:'Ren'}), {language:'en', instructions:VOICE_TEXT_INSTRUCTIONS})
+  assert.equal(await tavern.getStageVoicePrompt({...line, figure:null}), null)
+  await assert.rejects(tavern.getStageVoicePrompt({...line, figure:{packId:'pack'}}), /人物引用/)
+  await assert.rejects(tavern.getStageVoicePrompt({...line, gameId:'other'}), {code:'TAVERN_PLUGIN_SCOPE'})
+  assert.deepEqual(requests, [
+    {path:own, speaker:'Mira', figure},
+    {path:own, speaker:'Ren', figure:undefined},
+    {path:own, speaker:'Mira', figure:null},
+  ])
+})
+
+test('玩家行动只调用本卡注册项，拒绝旧版本，卸载后失效', { skip: !cordis }, async t => {
+  let card = '/cards/a.json'
+  const h = await harness(t, {
+    cardScope: async () => new Map([['shop', { cards: ['/cards/a.json'] }]]),
+    cardPathOf: async () => card, readPendingTurn: async () => turnMaterial(),
+    readVariables: async () => ({ stat_data: { balance: 12 } })
+  })
+  const fiber = await h.root.plugin({ name: 'shop', inject: ['tavern'], apply(ctx) {
+    ctx.tavern.registerPlayerAction({ name: 'buy', prepare({ state }) {
+      return { text: '买茶', prompt: '已付款', data: { balance: state.variables.stat_data.balance - 1 } }
+    } })
+  } })
+  await tick()
+  const input = { gameId: 'game-1', owner: 'shop', name: 'buy', payload: { turn: 3, textVersion: 'key-3', balance: 999 } }
+  const prepared = await h.api.preparePlayerAction(input)
+  assert.equal(prepared.result.data.balance, 11)
+  await assert.rejects(h.api.preparePlayerAction({ ...input, payload: { turn: 3, textVersion: 'stale' } }), /版本/)
+  card = '/cards/b.json'
+  await assert.rejects(h.api.preparePlayerAction(input), /只能用于|关闭/)
+  await fiber.dispose()
+  assert.equal(prepared.current(), false)
+  await assert.rejects(h.api.preparePlayerAction(input), /未注册/)
+})
+
+test('楼层行动摘要只读取当前收据版本、本卡行动和声明的可见标量', async () => {
+  const owner = 'card-receipts'
+  const receipt = { status: 'updated', diagnosticId: 'current' }
+  const action = { owner, name: 'buy', data: { key: 'item' }, prompt: 'private' }
+  const row = { role: 'assistant', turn: 2, mvu: { receipt }, playerAction: action, swipeId: 1,
+    variables: [{ stat_data: { item: 'old swipe' } }, { stat_data: { item: 'tea', cost: 3, secret: 42, obj: { n: 1 } } }] }
+  const reader = createPluginTurnReader({ slice: async () => ({ chat: { messages: [row] } }) })
+  const api = createTavernPluginApi({
+    runningUserPlugins: new Map([[owner, { runtimeName: owner, origin: 'card' }]]),
+    resolveGame: async sessionId => ({ sessionId }),
+    cardScope: async () => new Map([[owner, { cards: ['cards/a.json'] }]]),
+    cardPathOf: async id => id === 'own' ? 'cards/a.json' : 'cards/b.json',
+    readTurn: async (sessionId, turn) => ({ sessionId, turn, index: 6 }),
+    readReceiptAction: reader.readReceiptAction,
+    readReceiptVisibility: async () => ({ '/secret': { mode: 'unlisted' } })
+  })
+  const caller = Object.assign(Object.create(api.service), { ctx: { fiber: { name: owner } } })
+  const dispose = caller.registerPlayerAction({ name: 'buy', prepare() {}, receiptPaths({ data }) {
+    return ['/stat_data/' + data.key, '/stat_data/cost', '/stat_data/secret', '/stat_data/obj', '/schema']
+  } })
+  const args = { gameId: 'own', turn: 2, diagnosticId: 'current', owners: [owner] }
+  assert.deepEqual(await api.variableReceiptAction(args), {
+    owner, name: 'buy', values: { '/stat_data/item': 'tea', '/stat_data/cost': 3 }
+  })
+  for (const patch of [{ turn: 3 }, { gameId: 'other' }, { diagnosticId: 'prior' }, { owners: ['unrelated'] }]) {
+    assert.equal(await api.variableReceiptAction({ ...args, ...patch }), null)
+  }
+  row.mvu.pending = true
+  assert.equal(await api.variableReceiptAction(args), null)
+  row.mvu.pending = false
+  dispose()
+  assert.equal(await api.variableReceiptAction(args), null)
 })

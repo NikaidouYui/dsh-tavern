@@ -25,6 +25,85 @@
 			};
 		})();
 
+		// A card's plugins enabled or removed while this page is open (a card imported or deleted, 卡内插件 turned on or off):
+		// the page loads or unloads their browser halves now, from the host's client graph (pagePluginGraph), so a game card
+		// imported here plays without a page refresh. One request at a time; a change during it asks once more after.
+		let syncTavernPagePlugins;
+		function followTavernPagePlugins(ctx) {
+			ctx.inject(["modules", "sessions"], function (child) {
+				const entries = child.modules.entries;
+				let asking = null, again = false, stopped = false, warned = false, appliedSignature = "";
+				function graphSignature(graph) {
+					if (!graph || !Array.isArray(graph.entries)) return "";
+					return graph.entries.map(row => String(row.id || "") + "\0" + String(row.rev || "")).join("\n");
+				}
+				function clearWarning() {
+					if (warned) tavernErrorHub.resolve("插件界面");
+					warned = false;
+				}
+				async function applyGraph(reply) {
+					if (stopped || !reply.graph) return;
+					const host = child.modules.manifest?.modules?.find(row => row.id === "dsh-tavern-plugin");
+					if (host && !reply.graph.entries.some(row => row.id === host.id && row.rev === host.rev)) {
+						throw new Error("Tavern client changed");
+					}
+					const nextSignature = graphSignature(reply.graph);
+					const existingFailures = entries.state?.getSnapshot().failures;
+					if (appliedSignature && nextSignature === appliedSignature && reply.settled
+						&& !entries.releaseChange?.getSnapshot() && !existingFailures?.length) {
+						clearWarning();
+						return;
+					}
+					// DSH prefetches changed revisions, disposes their old fibers (including
+					// tavernUi registrations), then activates the replacements.
+					await entries.sync(reply.graph);
+					const failures = entries.state?.getSnapshot().failures;
+					if (!reply.settled || entries.releaseChange?.getSnapshot() || failures?.length) {
+						throw new Error("Plugin sync incomplete", { cause: failures });
+					}
+					appliedSignature = nextSignature;
+					clearWarning();
+					window.dispatchEvent(new CustomEvent("dsh-tavern-plugin-graph-applied"));
+				}
+				function follow() {
+					if (stopped) return;
+					if (asking) { again = true; return asking; }
+					asking = rpc("pagePluginGraph").then(applyGraph)
+						.catch(function (error) {
+							console.warn("dsh-tavern: 卡内插件的界面部分没有载入", error);
+							if (stopped || warned || again) return;
+							warned = true;
+							tavernErrorHub.report("插件界面", "插件界面未能完成更新。请先保存未发送的输入，再刷新页面。");
+						})
+						.finally(function () { asking = null; if (again) { again = false; return follow(); } });
+					return asking;
+				}
+				function onData(event) { if (tavernDataChangeAffects(event, ["cards"])) follow(); }
+				child.effect(function () {
+					syncTavernPagePlugins = follow;
+					let current = tavernMainSessionId(child.sessions);
+					const unsubscribe = child.sessions.list.subscribe(function () {
+						const next = tavernMainSessionId(child.sessions);
+						if (next === current) return;
+						current = next;
+						if (next) follow();
+					});
+					window.addEventListener("dsh-tavern-card-plugins-changed", follow);
+					window.addEventListener("dsh-tavern-user-plugins-changed", follow);
+					window.addEventListener("dsh-tavern-data-changed", onData);
+					return function () {
+						syncTavernPagePlugins = undefined;
+						stopped = true;
+						clearWarning();
+						unsubscribe();
+						window.removeEventListener("dsh-tavern-card-plugins-changed", follow);
+						window.removeEventListener("dsh-tavern-user-plugins-changed", follow);
+						window.removeEventListener("dsh-tavern-data-changed", onData);
+					};
+				}, "dsh-tavern: card plugin browser halves");
+			});
+		}
+
 		/** Whether a plugin may show itself in this game: everything does, except a card plugin outside the cards it is bound to. */
 		function tavernPluginAllowed(owner, sessionId) {
 			const scopes = tavernCardPluginScopes.get();
@@ -59,7 +138,7 @@
 					const reply = await rpc("setCardPlugins", { path: path, enabled: !enabled });
 					setPlugins(reply.plugins || []);
 					window.dispatchEvent(new CustomEvent("dsh-tavern-card-plugins-changed"));
-					setMessage(enabled ? (globalThis.__dshTavernT?.("common.6c7dcbb7") ?? "已停用") : (globalThis.__dshTavernT?.("cardPlugins.091eaf60") ?? "已启用，刷新页面后界面部分生效"));
+					setMessage(enabled ? (globalThis.__dshTavernT?.("common.6c7dcbb7") ?? "已停用") : (globalThis.__dshTavernT?.("common.25d28431") ?? "已启用"));
 				} catch (error) { setMessage((globalThis.__dshTavernT ? globalThis.__dshTavernT("cardPlugins.4d563366", { p0: String(error.message || error) }) : ("失败：" + String(error.message || error)))); }
 				finally { setBusy(false); }
 			}

@@ -491,7 +491,8 @@ test('resolution keeps full refs, missing/disabled diagnostics and change events
   assert.ok(figures[0].value); assert.deepEqual(figures[1].diagnostics,['figure-missing'])
   const figureRefs = figures.map(row => row.ref)
   assert.deepEqual(await service.figureProfiles({refs:figureRefs}), [{name:figures[0].value.name, work:initial.manifest.name,
-    description:figures[0].value.description, guidance:figures[0].value.guidance}, null])
+    description:figures[0].value.description, guidance:figures[0].value.guidance,
+    emotions:figures[0].value.emotions.map(row => ({label:row.label, note:''}))}, null], 'the labelled 差分 a model may name; the stock migration sentence is no guidance')
   await service.patchFigure({packId:PACK_ID,figureId:FIGURE_ID,expectedRevision:initial.revision,patch:{enabled:false}})
   assert.deepEqual((await service.resolveFigures({refs:[figureRefs[0]]}))[0].diagnostics,['figure-disabled'])
   assert.deepEqual(await service.figureProfiles({refs:figureRefs}), [null,null])
@@ -662,7 +663,7 @@ test('all native entry kinds accept optional free-text remarks, never variant co
   const {entranceDoc}=await import('../../../../tests/fixtures/stage-entrance.mjs')
   const content={videos:{bundleKey:'video',entry:'clip.webm',poster:'poster.png',durationMs:1000,size:[16,16]},entrances:{entrance:entranceDoc()},audience:{content:{persona:'Viewer',tone:'Warm',catchphrases:[],examples:[]}},directions:{text:'Quiet.'},looks:{layer:'mood',params:{}},timers:{look:'default',seconds:60,mode:'story'}}
   for(const kind of Object.keys(ASSET_CONTENT_FIELDS)){
-    const payload=content[kind] || (['widgets','skins','performances'].includes(kind)?{bundleKey:'entry',entry:'entry.json'}:{media:'a'.repeat(64)})
+    const payload=content[kind] || (['widgets','skins','performances','other'].includes(kind)?{bundleKey:'entry',entry:'entry.json'}:{media:'a'.repeat(64)})
     const base={kind,id:'entry',name:'Entry',...(kind==='skins'?{}:{enabled:true}),recall:{mode:'constant',keywords:[]},directorNote:'',...payload}
     validateAsset(base)
     const remarked={...base,remark:'Source\nTODO '.repeat(1000)}

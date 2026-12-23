@@ -22,11 +22,11 @@ function createUpdateStatusController({ call, confirm, errors, browser, initial 
   function isMissingUpdateApiError(error) {
     return String(error && error.message || error || '').includes('未知方法: getUpdateStatus');
   }
-  async function callUpdate(method) {
+  async function callUpdate(method, payload) {
     const controller = new AbortController();
     // Metadata fallbacks can legitimately exceed 30s. Status and cancellation
     // stay fast; check/start use the longer bound and publish their own phases.
-    const timeoutMs = method === "checkUpdate" || method === "startUpdate" ? 60000 : 30000;
+    const timeoutMs = method === "checkUpdate" || method === "startUpdate" || method === "inspectOfflineUpdate" || method === "startOfflineUpdate" ? 60000 : 30000;
     let timer, cancel;
     const interrupted = new Promise((_resolve, reject) => {
       cancel = () => { controller.abort(); reject(new Error('更新界面已关闭')); };
@@ -37,7 +37,7 @@ function createUpdateStatusController({ call, confirm, errors, browser, initial 
       }, timeoutMs);
     });
     requests.add(cancel);
-    try { return await Promise.race([call(method, undefined, { signal: controller.signal }), interrupted]); }
+    try { return await Promise.race([call(method, payload, { signal: controller.signal }), interrupted]); }
     finally { browser.clearTimeout(timer); requests.delete(cancel); }
   }
   function syncProbe() {
@@ -151,8 +151,13 @@ function createUpdateStatusController({ call, confirm, errors, browser, initial 
       if (active && result && result.status) publishUpdateStatus(result.status);
     } catch (err) {
       if (!active) return;
-      // A lost response does not prove that the installer stopped. Let the read-only poll reconcile it.
-      publishUpdateStatus({ ...statusValue, error: "更新请求结果尚未确认，正在核实状态：" + String(err && err.message || err) });
+      const uncertain = err instanceof TypeError || err?.retryable === true;
+      if (uncertain) {
+        // A lost response does not prove that the installer stopped. Let the read-only poll reconcile it.
+        publishUpdateStatus({ ...statusValue, error: "更新请求结果尚未确认，正在核实状态：" + String(err && err.message || err) });
+      } else {
+        publishUpdateStatus({ ...status, host: status.host || "cli", error: String(err && err.message || err) });
+      }
       errors.report("插件更新", err);
     } finally {
       action.pending = false;
@@ -171,8 +176,83 @@ function createUpdateStatusController({ call, confirm, errors, browser, initial 
       if (active && result && result.status) publishUpdateStatus(result.status);
     } catch (err) {
       if (!active) return;
-      publishUpdateStatus({ ...statusValue, error: "取消请求结果尚未确认，正在核实状态：" + String(err && err.message || err) });
+      const uncertain = err instanceof TypeError || err?.retryable === true;
+      if (uncertain) {
+        publishUpdateStatus({ ...statusValue, error: "取消请求结果尚未确认，正在核实状态：" + String(err && err.message || err) });
+      } else {
+        publishUpdateStatus({ ...status, error: String(err && err.message || err) });
+      }
       errors.report("取消更新", err);
+    } finally {
+      action.pending = false;
+      action.generation += 1;
+    }
+  }
+  async function restartUpdate() {
+    const status = statusValue;
+    if (!active) return;
+    if (action.pending || !status.awaitingDesktopExit) return;
+    action.pending = true;
+    action.generation += 1;
+    try {
+      const result = await callUpdate("restartDesktopUpdate");
+      if (active && result && result.status) {
+        const hint = result.closesApp === false ? "请从应用菜单或托盘退出 DeepSeek Harness，更新完成后会自动打开。" : "";
+        publishUpdateStatus({ ...result.status, ...(hint ? { error: hint } : {}) });
+      }
+    } catch (err) {
+      if (!active) return;
+      publishUpdateStatus({ ...statusValue, error: String(err && err.message || err) });
+      errors.report("重启应用更新", err);
+    } finally {
+      action.pending = false;
+      action.generation += 1;
+    }
+  }
+
+  async function inspectOfflineUpdate(uploadId) {
+    if (!active) return null;
+    if (action.pending || isUpdateBusy(statusValue)) throw new Error('更新正在进行，暂时无法导入离线安装包');
+    return await callUpdate("inspectOfflineUpdate", { uploadId });
+  }
+  async function performOfflineUpdate(uploadId) {
+    const status = statusValue;
+    if (!active) return;
+    if (action.pending || isUpdateBusy(status)) return;
+    action.pending = true;
+    action.generation += 1;
+    try {
+      startedAt = now();
+      recovery = { sawOffline: false, reloading: false };
+      publishUpdateStatus({ ...status, phase: "running", host: status.host || "cli", startedAt, cancellable: false, error: "" });
+      const result = await callUpdate("startOfflineUpdate", { uploadId });
+      if (active && result && result.status) publishUpdateStatus(result.status);
+    } catch (err) {
+      if (!active) return;
+      const uncertain = err instanceof TypeError || err?.retryable === true;
+      if (uncertain) {
+        publishUpdateStatus({ ...statusValue, error: "更新请求结果尚未确认，正在核实状态：" + String(err && err.message || err) });
+      } else {
+        publishUpdateStatus({ ...status, host: status.host || "cli", error: String(err && err.message || err) });
+      }
+      errors.report("离线安装包更新", err);
+    } finally {
+      action.pending = false;
+      action.generation += 1;
+    }
+  }
+
+  async function setUpdateSource(source) {
+    if (!active) return;
+    if (action.pending || isUpdateBusy(statusValue)) return;
+    action.pending = true;
+    action.generation += 1;
+    try {
+      const result = await callUpdate("setUpdateSource", { source });
+      if (active && result && result.status) publishUpdateStatus(result.status);
+    } catch (err) {
+      if (!active) return;
+      errors.report("切换更新源", err);
     } finally {
       action.pending = false;
       action.generation += 1;
@@ -182,7 +262,7 @@ function createUpdateStatusController({ call, confirm, errors, browser, initial 
   return Object.freeze({
     getSnapshot: () => statusValue,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    isBusy: isUpdateBusy, check: checkUpdate, perform: performUpdate, cancel: cancelUpdate,
+    isBusy: isUpdateBusy, check: checkUpdate, perform: performUpdate, setSource: setUpdateSource, inspectOffline: inspectOfflineUpdate, performOffline: performOfflineUpdate, cancel: cancelUpdate, restart: restartUpdate,
     start() {
       if (active || disposed) return;
       active = true;

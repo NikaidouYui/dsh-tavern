@@ -1,10 +1,12 @@
 import { assertWidgetSettlementAdmission } from './widget-variable-transaction.js'
+import { settlementCheckpointHeaderFields } from './chat-session-state.js'
 import { taskStateFields } from './task-state-reader.js'
 import { mergeProjectedHeader } from './chat-reads.js'
 import { createScopedMessages } from './scoped-messages.js'
 import { diffMvuChanges } from './mvu-settlement-effect.js'
 import { diffJson } from './json-mutation.js'
 import { participantOf, slotOf } from './background-members.js'
+import { basedOnStillCurrent } from './story-timeline.js'
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
 }
@@ -232,10 +234,7 @@ export function createBackgroundTaskCoordinator(options = {}) {
         }
         // Preparation may await resource/context reads. Validate against the same
         // snapshot before creating an operation, including after a failed patch CAS.
-        // 同分支上后台写入可以推进 revision（结算、候选、世界书），那不代表这一轮
-        // 换了剧情；换分支或 revision 倒退（回退/重置）才让候选项失效。
-        if (input.expectedTimeline && (str(source.timeline?.branchId) !== input.expectedTimeline.branchId
-          || (Number(source.timeline?.revision) || 0) < Number(input.expectedTimeline.revision))) {
+        if (input.expectedTimeline && !basedOnStillCurrent(input.expectedTimeline, source.timeline)) {
           throw new Error('剧情已变化，请重新生成候选项')
         }
         // Only a task on the same member's slot holds this one back.
@@ -363,7 +362,7 @@ export function createBackgroundTaskCoordinator(options = {}) {
         // storage revision (and assertCurrent) inside its durable CAS write.
         if (store.readSlice && store.patchChat) {
           const selected = await store.readSettlementCheckpoint?.(chatId, messageId, begun.value.operationId)
-            || await store.readSlice(chatId, [messageId])
+            || await store.readSlice(chatId, [messageId], settlementCheckpointHeaderFields)
           const legacy = Object.values(selected?.chat.timeline?.operations || {}).some(op => op?.kind === 'body' && op.status === 'foreground-completed')
           if (selected?.chat.timeline?.schemaVersion === 1 && !legacy) {
             const before = selected.chat, after = structuredClone(before)
@@ -371,7 +370,8 @@ export function createBackgroundTaskCoordinator(options = {}) {
             const changes = diffJson(before, after)
             if (changes.every(c => c.path[0] === 'messages' && c.path[1] === 0 && c.path.length > 2)) {
               const saved = await serialize(chatId, () => store.patchChat(chatId, before._storageRevision,
-                changes.map(c => ({ ...c, path: ['messages', messageId, ...c.path.slice(2)] })), metadata), trace)
+                changes.map(c => ({ ...c, path: ['messages', messageId, ...c.path.slice(2)] })),
+                { ...metadata, returnProjection: ['id', '_storageRevision'] }), trace)
               if (saved) return
             }
           }
@@ -404,7 +404,7 @@ export function createBackgroundTaskCoordinator(options = {}) {
                 || Object.keys(completed.chat.messages).some(key => !indices.includes(Number(key)))) break
               const changes = diffMvuChanges(before,completed.chat,indices)
               if (changes.some(c => c.path[0] === 'messages' && (!indices.includes(c.path[1]) || c.path.length < 2))) break
-              const saved = await serialize(chatId, () => store.patchChat(begun.chat.id,before._storageRevision,changes,{...metadata,returnProjection:'settlement'}))
+              const saved = await serialize(chatId, () => store.patchChat(begun.chat.id,before._storageRevision,changes,{...metadata,returnProjection:['id','_storageRevision','updatedAt']}))
               if (saved) return {chat:{...completed.chat,...saved,messages:completed.chat.messages},status:completed.value.status}
             }
           }
@@ -471,41 +471,37 @@ export function createBackgroundTaskCoordinator(options = {}) {
     return Object.freeze(task)
   }
 
+  function needsBackgroundRecovery(state, options = {}) {
+    if (state?.timeline?.schemaVersion !== 1) return true
+    const operations = Object.values(state.timeline.operations || {})
+    const orphan = operation => !(Number(options.startedBefore) > 0) || Number(operation.createdAt) < Number(options.startedBefore)
+    const staleSettle = ['pending', 'running', 'waiting-runtime'].includes(str(state.settleStatus))
+      && !operations.some(operation => operation.kind === 'agent' && operation.role === 'settlement'
+        && (operation.status === 'deferred' || (operation.status === 'running' && !orphan(operation))))
+    const ledgerAt = Number(state.ledgerTask?.updatedAt || 0)
+    const activeLedger = operations.some(operation => operation.kind === 'agent' && operation.role === 'ledger' && operation.status === 'running' && !orphan(operation))
+    const staleLedger = ['running', 'queued'].includes(str(state.ledgerTask?.status))
+      && !activeLedger
+      && (!(Number(options.startedBefore) > 0) || ledgerAt === 0 || ledgerAt < Number(options.startedBefore))
+    const staleOpeningInit = state.mvu?.enabled === true && state.mvu.openingInitialization?.status === 'pending'
+      && operations.some(operation => operation.kind === 'body' && operation.status === 'completed')
+    return staleSettle || staleLedger || staleOpeningInit || operations.some(operation =>
+      operation.kind === 'agent' && operation.status === 'running' && orphan(operation) ||
+      operation.kind === 'variables.edit' && operation.status === 'running' ||
+      operation.kind === 'body' && operation.status === 'running' && (orphan(operation) || (options.recoverFailedBody === true && operation.bodyGeneration?.status === 'failed')) ||
+      operation.kind === 'body' && ['pending', 'running'].includes(operation.background?.phase))
+  }
+
   async function recover(chat, options = {}) {
     const chatId = str(chat && chat.id)
     if (!options.operationId && options.prefetchedState && !mutationTails.has(chatId)) {
       const state = options.prefetchedState
-      if (state?.timeline?.schemaVersion === 1) {
-        const operations = Object.values(state.timeline.operations || {})
-        const needsRecovery = operations.some(operation =>
-          operation.kind === 'agent' && operation.status === 'running' ||
-          operation.kind === 'body' && ['pending', 'running'].includes(operation.background?.phase))
-        if (!needsRecovery) return { chat: state, status: 'unchanged', activity: activity(state) }
-      }
+      if (!needsBackgroundRecovery(state, options)) return { chat: state, status: 'unchanged', activity: activity(state) }
     }
     return await serialize(chatId, async function () {
       if ((store.readRecoveryState || store.readState) && !options.operationId) {
         const state = await (store.readRecoveryState || store.readState)(chatId)
-        if (state?.timeline?.schemaVersion === 1) {
-          const operations = Object.values(state.timeline.operations || {})
-          const orphan = operation => !(Number(options.startedBefore) > 0) || Number(operation.createdAt) < Number(options.startedBefore)
-          const staleSettle = ['pending', 'running', 'waiting-runtime'].includes(str(state.settleStatus))
-            && !operations.some(operation => operation.kind === 'agent' && operation.role === 'settlement'
-              && (operation.status === 'deferred' || (operation.status === 'running' && !orphan(operation))))
-          const ledgerAt = Number(state.ledgerTask?.updatedAt || 0)
-          const activeLedger = operations.some(operation => operation.kind === 'agent' && operation.role === 'ledger' && operation.status === 'running' && !orphan(operation))
-          const staleLedger = ['running', 'queued'].includes(str(state.ledgerTask?.status))
-            && !activeLedger
-            && (!(Number(options.startedBefore) > 0) || ledgerAt === 0 || ledgerAt < Number(options.startedBefore))
-          const staleOpeningInit = state.mvu?.enabled === true && state.mvu.openingInitialization?.status === 'pending'
-            && operations.some(operation => operation.kind === 'body' && operation.status === 'completed')
-          const needsRecovery = staleSettle || staleLedger || staleOpeningInit || operations.some(operation =>
-            operation.kind === 'agent' && operation.status === 'running' && orphan(operation) ||
-            operation.kind === 'variables.edit' && operation.status === 'running' ||
-            operation.kind === 'body' && operation.status === 'running' && (orphan(operation) || (options.recoverFailedBody === true && operation.bodyGeneration?.status === 'failed')) ||
-            operation.kind === 'body' && ['pending', 'running'].includes(operation.background?.phase))
-          if (!needsRecovery) return { chat: state, status: 'unchanged', activity: activity(state) }
-        }
+        if (state && !needsBackgroundRecovery(state, options)) return { chat: state, status: 'unchanged', activity: activity(state) }
       }
       const latest = await store.readChat(chatId)
       const source = latest === undefined ? chat : latest

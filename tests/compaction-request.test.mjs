@@ -64,7 +64,12 @@ test('story compaction summarizes only history before the latest rounds and appe
   const instruction = say('user', '总结指令', { kind: 'plugin', plugin: 'dsh-compaction-basic' })
   const request = { purpose: 'compaction', sessionId: 's', messages: [...history, instruction] }
 
-  const { request: older, appendix } = retainRecentStoryRounds(request, 2)
+  const derived = say('user', 'Derived worldbook settings'.repeat(2000), { kind: 'plugin', plugin: 'dsh-tavern', form: 'worldbook-snapshot' })
+  const withSettings = { ...request, messages: request.messages.flatMap((message, index) => index === 6 ? [derived, message] : [message]) }
+  const { request: older, appendix } = retainRecentStoryRounds(withSettings, 2)
+  assert.doesNotMatch(appendix, /Derived worldbook settings/)
+  assert.deepEqual(retainRecentStoryRounds(withSettings, 2, { budget: 100, estimate: text => text.length }),
+    retainRecentStoryRounds(request, 2, { budget: 100, estimate: text => text.length }), 'derived settings do not consume the original-story retention budget')
   assert.deepEqual(older.messages.map(m => m.content.at(-1).text), ['固定背景', '玩家1', '正文1', '玩家2', '正文2', '总结指令'])
   assert.equal(appendix, '<recent_transcript>\n最近 2 轮原文（未压缩，按时间顺序）\n\n[玩家]\n玩家3\n\n[正文]\n正文3\n\n[玩家]\n玩家4\n\n[正文]\n正文4\n</recent_transcript>')
   // At least one round is always summarized, so capacity recovery makes progress.
@@ -431,4 +436,107 @@ test('合并旧前情卷、导演连接探针与命运之骰后台请求均携�
   })
   assert.equal(fateCalls[0].sessionId, 'dsh-fate-dice-profiler:game-42')
   assert.equal(fateCalls[1].sessionId, 'dsh-fate-dice-multi-check:game-42')
+})
+
+test('boundedCompaction prefers ctx.get("tokenMeter") without reading ctx.tokenMeter directly', async () => {
+  const { boundedCompaction } = await import('../tavern-plugin/lib/domain/bounded-compaction.js')
+  let estimated = 0
+  const meter = { estimateMessage: () => { estimated++; return 10 } }
+  const strictCtx = {
+    get: name => (name === 'tokenMeter' ? meter : undefined),
+    get tokenMeter() { throw new Error('cannot get property "tokenMeter" without inject') },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 4096 }, defaultMaxTokens: 256 }) },
+  }
+  const request = {
+    provider: 'test',
+    model: 'test-model',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '历史' }] },
+      { role: 'user', content: [{ type: 'text', text: '请总结' }] },
+    ],
+  }
+  const chunks = []
+  for await (const chunk of boundedCompaction(strictCtx, request, async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: '摘要' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })) chunks.push(chunk)
+  assert.ok(estimated > 0)
+  assert.equal(chunks.at(-1).type, 'finish')
+})
+
+test('estimateStoryTokens 区分 CJK 与 ASCII 并处理边界输入 (#1923)', async () => {
+  const { estimateStoryTokens } = await import('../tavern-plugin/lib/domain/story-compaction.js')
+
+  // 空串与非字符串边界安全
+  assert.equal(estimateStoryTokens(''), 0)
+  assert.equal(estimateStoryTokens(null), 0)
+  assert.equal(estimateStoryTokens(undefined), 0)
+  assert.equal(estimateStoryTokens(12345), 0)
+  assert.equal(estimateStoryTokens({}), 0)
+
+  // 纯英文与原 length / 4 口径一致
+  assert.equal(estimateStoryTokens('a'), 1)
+  assert.equal(estimateStoryTokens('abcd'), 1)
+  assert.equal(estimateStoryTokens('abcde'), 2)
+  assert.equal(estimateStoryTokens('Hello world!'), 3)
+
+  // 纯中文（含中文标点）按 1 token / 字估算，不再低估 4 倍
+  assert.equal(estimateStoryTokens('你好世界'), 4)
+  assert.equal(estimateStoryTokens('中文剧情摘要。'), 7)
+
+  // 中英混排：CJK 按 1 token/字，ASCII 按 4 字符/token
+  // "Hello 世界!" -> 7 ASCII (7 units) + 2 Han (8 units) = 15 units -> ceil(15/4) = 4
+  assert.equal(estimateStoryTokens('Hello 世界!'), 4)
+  // "第12轮：Alice进入城堡。" -> 8 CJK (32 units) + 7 ASCII (7 units) = 39 units -> ceil(39/4) = 10
+  assert.equal(estimateStoryTokens('第12轮：Alice进入城堡。'), 10)
+})
+
+test('长中文存档在默认 estimateStoryTokens 下正确触发分卷合并与保留轮次预算裁剪 (#1923)', async () => {
+  const {
+    STORY_VOLUMES_WINDOW_SHARE,
+    retainRecentStoryRounds,
+    storyVolumePlan
+  } = await import('../tavern-plugin/lib/domain/story-compaction.js')
+
+  // 1. 1M 窗口（volumeBudget = 150,000 tokens）下，20 万汉字旧卷（远低于旧版 60 万汉字阈值）即可触发合卷
+  const oneMillionBudget = Math.floor(1_000_000 * STORY_VOLUMES_WINDOW_SHARE)
+  assert.equal(oneMillionBudget, 150_000)
+  const makeVolume = (from, to, chars) => `【第 ${from}–${to} 轮剧情摘要】\n` + '旧事'.repeat(chars / 2)
+  const checkpoint = {
+    role: 'user',
+    source: { kind: 'compact-checkpoint', compactionId: 'c-cn-long' },
+    content: [
+      { type: 'text', text: '<compacted-summary>' },
+      { type: 'text', text: makeVolume(1, 20, 50_000) },
+      { type: 'text', text: makeVolume(21, 40, 50_000) },
+      { type: 'text', text: makeVolume(41, 60, 50_000) },
+      { type: 'text', text: makeVolume(61, 80, 50_000) },
+      { type: 'text', text: '</compacted-summary>' }
+    ]
+  }
+  const directive = { role: 'user', content: [{ type: 'text', text: '请总结' }], source: { kind: 'plugin', plugin: 'dsh-compaction-basic' } }
+  const plan = storyVolumePlan({ messages: [checkpoint, directive] }, { through: 90, budget: oneMillionBudget })
+  assert.ok(plan.merge, '20 万汉字旧卷在 150k token 预算下应触发自动合卷')
+  assert.equal(plan.merge.volumes.length, 3, '应合并最老的 3 卷，使剩余 1 卷（~50k tokens）落入预算一半（75k）以内')
+  assert.equal(plan.merge.through, 60)
+
+  // 2. retentionPlan / retainRecentStoryRounds 对中文长轮次按预算准确截断
+  const say = (role, text, source = { kind: 'human' }) => ({ role, content: [{ type: 'text', text }], source })
+  const history = []
+  for (let i = 1; i <= 4; i++) {
+    history.push(
+      say('user', `第${i}轮行动：` + '探查'.repeat(50)),
+      { role: 'assistant', content: [{ type: 'text', text: `第${i}轮正文：` + '叙事'.repeat(200) }] }
+    )
+  }
+  // 每轮约 500+ 汉字（>500 tokens）；旧版 length/4 仅算 ~135 tokens，会在 800 预算内保留 3 轮；
+  // 修复后 800 tokens 预算只能保留最新 1 轮。
+  const retained = retainRecentStoryRounds(
+    { purpose: 'compaction', messages: [...history, directive] },
+    3,
+    { budget: 800 }
+  )
+  assert.equal(retained.kept, 1, '800 token 预算下每轮 500+ 汉字只应保留最新 1 轮')
+  assert.match(retained.appendix, /^<recent_transcript>\n最近 1 轮原文/)
 })

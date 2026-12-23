@@ -13,10 +13,14 @@ if (classifyDshVersion(adaptedDshVersion, compatibility).status !== 'allowed') t
 // DSH skips bundles with unmet host peers. Select pins only on the host lines
 // and prereleases their packages support.
 export function hostLinePackages(dshVersion) {
-  const line = String(dshVersion || '').match(/^\d+\.\d+\.\d+/)?.[0]
-  const packages = compatibility.hostLinePackages?.[line] || {}
+  const normalized = String(dshVersion || '')
+  const exactLine = normalized.match(/^\d+\.\d+\.\d+/)?.[0]
+  const minorLine = normalized.match(/^\d+\.\d+/)?.[0]
+  const table = compatibility.hostLinePackages || {}
+  const packages = (exactLine && table[exactLine]) || (minorLine && table[minorLine]) || {}
   return Object.fromEntries(Object.entries(packages).filter(([, pin]) =>
-    !pin.minDshVersion || compareDshVersions(dshVersion, pin.minDshVersion) >= 0))
+    (!pin.minDshVersion || compareDshVersions(dshVersion, pin.minDshVersion) >= 0)
+    && (!pin.belowDshVersion || compareDshVersions(normalized.replace(/-.*/, ''), pin.belowDshVersion) < 0)))
 }
 
 export function extractDshVersion(output) {
@@ -33,12 +37,25 @@ function hostGuidance(host) {
     : `推荐官方 DeepSeek Harness ${recommendedDesktopVersion}：${desktopReleasesUrl}`
 }
 
-// Host versions must be in the supported range and not blocked. CLI owns its private runtime, so it stays exact.
-export function dshCompatibilityNotice(currentVersion = '', host = 'desktop') {
-  if (host === 'cli') return `命令行版独立安装并使用 DSH ${adaptedDshVersion}，不复用或修改全局 DSH。`
+export function isKeepCliRuntime(env = process.env) {
+  return env?.DSH_TAVERN_KEEP_CLI_RUNTIME === '1'
+}
+
+export function classifySupportedDshVersion(version) {
+  return classifyDshVersion(version, compatibility)
+}
+
+// Host versions must be in the supported range and not blocked. CLI owns its private runtime, so it stays exact
+// unless DSH_TAVERN_KEEP_CLI_RUNTIME=1 selects a pre-staged runtime within the supported range.
+export function dshCompatibilityNotice(currentVersion = '', host = 'desktop', { keepCliRuntime = isKeepCliRuntime() } = {}) {
+  if (host === 'cli' && !keepCliRuntime) return `命令行版独立安装并使用 DSH ${adaptedDshVersion}，不复用或修改全局 DSH。`
   const allowed = dshRangeLabel(compatibility)
   if (!currentVersion) return `支持的 DSH 版本：${allowed}；${hostGuidance(host)}`
-  if (classifyDshVersion(currentVersion, compatibility).status === 'allowed') return `当前 DSH ${currentVersion} 在支持范围内。`
+  if (classifyDshVersion(currentVersion, compatibility).status === 'allowed') {
+    return host === 'cli'
+      ? `当前 DSH ${currentVersion} 在支持范围内（保留当前独立运行时）。`
+      : `当前 DSH ${currentVersion} 在支持范围内。`
+  }
   // DSH 0.1.x hosts (DSHA 0.1.5 and older desktop hosts): say first how to
   // get this release, then that the stable branch keeps serving the current host.
   if (/^0\.1\./.test(currentVersion)) {
@@ -48,6 +65,18 @@ export function dshCompatibilityNotice(currentVersion = '', host = 'desktop') {
     return `已停止安装，现有酒馆、存档和宿主都没有改动。\n当前宿主是 DSH ${currentVersion}，装不了这个版本（需要 DSH ${allowed}）。\n要用这个版本：${upgrade}，再重新运行安装；原宿主的存档换宿主后按 https://github.com/flizzywine/dsh-tavern/wiki/%E4%BB%8E%E6%97%A7%E9%85%92%E9%A6%86%E7%BB%A7%E6%89%BF%E6%95%B0%E6%8D%AE%EF%BC%88%E6%B5%8B%E8%AF%95%E7%89%88%EF%BC%89 导入。\n想继续用现在的宿主：请改装稳定版，安装方法见 ${STABLE_GUIDE}`
   }
   return `${classifyDshVersion(currentVersion, compatibility).reason}；已停止安装，不会修改宿主版本。支持的版本：${allowed}；${hostGuidance(host)}`
+}
+
+function activeNodeRequirement(dshVersion) {
+  let active = { minNodeVersion: compatibility.minNodeVersion }
+  for (const rule of compatibility.nodeRequirements || []) {
+    if (compareDshVersions(dshVersion, rule.fromDshVersion) >= 0) active = rule
+  }
+  return active
+}
+
+export function minimumNodeVersion(dshVersion) {
+  return activeNodeRequirement(dshVersion).minNodeVersion
 }
 
 // Desktop wrappers and Electron own their Node; the shell's Node may be older.
@@ -66,14 +95,25 @@ export function hostNodeVersion(host, { env = process.env, run = spawnSync } = {
 }
 
 export function assertCompatibleNodeVersion(dshVersion, nodeVersion) {
+  const rule = activeNodeRequirement(dshVersion)
+  const minimum = rule.minNodeVersion
   const version = String(nodeVersion || '').replace(/^v/, '')
-  if (!/^\d+\.\d+\.\d+$/.test(version) || compareDshVersions(version, minNodeVersion) < 0) {
-    throw new Error(`已停止安装：酒馆需要 Node.js ${minNodeVersion} 或更高版本，当前宿主 Node.js ${nodeVersion || '未知'}（DSH ${dshVersion}）。官方桌面端请升级 DeepSeek Harness，命令行和 Android 请升级 Node.js。`)
+  const ranges = Array.isArray(rule.allowedRanges) && rule.allowedRanges.length > 0 ? rule.allowedRanges : null
+  const valid = /^\d+\.\d+\.\d+$/.test(version) && (
+    ranges
+      ? ranges.some(range => compareDshVersions(version, range.min) >= 0 && (!range.below || compareDshVersions(version, range.below) < 0))
+      : compareDshVersions(version, minimum) >= 0
+  )
+  if (!valid) {
+    const requirement = ranges
+      ? `${ranges.map(range => range.below ? `${range.min} ≤ 版本 < ${range.below}` : `≥ ${range.min}`).join(' 或 ')}${rule.requirementLabel ? `（${rule.requirementLabel}）` : ''}`
+      : `${minimum} 或更高版本`
+    throw new Error(`已停止安装：DSH ${dshVersion} 需要 Node.js ${requirement}，当前宿主 Node.js ${nodeVersion || '未知'}。请升级该宿主使用的 Node.js 后重试；官方桌面端请升级 DeepSeek Harness，命令行/Android 请升级 node。`)
   }
 }
 
-export function assertCompatibleDshVersion(currentVersion, host = 'cli', nodeVersion) {
-  if (host === 'cli') {
+export function assertCompatibleDshVersion(currentVersion, host = 'cli', nodeVersion, { keepCliRuntime = isKeepCliRuntime() } = {}) {
+  if (host === 'cli' && !keepCliRuntime) {
     if (currentVersion === adaptedDshVersion) {
       assertCompatibleNodeVersion(currentVersion, nodeVersion ?? hostNodeVersion(host))
       return
@@ -84,7 +124,7 @@ export function assertCompatibleDshVersion(currentVersion, host = 'cli', nodeVer
     assertCompatibleNodeVersion(currentVersion, nodeVersion ?? hostNodeVersion(host))
     return
   }
-  throw new Error(dshCompatibilityNotice(currentVersion, host))
+  throw new Error(dshCompatibilityNotice(currentVersion, host, { keepCliRuntime }))
 }
 
 // Installers run this from a temp directory whose path may be a symlink (macOS

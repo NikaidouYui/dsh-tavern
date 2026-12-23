@@ -5,6 +5,7 @@ import sprites from '../../../../shared/sprite-emotions.cjs'
 import {imageKind,audioKind,imageDimensions} from '../../../dsh-asset-library/lib/pack-v2/media.js'
 import {BLOB_MIME_TYPES} from '../../../dsh-asset-library/lib/asset-packs/manifest.js'
 import {assetContent} from '../../../dsh-presentation-protocol/src/asset-variant-content.js'
+import {detectAndDecodeTextResource} from '../../../../lib/domain/text-encoding.js'
 import {featureError,featurePage,featureText} from './projections.js'
 
 const omit=(value,...keys)=>Object.fromEntries(Object.entries(value).filter(([k])=>!keys.includes(k)))
@@ -12,7 +13,7 @@ const fields=(value,allowed)=>{const key=Object.keys(value).find(k=>!allowed.inc
 const requireService=value=>{if(!value)throw featureError('ASSET_UNAVAILABLE','$');return value}
 const authors={figures:['name','remark','aliases','enabled','recall','appearance','heightCm','heightBasis','elevationCm','imageColor','identityAppearance','identitySettei','outfits','emotions','voice','extensions'],
   pack:['name','description','category','aliases','author','license'],engine:['stageToggles','dialogue','dialogueTheme','dialogueThemes','directorModel','dimensions','actionCaps'],
-  openings:['lead','scenes','cast'],judge:['enabled','provider','model','baseUrl','keyName','threshold','capPerKind','timeoutMs','preamble']}
+  openings:['lead','scenes','cast'],judge:['enabled','threshold','capPerKind','mediaPerKind','timeoutMs','preamble']}
 const imagePublisher=publication.create({newResourceKey:prefix=>prefix+'-'+randomUUID(),emotionState:(_outfit,manifest,id)=>sprites.spriteEmotionState(manifest,id)})
 function media(bytes) {
   const ext=imageKind(bytes)||audioKind(bytes)
@@ -247,7 +248,7 @@ async function script(c) {
   }
   if(r.action==='import') {
     const bytes=await c.files.read(r.file,16*1024**2),name=r.title||path.basename(r.file)
-    return {script:await core.importScript(cardPath,/\.epub$/i.test(r.file)?{name,fileB64:bytes.toString('base64'),type:'application/epub+zip'}:{name,text:new TextDecoder('utf-8',{fatal:true}).decode(bytes)})}
+    return {script:await core.importScript(cardPath,/\.epub$/i.test(r.file)?{name,fileB64:bytes.toString('base64'),type:'application/epub+zip'}:{name,text:detectAndDecodeTextResource(bytes).text})}
   }
   if(r.action==='bind')return {script:await core.bindScript(cardPath,r.path)}
   if(r.action==='unbind')return core.deleteScript(cardPath)

@@ -60,9 +60,10 @@ export function createCardHandlers(deps) {
     },
     async getCard(args) {
       const cardPath = normalizeResourcePath(args && args.path, 'card')
+      const fileRevision = (await fileResources.metadata(cardPath)).updatedAt
       const workspace = await readCardWorkspace(cardPath)
-      if (workspace === undefined) throw new Error('人物卡不存在: ' + cardPath)
-      return { replacementSupported: true, card: Object.assign(cardPreparation.present({ card: workspace, as: 'detail' }), { path: cardPath }) }
+      if (workspace === undefined) throw Object.assign(new Error('人物卡不存在'), { code: 'NOT_FOUND' })
+      return { replacementSupported: true, card: Object.assign(cardPreparation.present({ card: workspace, as: 'detail' }), { path: cardPath, fileRevision }) }
     },
     async getCardTaskPrompt(args) {
       const task = str(args && args.task)
@@ -99,7 +100,8 @@ export function createCardHandlers(deps) {
         // validation, the shared card lock and the projection bump. rawOperations (extension
         // fields such as /data/extensions/regex_scripts) stay on that one path; the revision entry
         // stays tool-owned so an RPC caller cannot write changelog records.
-        const change = await updateCard(args && args.path, args && args.patch, undefined, args && args.rawOperations, {expectedAssetRevision: args && args.expectedAssetRevision, expectedRevision: args && args.expectedRevision})
+        const change = await updateCard(args && args.path, args && args.patch, undefined, args && args.rawOperations, {expectedAssetRevision: args && args.expectedAssetRevision, expectedRevision: args && args.expectedRevision, expectedFileRevision: args && args.expectedFileRevision})
+        if (change.fileRevision !== undefined) change.card.fileRevision = change.fileRevision
         return { card: change.card, changed: change.changed }
 
     },
@@ -166,7 +168,7 @@ export function createCardHandlers(deps) {
       const data = Buffer.from(str(args && args.image), 'base64')
       if (!data.length) throw new Error('没有收到图片')
       if (data.length > MAX_COVER_BYTES) throw new Error('图片超过 30 MB，请换一张小一点的图')
-      await fileResources.setCardCover(cardPath, await coverImageAsPng(data), async () => (await deps.presentCardText(cardPath)).text)
+      await fileResources.setCardCover(cardPath, await coverImageAsPng(data))
       return { path: cardPath }
     },
     async discardCardUpload(args) {
@@ -285,6 +287,10 @@ export function createCardHandlers(deps) {
     },
     async setCardPlugins(args) {
       return { plugins: await setCardPlugins(args && args.path, args && args.enabled === true) }
+    },
+    // After a card's plugins are enabled or removed, the open page loads or unloads their browser halves from this graph.
+    async pagePluginGraph() {
+      return await deps.pagePluginGraph()
     },
     async previewCardPluginUpdate(args) {
       const cardPath = normalizeResourcePath(args?.path, 'card')

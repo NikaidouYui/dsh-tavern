@@ -1,5 +1,6 @@
 import { effectiveNarrator } from './card-stage-settings.js'
 import { figureRefTtsVoice } from './figure-voice.js'
+import { stripHtmlMarkup } from './html-strip.js'
 import { createHash } from 'node:crypto'
 import { canonicalJson } from '../../packages/dsh-presentation-protocol/src/asset-pack-json.js'
 
@@ -18,7 +19,7 @@ const voiceDigest = value => createHash('sha256').update(canonicalJson(value)).d
 
 /** Text worth saying: markup and decoration out, at most MAX_TEXT characters. */
 export function speechText(value) {
-  const text = String(value || '').replace(/<[^>]*>/g, '').replace(/[*_~`#>|]/g, '').replace(/\s+/g, ' ').trim()
+  const text = stripHtmlMarkup(value || '').replace(/[*_~`#>|]/g, '').replace(/\s+/g, ' ').trim()
   return [...text].slice(0, MAX_TEXT).join('')
 }
 
@@ -92,14 +93,23 @@ export function createLineSpeech({ getTts, getLibrary }) {
 
   /**
    * @param {object} line
+   * @param {object|null} [line.voice] explicit voice override: { figure: { packId, figureId } } or { browser: string }
    * @param {object|null} [line.figures] the card's asset-pack speech (createAssetPackSpeech), when the stage has it
    * @param {object} [line.extension] the card's asset extension (its stage.narrator layer)
    */
-  async function speak({ text: raw, speaker = '', emotion = 'neutral', narration = false, figures = null, extension } = {}) {
+  async function speak({ text: raw, speaker = '', emotion = 'neutral', narration = false, voice = null, figures = null, extension } = {}) {
     const tts = serviceOf()
     if (!tts) return TTS_UNAVAILABLE
     const text = speechText(raw)
     if (!text) return { skip: true, reason: 'empty' }
+    if (voice && typeof voice === 'object') {
+      if (typeof voice.browser === 'string') return { browser: true, voice: voice.browser, text }
+      const figure = voice.figure
+      if (figure && typeof figure === 'object' && typeof figure.packId === 'string' && figure.packId.trim() && typeof figure.figureId === 'string' && figure.figureId.trim()) {
+        return figureRefLine(tts, { packId: figure.packId.trim(), figureId: figure.figureId.trim() }, text, emotion)
+      }
+      throw failure('VOICE_NOT_FOUND')
+    }
     if (narration) {
       if (figures) return await figureLine(tts, figures, NARRATOR_ALIAS, text, emotion) || { skip: true, reason: 'narration' }
       if (!effectiveNarrator(extension, tts.reading().narrator).enabled) return { skip: true, reason: 'narration' }

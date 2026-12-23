@@ -4,7 +4,7 @@
 
 <p align="center">
 
-> **Desktop supports official DeepSeek Harness 0.2.x and DSH NEXT.** See [Quick Start](#quick-start) for installation steps on each platform.
+> **Desktop supports official DeepSeek Harness 0.2.x / 0.3.x and DSH NEXT.** See [Quick Start](#quick-start) for installation steps on each platform.
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/flizzywine/dsh-tavern/main/docs/assets/brand/dsh-tavern-lockup-on-dark.svg">
     <img src="docs/assets/brand/dsh-tavern-lockup.svg" width="360" alt="DSH Tavern">
@@ -17,7 +17,7 @@
 
 Faster · More stable · More alive · Works with any model · Playable on mobile
 
-[Website](https://flizzywine.github.io/dsh-tavern/) · [Install](#quick-start) · [Wiki Docs](https://github.com/flizzywine/dsh-tavern/wiki) · [Discord](https://discord.gg/hYAEjKnpra)
+[Website](https://flizzywine.github.io/dsh-tavern/) · [Install](#quick-start) · [Wiki Docs](https://github.com/flizzywine/dsh-tavern/wiki) · [Discord](https://discord.gg/dshtavern)
 
 [![Watch the 3-minute live demo: SillyTavern-compatible, faster, more stable, more alive](docs/images/readme/promo-video.jpg)](https://www.bilibili.com/video/BV1MHaU6NE7S/)
 
@@ -94,13 +94,7 @@ Two kinds of plugins are supported:
 
 **DSH Plugins**: Because Tavern runs on DSH, you can install other DSH plugins alongside it — such as [dsh-pocket](https://github.com/shaobeichen/dsh-pocket) for mobile QR access, [dsh-webui-auth](https://github.com/Yuuz12/dsh-webui-auth) for remote login authentication, TTS plugins, and more. Need something custom? You can even ask the Agent to build a tool for you. [Learn more →](https://github.com/flizzywine/dsh-tavern/wiki/%E5%AE%89%E8%A3%85%E9%85%92%E9%A6%86%E6%8F%92%E4%BB%B6)
 
-**DSH Tavern Plugins**: Plugins built specifically for Tavern gameplay. Community plugins include:
-
-| Plugin                                                                       | Description                                                                   |
-| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| [dsh-tavern-image](https://github.com/weixinlll/dsh-tavern-image)            | Automatic story illustrations supporting ComfyUI, NovelAI, Gemini, and more, with a character & outfit library |
-
-These are developed by community authors — find more plugins shared in our [Discord community](https://discord.gg/hYAEjKnpra).
+**DSH Tavern Plugins**: Plugins built specifically for Tavern gameplay — see the [DSH Tavern Plugin Directory](https://github.com/flizzywine/dsh-tavern/wiki/DSH-Tavern-%E4%B8%93%E5%B1%9E%E6%8F%92%E4%BB%B6%E6%B8%85%E5%8D%95). Looking for more plugins? Join our [Discord community](https://discord.gg/dshtavern).
 
 ## See It in Action
 
@@ -140,7 +134,7 @@ Card Workbench and Play Mode are one unified product, not two separate tools. Te
 
 ### Desktop (Windows / macOS)
 
-First install official [DeepSeek Harness](https://deepseek.com/harness/), open it, and finish initial setup. Recommended: DSH core **0.2.2-rc.5 or newer 0.2.x**, with bundled Node.js **24.9 or newer**. Then choose **either** installation method below.
+First install official [DeepSeek Harness](https://deepseek.com/harness/), open it, and finish initial setup. Recommended: DSH core **0.2.2-rc.5 or newer 0.2.x / 0.3.x**, with bundled Node.js **24.9 or newer**. Then choose **either** installation method below.
 
 #### Option 1: Manual Install (via DSH UI)
 
@@ -155,6 +149,22 @@ First install official [DeepSeek Harness](https://deepseek.com/harness/), open i
 
 Fully quit DeepSeek Harness first (exit from the system tray on Windows, press `⌘Q` on macOS), then run the command for your OS. **The first run installs both Tavern and the Launcher; re-run the same command to update later.** If using a custom DSH directory, set `DSH_HOME` to that directory first.
 
+- **GitHub Direct (Recommended, real-time latest `main`)**
+
+Windows (PowerShell):
+
+```powershell
+$env:DSH_TAVERN_HOST='desktop'; $tavernInstaller=[Text.Encoding]::UTF8.GetString((New-Object Net.WebClient).DownloadData('https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-main/install.ps1')); Invoke-Expression $tavernInstaller
+```
+
+macOS (Terminal):
+
+```sh
+curl -fsSL 'https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-main/install.sh' -o /tmp/dsh-tavern-install.sh && DSH_TAVERN_HOST=desktop sh /tmp/dsh-tavern-install.sh
+```
+
+- **CDN Mirror (if GitHub is unreachable)**
+
 Windows (PowerShell):
 
 ```powershell
@@ -167,11 +177,13 @@ macOS (Terminal):
 curl -fsSL 'https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern@runtime-archive-main/install.sh' -o /tmp/dsh-tavern-install.sh && DSH_TAVERN_HOST=desktop sh /tmp/dsh-tavern-install.sh
 ```
 
+> To force GitHub direct and skip CDN completely, set `DSH_TAVERN_UPDATE_SOURCE=github` (or pass `--source github` / `-Source github`).
+
 Once the command finishes, reopen DeepSeek Harness and switch to Tavern from **Settings → Tavern Launcher**.
 
 ### DSH NEXT (Windows / macOS)
 
-Open DSH NEXT first and complete initial setup. Recommended: DSH core **0.2.2-rc.5 or newer 0.2.x** with bundled Node.js **24.9 or newer**. Tavern installs into its own `tavern` Profile and uses NEXT's native Profile switcher.
+Open DSH NEXT first and complete initial setup. Recommended: DSH core **0.2.2-rc.5 or newer 0.2.x / 0.3.x** with bundled Node.js **24.9 or newer**. Tavern installs into its own `tavern` Profile and uses NEXT's native Profile switcher.
 
 If NEXT shares the same `DSH_HOME` as official Desktop and official Desktop is currently in Tavern, first switch official Desktop back to standard DSH under **Settings → Tavern Launcher**, then quit official Desktop. This restores the real `profiles/desktop` directory so NEXT can switch back to the standard Profile cleanly.
 
@@ -208,12 +220,15 @@ Once complete, open DSH NEXT and switch to Tavern from **Settings → Tavern Lau
 
 #### Native APK (Beta, Recommended)
 
-Install and play directly: [Download APK](https://github.com/flizzywine/dsh-tavern/releases/download/v3.4/dsh-tavern-beta-1.0.0-beta.5.apk) (or visit the [Latest Release](https://github.com/flizzywine/dsh-tavern/releases/latest)).
+Install and play directly: [Download APK (v3.7-rc9)](https://github.com/flizzywine/dsh-tavern/releases/download/v3.7/dsh-tavern-beta-v3.7-rc9.apk) (or visit the [Latest Release](https://github.com/flizzywine/dsh-tavern/releases/latest)).
 
 Rebuilt from the ground up — **completely leaving behind Ubuntu + proot containers and Termux CLI**, running Tavern directly on native Android Node.js for dramatically better smoothness:
 
 - **Silky smooth & ultra-responsive**: Eliminates `proot` syscall interception I/O overhead and stutter — file reads/writes, module loading, card opening, and MVU background settlement are all much faster with lower heat and battery drain. First launch takes ~**20 seconds**; daily cold starts take only **5–6 seconds**.
-- **Lighter footprint**: Drops the entire Ubuntu image, shrinking the installer from ~686 MB down to ~**444 MB** (supporting both arm64 and x86_64).
+- **Native session drawer**: Enabled by default under Advanced on the launcher page. In portrait, open it from the top-left button or swipe to pick character cards, switch models, search, favorite, or rename sessions, and long-press a session to pin, rename, rescue, or delete it. Management, card selection, and settings open directly; the drawer follows Tavern's mobile layout, theme, and session grouping. Upgrades keep a manual opt-out.
+- **Live Updates & polish**: Android Live Updates summarize concurrent sessions and prioritize pending confirmations while tracking reasoning, writing progress, tools, retries, context compaction, and session images. The keyboard now overlays the chat instead of resizing the layout, follows during dismissal, and restores the safe area once settled; the legacy drawer fallback and the chat bar's expand-edit tool are removed.
+- **Built-in dsh-agy-link**: Bundles dsh-agy-link and the Antigravity CLI, opt-in from Advanced. This build is arm64-only.
+- **Lighter footprint**: Drops the entire Ubuntu image; the current arm64 build with dsh-agy-link is ~**539 MB** (legacy container APK: ~686 MB).
 - **Truly offline out of the box**: Runtime dependencies, pnpm, metadata cache, and 20 common SillyTavern-compatible card stylesheets are all bundled — no internet needed for first launch or opening cards.
 - **Painless two-tier updates**: Daily updates (**even when dependencies are added or changed**) happen incrementally in-app with one tap and automatic rollback on failure; runtime upgrades install cleanly over the existing app while keeping all saves, cards, and model configs.
 - **Native feel & reliable keep-alive**: Tavern-themed splash screen and adaptive icon, automatic light/dark status bar, plus built-in foreground service keep-alive, wake lock, and crash auto-restart to resist Android 12+ background killing.
@@ -226,9 +241,9 @@ App name is **DSH Tavern Beta** with an independent package ID, so it can coexis
 | --- | --- | --- |
 | **Smoothness & performance** | ✅ **Native execution, silky smooth**, zero proot overhead, fast I/O, card opening & settlement, low heat | ✅ Termux native Node, zero proot overhead |
 | **Architecture** | ✅ Native Android Node.js, no Ubuntu container | ✅ Termux native Node (same runtime approach), no Ubuntu container |
-| **Size & startup** | ✅ ~444 MB (arm64 / x86_64); 5–6s cold start | ⚠️ Requires installing Termux and running a setup script manually |
+| **Size & startup** | ✅ ~539 MB (arm64, with dsh-agy-link); 5–6s cold start | ⚠️ Requires installing Termux and running a setup script manually |
 | **Offline ready** | ✅ Dependencies, pnpm, cache, and card stylesheets bundled; zero network needed on first boot | ❌ Requires network during installation to fetch dependencies |
-| **UI & keep-alive** | ✅ Dedicated fullscreen app, adaptive status bar, foreground keep-alive + crash auto-recovery | ❌ Terminal launch + external browser; prone to background killing |
+| **UI & keep-alive** | ✅ Dedicated fullscreen app, native session drawer, adaptive status bar, foreground keep-alive + crash auto-recovery | ❌ Terminal launch + external browser; prone to background killing |
 | **Updates** | ✅ One-tap in-app updates (including dependency changes + rollback), data preserved | ⚠️ Requires re-running scripts or manual CLI maintenance |
 | **Ease of use** | ✅ Zero config — install and play within seconds | ❌ Requires CLI familiarity and troubleshooting skills |
 
@@ -248,6 +263,22 @@ Always pulls the latest version from `main`; runs directly on Termux's `nodejs-l
 
 Requires [Node.js 24.9+](https://nodejs.org/) and pnpm. Bundles a standalone DSH instance installed to `~/.dsh-tavern` by default, completely isolated from any existing Desktop or global DSH installation.
 
+- **GitHub Direct (Recommended, real-time latest `main`)**
+
+Windows (PowerShell):
+
+```powershell
+$env:DSH_TAVERN_HOST='cli'; $tavernInstaller=[Text.Encoding]::UTF8.GetString((New-Object Net.WebClient).DownloadData('https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-main/install.ps1')); Invoke-Expression $tavernInstaller
+```
+
+macOS / Linux:
+
+```sh
+curl -fsSL 'https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-main/install.sh' -o /tmp/dsh-tavern-install.sh && DSH_TAVERN_HOST=cli sh /tmp/dsh-tavern-install.sh
+```
+
+- **CDN Mirror (if GitHub is unreachable)**
+
 Windows (PowerShell):
 
 ```powershell
@@ -260,7 +291,7 @@ macOS / Linux:
 curl -fsSL 'https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern@runtime-archive-main/install.sh' -o /tmp/dsh-tavern-install.sh && DSH_TAVERN_HOST=cli sh /tmp/dsh-tavern-install.sh
 ```
 
-After installation, run `dsh-tavern start` and open the displayed URL in your browser. To update, open **Settings → Tavern Launcher → Tavern Version & Updates**, click **Check for Updates**, then **Update Tavern** — the service restarts automatically when done and you can simply refresh the page. You can also run `dsh-tavern update` from the terminal.
+After installation, run `dsh-tavern start` and open the displayed URL in your browser. To update, open **Settings → Tavern Launcher → Tavern Version & Updates** (where you can also choose between Auto, GitHub direct only, and CDN mirror), click **Check for Updates**, then **Update Tavern** — the service restarts automatically when done and you can simply refresh the page. You can also run `dsh-tavern update` (or `dsh-tavern update --source github` to force GitHub direct) from the terminal.
 
 Use `dsh-tavern stop` / `status` to stop or inspect the service, `dsh-tavern --help` for all commands, and `dsh-tavern help install` for host options.
 
@@ -279,7 +310,7 @@ Open **Settings → Models** to enter your model provider and API key (any model
 
 Join us to share tips, character cards, or report issues:
 
-- **[Discord](https://discord.gg/hYAEjKnpra)**: Official DSH Tavern community server — everyone is welcome.
+- **[Discord](https://discord.gg/dshtavern)**: Official DSH Tavern community server — everyone is welcome.
 
 Other than Discord, this project has no official QQ groups, WeChat groups, or other chat groups.
 

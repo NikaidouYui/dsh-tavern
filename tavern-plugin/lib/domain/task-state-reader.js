@@ -4,11 +4,11 @@
 // The begin receipt replaces the snapshot's MVU header, so keep both recovery
 // state and the owner that selects the settlement engine.
 export const taskStateFields = Object.freeze([
-  'title', 'createdAt', 'lastOpenedAt', 'backgroundHistoryIds',
+  'title', 'createdAt', 'lastOpenedAt', 'backgroundHistoryIds', 'favorite',
   'id', 'sessionId', '_storageRevision', 'mode', 'backgroundConfigVersion', 'conversationFeaturesVersion', 'backgroundTasks',
   'regenInProgress', 'contextCompaction', 'settleStatus', 'ledgerTask', 'mvu.enabled', 'mvu.owner', 'mvu.openingInitialization',
-  'cardPath', 'cardName', 'requestMode', 'candidates', 'taskMailbox', 'candidateAgent', 'updatedAt',
-  ...['schemaVersion','branchId','revision','operations','participants','updatedAt'].map(key=>'timeline.'+key),
+  'cardPath', 'cardName', 'requestMode', 'candidates', 'regeneratedDshTurns', 'taskMailbox', 'candidateAgent', 'updatedAt',
+  ...['schemaVersion','branchId','revision','lastStoryChangeRevision','operations','participants','updatedAt'].map(key=>'timeline.'+key),
 ])
 const needsStory = chat => Object.values(chat?.timeline?.operations || {}).some(operation =>
   operation?.kind === 'body' && operation.status === 'foreground-completed')

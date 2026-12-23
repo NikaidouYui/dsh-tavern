@@ -48,10 +48,10 @@ html,body{margin:0;height:100%}
 
 const RUNNING_STATUS = { phase: 'running', host: 'cli', currentVersion: '3.3.0', currentCommit: 'c'.repeat(40), stage: '安装程序', cancellable: true }
 
-async function mountMobileSidebar(t, { drawer = 'position:fixed;inset:0;z-index:1300', status = RUNNING_STATUS, html = null } = {}) {
+async function mountMobileSidebar(t, { drawer = 'position:fixed;inset:0;z-index:1300', status = RUNNING_STATUS, html = null, width = 412 } = {}) {
   const browser = await chromium.launch({ headless: true })
   t.after(() => browser.close())
-  const context = await browser.newContext({ viewport: { width: 412, height: 906 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true })
+  const context = await browser.newContext({ viewport: { width, height: 906 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true })
   const page = await context.newPage()
   page.setDefaultTimeout(8000)
   const errors = []
@@ -100,7 +100,9 @@ async function mountMobileSidebar(t, { drawer = 'position:fixed;inset:0;z-index:
   return { page }
 }
 
-test('手机端整屏侧栏把「设置」与版本/更新按钮压到同一行，更新状态排在上方且两侧按钮均可点', async t => {
+// 底部原本把版本号、更新按钮和「设置」压成一行；上游加了「更新源」下拉后一行放不下，版本号被挤成 0 宽。
+// 现在守的是本意：更新按钮与「设置」同一行、版本号与更新源在它上面一行，版本号完整可见、各按钮可点。
+test('手机端整屏侧栏把「设置」与更新按钮放在同一行，版本号在上一行，更新状态排在最上方且两侧按钮均可点', async t => {
   const { page } = await mountMobileSidebar(t)
   assert.equal(await page.evaluate(() => matchMedia('(max-width: 1023px) and (pointer: coarse)').matches), true, '手机断点生效')
   await page.locator('.dsh-tavern-sidebar:not(.collapsed)').waitFor({ state: 'attached' })
@@ -124,7 +126,8 @@ test('手机端整屏侧栏把「设置」与版本/更新按钮压到同一行�
     return {
       pillTop: Math.round(pill.top), pillBottom: Math.round(pill.bottom), pillRight: Math.round(pill.right),
       rowTop: Math.round(updateRow.top), rowBottom: Math.round(updateRow.bottom),
-      identityLeft: Math.round(identity.left),
+      actionTop: Math.round(cancelBtn.top), actionBottom: Math.round(cancelBtn.bottom), actionLeft: Math.round(cancelBtn.left),
+      identityBottom: Math.round(identity.bottom), identityWidth: Math.round(identity.width),
       statusBottom: Math.round(status.bottom),
       paddingBottom: parseFloat(getComputedStyle(sidebar).paddingBottom),
       footBottomVar: parseFloat(document.documentElement.style.getPropertyValue('--dsh-tavern-host-foot-bottom') || '0'),
@@ -132,10 +135,11 @@ test('手机端整屏侧栏把「设置」与版本/更新按钮压到同一行�
       actionHit: hitAt((cancelBtn.left + cancelBtn.right) / 2, (cancelBtn.top + cancelBtn.bottom) / 2),
     }
   })
-  assert.ok(Math.abs(measured.rowBottom - measured.pillBottom) <= 2, '版本行底边与设置按钮底边对齐：' + JSON.stringify(measured))
-  assert.ok(Math.abs(measured.rowTop - measured.pillTop) <= 2, '版本行顶边与设置按钮顶边对齐（合并为同一行）：' + JSON.stringify(measured))
-  assert.ok(measured.identityLeft >= measured.pillRight + 6, '版本文字在设置按钮右侧且留有间距，互不遮挡：' + JSON.stringify(measured))
-  assert.ok(measured.statusBottom <= measured.rowTop, '更新进度提示排在单行底栏上方，不压到设置按钮：' + JSON.stringify(measured))
+  assert.ok(Math.abs(measured.rowBottom - measured.pillBottom) <= 2, '底栏底边与设置按钮底边对齐：' + JSON.stringify(measured))
+  assert.ok(Math.abs(measured.actionTop - measured.pillTop) <= 2 && Math.abs(measured.actionBottom - measured.pillBottom) <= 2, '更新按钮与设置按钮同一行：' + JSON.stringify(measured))
+  assert.ok(measured.actionLeft >= measured.pillRight + 6, '更新按钮在设置按钮右侧且留有间距：' + JSON.stringify(measured))
+  assert.ok(measured.identityWidth > 0 && measured.identityBottom <= measured.pillTop, '版本号在设置那一行的上面、不被挤没：' + JSON.stringify(measured))
+  assert.ok(measured.statusBottom <= measured.rowTop, '更新进度提示排在底栏上方，不压到设置按钮：' + JSON.stringify(measured))
   assert.equal(measured.paddingBottom, measured.footBottomVar, '底边只留设置按钮下方的安全距离：' + JSON.stringify(measured))
   assert.equal(measured.pillHit, 'settings', '宿主设置按钮仍然可点')
   assert.equal(measured.actionHit, 'update-button', '同行右侧的更新按钮可点击（不被宿主底栏容器拦住）')
@@ -160,7 +164,58 @@ test('手机端发现新构建时，目标构建写在版本行里，不再单�
   assert.notEqual(identity.compactDisplay, 'none', '手机上看缩短版：' + JSON.stringify(identity))
   assert.equal(identity.compactText, 'v3.3.0 · a390af1 → 6e511e9', '目标构建就在版本行里：' + JSON.stringify(identity))
   assert.equal(identity.shown, 'v3.3.0 · a390af1 → 6e511e9', '版本行只显示缩短版：' + JSON.stringify(identity))
-  assert.ok(identity.update <= 44, '更新块只剩与设置同行的一行，没有多出来的状态行：' + JSON.stringify(identity))
+  // 版本号 + 更新源一行（32px）、更新按钮 + 设置一行（32px），行距 12px，上沿留 6px。
+  assert.ok(identity.update <= 88, '更新块只有版本行和按钮行两行，没有多出来的状态行：' + JSON.stringify(identity))
+})
+
+test('窄屏 320/375/430：版本号、更新源、更新按钮与设置都完整可见，热区不小于 44px', async t => {
+  const statuses = [
+    { phase: 'idle', host: 'cli', currentVersion: '3.3.0', currentCommit: 'a390af1c0ffee5' },
+    { phase: 'update-available', host: 'cli', currentVersion: '3.3.0', currentCommit: 'a390af1c0ffee5', latestCommit: '6e511e9d4f00d' },
+    RUNNING_STATUS,
+  ]
+  for (const width of [320, 375, 430]) {
+    for (const status of statuses) {
+      const { page } = await mountMobileSidebar(t, { status, width })
+      await page.waitForFunction(() => document.querySelector('.dsh-tavern-update-identity')?.textContent?.includes('v3.3.0'))
+      await page.waitForFunction(() => document.documentElement.style.getPropertyValue('--dsh-tavern-host-settings-inset').trim() !== '')
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const m = await page.evaluate(() => {
+        const rect = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height } }
+        const overlap = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+        const identity = document.querySelector('.dsh-tavern-update-identity')
+        const select = document.querySelector('select.dsh-tavern-update-source')
+        const settings = rect(document.querySelector('.hLauncher'))
+        const css = getComputedStyle(select)
+        const ctx = document.createElement('canvas').getContext('2d')
+        ctx.font = css.fontSize + ' ' + css.fontFamily
+        // 热区：控件中线上下各 21px 处仍落在该控件上（即纵向至少 44px 可点）。
+        const hits = el => { const r = el.getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2; return [y - 21, y, y + 21].every(py => { const at = document.elementFromPoint(x, py); return at === el || el.contains(at) }) }
+        const controls = [select, ...document.querySelectorAll('.dsh-tavern-update-row .dsh-tavern-update-button')]
+        return {
+          identityWidth: rect(identity).width,
+          identityClipped: identity.scrollWidth > identity.clientWidth + 1,
+          identityOverSettings: overlap(rect(identity), settings),
+          selectTextFits: ctx.measureText(select.selectedOptions[0].text).width <= select.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight),
+          controls: controls.map(el => {
+            const r = rect(el)
+            return { name: el.tagName === 'SELECT' ? '更新源' : el.textContent.trim(), inView: r.left >= 0 && r.right <= innerWidth, overSettings: overlap(r, settings), hit: hits(el) }
+          }),
+          settingsHit: !!document.elementFromPoint(settings.left + 12, (settings.top + settings.bottom) / 2)?.closest('[data-slot="settings.launcher"]'),
+        }
+      })
+      const label = `${width}px ${status.phase}：` + JSON.stringify(m)
+      assert.ok(m.identityWidth > 40 && !m.identityClipped, '版本号完整可见：' + label)
+      assert.equal(m.identityOverSettings, false, '版本号不压在设置上：' + label)
+      assert.ok(m.selectTextFits, '更新源当前选项完整可见：' + label)
+      for (const control of m.controls) {
+        assert.ok(control.inView && !control.overSettings, `${control.name}在屏内且不压在设置上：` + label)
+        assert.ok(control.hit, `${control.name}纵向 44px 热区可点：` + label)
+      }
+      assert.ok(m.settingsHit, '设置按钮可点：' + label)
+      await page.context().close()
+    }
+  }
 })
 
 test('外壳比布局视口矮时底栏仍与设置按钮对齐为同一行，底部不留大块空白', async t => {
@@ -176,6 +231,7 @@ test('外壳比布局视口矮时底栏仍与设置按钮对齐为同一行，�
     const pill = document.querySelector('.hLauncher').getBoundingClientRect()
     const updateRow = document.querySelector('.dsh-tavern-update-row').getBoundingClientRect()
     const identity = document.querySelector('.dsh-tavern-update-identity').getBoundingClientRect()
+    const action = document.querySelector('.dsh-tavern-update-actions button:last-child').getBoundingClientRect()
     const own = sidebar.getBoundingClientRect()
     const foot = region.parentElement.getBoundingClientRect()
     return {
@@ -184,15 +240,17 @@ test('外壳比布局视口矮时底栏仍与设置按钮对齐为同一行，�
       footBottom: Math.round(foot.bottom),
       pillTop: Math.round(pill.top), pillBottom: Math.round(pill.bottom), pillRight: Math.round(pill.right),
       rowTop: Math.round(updateRow.top), rowBottom: Math.round(updateRow.bottom),
-      identityLeft: Math.round(identity.left),
+      actionTop: Math.round(action.top), actionLeft: Math.round(action.left),
+      identityWidth: Math.round(identity.width), identityBottom: Math.round(identity.bottom),
       pillHit: (() => { const el = document.elementFromPoint(pill.left + 12, (pill.top + pill.bottom) / 2); return el ? (el.closest('[data-slot="settings.launcher"]') ? 'settings' : el.className || el.tagName) : null })(),
     }
   })
   assert.ok(measured.ownBottom < measured.innerHeight, '外壳确实比布局视口矮：' + JSON.stringify(measured))
   assert.equal(measured.ownBottom, measured.footBottom, '固定侧栏跟着抽屉收在同一高度：' + JSON.stringify(measured))
-  assert.ok(Math.abs(measured.rowBottom - measured.pillBottom) <= 2, '版本行底边与设置按钮对齐：' + JSON.stringify(measured))
-  assert.ok(Math.abs(measured.rowTop - measured.pillTop) <= 2, '版本行与设置按钮合并成同一行：' + JSON.stringify(measured))
-  assert.ok(measured.identityLeft >= measured.pillRight + 6, '版本行横向避开设置按钮：' + JSON.stringify(measured))
+  assert.ok(Math.abs(measured.rowBottom - measured.pillBottom) <= 2, '底栏底边与设置按钮对齐：' + JSON.stringify(measured))
+  assert.ok(Math.abs(measured.actionTop - measured.pillTop) <= 2, '更新按钮与设置按钮同一行：' + JSON.stringify(measured))
+  assert.ok(measured.actionLeft >= measured.pillRight + 6, '更新按钮横向避开设置按钮：' + JSON.stringify(measured))
+  assert.ok(measured.identityWidth > 0 && measured.identityBottom <= measured.pillTop, '版本号在设置那一行上面：' + JSON.stringify(measured))
   assert.equal(measured.pillHit, 'settings', '宿主设置按钮仍然可点')
 })
 
@@ -310,7 +368,8 @@ html,body{margin:0;height:100%}
       buttonTop: Math.round(button.top), buttonBottom: Math.round(button.bottom),
       updateHeight: Math.round(update.height),
       rowTop: Math.round(updateRow.top), rowBottom: Math.round(updateRow.bottom),
-      identityLeft: Math.round(identity.left),
+      checkTop: Math.round(checkBtn.top), checkBottom: Math.round(checkBtn.bottom), checkLeft: Math.round(checkBtn.left),
+      identityWidth: Math.round(identity.width), identityBottom: Math.round(identity.bottom),
       settingsHit: hitAt(button.left + 12, (button.top + button.bottom) / 2),
       checkHit: hitAt((checkBtn.left + checkBtn.right) / 2, (checkBtn.top + checkBtn.bottom) / 2),
       scrollFadeDisplay: getComputedStyle(document.querySelector('.hHd-Xa_scrollFade')).display,
@@ -319,10 +378,11 @@ html,body{margin:0;height:100%}
 
   const measured = await measureSingleRow()
   assert.ok(measured.buttonLeft < 24, '设置按钮留在左下角：' + JSON.stringify(measured))
-  assert.ok(measured.updateHeight <= 44, '底部整个区域压缩成单行：' + JSON.stringify(measured))
-  assert.ok(Math.abs(measured.rowTop - measured.buttonTop) <= 2, '版本行顶边与设置按钮对齐：' + JSON.stringify(measured))
-  assert.ok(Math.abs(measured.rowBottom - measured.buttonBottom) <= 2, '版本行底边与设置按钮对齐：' + JSON.stringify(measured))
-  assert.ok(measured.identityLeft >= measured.buttonRight + 6, '版本文字排在设置按钮右侧不重叠：' + JSON.stringify(measured))
+  assert.ok(measured.updateHeight <= 88, '底部只有版本行和与设置同行的按钮行：' + JSON.stringify(measured))
+  assert.ok(Math.abs(measured.checkTop - measured.buttonTop) <= 2 && Math.abs(measured.checkBottom - measured.buttonBottom) <= 2, '「检查更新」与设置按钮同一行：' + JSON.stringify(measured))
+  assert.ok(Math.abs(measured.rowBottom - measured.buttonBottom) <= 2, '底栏底边与设置按钮对齐：' + JSON.stringify(measured))
+  assert.ok(measured.checkLeft >= measured.buttonRight + 6, '「检查更新」排在设置按钮右侧不重叠：' + JSON.stringify(measured))
+  assert.ok(measured.identityWidth > 0 && measured.identityBottom <= measured.buttonTop, '版本号在设置那一行上面：' + JSON.stringify(measured))
   assert.equal(measured.settingsHit, 'settings', '宿主设置按钮仍可点击')
   assert.equal(measured.checkHit, 'check-update', '同行右侧的「检查更新」按钮可点击')
   assert.equal(measured.scrollFadeDisplay, 'none', '隐藏宿主 _scrollFade 渐隐遮罩，避免悬空横切最后一条历史记录')
@@ -337,4 +397,114 @@ html,body{margin:0;height:100%}
   assert.equal(paperMeasured.settingsHit, 'settings', '纸感皮肤下设置按钮仍可点')
   assert.equal(paperMeasured.checkHit, 'check-update', '纸感皮肤下检查更新按钮仍可点')
   assert.equal(paperMeasured.scrollFadeDisplay, 'none', '纸感皮肤下同样隐藏宿主 _scrollFade 渐隐遮罩')
+
+  // 4) 本地 dsh-web-mobile 已停用底栏一键设置齿轮并移除隐藏账户菜单首项「设置」的规则：
+  //    注入真实的本地 dsh-web-mobile BASE_CSS，确认账户菜单首项「设置」正常可见、不依赖额外覆写。
+  const mobileClient = await readFile(new URL('../tavern-plugin/packages/dsh-web-mobile/lib/client.js', import.meta.url), 'utf8')
+  const mobileBaseCss = mobileClient.match(/(?:var|const|exports\.)\s*BASE_CSS\s*=\s*`([\s\S]*?)`;/)?.[1] || ''
+  assert.ok(mobileBaseCss.length > 0, '应能从本地 dsh-web-mobile 提取 BASE_CSS')
+  assert.equal(mobileClient.includes('createDrawerQuickSettingsTask'), false, '本地 dsh-web-mobile 已移除底栏一键设置齿轮')
+  assert.equal(mobileClient.includes('installTabletQuickSettings'), false, '本地 dsh-web-mobile 已移除平板一键设置齿轮')
+  await page.addStyleTag({ content: mobileBaseCss })
+  const quickSettingsCheck = await page.evaluate(() => {
+    const menu = document.createElement('div')
+    menu.setAttribute('role', 'menu')
+    menu.innerHTML = '<div role="presentation"><div><button type="button" role="menuitem">设置</button></div><div><button type="button" role="menuitem">登录</button></div></div>'
+    document.body.appendChild(menu)
+    const firstItem = menu.querySelector('[role="menuitem"]')
+    const visibleDisplay = getComputedStyle(firstItem).display
+
+    firstItem.hidden = true
+    const hiddenDisplay = getComputedStyle(firstItem).display
+    firstItem.hidden = false
+
+    menu.remove()
+    return { visibleDisplay, hiddenDisplay }
+  })
+  assert.notEqual(quickSettingsCheck.visibleDisplay, 'none', '账户菜单首项「设置」在移动端应默认可见')
+  assert.equal(quickSettingsCheck.hiddenDisplay, 'none', '带 hidden 属性的菜单项不被误显')
+})
+
+test('Android 全面屏 edge-to-edge 存在底部虚拟导航栏时，左下角设置与右下角更新按钮均抬升至导航栏上方且可点', async t => {
+  const { page } = await mountMobileSidebar(t, {
+    status: { phase: 'idle', host: 'cli', currentVersion: '3.7.0', currentCommit: 'fd2d4ca'.padEnd(40, '0') },
+  })
+  await page.locator('.dsh-tavern-sidebar:not(.collapsed)').waitFor({ state: 'attached' })
+  await page.waitForFunction(() => document.querySelector('.dsh-tavern-update-identity')?.textContent?.includes('v3.7.0'))
+  await page.waitForFunction(() => document.documentElement.style.getPropertyValue('--dsh-tavern-host-settings-inset').trim() !== '')
+
+  // 模拟 Android 原生桥异步注入底部三键虚拟导航栏安全区（48px）并派发 safe-area 事件。
+  await page.evaluate(() => {
+    document.documentElement.style.setProperty('--dsha-safe-area-inset-bottom', '48px')
+    window.dispatchEvent(new CustomEvent('dsh-tavern:safe-area', {
+      detail: { top: 32, right: 0, bottom: 48, left: 0, edgeToEdge: true },
+    }))
+  })
+  await page.waitForFunction(() => parseFloat(document.documentElement.style.getPropertyValue('--dsh-tavern-host-foot-bottom') || '0') >= 48)
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+
+  const measured48 = await page.evaluate(() => {
+    const col = document.querySelector('.host_sidebarCol')
+    const pill = document.querySelector('.hLauncher').getBoundingClientRect()
+    const updateRow = document.querySelector('.dsh-tavern-update-row').getBoundingClientRect()
+    const buttons = [...document.querySelectorAll('.dsh-tavern-update-row .dsh-tavern-update-button')].map(el => {
+      const r = el.getBoundingClientRect()
+      const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+      return {
+        text: el.textContent.trim(),
+        top: Math.round(r.top),
+        bottom: Math.round(r.bottom),
+        left: Math.round(r.left),
+        hit: Boolean(hit && (hit === el || el.contains(hit))),
+      }
+    })
+    const pillHitEl = document.elementFromPoint(pill.left + 12, (pill.top + pill.bottom) / 2)
+    return {
+      innerHeight: window.innerHeight,
+      colPadBottom: parseFloat(getComputedStyle(col).paddingBottom),
+      pillTop: Math.round(pill.top),
+      pillBottom: Math.round(pill.bottom),
+      pillRight: Math.round(pill.right),
+      rowBottom: Math.round(updateRow.bottom),
+      footBottomVar: parseFloat(document.documentElement.style.getPropertyValue('--dsh-tavern-host-foot-bottom') || '0'),
+      pillHit: Boolean(pillHitEl && pillHitEl.closest('[data-slot="settings.launcher"]')),
+      buttons,
+    }
+  })
+
+  assert.equal(measured48.colPadBottom, 48, '侧栏抽屉外列应按底部安全区留出 48px 内边距：' + JSON.stringify(measured48))
+  assert.ok(measured48.pillBottom <= measured48.innerHeight - 48, '左下角设置按钮必须完全位于 48px 虚拟导航栏上方：' + JSON.stringify(measured48))
+  assert.ok(measured48.rowBottom <= measured48.innerHeight - 48, '右下角更新底栏必须完全位于 48px 虚拟导航栏上方：' + JSON.stringify(measured48))
+  assert.ok(Math.abs(measured48.rowBottom - measured48.pillBottom) <= 2, '右下角更新底栏与左下角设置按钮底边对齐：' + JSON.stringify(measured48))
+  assert.equal(measured48.pillHit, true, '抬升后的左下角设置按钮仍可点击：' + JSON.stringify(measured48))
+  assert.ok(measured48.buttons.length >= 1, '应存在右下角更新/离线安装包按钮：' + JSON.stringify(measured48))
+  for (const btn of measured48.buttons) {
+    assert.ok(btn.bottom <= measured48.innerHeight - 48, `${btn.text} 必须位于虚拟导航栏上方：` + JSON.stringify(measured48))
+    assert.ok(Math.abs(btn.bottom - measured48.pillBottom) <= 2, `${btn.text} 与设置按钮同行：` + JSON.stringify(measured48))
+    assert.ok(btn.left >= measured48.pillRight + 6, `${btn.text} 横向避开设置按钮：` + JSON.stringify(measured48))
+    assert.equal(btn.hit, true, `${btn.text} 可正常点击：` + JSON.stringify(measured48))
+  }
+
+  // 再模拟切回全面屏手势条（24px）时，底栏同步回落，不残余旧的 48px 空白。
+  await page.evaluate(() => {
+    document.documentElement.style.setProperty('--dsha-safe-area-inset-bottom', '24px')
+    window.dispatchEvent(new CustomEvent('dsh-tavern:safe-area', {
+      detail: { top: 32, right: 0, bottom: 24, left: 0, edgeToEdge: true },
+    }))
+  })
+  await page.waitForFunction(() => {
+    const v = parseFloat(document.documentElement.style.getPropertyValue('--dsh-tavern-host-foot-bottom') || '0')
+    return v >= 24 && v < 48
+  })
+  const measured24 = await page.evaluate(() => {
+    const pill = document.querySelector('.hLauncher').getBoundingClientRect()
+    const updateRow = document.querySelector('.dsh-tavern-update-row').getBoundingClientRect()
+    return {
+      innerHeight: window.innerHeight,
+      pillBottom: Math.round(pill.bottom),
+      rowBottom: Math.round(updateRow.bottom),
+    }
+  })
+  assert.ok(measured24.pillBottom <= measured24.innerHeight - 24 && measured24.pillBottom > measured24.innerHeight - 48, '切到 24px 手势条后底栏回落至合适高度：' + JSON.stringify(measured24))
+  assert.ok(Math.abs(measured24.rowBottom - measured24.pillBottom) <= 2, '切到 24px 手势条后左右两侧仍同行对齐：' + JSON.stringify(measured24))
 })

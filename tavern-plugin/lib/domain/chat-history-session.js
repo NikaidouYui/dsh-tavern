@@ -3,6 +3,7 @@ import { createForegroundFrameBuilder } from './agent-input-frame.js'
 import { createForegroundFrameSessionAdapter } from './foreground-frame-session-adapter.js'
 import { foregroundFrameInputs } from './turn-orchestration.js'
 import { plainReplyProse } from './reply-prose.js'
+import { parseSillyTavernDate } from './chat-history-import.js'
 
 const clone = value => structuredClone(value)
 
@@ -15,14 +16,15 @@ function nativeMessages(messages) {
     if (previous?.role === row.role) {
       const text = previous.text + '\n\n' + row.text
       const sourceLines = previous.sourceLines.concat(row.sourceLine)
-      Object.assign(previous, row, { text, sourceLines })
+      // Only text and line numbers accumulate. Optional state flags belong to the last row.
+      result[result.length - 1] = { ...row, text, sourceLines }
     } else result.push({ ...row, sourceLines: [row.sourceLine] })
   }
   return result
 }
 
 /** Build replayable native events and compact checkpoints without running any Agent. */
-export async function buildImportedConversation(chat, parsed, { operationId, fileName = '', initialVariables, textOnly = false, framePlan, prepareFrame, now = Date.now() }) {
+export async function buildImportedConversation(chat, parsed, { operationId, fileName = '', initialVariables, fallback, textOnly = false, framePlan, prepareFrame, now = Date.now() }) {
   if (!prepareFrame && !framePlan?.text?.trim()) throw new Error('导入缺少原生正文任务指令')
   const frameBuilder = createForegroundFrameBuilder()
   const events = []
@@ -37,11 +39,14 @@ export async function buildImportedConversation(chat, parsed, { operationId, fil
   const beforeParticipants = clone(chat.timeline.participants)
   for (const [index, row] of nativeMessages(parsed.messages).entries()) {
     const messageId = `tavern-import:${operationId}:${row.sourceLine}`
-    const variables = textOnly ? initialVariables : row.variables || initialVariables
-    const message = { role: row.role, ...plainReplyProse(row.text), ts: Date.parse(row.timestamp) || now,
+    const variables = textOnly ? initialVariables : row.variables ?? initialVariables ?? fallback?.variables
+    const stateSource = textOnly ? undefined : row.variables ? row : fallback
+    const message = { role: row.role, ...plainReplyProse(row.text), ts: parseSillyTavernDate(row.timestamp) ?? now,
       native: true, name: row.name, swipeId: 0, swipes: [row.text],
       ...(variables === undefined ? {} : { variables: [clone(variables)] }),
-      importSource: { operationId, line: row.sourceLine, lines: row.sourceLines, swipe: row.sourceSwipe, stateSourceLine: textOnly ? null : row.stateSourceLine, stateInherited: textOnly || row.stateInherited } }
+      importSource: { operationId, line: row.sourceLine, lines: row.sourceLines, swipe: row.sourceSwipe,
+        stateSourceLine: stateSource?.stateSourceLine ?? null, stateInherited: textOnly || row.stateInherited,
+        ...(stateSource?.stateFromTruncatedHistory ? { stateFromTruncatedHistory: true } : {}) } }
     if (row.role === 'user') {
       if (!pendingUsers.length) roundStart = chat.messages.length
       pendingUsers.push(row.text)

@@ -8,15 +8,26 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
+import os from 'node:os'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, sep } from 'node:path'
 import { hostRequireCandidates } from './host-package-resolution.js'
+import { abortCurrentLogReads, currentLogReadHook, patchCurrentLogReads, shareCurrentLogRead } from './host-current-log-reads.js'
+import { registerMemoryTrimmer } from './memory-budget.js'
+import { createLinuxSessionPublisher, createWindowsSessionPublisher } from './session-upgrade-publication.js'
 
 export async function prepareExpandedPatch(runtime) {
   const marker = 'dsh-tavern/required-session-patch-v1'
   const require = createRequire(join(runtime, 'package.json'))
-  const originals = new Map()
+  const loadKoffi = async () => {
+    const persistenceRequire = createRequire(require.resolve('@deepseek-ai/dsh-session-persistence-jsonl'))
+    return (await import(pathToFileURL(persistenceRequire.resolve('koffi')).href)).default
+  }
+  const publishWithoutLink = process.platform === 'win32' ? createWindowsSessionPublisher(loadKoffi)
+    : process.platform === 'linux' ? createLinuxSessionPublisher(loadKoffi) : undefined
+  const originalHashes = new Map()
   const urls = new Map()
+  const compiledSources = new Map()
   const load = name => import(pathToFileURL(require.resolve(name)).href)
   // Tavern rollback preserves the original provider, so provider allowlists
   // cannot represent ownership. This experimental profile-wide fix permits
@@ -25,7 +36,7 @@ export async function prepareExpandedPatch(runtime) {
   async function source(name) {
     const path = require.resolve(name)
     const text = await readFile(path, 'utf8')
-    originals.set(path, text)
+    originalHashes.set(path, createHash('sha256').update(text).digest('hex'))
     return { path, text }
   }
   function once(text, before, after) {
@@ -34,8 +45,7 @@ export async function prepareExpandedPatch(runtime) {
   }
   const patchCacheDir = (() => {
     const home = process.env.DSH_TAVERN_CLI_HOME || process.env.DSH_HOME || ''
-    if (!home) return ''
-    const dir = join(home, '.cache', 'session-patch-modules')
+    const dir = home ? join(home, '.cache', 'session-patch-modules') : join(os.tmpdir(), 'dsh-tavern-session-patch-modules')
     try { mkdirSync(dir, { recursive: true }); return dir } catch { return '' }
   })()
   function moduleUrlFor(code, tag) {
@@ -71,6 +81,7 @@ export async function prepareExpandedPatch(runtime) {
     modified = modified.replaceAll('import.meta.url', JSON.stringify(pathToFileURL(path).href))
     const url = moduleUrlFor(modified, name)
     urls.set(name, url)
+    compiledSources.set(name, modified)
     return import(url)
   }
   function facade(name, selectedExports) {
@@ -78,14 +89,79 @@ export async function prepareExpandedPatch(runtime) {
     urls.set(name, moduleUrlFor(text, name + '-facade'))
   }
   const pkg = JSON.parse(await readFile(require.resolve('@deepseek-ai/dsh-session/package.json'), 'utf8'))
-  const { Session } = await load('@deepseek-ai/dsh-session')
-  const patchedSurface = await compile('@deepseek-ai/dsh-session/surface', text => once(text,
-    "if (event.type === 'assistant/message' && raw !== undefined) {",
-    `if (event.type === 'assistant/message' && raw !== undefined && !${own}) {`))
-  const surfacePrototype = Object.getPrototypeOf(Session.create('patch-prototype-probe').surface)
-  const surfaceDescriptors = Object.fromEntries(['validateNext', '_processDelta'].map(key => [key, Object.getOwnPropertyDescriptor(surfacePrototype, key)]))
+  function canResolve(name) {
+    try { require.resolve(name); return true } catch { return false }
+  }
+  const splitLayout = canResolve('@deepseek-ai/dsh-session-store')
+  let Session, createProbeSession, patchedSurface, patchedSurfacePrototype, patchedSession = null, patchedSessionStore = null
+  let probeCtx = null, probeSessionDataService = null
+  if (splitLayout) {
+    const nativeSession = await load('@deepseek-ai/dsh-session')
+    const nativeSessionStore = await load('@deepseek-ai/dsh-session-store')
+    const { ArraySessionData, ReadonlyArraySessionData, SessionDataService } = await load('@deepseek-ai/dsh-session-data')
+    Session = nativeSessionStore.Session
+    const { buildSessionHeader, checkSessionLog } = nativeSession
+    const needsSessionDataService = typeof SessionDataService === 'function' && (
+      ArraySessionData.length >= 2
+      || (Object.getPrototypeOf(ArraySessionData)?.length ?? 0) >= 2
+      || (typeof ReadonlyArraySessionData === 'function' && ReadonlyArraySessionData.length >= 2)
+      || typeof SessionDataService.prototype?.register === 'function'
+    )
+    if (needsSessionDataService) {
+      if (canResolve('@deepseek-ai/cordis')) {
+        const { Context } = await load('@deepseek-ai/cordis')
+        probeCtx = new Context()
+        probeSessionDataService = new SessionDataService(probeCtx)
+      } else {
+        probeSessionDataService = new SessionDataService({ effect: () => () => {}, on: () => () => {}, get: () => undefined, logger: console })
+      }
+    }
+    createProbeSession = (id, SessionClass = Session, header = undefined) => {
+      const log = checkSessionLog(id, header ?? buildSessionHeader(id, {}), undefined, undefined, 'snapshot')
+      return SessionClass.fromData(
+        probeSessionDataService ? new ArraySessionData(log, probeSessionDataService) : new ArraySessionData(log),
+        { mode: 'create' },
+      )
+    }
+    // 0.2.3-alpha.4+ splits @deepseek-ai/dsh-session (definitions/validators)
+    // from @deepseek-ai/dsh-session-store (Session, SessionStore, SurfaceManager, foldSurface).
+    patchedSession = await compile('@deepseek-ai/dsh-session', text => once(text,
+      'if (event.type === "assistant/message" && raw !== void 0) throw',
+      `if (event.type === "assistant/message" && raw !== void 0 && !${own}) throw`))
+    // Only the in-memory cloned vocabulary understands this required marker.
+    // Stock readers refuse the archive instead of treating the edit as a torn tail.
+    patchedSession.KNOWN_SESSION_EVENT_TYPES.add(marker)
+    // Preserve public class identities: only validation and vocabulary are replaced.
+    const sessionFacadeExports = ['adoptSessionEvent', 'snapshotSessionEvent', 'assertSourceEventReferences', 'checkSessionLog', 'KNOWN_SESSION_EVENT_TYPES']
+    if (Object.hasOwn(patchedSession, 'validateSurfaceMetadata')) sessionFacadeExports.push('validateSurfaceMetadata')
+    facade('@deepseek-ai/dsh-session', sessionFacadeExports)
+    patchedSessionStore = await compile('@deepseek-ai/dsh-session-store', text =>
+      Object.hasOwn(nativeSessionStore, 'SurfaceManager') ? text : text + '\nexport { SurfaceManager };')
+    facade('@deepseek-ai/dsh-session-store', ['foldSurface', 'validateSessionLog'])
+    patchedSurface = patchedSessionStore
+    patchedSurfacePrototype = patchedSessionStore.SurfaceManager?.prototype
+      || Object.getPrototypeOf(createProbeSession('patch-patched-surface-probe', patchedSessionStore.Session).surface)
+  } else {
+    ;({ Session } = await load('@deepseek-ai/dsh-session'))
+    createProbeSession = (id, SessionClass = Session, header = undefined) => header
+      ? SessionClass.create(id, undefined, header)
+      : SessionClass.create(id)
+    patchedSurface = await compile('@deepseek-ai/dsh-session/surface', text => once(text,
+      "if (event.type === 'assistant/message' && raw !== undefined) {",
+      `if (event.type === 'assistant/message' && raw !== undefined && !${own}) {`))
+    patchedSurfacePrototype = patchedSurface.SurfaceManager.prototype
+  }
+  const surfacePrototype = Object.getPrototypeOf(createProbeSession('patch-prototype-probe', Session).surface)
+  const surfaceKeys = splitLayout
+    ? ['validateNext', '_processDelta', 'prepareBatch']
+    : ['validateNext', '_processDelta']
+  const surfaceDescriptors = Object.fromEntries(surfaceKeys.map(key => [key, Object.getOwnPropertyDescriptor(surfacePrototype, key)]))
   // Append admission, coverage validation, and system-head protection stay native.
-  for (const key of Object.keys(surfaceDescriptors)) Object.defineProperty(surfacePrototype, key, Object.getOwnPropertyDescriptor(patchedSurface.SurfaceManager.prototype, key))
+  for (const key of surfaceKeys) {
+    const descriptor = Object.getOwnPropertyDescriptor(patchedSurfacePrototype, key)
+    assert.ok(descriptor, 'SurfaceManager 补丁目标方法缺失：' + key)
+    Object.defineProperty(surfacePrototype, key, descriptor)
+  }
   const originalAppend = Session.prototype.append
   const markedSessions = new WeakSet()
   Session.prototype.append = function (type, data, ...args) {
@@ -99,21 +175,27 @@ export async function prepareExpandedPatch(runtime) {
   }
   const restoreSurface = () => {
     Session.prototype.append = originalAppend
-    Object.defineProperties(surfacePrototype, surfaceDescriptors)
+    for (const [key, descriptor] of Object.entries(surfaceDescriptors)) {
+      if (descriptor) Object.defineProperty(surfacePrototype, key, descriptor)
+      else delete surfacePrototype[key]
+    }
+    void probeCtx?.fiber?.dispose?.()?.catch?.(() => {})
   }
   try {
-    // Stored-event adoption has another bundled copy of the local validator.
-    // Cloned storage modules use this copy; the already-live Session service
-    // keeps its original identity and the prototype patch above.
-    const patchedSession = await compile('@deepseek-ai/dsh-session', text => once(text,
-      'if (event.type === "assistant/message" && raw !== void 0) throw',
-      `if (event.type === "assistant/message" && raw !== void 0 && !${own}) throw`))
-    // Only the in-memory cloned vocabulary understands this required marker.
-    // Stock readers refuse the archive instead of treating the edit as a torn tail.
-    patchedSession.KNOWN_SESSION_EVENT_TYPES.add(marker)
-    // Preserve public class identities: service owners and error consumers
-    // imported those classes before this patch. Only validation is replaced.
-    facade('@deepseek-ai/dsh-session', ['adoptSessionEvent', 'snapshotSessionEvent', 'foldSurface', 'KNOWN_SESSION_EVENT_TYPES'])
+    if (!splitLayout) {
+      // Stored-event adoption has another bundled copy of the local validator.
+      // Cloned storage modules use this copy; the already-live Session service
+      // keeps its original identity and the prototype patch above.
+      patchedSession = await compile('@deepseek-ai/dsh-session', text => once(text,
+        'if (event.type === "assistant/message" && raw !== void 0) throw',
+        `if (event.type === "assistant/message" && raw !== void 0 && !${own}) throw`))
+      // Only the in-memory cloned vocabulary understands this required marker.
+      // Stock readers refuse the archive instead of treating the edit as a torn tail.
+      patchedSession.KNOWN_SESSION_EVENT_TYPES.add(marker)
+      // Preserve public class identities: service owners and error consumers
+      // imported those classes before this patch. Only validation is replaced.
+      facade('@deepseek-ai/dsh-session', ['adoptSessionEvent', 'snapshotSessionEvent', 'foldSurface', 'KNOWN_SESSION_EVENT_TYPES'])
+    }
     const patchedPersistence = await compile('@deepseek-ai/dsh-session-persistence', text =>
       `import * as NativeErrors from ${JSON.stringify(pathToFileURL(require.resolve('@deepseek-ai/dsh-session-persistence')).href)};\n` +
       text.replace(/\bnew (Session\w+Error)\(/g, 'new NativeErrors.$1(').replace(/\binstanceof (Session\w+Error)\b/g, 'instanceof NativeErrors.$1'))
@@ -129,12 +211,17 @@ export async function prepareExpandedPatch(runtime) {
     // exports JsonlSessionPersistence directly. Export it only when absent.
     const nativeJsonl = await load('@deepseek-ai/dsh-session-persistence-jsonl')
     const { JsonlSessionPersistence: PatchedPersistence } = await compile('@deepseek-ai/dsh-session-persistence-jsonl',
-      text => Object.hasOwn(nativeJsonl, 'JsonlSessionPersistence') ? text : text + '\nexport { JsonlSessionPersistence };')
+      text => patchCurrentLogReads(Object.hasOwn(nativeJsonl, 'JsonlSessionPersistence') ? text : text + '\nexport { JsonlSessionPersistence };'))
     // Guard #74: Windows create/rename path does `await import("koffi")`. If the
-    // bare specifier survived into the data: module, new chats fail immediately.
+    // bare specifier survived into the rewritten module, new chats fail immediately.
     {
-      const encoded = urls.get('@deepseek-ai/dsh-session-persistence-jsonl')
-      const decoded = Buffer.from(String(encoded).slice(String(encoded).indexOf(',') + 1), 'base64').toString('utf8')
+      const decoded = compiledSources.get('@deepseek-ai/dsh-session-persistence-jsonl')
+        ?? (() => {
+          const encoded = urls.get('@deepseek-ai/dsh-session-persistence-jsonl')
+          return String(encoded).startsWith('file:')
+            ? readFileSync(fileURLToPath(encoded), 'utf8')
+            : Buffer.from(String(encoded).slice(String(encoded).indexOf(',') + 1), 'base64').toString('utf8')
+        })()
       assert.doesNotMatch(decoded, /\bimport\s*\(\s*["']koffi["']\s*\)/)
       if (decoded.includes('koffi')) assert.match(decoded, /\bimport\s*\(\s*"file:[^"]*koffi[^"]*"\s*\)/)
     }
@@ -144,18 +231,21 @@ export async function prepareExpandedPatch(runtime) {
       `import { SessionQueryError as NativeQueryError } from ${JSON.stringify(pathToFileURL(require.resolve('@deepseek-ai/dsh-session-query')).href)};\n` +
       text.replace(/\bnew SessionQueryError\(/g, 'new NativeQueryError(').replace(/\binstanceof SessionQueryError\b/g, 'instanceof NativeQueryError') +
       (extraQueryExports.length ? `\nexport { ${extraQueryExports.join(', ')} };` : ''))
-    const { text: originalClient } = await source('@deepseek-ai/dsh-api-session-controller/client')
+    const patchedSessionData = canResolve('@deepseek-ai/dsh-session-data-persisted')
+      ? await compile('@deepseek-ai/dsh-session-data-persisted')
+      : null
+    const { path: clientPath, text: originalClient } = await source('@deepseek-ai/dsh-api-session-controller/client')
     // DSH 0.2.2-rc.2 minifies the browser bundle and uses template literals.
     const clientAnchor = /\bif\s*\(event\.type\s*===\s*(?:"assistant\/message"|`assistant\/message`)\s*&&\s*raw\s*!==\s*void 0(?=\)\s*throw\b)/g
     assert.equal(originalClient.match(clientAnchor)?.length ?? 0, 1, '浏览器会话补丁锚点已变化：assistant/message 的 sourceEventSeqs 校验')
-    const clientSource = originalClient.replace(clientAnchor, match => `${match} && !${own}`)
+    const readClientSource = () => readFileSync(clientPath, 'utf8').replace(clientAnchor, match => `${match} && !${own}`)
+    urls.clear()
+    compiledSources.clear()
     const undoPersistence = []
-    // Prove the relaxation end to end before any live instance is touched: an
-    // in-memory session replaces an assistant reply while citing it, and the
-    // patched stored-event validator accepts the result.
-    function selfTest() {
-      const id = 'dsh-tavern-patch-self-test'
-      const probe = Session.create(id, undefined, { id, version: 4, createdAt: 0, isSeeded: false, delegationDepth: 0 })
+    const patchedSessionDataInstances = new WeakSet()
+    const sessionDataPatchToken = Symbol('dsh-tavern.patched-session-data')
+    function runProbeSession(id) {
+      const probe = createProbeSession(id, Session, { id, version: 4, createdAt: 0, isSeeded: false, delegationDepth: 0 })
       const reply = text => ({ turn: 1, step: 1, stream: [], message: { id: 'probe-' + text, role: 'assistant', content: [{ type: 'text', text }], source: { kind: 'model', provider: 'dsh-tavern', model: 'reply-projection' } } })
       probe.append('turn/start', { turn: 1 })
       probe.append('step/start', { turn: 1, step: 1 })
@@ -166,11 +256,83 @@ export async function prepareExpandedPatch(runtime) {
       probe.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
       const text = probe.deriveMessages().at(-1)?.content?.find(part => part.type === 'text')?.text
       assert.equal(text, 'edited', '会话补丁自检失败：替换后的回复没有生效')
+      return { id, probe }
+    }
+    let persistedSelfTestError = null
+    if (patchedSessionData) {
+      try {
+        const proto = patchedSessionData.PersistedSessionDataService?.prototype
+        assert.equal(typeof proto?.openRead, 'function', 'PersistedSessionDataService.prototype.openRead 缺失')
+        assert.equal(typeof proto?.openWrite, 'function', 'PersistedSessionDataService.prototype.openWrite 缺失')
+        const probeId = 'dsh-tavern-patch-self-test-persisted'
+        const { probe } = runProbeSession(probeId)
+        const events = structuredClone(probe.snapshotEvents())
+        const header = structuredClone(probe.header)
+        const mockPersistence = {
+          async open(id) {
+            assert.equal(id, probeId)
+            return {
+              header: structuredClone(header),
+              inheritedEventCount: 0,
+              async read() { return { events: structuredClone(events), eventState: 'detached' } },
+              async append() {},
+              async close() {},
+            }
+          },
+        }
+        let persistedProbeCtx = null
+        let probeServiceCtx
+        if (canResolve('@deepseek-ai/cordis')) {
+          const { Context } = await load('@deepseek-ai/cordis')
+          persistedProbeCtx = new Context()
+          persistedProbeCtx.provide('sessionPersistence', mockPersistence)
+          probeServiceCtx = persistedProbeCtx
+        } else {
+          probeServiceCtx = { get: name => (name === 'sessionPersistence' ? mockPersistence : undefined), effect: () => () => {}, on: () => () => {}, logger: console }
+        }
+        try {
+          const service = new patchedSessionData.PersistedSessionDataService(probeServiceCtx)
+          const readData = await proto.openRead.call(service, probeId)
+          assert.equal(readData.header.id, probeId, 'PersistedSessionDataService.prototype.openRead 返回会话不匹配')
+          assert.equal(readData.snapshotEvents().length, events.length, 'PersistedSessionDataService.prototype.openRead 丢失事件')
+          if (probeSessionDataService) {
+            assert.equal(readData.service, service, 'ReadonlyPersistedSessionData.#service 私有域未保留')
+            assert.ok(readData.getStates(), 'ReadonlyPersistedSessionData.getStates 不可用')
+          }
+          await readData.close?.()
+          const writeData = await proto.openWrite.call(service, probeId)
+          assert.equal(writeData.writable, true, 'PersistedSessionDataService.prototype.openWrite 未返回可写数据')
+          assert.equal(writeData.snapshotEvents().length, events.length, 'PersistedSessionDataService.prototype.openWrite 丢失事件')
+          if (probeSessionDataService) {
+            assert.equal(writeData.service, service, 'PersistedSessionData.#service 私有域未保留')
+          }
+          await writeData.close?.()
+        } finally {
+          await persistedProbeCtx?.fiber?.dispose?.()
+        }
+      } catch (error) {
+        persistedSelfTestError = error
+      }
+    }
+    // Prove the relaxation end to end before any live instance is touched: an
+    // in-memory session replaces an assistant reply while citing it, and the
+    // patched stored-event validator accepts the result.
+    function selfTest() {
+      const { id, probe } = runProbeSession('dsh-tavern-patch-self-test')
       patchedPersistence.validateStoredEvents({ id }, structuredClone(probe.snapshotEvents()))
+      if (patchedSessionStore) {
+        patchedSessionStore.validateSessionLog(probe.header, structuredClone(probe.snapshotEvents()), 0, 'detached')
+      }
+      if (patchedSessionData) {
+        const proto = patchedSessionData.PersistedSessionDataService?.prototype
+        assert.equal(typeof proto?.openRead, 'function', 'PersistedSessionDataService.prototype.openRead 缺失')
+        assert.equal(typeof proto?.openWrite, 'function', 'PersistedSessionDataService.prototype.openWrite 缺失')
+        if (persistedSelfTestError) throw persistedSelfTestError
+      }
     }
     return {
-      catalog, patchedSurface, clientSource, marker, selfTest,
-      migration: { ...catalogs, historicalChildCatalogSource: migration.historicalChildCatalogSource },
+      catalog, patchedSurface, patchedSession, get clientSource() { return readClientSource() }, marker, selfTest,
+      migration: { ...catalogs, historicalChildCatalogSource: migration.historicalChildCatalogSource, publishWithoutLink },
       patchQuery(instance) {
         assert.equal(instance._observations.cache.size, 0, 'Install before querying Session history')
         for (const [target, prototype] of [
@@ -196,18 +358,31 @@ export async function prepareExpandedPatch(runtime) {
         assert.equal(instance.tracker.writers.size, 0, 'Install before acquiring Session writers')
         const keys = Reflect.ownKeys(PatchedPersistence.prototype).filter(key => key !== 'constructor')
         const descriptors = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(instance, key)]))
+        descriptors.set(currentLogReadHook, Object.getOwnPropertyDescriptor(instance, currentLogReadHook))
         const format = instance.generationFormat
         for (const key of keys) Object.defineProperty(instance, key, Object.getOwnPropertyDescriptor(PatchedPersistence.prototype, key))
+        Object.defineProperty(instance, currentLogReadHook, {
+          configurable: true,
+          value(version, id, path, revision, signal, read) {
+            return shareCurrentLogRead(this, version, id, path, revision, signal, read)
+          }
+        })
         const rawReadGenerationHeader = instance.readGenerationHeader
         if (typeof rawReadGenerationHeader === 'function') {
+          const HEADER_CACHE_MAX = 256
           const headerHome = process.env.DSH_TAVERN_CLI_HOME || process.env.DSH_HOME || ''
           const headerCacheFile = headerHome ? join(headerHome, '.cache', 'session-header-cache-v1.json') : ''
           const headerCache = new Map()
+          const setHeaderCache = (k, v) => {
+            headerCache.delete(k)
+            headerCache.set(k, v)
+            while (headerCache.size > HEADER_CACHE_MAX) headerCache.delete(headerCache.keys().next().value)
+          }
           if (headerCacheFile) {
             try {
               const parsed = JSON.parse(readFileSync(headerCacheFile, 'utf8'))
               if (parsed && parsed.v === 1 && parsed.entries && typeof parsed.entries === 'object') {
-                for (const [k, v] of Object.entries(parsed.entries)) headerCache.set(k, v)
+                for (const [k, v] of Object.entries(parsed.entries)) setHeaderCache(k, v)
               }
             } catch {}
           }
@@ -249,11 +424,12 @@ export async function prepareExpandedPatch(runtime) {
                 const cached = headerCache.get(sourcePath)
                 if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs
                   && (!expectedId || cached.metadata?.header?.id === expectedId)) {
+                  setHeaderCache(sourcePath, cached)
                   return structuredClone(cached.metadata)
                 }
                 const metadata = await rawReadGenerationHeader.call(this, selected, expectedId, signal)
                 if (metadata && metadata.header && typeof metadata.header.id === 'string') {
-                  headerCache.set(sourcePath, { size: info.size, mtimeMs: info.mtimeMs, metadata: structuredClone(metadata) })
+                  setHeaderCache(sourcePath, { size: info.size, mtimeMs: info.mtimeMs, metadata: structuredClone(metadata) })
                   scheduleFlush()
                 }
                 return metadata
@@ -264,10 +440,16 @@ export async function prepareExpandedPatch(runtime) {
             }
             return rawReadGenerationHeader.call(this, selected, expectedId, signal)
           }
-          undoPersistence.push(() => { flushDisposed = true; if (flushTimer) { clearTimeout(flushTimer); flushTimer = null } })
+          const untrimHeader = registerMemoryTrimmer('host-session-header-cache', () => {
+            headerCache.clear()
+          })
+          undoPersistence.push(() => { untrimHeader(); flushDisposed = true; if (flushTimer) { clearTimeout(flushTimer); flushTimer = null } })
         }
         const rawListGenerations = instance.listGenerations
-        if (typeof rawListGenerations === 'function' && typeof instance.listProjectDirs === 'function') {
+        if (typeof rawListGenerations === 'function' && typeof instance.mapSessionDirectories === 'function') {
+          if (!descriptors.has('listGenerations')) {
+            descriptors.set('listGenerations', Object.getOwnPropertyDescriptor(instance, 'listGenerations'))
+          }
           const genHome = process.env.DSH_TAVERN_CLI_HOME || process.env.DSH_HOME || ''
           const genCacheFile = genHome ? join(genHome, '.cache', 'session-generations-cache-v1.json') : ''
           let genCache = null
@@ -309,16 +491,14 @@ export async function prepareExpandedPatch(runtime) {
             genFlushTimer.unref?.()
           }
           const computeProjectStamp = async (signal) => {
-            const projects = await instance.listProjectDirs(signal)
-            const parts = await Promise.all(projects.map(async dir => {
-              try {
-                const info = await stat(dir)
-                return `${dir}:${info.mtimeMs}`
-              } catch {
-                return `${dir}:0`
-              }
-            }))
-            return parts.sort().join('|')
+            // The host selects generation names in each session directory.
+            // Publishing or removing one leaves the project directory untouched.
+            const parts = await instance.mapSessionDirectories(async dir => {
+              signal?.throwIfAborted()
+              const info = await stat(dir, { bigint: true })
+              return [dir, `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}`]
+            }, signal)
+            return 'directories-v2:' + JSON.stringify(parts.sort(([a], [b]) => a.localeCompare(b)))
           }
           instance.listGenerations = async function cachedListGenerations(signal) {
             if (genCacheFile) {
@@ -349,7 +529,11 @@ export async function prepareExpandedPatch(runtime) {
             }
             return rawListGenerations.call(this, signal)
           }
-          undoPersistence.push(() => { genDisposed = true; if (genFlushTimer) { clearTimeout(genFlushTimer); genFlushTimer = null } })
+          const untrimGen = registerMemoryTrimmer('host-session-gen-cache', () => {
+            genCache = null
+            genCheckedAt = 0
+          })
+          undoPersistence.push(() => { untrimGen(); genDisposed = true; if (genFlushTimer) { clearTimeout(genFlushTimer); genFlushTimer = null } })
         }
         instance.generationFormat = {
           ...format,
@@ -359,7 +543,12 @@ export async function prepareExpandedPatch(runtime) {
           encodeEvent: event => catalog.encodeCurrentEvent(event),
         }
         instance.coldLogMemo.clear()
+        const untrimColdLog = registerMemoryTrimmer('host-session-cold-log-memo', () => {
+          instance.coldLogMemo?.clear?.()
+        })
         undoPersistence.push(() => {
+          untrimColdLog()
+          abortCurrentLogReads(instance)
           for (const [key, descriptor] of descriptors) {
             if (descriptor) Object.defineProperty(instance, key, descriptor)
             else delete instance[key]
@@ -368,16 +557,41 @@ export async function prepareExpandedPatch(runtime) {
           instance.coldLogMemo.clear()
         })
       },
+      patchSessionData(instance) {
+        const target = instance?.[Symbol.for('cordis.original')] || instance
+        if (!patchedSessionData || !target || typeof target !== 'object') return false
+        if (patchedSessionDataInstances.has(target) || target[sessionDataPatchToken] === sessionDataPatchToken) return false
+        const prototype = patchedSessionData.PersistedSessionDataService?.prototype
+        if (!prototype) return false
+        const keys = ['createData', 'openWrite', 'openRead'].filter(key => typeof prototype[key] === 'function')
+        if (!keys.length || keys.some(key => typeof target[key] !== 'function')) return false
+        const descriptors = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(target, key)]))
+        const tokenDescriptor = Object.getOwnPropertyDescriptor(target, sessionDataPatchToken)
+        for (const key of keys) Object.defineProperty(target, key, Object.getOwnPropertyDescriptor(prototype, key))
+        Object.defineProperty(target, sessionDataPatchToken, { value: sessionDataPatchToken, configurable: true })
+        patchedSessionDataInstances.add(target)
+        undoPersistence.push(() => {
+          patchedSessionDataInstances.delete(target)
+          if (tokenDescriptor) Object.defineProperty(target, sessionDataPatchToken, tokenDescriptor)
+          else delete target[sessionDataPatchToken]
+          for (const [key, descriptor] of descriptors) {
+            if (descriptor) Object.defineProperty(target, key, descriptor)
+            else delete target[key]
+          }
+        })
+        return true
+      },
       async verifyFilesUnchanged() {
         const hashes = []
-        for (const [path, text] of originals) {
-          assert.equal(await readFile(path, 'utf8'), text)
-          hashes.push({ packageFile: path.split('/node_modules/').at(-1), sha256: createHash('sha256').update(text).digest('hex') })
+        for (const [path, sha256] of originalHashes) {
+          const current = createHash('sha256').update(await readFile(path, 'utf8')).digest('hex')
+          assert.equal(current, sha256)
+          hashes.push({ packageFile: path.split('/node_modules/').at(-1), sha256 })
         }
         return hashes
       },
       dispose() {
-        for (const undo of undoPersistence.reverse()) undo()
+        for (const undo of undoPersistence.splice(0).reverse()) undo()
         restoreSurface()
       },
     }
@@ -431,6 +645,7 @@ function runtimeRoot(sessionFile) {
 }
 
 const MAX_SESSION_PATCH_PAGES = 256
+const HEADLESS_PAGE = Symbol('dsh-tavern-headless-page')
 
 function rememberPage(map, page, value) {
   map.delete(page)
@@ -448,14 +663,19 @@ function createHandle(fields) {
     serverReady: fields.status === 'ready',
     hostVersion: fields.hostVersion || '',
     reason: fields.reason || '',
-    clientSource: fields.clientSource || '',
+    get clientSource() {
+      return typeof fields.readClientSource === 'function' ? fields.readClientSource() : (fields.clientSource || '')
+    },
     runForPage(page, run) {
       const valid = typeof page === 'string' && /^[0-9a-f]{32}$/.test(page)
       return pageContext.run(valid ? page : null, run)
     },
+    runHeadless(run) {
+      return pageContext.run(HEADLESS_PAGE, run)
+    },
     confirmClient(report = {}) {
       const page = pageContext.getStore()
-      if (!this.serverReady || !page) return
+      if (!this.serverReady || !page || page === HEADLESS_PAGE) return
       if (report.protocol === SESSION_PATCH_PROTOCOL && report.installed === true) {
         failedPages.delete(page)
         rememberPage(readyPages, page, true)
@@ -468,6 +688,7 @@ function createHandle(fields) {
     replacementAllowed() {
       const page = pageContext.getStore()
       if (!this.serverReady) return false
+      if (page === HEADLESS_PAGE) return true
       // Host-owned jobs such as automatic polishing have no request context.
       // Keep their existing requirement that at least one page is ready.
       if (page === undefined) return readyPages.size > 0
@@ -478,6 +699,9 @@ function createHandle(fields) {
     blockReason() {
       if (this.serverReady) return failedPages.get(pageContext.getStore()) || '页面尚未完成会话补丁握手，请刷新后再试'
       return this.reason || '会话补丁未就绪'
+    },
+    attachSessionData() {
+      return false
     },
     view() {
       const clientReady = Boolean(pageContext.getStore()) && this.replacementAllowed()
@@ -495,7 +719,7 @@ function createHandle(fields) {
   return handle
 }
 
-export async function installHostSessionPatch({ hostRequire, persistence, query } = {}) {
+export async function installHostSessionPatch({ hostRequire, persistence, query, sessionData } = {}) {
   let require
   try { require = hostRequire || await defaultHostRequire(persistence) }
   catch (error) {
@@ -515,7 +739,14 @@ export async function installHostSessionPatch({ hostRequire, persistence, query 
   if (persistence?.[INSTALLED]) {
     const installed = persistence[INSTALLED]
     if (!installed.loadSessionCatalog) installed.loadSessionCatalog = loadSessionCatalog
+    if (sessionData) installed.attachSessionData?.(sessionData)
     return installed
+  }
+  const persistenceName = String(persistence?.constructor?.name || '')
+  if (/sqlite/i.test(persistenceName) || (persistence && typeof persistence.db === 'object' && persistence.db !== null && !persistence.generationFormat)) {
+    const reason = '当前宿主使用了实验性 SQLite 会话存储，酒馆正文编辑/回退补丁暂仅支持 JSONL 存储；请切换回 JSONL 会话存储后重试。'
+    console.warn(`dsh-tavern: ${reason}`)
+    return finish({ status: 'failed', hostVersion, reason })
   }
   if (!persistence?.tracker?.openHandles || !persistence?.tracker?.writers) {
     return finish({ status: 'failed', hostVersion, reason: '宿主没有 JSONL 会话存储，不能安装补丁' })
@@ -535,14 +766,21 @@ export async function installHostSessionPatch({ hostRequire, persistence, query 
     patch.selfTest()
     patch.patchPersistence(persistence)
     patch.patchQuery(query)
+    if (sessionData) patch.patchSessionData(sessionData)
   } catch (error) {
     try { patch?.dispose() } catch { /* The installer already restored what it changed. */ }
     return finish({ status: 'failed', hostVersion, reason: '会话补丁安装失败：' + (error.message || error) })
   }
-  const handle = finish({ status: 'ready', hostVersion, clientSource: patch.clientSource })
+  let disposed = false
+  const handle = finish({ status: 'ready', hostVersion, readClientSource: () => patch.clientSource })
   handle.loadSessionCatalog = async () => patch.catalog
   handle.loadSessionMigration = async () => patch.migration
-  handle.dispose = () => patch.dispose()
+  handle.attachSessionData = instance => (disposed || !instance ? false : patch.patchSessionData(instance))
+  handle.dispose = () => {
+    if (disposed) return
+    disposed = true
+    patch.dispose()
+  }
   Object.defineProperty(persistence, INSTALLED, { value: handle })
   return handle
 }

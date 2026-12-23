@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from './fixtures/client-vm.mjs'
 
-const source = await readFile(new URL('../tavern-plugin/lib/client.js', import.meta.url), 'utf8')
+const source = await readFile(new URL('../tavern-plugin/src/client/features/plugin-extensions.js', import.meta.url), 'utf8')
 const start = source.indexOf('function createTavernUiExtensions()')
 const factory = source.slice(start, source.indexOf('const tavernUiExtensions = createTavernUiExtensions()', start))
 
@@ -14,7 +14,7 @@ function load(extra = {}) {
     calls, holds,
     React: { createElement: (type, props, ...children) => ({ type, props, children }) },
     tavernPluginBoundary: () => 'Boundary', tavernPluginAllowed: () => true, tavernErrorHub: { report() {} },
-    Slider: 'Slider', Segmented: 'Segmented', Switch: 'Switch', SearchBox: 'SearchBox', Icon: 'Icon', Spinner: 'Spinner', EmptyState: 'EmptyState',
+    Slider: 'Slider', Segmented: 'Segmented', Switch: 'Switch', SearchBox: 'SearchBox', Icon: 'Icon', Spinner: 'Spinner', EmptyState: 'EmptyState', DecisionModelField: 'DecisionModelField',
     voiceChannel: { hold() { const token = {}; holds.push(token); return () => holds.splice(holds.indexOf(token), 1) } },
     tavernReading: new Proxy({}, { get: (_, name) => (...args) => { calls.push([name, ...args]); return name === 'units' ? Promise.resolve([]) : true } }),
     ...extra
@@ -31,8 +31,8 @@ function plugin(ui, name = 'dsh-tavern-audiobook') {
 
 test('apiVersion 9：插件拿到酒馆自己的控件', () => {
   const { ui } = load()
-  assert.equal(ui.service.apiVersion, 11)
-  assert.deepEqual(Object.keys(ui.service.components), ['Slider', 'Segmented', 'Switch', 'SearchBox', 'Icon', 'Spinner', 'EmptyState'])
+  assert.equal(ui.service.apiVersion, 13)
+  assert.deepEqual(Object.keys(ui.service.components), ['Slider', 'Segmented', 'Switch', 'SearchBox', 'Icon', 'Spinner', 'EmptyState', 'DecisionModelField'])
   assert.equal(ui.service.components.Slider, 'Slider')
 })
 

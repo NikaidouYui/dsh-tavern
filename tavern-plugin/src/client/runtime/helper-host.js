@@ -226,43 +226,21 @@
             });
         }
 
-		function installTavernTrustedHostFacade(host, frameWindow, priority, names) {
+		function installTavernTrustedHostFacade(host, frameWindow, priority, names, options) {
 			// A visible mount root supports legacy host detection and panel mounting.
 			// Never fake send_textarea: scripts must reach the real composer.
-			let chatRoot = host.document && host.document.getElementById('chat');
-			if (!chatRoot && host.document && host.document.createElement) {
-				chatRoot = host.document.createElement('div');
-				chatRoot.id = 'chat';
-                // This compatibility mount is not another chat viewport. Legacy
-                // panel padding must not add a second, page-level scroll range.
-                if (chatRoot.style) chatRoot.style.setProperty('display', 'contents', 'important');
-                // display:contents has no box, but scripts measure #chat as the reading
-                // pane (clip windows, "is my slot visible"). A 0x0 rect hides them.
-                chatRoot.getBoundingClientRect = function () {
-                    const pane = host.document.querySelector('[data-conversation-scroll]');
-                    return (pane || host.document.documentElement).getBoundingClientRect();
-                };
-				chatRoot.tavernCompatibilityOwners = 0;
-				host.document.body.appendChild(chatRoot);
-			}
-			const ownsChatRoot = chatRoot && typeof chatRoot.tavernCompatibilityOwners === 'number';
-			if (ownsChatRoot) chatRoot.tavernCompatibilityOwners++;
-			// Legacy sorting scripts address the parent document in trusted mode.
-			// This hidden select accepts their UI events only; it has no host listeners.
-			let sortControl = host.document && host.document.getElementById('world_info_sort_order');
-			if (!sortControl && host.document && host.document.createElement) {
-				sortControl = host.document.createElement('select');
-				sortControl.id = 'world_info_sort_order';
-				sortControl.hidden = true;
-				const option = host.document.createElement('option');
-				option.value = '13';
-				option.textContent = (globalThis.__dshTavernT?.("helperHost.eecbb4a2") ?? "自定义排序");
-				sortControl.appendChild(option);
-				sortControl.tavernCompatibilityOwners = 0;
-				host.document.body.appendChild(sortControl);
-			}
-			const ownsSortControl = sortControl && typeof sortControl.tavernCompatibilityOwners === 'number';
-			if (ownsSortControl) sortControl.tavernCompatibilityOwners++;
+			// DSH 原生卡的普通消息 iframe 不需要 ST 虚拟宿主 DOM，按 options.virtualDom 按需挂载。
+			const mountVirtualDom = !options || options.virtualDom !== false;
+			const virtualDomBridge = mountVirtualDom
+				? ((host && host.__dshStCompat && host.__dshStCompat.virtualDom && typeof host.__dshStCompat.virtualDom.install === 'function')
+					? host.__dshStCompat.virtualDom
+					: (host && host.__dshStVirtualDomBridge && typeof host.__dshStVirtualDomBridge.install === 'function')
+						? host.__dshStVirtualDomBridge
+						: (typeof installStVirtualDomHost === 'function' ? { install: installStVirtualDomHost } : null))
+				: null;
+			const virtualDomHandle = virtualDomBridge && host && host.document && host.document.createElement
+				? virtualDomBridge.install({ window: host, document: host.document })
+				: null;
 			const frameElement = frameWindow.frameElement, frameDocument = frameWindow.document;
 			const bindings = (names || ["SillyTavern", "TavernHelper", "Mvu", "EjsTemplate", "_", "toastr"]).map(function (name) {
 				const previous = Object.getOwnPropertyDescriptor(host, name);
@@ -298,12 +276,12 @@
 				return binding;
 			});
 			for (const binding of bindings) Object.defineProperty(host, binding.name, { configurable: true, get: binding.get });
+			try { host?.__dshStCompat?.lwb?.iframeBridge?.ensureEventSubscriptions?.(); } catch (_) {}
 			let released = false;
 			function release() {
 				if (released) return;
 				released = true;
-				if (ownsSortControl && --sortControl.tavernCompatibilityOwners === 0) sortControl.remove();
-				if (ownsChatRoot && --chatRoot.tavernCompatibilityOwners === 0) chatRoot.remove();
+				if (virtualDomHandle && typeof virtualDomHandle.uninstall === 'function') virtualDomHandle.uninstall();
 				for (const binding of bindings) {
 					binding.active = false;
 					if (Object.getOwnPropertyDescriptor(host, binding.name)?.get !== binding.get) continue;
@@ -365,19 +343,20 @@
             }
 		}
 
-        function createTavernCardFrameResources({ hostWindow, hostDocument, frame, sessionId, trustedCardMode, legacyPhoneScriptIds, storage, visible }) {
-            let artifacts, releaseStorage, releaseHostFacade, jqueryScope = null;
+        function createTavernCardFrameResources({ hostWindow, hostDocument, frame, sessionId, trustedCardMode = true, legacyPhoneScriptIds, storage, visible }) {
+            let artifacts, releaseStorage, releaseHostFacade, releaseModelFields, jqueryScope = null;
             let disposed = false;
             function openDocument() {
-                artifacts = trustedCardMode ? createTavernHostArtifactScope({
+                artifacts = trustedCardMode !== false ? createTavernHostArtifactScope({
                     document: hostDocument, sessionId, legacyPhoneScriptIds, visible
                 }) : null;
                 frame.__dshTavernHostArtifacts = artifacts;
             }
-            function releaseDocument() {
+            function releaseDocument(beforeHostRelease) {
                 const scope = jqueryScope;
                 const releaseHandlers = scope ? (() => releaseTavernHostJQueryHandlers(hostWindow, frame.contentWindow, scope)) : undefined;
-                const releases = [releaseHandlers, artifacts?.dispose, releaseHostFacade, releaseStorage];
+                const hostRelease = releaseHostFacade;
+                const releases = [releaseHandlers, artifacts?.dispose, beforeHostRelease, hostRelease, releaseStorage];
                 artifacts = releaseHostFacade = releaseStorage = undefined;
                 jqueryScope = null;
                 for (const release of releases) {
@@ -394,6 +373,7 @@
                 get disposed() { return disposed; },
                 mount(container) {
                     container.appendChild(frame);
+                    if (trustedCardMode !== false) releaseModelFields = retainTavernHostModelFields(hostWindow);
                     releaseStorage = forkFrameStorage.register(frame, storage);
                 },
                 reload() {
@@ -408,8 +388,9 @@
                 dispose() {
                     if (disposed) return;
                     disposed = true;
-                    releaseDocument();
-                    frame.remove();
+                    releaseModelFields?.();
+                    releaseModelFields = undefined;
+                    releaseDocument(() => frame.remove());
                 }
             };
         }
@@ -443,11 +424,13 @@
         }
 
 		function buildTavernHelperScriptParts(input) {
+			const trustedCardMode = input?.previewScope === true ? false : input?.trustedCardMode !== false;
 			const scripts = Array.isArray(input && input.scripts)
 				? input.scripts
 				: (input && input.script ? [input.script] : []);
 			const metadata = {
 				token: String(input && input.token || ""),
+				previewScope: input?.previewScope === true,
 				officialMvu: scripts.some(function (script) { return script && script.system === "official-mvu"; }),
 				scripts: scripts.map(function (script) {
 					return {
@@ -492,10 +475,16 @@
 				+ 'createPopup:' + createTavernHelperPopup.toString() + ','
 				+ 'installCompatibility:' + installTavernCompatibilityDiagnostics.toString() + ','
 				+ 'createHistoryReader:' + createTavernHistoryReader.toString() + ','
+                + 'windowContext:' + tavernHelperWindowContext.toString() + ','
+                + 'indexMessages:' + indexTavernHelperMessages.toString() + ','
                 + 'createResourceReader:' + createTavernResourceReader.toString() + ','
                 + 'createChatData:' + createTavernChatDataFacade.toString() + ','
                 + 'createLocalVariables:' + createTavernLocalVariables.toString() + ','
-				+ 'installBackgroundModel:' + installTavernBackgroundModel.toString() + ','
+				+ 'installBackgroundModel:(function(){'
+				+ tavernBackgroundModelConnection.toString()
+				+ observeTavernBackgroundModelFields.toString()
+				+ 'return ' + installTavernBackgroundModel.toString() + ';})(),'
+				+ 'tavernEvents:' + JSON.stringify(ST_TAVERN_EVENTS) + ','
 				+ 'installFacade:' + installTavernHelperFacade.toString() + '});';
             if (deferred) bootstrap = '(' + startTavernHelperFromMessage.toString() + ')(' + safeMetadata + ',function(initialContext,documentToken){' + bootstrap + '});';
 			const modules = scripts.map(function (script) {
@@ -504,15 +493,20 @@
 			const loaderSource = 'await window.__dshTavernHelperReady;\n'
                 + 'const createTavernFrameLifecycle=' + createTavernFrameLifecycle.toString() + ';\n'
 				+ 'const createTavernPreviewWindow=' + createTavernPreviewWindow.toString() + ';\n'
+				+ 'const ST_ESM_MODULE_EXPORTS=' + JSON.stringify(ST_ESM_MODULE_EXPORTS) + ';\n'
+				+ normalizeStEsmPath.toString() + ';\n'
+				+ installStEsmShim.toString() + ';\n'
+				+ getStEsmVirtualModuleUrl.toString() + ';\n'
+				+ rewriteStEsmImports.toString() + ';\n'
 				+ 'const loadModule=' + loadTavernHelperModule.toString() + ';\n'
 				+ 'const createMvuLoader=' + createMvuBundleLoader.toString() + ';\n'
 				+ 'const scripts=' + JSON.stringify(modules).replace(/</g, "\\u003c") + ';\n'
 				+ 'const token=' + (deferred ? 'window.__dshTavernHelperDocumentToken' : JSON.stringify(metadata.token)) + ';\n'
-                + (input?.trustedCardMode === true || input?.previewScope === true ? '' : '(' + installTavernEmbeddedImages.toString() + ')(token,' + JSON.stringify(TAVERN_EMBEDDED_IMAGE_PATH.source) + ');\n')
+                + (trustedCardMode || input?.previewScope === true ? '' : '(' + installTavernEmbeddedImages.toString() + ')(token,' + JSON.stringify(TAVERN_EMBEDDED_IMAGE_PATH.source) + ');\n')
 				+ 'try{'
-				+ (input && input.trustedCardMode ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperHost.4c1e0a74", { p0: installTavernTrustedHostFacade.toString() }) : ('const frame=window.frameElement,artifacts=frame.__dshTavernHostArtifacts;await frame.__dshTavernPrepareTrustedHost();if(window.frameElement!==frame||frame.__dshTavernHostArtifacts!==artifacts)throw new Error("人物卡脚本已关闭");window.$=window.jQuery=artifacts?artifacts.bindJQuery(window.parent.jQuery):window.parent.jQuery;const installHostFacade=' + installTavernTrustedHostFacade.toString() + ';const releaseHostFacade=installHostFacade(window.parent,window);frame.__dshTavernRegisterTrustedHost?.(window,releaseHostFacade);window.addEventListener("pagehide",releaseHostFacade,{once:true});window.addEventListener("unload",releaseHostFacade,{once:true});\n')) : '')
+				+ (trustedCardMode ? 'if(window.frameElement&&typeof window.frameElement.__dshTavernPrepareTrustedHost==="function"){' + (globalThis.__dshTavernT ? globalThis.__dshTavernT("helperHost.4c1e0a74", { p0: installTavernTrustedHostFacade.toString() }) : ('const frame=window.frameElement,artifacts=frame.__dshTavernHostArtifacts;await frame.__dshTavernPrepareTrustedHost();if(window.frameElement!==frame||frame.__dshTavernHostArtifacts!==artifacts)throw new Error("人物卡脚本已关闭");window.$=window.jQuery=artifacts?artifacts.bindJQuery(window.parent.jQuery):window.parent.jQuery;const installHostFacade=' + installTavernTrustedHostFacade.toString() + ';const releaseHostFacade=installHostFacade(window.parent,window);frame.__dshTavernRegisterTrustedHost?.(window,releaseHostFacade);const deferReleaseHostFacade=()=>{Promise.resolve().then(releaseHostFacade);};window.addEventListener("pagehide",deferReleaseHostFacade,{once:true});window.addEventListener("unload",deferReleaseHostFacade,{once:true});')) + '}\n' : '')
 				+ 'const installComposer=' + installLegacyTavernComposer.toString() + ';await installComposer();\n'
-                + (input && input.trustedCardMode ? 'window.__dshTavernComposerWindow=(' + createTavernComposerWindow.toString() + ')(window);if(window.jQuery){window.$=window.jQuery=window.__dshTavernComposerWindow.jQuery;}\n' : '')
+                + (trustedCardMode ? 'window.__dshTavernComposerWindow=(' + createTavernComposerWindow.toString() + ')(window);(' + installTavernModuleBlobScope.toString() + ')(window);if(window.jQuery){window.$=window.jQuery=window.__dshTavernComposerWindow.jQuery;}\n' : '')
                 + 'const installNodeCompatibility=' + installTavernNodeCompatibility.toString() + ';installNodeCompatibility(window);\n'
 				+ 'for(const script of scripts){window.__dshTavernHelperSetCurrentScript(script.id);try{'
 				+ 'if(script.system==="official-mvu"&&script.assetUrl){const loader=createMvuLoader({fetch:window.fetch.bind(window),evaluate:source=>loadModule(source,script.id,false,installComposer),onDiagnostic(diagnostic){parent.postMessage({type:"dsh-tavern-mvu-load-diagnostic",token,diagnostic},"*");},onState(state){parent.postMessage({type:"dsh-tavern-mvu-load-state",token,state},"*");}});'
@@ -534,8 +528,9 @@
         }
 
         function buildTavernHelperScriptDocument(input) {
+			const trustedCardMode = input?.trustedCardMode !== false;
 			const parts = buildTavernHelperScriptParts(input);
-			return '<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
+			return '<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="' + (trustedCardMode ? 'strict-origin-when-cross-origin' : 'no-referrer') + '">'
 				+ '<meta http-equiv="Content-Security-Policy" content="default-src dsh-app://app/api/dsh-tavern/ https: http: data: blob:; script-src dsh-app://app/api/dsh-tavern/ \'unsafe-inline\' \'unsafe-eval\' https: http: data: blob:; connect-src dsh-app://app/api/dsh-tavern/ https: http: wss: data: blob:; img-src dsh-app://app/api/dsh-tavern/ https: http: data: blob:; style-src dsh-app://app/api/dsh-tavern/ \'unsafe-inline\' https: http:; object-src \'none\'; base-uri \'none\'; form-action \'none\'">'
 				+ parts.head + '</head><body>' + parts.body + '</body></html>';
         }

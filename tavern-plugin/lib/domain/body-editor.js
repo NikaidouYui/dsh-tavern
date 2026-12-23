@@ -13,6 +13,7 @@ import { inputEventForTurn, inputKind, isFailedTurnEnd } from './session-turn-in
 import { legacyMessageUid, validMessageUid } from './message-uid.js'
 import { resolveSessionRoundAnchor, validAnchor } from './round-anchor.js'
 import { nativeOpeningMessageId } from './native-opening.js'
+import { advanceStoryRevision } from './story-timeline.js'
 
 function latest(chat) {
   const message = chat.messages?.at(-1)
@@ -302,7 +303,10 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
     return parts.map(part => part.kind === 'text' ? keepEdges(part.text, texts[index++]) : part.text).join('')
   }
   async function editPatch(chat, message, text, kind, polished, target) {
-    const reply = message.bodyRegenerationProcessed === true ? projectProcessedReply(text) : await project(text, chat)
+    // Never opt a provider into host rules on edit. An already opted-in floor
+    // still needs its prompt and display rebuilt from the newly edited source.
+    const providerOnly = message.bodyRegenerationProcessed === true && message.bodyHostRegexApplied !== true
+    const reply = providerOnly ? projectProcessedReply(text) : await project(text, chat)
     const patch = {
       ...replyProse(text, { ...reply, projectionText: text }),
       // The scene stays the original reply's (scene-illustration.js), however often it is reworded.
@@ -348,6 +352,7 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
     delete chat.messages[index].sessionText
     delete chat.messages[index].polishedFrom
     if (patch.polished !== true) delete chat.messages[index].polished
+    if (kind === 'body.edit') advanceStoryRevision(chat.timeline)
     return chat
   }
   async function context(sessionId, options) {
@@ -630,6 +635,7 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
       if (!Array.isArray(texts) || texts.length !== 1 || typeof texts[0] !== 'string') throw new Error('编辑文本格式无效')
       const text = texts[0]
       if (text.trim() === '') throw new Error('输入不能为空')
+      if (message?.playerActionId) throw new Error('此输入已绑定行动，请回退后重新提交')
       const before = storyUserText(message)
       if (text === before) return present(chat)
       const turn = userStoryTurn(chat, index, message)
@@ -642,6 +648,7 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
         const row = storyRow(current, { messageIndex: index, revision, messageUid }, 'user')
         if (storyToken(current, row.message, row.index, 'user', messageUid) !== input.token) throw new Error('输入或会话已变化，请重新打开编辑')
         row.message.text = text
+        advanceStoryRevision(current.timeline)
         if (marker) row.message.bodyEdit = marker
         else delete row.message.bodyEdit
         return current
@@ -653,15 +660,21 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
   // A save requested while a turn runs waits for it: the editor stays open, and
   // the text lands once the round it points at can no longer move.
   async function saveUser(sessionId, input) {
-    return runOrWait(sessionId, 'user', input, () => hasStoryMessageIndex(input)
-      ? saveStoryUser(sessionId, input)
-      : saveUserNow(sessionId, input))
+    return runOrWait(sessionId, 'user', input, async () => {
+      const carry = typeof beforeReplyEdit === 'function' ? await beforeReplyEdit(sessionId) : null
+      const saved = hasStoryMessageIndex(input)
+        ? await saveStoryUser(sessionId, input)
+        : await saveUserNow(sessionId, input)
+      if (carry) await carry()
+      return saved
+    })
   }
   async function saveUserNow(sessionId, input) {
     if (pending.has(sessionId)) throw new Error('正在保存正文，请稍候')
     pending.add(sessionId)
     try {
       const context = await userContext(sessionId, input)
+      if (context.message?.playerActionId) throw new Error('此输入已绑定行动，请回退后重新提交')
       if (input?.token !== userToken(context.chat, context)) throw new Error('输入或会话已变化，请重新打开编辑')
       const texts = input.texts
       if (!Array.isArray(texts) || texts.length !== 1 || typeof texts[0] !== 'string') throw new Error('编辑文本格式无效')
@@ -703,6 +716,7 @@ export function createBodyEditor({ chats, sessions, timeline, activity, project,
           ? { ...current.userInputEdits } : {}
         edits[String(turn)] = { text, id: editId, seq: located.seq, role: 'user' }
         current.userInputEdits = edits
+        advanceStoryRevision(current.timeline)
         if (existing) {
           existing.message.text = text
           existing.message.bodyEdit = { id: editId, seq: located.seq, turn, role: 'user' }

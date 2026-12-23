@@ -1,6 +1,6 @@
 ---
 name: polish-card
-description: "精修人物卡里的文字：开场白、示例对话、描述、性格、场景和世界书设定条目。先文风联想几段笔调贴合的小说当范本，再像小说编辑审稿，改掉语病、套路写法、人机腔、矛盾和拖沓，不动设定事实和情节。用户要求精修、润色、审稿、去人机味、文风联想或检查文笔时使用；改设定内容、改 MVU 或正则使用 edit-card。"
+description: "精修人物卡里的文字：开场白、示例对话、描述、性格、场景和世界书设定条目。先文风联想几段笔调贴合的小说当范本，再像小说编辑审稿，改掉语病、套路写法、人机腔、矛盾和拖沓，不动设定事实和情节。用户要求精修、润色、审稿、去人机味、文风联想或检查文笔时使用；改 MVU 结构或升级适配使用 adapt-dsht，改普通设定内容直接用工作台改卡工具。"
 ---
 
 # 精修人物卡
@@ -10,7 +10,7 @@ description: "精修人物卡里的文字：开场白、示例对话、描述、
 ## 准备
 
 1. 用 `tavern_read_skill_reference` 读取本 Skill 的 [references/review-standards.md](references/review-standards.md)。这是前台精修使用的同一份审稿标准，开场白和示例对话照它审。
-2. 用 `tavern_read_card` 读取人物卡，用 `tavern_read_lorebook` 读取绑定的世界书。先通读设定，了解人物的性格、出身、口癖和世界观，再开始审。
+2. 用 `tavern_read_card` 读取人物卡，用 `tavern_lorebook`（`action: "read"`）读取绑定的世界书。先通读设定，了解人物的性格、出身、口癖和世界观，再开始审。
 3. 用户只点名了某一部分（例如“精修开场白”）时，只审那一部分。
 4. 按下面「文风联想」找好范本，再开始改。
 
@@ -52,12 +52,12 @@ description: "精修人物卡里的文字：开场白、示例对话、描述、
 - 规则类内容：`system_prompt`、`post_history_instructions`，标题以 `[` 开头的条目（如 `[mvu_update]`），以及写给模型的指令、输出格式要求、变量更新规则。
 - 正则、脚本和 MVU 面板。
 
-用户明确要求时，这些内容也可以改，改法照 edit-card。
+用户明确要求时，这些内容也可以改；涉及 MVU 变量或面板同步时按 `adapt-dsht` 处理。
 
 ## 怎么改
 
-- 一处一改。用 `tavern_replace_card_text` 提交：`find` 从原文一字不差地复制，长到在该位置唯一；`pointers` 限定到这一处的 JSON Pointer（`tavern_search_card` 可查位置），`expectedCount` 设为 1。数量不符时工具不会保存，换一段更长的原文重试。
-- 卡外单独绑定的世界书不在 `tavern_replace_card_text` 的范围内，用 `tavern_update_lorebook` 改条目的 `content`，同样一处一改。
+- 一处一改。用 `tavern_replace_card_text` 提交：`find` 从原文一字不差地复制，长到在该位置唯一；`pointers` 限定到这一处的 JSON Pointer（`tavern_read_card` 的 `action: "search"` 可查位置），`expectedCount` 设为 1。数量不符时工具不会保存，换一段更长的原文重试。
+- 卡外单独绑定的世界书不在 `tavern_replace_card_text` 的范围内，用 `tavern_lorebook`（`action: "update"`）改条目的 `content`，同样一处一改。
 - `replace` 是改好的文字；要删就写空字符串。可以是一个短语、一句，也可以是一整段或连续几段。
 - 措辞问题改短语或一句，替换要贴合人物和场面，不要换成另一个套话；拖沓的段落整段删去或压缩；需要调整顺序时，把涉及的整段作为 `find`，`replace` 写成调整好的版本。
 - 可以补动作、细节、对白，但情节走向、人物关系、设定事实不变；改完的地方要和前后文接得上。

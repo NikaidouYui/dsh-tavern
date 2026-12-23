@@ -5,6 +5,7 @@ import { createTavernScriptHostAdapter } from '../tavern-plugin/lib/domain/taver
 import { applyMvuSettlementEffect, createMvuSettlementEffect } from '../tavern-plugin/lib/domain/mvu-settlement-effect.js'
 import { createHelperChatDataHost } from './fixtures/helper-chat-data-host.mjs'
 import { projectAgentContent } from '../tavern-plugin/lib/domain/runtime-content-projection.js'
+import { createStoryTimeline } from '../tavern-plugin/lib/domain/story-timeline.js'
 
 function chat() {
   return {
@@ -204,6 +205,7 @@ test('a helper message rewrite preserves plugin data and invalidates a late disp
   t.after(host.cleanup)
   const initial = await host.persistence.update('audit', chat => {
     chat.mvu.enabled = true
+    chat.timeline = { schemaVersion: 1, branchId: 'story', revision: 3, lastStoryChangeRevision: 2 }
     return chat
   })
   const { adapter } = harness(initial, {
@@ -214,6 +216,7 @@ test('a helper message rewrite preserves plugin data and invalidates a late disp
       await host.persistence.update('audit', latest => {
         latest.messages[0].tavernPluginData = { wiki: 'keep' }
         latest.messages[0].displayRuntime = { frames: [] }
+        latest.timeline.revision++
         return latest
       })
       return []
@@ -224,6 +227,44 @@ test('a helper message rewrite preserves plugin data and invalidates a late disp
   assert.equal(saved.messages[0].text, '新的开场。')
   assert.deepEqual(saved.messages[0].tavernPluginData, { wiki: 'keep' })
   assert.equal(saved.messages[0].displayRuntime, undefined)
+  assert.equal(saved.timeline.lastStoryChangeRevision, 5, 'the story edit advances the revision after rebasing over the concurrent write')
+})
+
+for (const update of [false, true]) test(`Helper deletion only invalidates candidates based on deleted story floors (update=${update})`, async t => {
+  const host = await createHelperChatDataHost()
+  t.after(host.cleanup)
+  const timeline = createStoryTimeline()
+  let operation
+  const initial = await host.persistence.update('audit', chat => {
+    chat.messages.push({ role: 'user', text: '回家' }, { role: 'assistant', turn: 2, text: '亮起灯' },
+      { role: 'tavern-helper', tavernRole: 'system', tavernHidden: true, text: '脚本数据' })
+    const started = timeline.apply({ chat, intent: { kind: 'agent.begin', role: 'candidate' } })
+    operation = started.value
+    return started.chat
+  })
+  const { adapter } = harness(initial, {
+    resolveChat: () => host.persistence.read('audit'), hasScripts: async () => true,
+    writeChat: host.persistence.write,
+    ...(update ? { updateChat: host.persistence.update } : {})
+  })
+  function complete(chat) {
+    return timeline.complete({ chat, ...operation, outcome: { status: 'success' },
+      apply(current) { current.candidates = { items: ['旧正文候选'] } } })
+  }
+  const helper = await adapter.deleteMessages('audit', [-1, -1, 99], 2)
+  assert.deepEqual(helper.deleted, [3])
+  let saved = await host.persistence.read('audit')
+  assert.equal(saved.tavernHelperLifecycleRevision, 3)
+  assert.equal(saved.timeline.revision, initial.timeline.revision)
+  assert.equal(complete(saved).value.status, 'committed')
+
+  const story = await adapter.deleteMessages('audit', [-1, -1], 3)
+  assert.deepEqual(story.deleted, [2])
+  saved = await host.persistence.read('audit')
+  assert.equal(saved.tavernHelperLifecycleRevision, 4)
+  assert.equal(saved.timeline.lastStoryChangeRevision, initial.timeline.revision + 1)
+  assert.equal(saved.timeline.revision, saved.timeline.lastStoryChangeRevision)
+  assert.equal(complete(saved).value.status, 'stale')
 })
 
 for (const sliced of [false, true]) test(`chat player identity is persisted atomically with variables: sliced=${sliced}`, async t => {
@@ -371,4 +412,39 @@ for(const type of ['global','character'])test(type+' variable writes validate Ch
  const result=await adapter.updateVariables('session-1',{type},{hp:8},2)
  assert.equal(result.updated,true)
  assert.deepEqual(saved,{hp:8})
+})
+
+test('concurrent updateVariables and updatePrompts serialize on the same session lock without conflict',async t=>{
+  const {mkdtemp,rm}=await import('node:fs/promises')
+  const {tmpdir}=await import('node:os')
+  const {join}=await import('node:path')
+  const {createChatJournalStore}=await import('../tavern-plugin/lib/domain/chat-journal-store.js')
+  const {createChatPersistence}=await import('../tavern-plugin/lib/domain/chat-persistence.js')
+  const dir=await mkdtemp(join(tmpdir(),'tavern-script-unified-lock-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const persistence=createChatPersistence({store:createChatJournalStore({dataRoot:dir})})
+  await persistence.write(chat())
+  const order=[]
+  const {adapter}=harness(chat(),{
+    resolveChat:()=>persistence.read('chat-1'),
+    patchChat:async(id,revision,changes,metadata)=>{
+      order.push('start:'+(metadata?.source||''))
+      await new Promise(resolve=>setTimeout(resolve,10))
+      const res=await persistence.patch(id,revision,changes,metadata)
+      order.push('end:'+(metadata?.source||''))
+      return res
+    },
+    writeChat:(value,metadata)=>persistence.write(value,metadata)
+  })
+  const [varRes,promptRes]=await Promise.all([
+    adapter.updateVariables('session-1',{type:'chat'},{hp:42},2),
+    adapter.updatePrompts('session-1',{kind:'inject',prompts:[{id:'p1',content:'串行提示',position:'in_chat',depth:0,role:'system'}]},2)
+  ])
+  assert.equal(varRes.updated,true)
+  assert.equal(promptRes.updated,true)
+  assert.equal(order[0].startsWith('start:'),true)
+  assert.equal(order[1].startsWith('end:'),true)
+  const saved=await persistence.read('chat-1')
+  assert.equal(saved.variables.hp,42)
+  assert.equal(saved.tavernScriptPrompts[0].content,'串行提示')
 })

@@ -4,7 +4,7 @@ import { MAX_PLUGIN_DATA } from './domain/plugin-data-store.js'
 import { createHash } from 'node:crypto'
 import { createPluginGameModes } from './domain/plugin-game-mode.js'
 import { createGameModeAgents } from './domain/game-mode-agents.js'
-import { createPluginTaskExecution } from './domain/plugin-task-execution.js'
+import { createPluginTaskExecution, openPluginStoryRead, staleStoryVersion } from './domain/plugin-task-execution.js'
 import { createBodyGenerationProviders, STCONTEXT_BODY_PROVIDER, stcontextDefaultMode } from './domain/body-generation-providers.js'
 import { createRequestRewriters } from './domain/plugin-request-rewriter.js'
 import { pluginMember, pluginMemberId, registerPluginMember } from './domain/background-members.js'
@@ -14,14 +14,32 @@ import { createPluginImageCatalog } from './domain/plugin-image-catalog.js'
 import { packPictureCopy } from './domain/image-character-appearance.js'
 import path from 'node:path'
 import { publicPluginMedia, pluginMediaSession } from './domain/plugin-media.js'
-import { normalizeGameSettings, coerceSetting, settingValues } from './domain/plugin-game-settings.js'
+import { normalizeGameSettings, coerceSetting, settingValues, settingOverrides } from './domain/plugin-game-settings.js'
 import { TAVERN_PLUGIN_API_VERSION } from './domain/plugin-manifest.js'
 import { createWritingPreparation } from './domain/writing-preparation.js'
 import { assertToolParameterKeys } from './domain/tool-schema-keys.js'
+import { resolveMvuClassification, validateMvuClassification } from './domain/mvu-classification.js'
+import { buildMvuDependencyGraph, compileMvuDerivedGraph, mergeDerivedAutoClassification } from './domain/mvu-derived-graph.js'
+import { validateForegroundHidden, validateForegroundVisible } from './domain/mvu-foreground-visibility.js'
+import { matchMvuVisibilityRule } from './domain/mvu-visibility.js'
+import { pointerSegments } from './domain/mvu-write-gate.js'
+import { matchWorldbookEntrySelector, normalizeWorldbookEntryPatch } from './domain/worldbook-gate.js'
+
+import { VOICE_TEXT_INSTRUCTIONS } from './domain/dialogue-bubbles.js'
 
 // The public `tavern` service for third-party DSH plugins (docs/plugin-api.md).
 // Only additive changes are allowed here; internals are reached through `deps`, never exposed.
 export { TAVERN_PLUGIN_API_VERSION }
+
+const JAPANESE_STAGE_VOICE_INSTRUCTIONS = [
+  VOICE_TEXT_INSTRUCTIONS,
+  '- For Japanese voiceText, identify the original character by their full name in the cast. First silently confirm how the full name is pronounced in the original work. For a given name or nickname, write only that form in kana, keeping any honorific. Do not guess the reading of an isolated kanji.',
+  '- Write natural spoken Japanese: choose forms of address (さん, くん, せんぱい, せんせい, etc.) to suit the character and relationship, not by reading Chinese titles like 同学 as kanji.',
+].join('\n')
+
+// The reading dictionary's own readings for names a voiced line may say; a model writing kana copies them instead of guessing.
+const nameReadingInstruction = rows => '- Names as the reading dictionary reads them: ' + rows.map(row => row.form + ' = ' + row.reading).join('; ') +
+  '. In voice text, write these names with exactly these readings; a given name or nickname takes its own part of the reading, keeping any honorific.'
 
 const TRACKER = Symbol.for('cordis.tracker')
 const SECTION_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/
@@ -43,6 +61,7 @@ const MAX_POOL_ENTRIES = 200, MAX_CAST_SOURCE_CHARACTERS = 50, POOL_TIMEOUT_MS =
 const REPLACEMENT_TIMEOUT_MS = 120000, MAX_MEMBER_SYSTEM = 20000, DAMPER_QUESTION_TIMEOUT_MS = 1500
 const MAX_DAMPER_QUESTIONS_PER_PLUGIN = 6, MAX_DAMPER_QUESTIONS_TOTAL = 10, MAX_VARIABLES = 1024 * 1024
 const MAX_EDIT_TEXT = 200000, MAX_GUIDANCE = 20000, MAX_HISTORY_TURNS = 50, MAX_TASK_TITLE = 40
+const MAX_TURN_DATA_PAGE = 50
 const MAX_TASK_DESCRIPTION = 500, MAX_CARD_OPERATIONS = 200, MAX_CARD_VALUE = 2 * 1024 * 1024
 const MAX_PUBLISHED_STATE = 256 * 1024, MAX_PUBLISHED_ENTRIES = 2000, MAX_GALLERY_ITEMS = 2000
 const MAX_GALLERY_IMAGE_BYTES = 32 * 1024 * 1024, MAX_PACK_FILES = 5000, MAX_EVENT_DATA = 8192
@@ -153,18 +172,21 @@ function linkedRecordChange({ packId, figureId, release, identity } = {}) {
 
 export function createTavernPluginApi(deps) {
   const workbenchTaskEntries = new Map(), guideSources = new Map(), cardImporters = new Map()
+  const cardImportTransforms = new Map()
   const gameSettingDefs = new Map(), speechProviders = new Map(), imageProviders = new Map()
-  const pricingProviders = new Map(), mvuSettlementProviders = new Map()
+  const playerActions = new Map()
+  const pricingProviders = new Map(), mvuSettlementProviders = new Map(), mvuControllers = new Map()
   const galleryProviders = new Map()
   const damperQuestionProviders = new Map(), loaderOrigins = new Map()
   const settledHandlers = new Set(), removedHandlers = new Set(), mediaRemovedHandlers = new Set()
   const pictureObservers = new Set(), timelineHandlers = new Set(), castHandlers = new Set()
   const cardHandlers = new Set(), settingHandlers = new Set()
   const sections = new Map(), turnSections = new Map(), settlementSections = new Map(), settlementTools = new Map()
-  const worldbookSources = new Map(), worldbookPools = new Map(), worldbookScanSections = new Map(), castSources = new Map()
+  const worldbookSources = new Map(), worldbookPools = new Map(), worldbookScanSections = new Map(), worldbookGates = new Map(), castSources = new Map()
+  let worldbookGateSeq = 0
   const handlers = new Map(), candidateSections = new Map(), compactionSections = new Map()
-  const replacements = { settlement: new Map(), ledger: new Map() }
-  const ledgerRuns = new Map(), settlementTasks = new Map(), ownEvents = new Map(), manualTasks = new Map()
+  const replacements = { settlement: new Map() }
+  const settlementTasks = new Map(), ownEvents = new Map(), manualTasks = new Map()
   const jobs = new Map(), toolScopes = new Map(), toolSkillGates = new Map(), toolNetworks = new Map()
   const reservedToolNames = new Set(deps.reservedToolNames || []), notified = new Set()
   const publishedStates = new Map(), turnStateRuns = new Map(), poolReports = new Map()
@@ -182,26 +204,34 @@ export function createTavernPluginApi(deps) {
   }
 
   const capabilities = Object.freeze({
-    settlementTasksOnReply: 1, turnParagraphs: 1, gameMode: 1, hostBehavior: 1, controlInput: 1,
-    workbenchTask: 1, workbenchModeTab: 1, mvuSettlementProvider: 1, worldbookStrategy: 1,
-    worldbookStaticSelection: 1, worldbookStrategyControl: 1, galleryProvider: 1, pricingProvider: 1,
+    settlementTasksOnReply: 1, settlementToolRequired: 1, turnParagraphs: 1, gameMode: 1, gameModeAgentConversation: 1, gameModeHandoff: 1, hostBehavior: 1, controlInput: 1,
+    workbenchTask: 1, workbenchModeTab: 1, mvuSettlementProvider: 1, mvuController: 1, playerAction: 1, worldbookStrategy: 1,
+    worldbookStaticSelection: 1, worldbookStrategyControl: 1, worldbookGate: 1, galleryProvider: 1, pricingProvider: 1,
     imageModels: 1, imageLibrary: 1, bodyGeneration: 1, bodyProjection: 1, stContractService: 1, guideSource: 1,
     requestRewriter: 1, memberUndo: 1,
     ...(deps.scriptLibrary ? { scriptLibrary: 1, scriptLibraryRead: 1 } : {}),
     ...(deps.toolInstructions ? { toolInstructions: 1 } : {}),
     ...(deps.recallTaskHistory ? { taskHistoryRecall: 1 } : {}),
+    ...(deps.readPublishedHistory && deps.readStoryRevision ? { taskPublishedHistoryRecall: 1 } : {}),
+    ...(deps.currentTarget && deps.currentTargets && deps.readStoryRevision ? { turnDataPage: 1 } : {}),
+    ...(deps.readStorySummaries && deps.readStoryRevision ? { storySummaries: 1 } : {}),
     ...(deps.writingSources ? { writingPreparation: 8 } : {}),
     ...(deps.readTavernSettings && deps.updateTavernSettings ? { bodyGenerationDefaults: 1 } : {}),
     ...(deps.generationPresets ? { generationPresets: 1 } : {}),
     ...(deps.regenerateLatest ? { regenerateTurn: 1 } : {}),
+    ...(deps.generateCandidates ? { generateCandidates: 1 } : {}),
     ...(deps.decisionJudge ? { decisionJudge: 1 } : {}),
     ...(deps.damperSettings ? { damperSettings: 1 } : {}),
+    ...(typeof deps.damperSettings?.read === 'function' && typeof deps.damperSettings.updateGameConfig === 'function' ? { damperGameConfig: 1 } : {}),
     ...(deps.readCharacterDesign && deps.saveCharacterDesign && deps.removeCharacterDesign ? { characterDesignTools: 1 } : {}),
-    ...(deps.narrativeDamper ? { narrativeDamper: 1 } : {})
+    ...(deps.narrativeDamper ? { narrativeDamper: 1 } : {}),
+    ...(deps.worldBooks ? { worldbookEntryControl: 1 } : {}),
+    ...(deps.readReplyPrefix ? { replyPrefix: 1 } : {}),
+    streamingMedia: 1
   })
 
-  function requireDamperSettings() {
-    if (!deps.damperSettings) throw fail('当前版本不支持叙事阻尼器设置接口', 'TAVERN_PLUGIN_NOT_FOUND')
+  function requireDamperSettings(game = false) {
+    if (!deps.damperSettings || (game && !capabilities.damperGameConfig)) throw fail('当前版本不支持叙事阻尼器设置接口', 'TAVERN_PLUGIN_NOT_FOUND')
     return deps.damperSettings
   }
 
@@ -271,16 +301,22 @@ export function createTavernPluginApi(deps) {
       if (!await allowedInGame(owner, gameId)) throw new Error('本局已停用玩法插件')
     },
     runAgent: createGameModeAgents({ data: deps.data, resolveGame: requireGame, runTask: input => deps.runTask(input) }),
+    modelText: deps.gameModeModelText,
     foreground: deps.projectGameForeground,
-    changed: gameId => deps.publishState?.(gameId, '@tavern', 'game-mode')
+    cardGameModeOf: deps.cardGameModeOf,
+    isCardScoped: async owner => Boolean(await accessScope(owner)),
+    // The signal stream coalesces by kind. A progress tick must leave the last node change observable.
+    changed: (gameId, change) => deps.publishState?.(gameId, '@tavern', change === 'progress' ? 'game-mode-progress' : 'game-mode')
   })
 
   const taskExecution = createPluginTaskExecution({
     runTask: deps.runTask, currentKey: deps.currentKey, data: deps.data,
     turnState, recallTaskHistory: deps.recallTaskHistory, readTaskVariables: deps.readTaskVariables,
     readBackgroundSuppression: deps.readBackgroundSuppression,
+    readPublishedHistory: deps.readPublishedHistory, readStoryRevision: deps.readStoryRevision, recallHistory: deps.recallHistory,
     readLatestSettledTurn: deps.readLatestSettledTurn, readPendingTurn: deps.readPendingTurn,
-    requireGame, choicesFor, snapshotOf, recordError, reservedToolNames, settlementTasks, manualTasks, workflow: deps.workflow
+    requireGame, choicesFor, snapshotOf, recordError, reservedToolNames, settlementTasks, manualTasks, workflow: deps.workflow,
+    gameModeConversation: gameModes.conversation
   })
   const { runSettlementTasks, hasSettlementTasks, manualTaskFor, runManualTask, stopTasks, runningTask, checkVersions } = taskExecution
   const bodyGenerators = createBodyGenerationProviders({ allowed: allowedInGame })
@@ -294,6 +330,7 @@ export function createTavernPluginApi(deps) {
       const scope = await accessScope(owner)
       return !scope || scope.cards.includes(await deps.cardPathOf?.(gameId))
     },
+    defaultEnabled: async gameId => await deps.writingPreparationDefaultForGame?.(gameId) === true,
     runAgent: (owner, input, wp, onToolResult) => taskExecution.runAgent(owner, input, { writingPreparation: wp, onToolResult }),
     readSources: deps.writingSources
   })
@@ -432,21 +469,26 @@ export function createTavernPluginApi(deps) {
     return game
   }
 
-  async function readLatestTurnRecord(gameId, owner, maxTurn) {
+  async function readLatestTurnRecord(gameId, owner, maxTurn, { matchFloor = false } = {}) {
     const game = await deps.resolveGame(gameIdOf(gameId))
     if (!game) return null
-    const keys = new Map()
+    const targets = new Map()
     for (const record of await deps.data.turnsUpTo({ chatId: game.chatId, owner, turn: maxTurn })) {
-      if (!keys.has(record.turn)) keys.set(record.turn, await deps.currentKey(game.sessionId, record.turn))
-      if (keys.get(record.turn) === record.key) return record
+      if (!targets.has(record.turn)) {
+        const target = matchFloor && deps.currentTarget ? await deps.currentTarget(game.sessionId, record.turn)
+          : { key: await deps.currentKey(game.sessionId, record.turn) }
+        targets.set(record.turn, target)
+      }
+      const target = targets.get(record.turn)
+      if (target && target.key === record.key && (!matchFloor || !record.messageUid || target.messageUid === record.messageUid)) return record
     }
     return null
   }
 
-  async function turnState(gameId) {
+  async function turnState(gameId, { fresh = false } = {}) {
     const id = gameIdOf(gameId)
     const inflight = turnStateRuns.get(id)
-    if (inflight !== undefined) return structuredClone(await inflight)
+    if (!fresh && inflight !== undefined) return structuredClone(await inflight)
     const work = (async () => {
       if (typeof deps.readTurnState === 'function') {
         const summary = await deps.readTurnState(id)
@@ -464,7 +506,7 @@ export function createTavernPluginApi(deps) {
         settled: !!latest && !!settled && settled.turn === latest.turn && settled.key === latest.key
       }
     })().finally(() => { if (turnStateRuns.get(id) === work) turnStateRuns.delete(id) })
-    turnStateRuns.set(id, work)
+    if (!fresh) turnStateRuns.set(id, work)
     return structuredClone(await work)
   }
 
@@ -472,6 +514,16 @@ export function createTavernPluginApi(deps) {
     const game = await deps.resolveGame(gameIdOf(gameId))
     if (!game) throw fail('这一局不存在或不是游玩对话', 'TAVERN_PLUGIN_NOT_FOUND')
     return game
+  }
+
+  async function stageVoiceLanguage({ gameId, speaker, figure } = {}) {
+    const name = typeof speaker === 'string' ? speaker.trim() : ''
+    if (!name || name.length > 40) throw new TypeError('发言者必须是 1–40 字的名字')
+    if (figure != null && (typeof figure.packId !== 'string' || !figure.packId || figure.packId.length > 64 ||
+      typeof figure.figureId !== 'string' || !figure.figureId || figure.figureId.length > 128)) throw new TypeError('需要有效的人物引用')
+    const game = await requireGame(gameId)
+    const cardPath = await deps.cardPathOf?.(game.sessionId)
+    return cardPath ? (await deps.stageVoiceLanguage?.(cardPath, {speaker:name, figure})) ?? null : null
   }
 
   async function locateItem(itemId) {
@@ -497,10 +549,12 @@ export function createTavernPluginApi(deps) {
     return owned(self, () => { set.add(entry); return () => set.delete(entry) }, 'tavern.' + name + '()')
   }
 
-  function registerTextSection(self, registry, method, dupPrefix, { name, text } = {}) {
+  function registerTextSection(self, registry, method, dupPrefix, { name, text, requestOnly } = {}) {
     const owner = ownerOf(self)
     sectionName(name); textOrFunction(text)
-    return register.call(self, registry, owner + '\u0000' + name, { owner, name, text }, 'tavern.' + method + '()', dupPrefix + ' ' + name + ' 已注册')
+    return register.call(self, registry, owner + '\u0000' + name,
+      { owner, name, text, ...(method === 'candidateSection' && requestOnly === true ? { requestOnly: true } : {}) },
+      'tavern.' + method + '()', dupPrefix + ' ' + name + ' 已注册')
   }
 
   function assertToolModesList(modes) {
@@ -592,6 +646,7 @@ export function createTavernPluginApi(deps) {
         name: 'tavern-plugin:' + entry.owner + ':' + entry.name, owner: entry.owner,
         ...(entry.position === 'before' || entry.position === 'last' ? { position: entry.position } : {}),
         ...(entry.writingReference ? { writingReference: true } : {}),
+        ...(entry.requestOnly ? { requestOnly: true } : {}),
         text: entry.unbounded ? text.trim() : text.trim().slice(0, MAX_SECTION_TEXT)
       }
     }))
@@ -623,6 +678,118 @@ export function createTavernPluginApi(deps) {
       collected.push({ owner: entry.owner, questions: picked.map(q => structuredClone(q)) })
     }
     return collected
+  }
+
+  function summarizeWorldbookEntry(entry, source, revision) {
+    return {
+      uid: entry.uid ?? entry.sourceUid,
+      sourceUid: entry.sourceUid,
+      ref: entry.ref,
+      title: entry.title,
+      comment: entry.comment,
+      enabled: entry.enabled !== false,
+      constant: entry.constant === true,
+      content: entry.content,
+      primaryKeys: Array.isArray(entry.primaryKeys) ? [...entry.primaryKeys] : [],
+      secondaryKeys: Array.isArray(entry.secondaryKeys) ? [...entry.secondaryKeys] : [],
+      order: entry.order,
+      position: entry.position,
+      depth: entry.depth,
+      role: entry.role,
+      source: structuredClone(source),
+      ...(revision !== undefined ? { revision } : {})
+    }
+  }
+
+  function assertWorldbookSelector(selector) {
+    if (typeof selector === 'number' && Number.isFinite(selector)) return
+    if (typeof selector === 'string' && selector.trim()) return
+    if (isPlainObj(selector) && Object.keys(selector).length > 0) return
+    throw new TypeError('selector 必须是条目 uid、标题或匹配对象')
+  }
+
+  async function resolveBoundWorldbooksForGame(caller, rawGameId) {
+    const owner = ownerOf(caller)
+    const id = gameIdOf(isPlainObj(rawGameId) ? rawGameId.gameId : rawGameId)
+    const game = await requireEnabledGame(owner, id)
+    if (typeof deps.worldBooks?.read !== 'function') throw fail('当前版本不支持读写世界书', 'TAVERN_PLUGIN_NOT_FOUND')
+    const cardPath = game.cardPath || (typeof deps.cardPathOf === 'function' ? await deps.cardPathOf(game.sessionId) : '') || ''
+    if (!cardPath) throw fail('当前对局未绑定人物卡，无法访问绑定世界书', 'TAVERN_PLUGIN_NOT_FOUND')
+
+    let locators = []
+    if (typeof deps.worldBooks.binding === 'function') {
+      const bound = await deps.worldBooks.binding(cardPath)
+      if (!bound || bound.kind === 'none') throw fail('当前对局没有绑定的世界书', 'TAVERN_PLUGIN_NOT_FOUND')
+      if (bound.kind === 'multiple') {
+        locators = (Array.isArray(bound.books) ? bound.books : [])
+          .filter(book => book && book.available !== false && book.source)
+          .map(book => book.source)
+      } else if (bound.available !== false && bound.source) {
+        locators = [bound.source]
+      }
+      if (!locators.length) throw fail('当前对局绑定的世界书不可用', 'TAVERN_PLUGIN_NOT_FOUND')
+    } else {
+      locators = [{ kind: 'card', cardPath }]
+    }
+
+    const books = []
+    for (const locator of locators) {
+      const record = await deps.worldBooks.read(locator)
+      if (record) books.push({ locator, record })
+    }
+    if (!books.length) throw fail('当前对局绑定的世界书不可用', 'TAVERN_PLUGIN_NOT_FOUND')
+    return { game, books }
+  }
+
+  async function listBoundWorldbookEntries(caller, gameId) {
+    const { books } = await resolveBoundWorldbooksForGame(caller, gameId)
+    const entries = []
+    for (const { locator, record } of books) {
+      const source = record.source || locator
+      for (const entry of Array.isArray(record.entries) ? record.entries : []) {
+        entries.push(summarizeWorldbookEntry(entry, source))
+      }
+    }
+    return structuredClone(entries)
+  }
+
+  async function updateBoundWorldbookEntry(caller, gameId, selector, patch) {
+    assertWorldbookSelector(selector)
+    const normalizedPatch = normalizeWorldbookEntryPatch(patch)
+    if (typeof deps.worldBooks?.update !== 'function') throw fail('当前版本不支持修改世界书', 'TAVERN_PLUGIN_NOT_FOUND')
+    const { books } = await resolveBoundWorldbooksForGame(caller, gameId)
+    let matchedBook = null
+    let matchedEntry = null
+    for (const book of books) {
+      const entries = Array.isArray(book.record.entries) ? book.record.entries : []
+      const found = entries.find(entry => matchWorldbookEntrySelector(entry, selector))
+      if (found) {
+        matchedBook = book
+        matchedEntry = found
+        break
+      }
+    }
+    if (!matchedBook || !matchedEntry) {
+      const label = typeof selector === 'object' ? JSON.stringify(selector) : String(selector)
+      throw fail('找不到匹配的世界书条目：' + label, 'TAVERN_PLUGIN_NOT_FOUND')
+    }
+    const expectedRevision = matchedBook.record.revision !== undefined ? matchedBook.record.revision : undefined
+    const updated = await deps.worldBooks.update(
+      matchedBook.locator,
+      { operations: [{ op: 'update', ref: matchedEntry.ref, patch: normalizedPatch }] },
+      expectedRevision
+    )
+    const freshRecord = await deps.worldBooks.read(matchedBook.locator).catch(() => null)
+    const freshEntry = (Array.isArray(freshRecord?.entries) ? freshRecord.entries : []).find(item => item.ref === matchedEntry.ref)
+      || { ...matchedEntry, ...normalizedPatch, ...(normalizedPatch.comment !== undefined ? { title: normalizedPatch.comment || matchedEntry.title } : {}) }
+    const source = updated?.source || freshRecord?.source || matchedBook.record.source || matchedBook.locator
+    const revision = updated?.revision ?? freshRecord?.revision ?? null
+    return structuredClone(summarizeWorldbookEntry(freshEntry, source, revision))
+  }
+
+  async function setBoundWorldbookEntryEnabled(caller, gameId, selector, enabled) {
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled 必须是布尔值')
+    return await updateBoundWorldbookEntry(caller, gameId, selector, { enabled })
   }
 
   const service = {
@@ -664,7 +831,46 @@ export function createTavernPluginApi(deps) {
     },
 
     hostBehavior(input) { const owner = ownerOf(this); return owned(this, () => hostBehavior.register(owner, input), 'tavern.hostBehavior()') },
+    registerPlayerAction({ name, prepare, receiptPaths } = {}) {
+      const owner = ownerOf(this)
+      if (typeof name !== 'string' || !/^[a-z][a-z0-9._-]{0,63}$/.test(name) || typeof prepare !== 'function') throw new TypeError('行动需要有效的 name 和 prepare')
+      if (receiptPaths !== undefined && typeof receiptPaths !== 'function') throw new TypeError('receiptPaths 必须是函数')
+      return register.call(this, playerActions, owner + '\u0000' + name, { owner, prepare, receiptPaths }, 'tavern.registerPlayerAction()', '行动已注册')
+    },
     gameMode(input) { const owner = ownerOf(this); return owned(this, () => gameModes.register(owner, input), 'tavern.gameMode()') },
+
+    get gameModeHandoff() {
+      const caller = this
+      return Object.freeze({
+        async resolve(input = {}) {
+          const owner = ownerOf(caller)
+          const gameId = gameIdOf(input?.gameId)
+          await guardScope(owner, { gameId })
+          await requireGame(gameId)
+          return await gameModes.resolveHandoff(gameId, input)
+        },
+        async initialize(input = {}) {
+          const owner = ownerOf(caller)
+          const gameId = gameIdOf(input?.gameId)
+          await guardScope(owner, { gameId })
+          await requireGame(gameId)
+          if ((await turnState(gameId)).busy) throw fail('请先停止或等待正文与后台任务结束', 'TAVERN_GAME_MODE_BUSY')
+          return await gameModes.initializeHandoff(gameId, owner, input)
+        },
+        async readback(input = {}) {
+          const owner = ownerOf(caller)
+          const gameId = gameIdOf(input?.gameId)
+          await guardScope(owner, { gameId })
+          await requireGame(gameId)
+          return await gameModes.readbackHandoff(gameId, input)
+        },
+        reserve(input = {}) {
+          const owner = ownerOf(caller)
+          const gameId = gameIdOf(input?.gameId)
+          return owned(caller, () => gameModes.reserveAutoStart(owner, gameId), 'tavern.gameModeHandoff.reserve()')
+        }
+      })
+    },
 
     registerMod(manifest, implementation) {
       const owner = ownerOf(this), ctx = this.ctx
@@ -683,6 +889,110 @@ export function createTavernPluginApi(deps) {
       sectionName(name)
       if (typeof settle !== 'function') throw new TypeError('settle 必须是函数')
       return register.call(this, mvuSettlementProviders, owner + '\u0000' + name, { owner, name, settle }, 'tavern.mvuSettlementProvider()', 'MVU 提供器 ' + name + ' 已注册')
+    },
+
+    registerMvuController({
+      name = 'default',
+      classification,
+      derived,
+      modulate,
+      tick,
+      derive,
+      foregroundHidden,
+      foregroundVisible,
+      hideCodeUpdatesFromForeground,
+      hideAllUpdatesFromForeground,
+      foregroundVariableUpdates,
+      hideDirectoryFromForeground,
+      foregroundVariableDirectory
+    } = {}) {
+      const owner = ownerOf(this)
+      sectionName(name)
+      if (
+        classification === undefined
+        && derived === undefined
+        && modulate === undefined
+        && tick === undefined
+        && derive === undefined
+        && foregroundHidden === undefined
+        && foregroundVisible === undefined
+        && hideCodeUpdatesFromForeground === undefined
+        && hideAllUpdatesFromForeground === undefined
+        && foregroundVariableUpdates === undefined
+        && hideDirectoryFromForeground === undefined
+        && foregroundVariableDirectory === undefined
+      ) {
+        throw new TypeError('registerMvuController 至少需要提供 classification、derived、modulate、tick、derive、foregroundHidden、foregroundVisible、hideCodeUpdatesFromForeground、hideAllUpdatesFromForeground 或 hideDirectoryFromForeground 之一')
+      }
+      let normalizedClassification = null
+      if (classification !== undefined && classification !== null) {
+        const checked = validateMvuClassification(classification, 'registerMvuController(' + name + ').classification')
+        if (checked.errors.length) throw new TypeError(checked.errors[0].path + ': ' + checked.errors[0].message)
+        normalizedClassification = checked.normalized
+      }
+      let derivedGraph = null
+      if (derived !== undefined && derived !== null) {
+        derivedGraph = compileMvuDerivedGraph(derived, { owner, name, classification: normalizedClassification })
+        normalizedClassification = mergeDerivedAutoClassification(normalizedClassification, derivedGraph)
+      }
+      let normalizedForegroundHidden = null
+      if (foregroundHidden !== undefined && foregroundHidden !== null) {
+        const checkedHidden = validateForegroundHidden(foregroundHidden, 'registerMvuController(' + name + ').foregroundHidden')
+        if (checkedHidden.errors.length) throw new TypeError(checkedHidden.errors[0].path + ': ' + checkedHidden.errors[0].message)
+        normalizedForegroundHidden = checkedHidden.normalized
+      }
+      let normalizedForegroundVisible = null
+      if (foregroundVisible !== undefined && foregroundVisible !== null) {
+        const checkedVisible = validateForegroundVisible(foregroundVisible, 'registerMvuController(' + name + ').foregroundVisible')
+        if (checkedVisible.errors.length) throw new TypeError(checkedVisible.errors[0].path + ': ' + checkedVisible.errors[0].message)
+        normalizedForegroundVisible = checkedVisible.normalized
+      }
+      if (hideCodeUpdatesFromForeground !== undefined && typeof hideCodeUpdatesFromForeground !== 'boolean') {
+        throw new TypeError('hideCodeUpdatesFromForeground 必须是布尔值')
+      }
+      if (hideAllUpdatesFromForeground !== undefined && typeof hideAllUpdatesFromForeground !== 'boolean') {
+        throw new TypeError('hideAllUpdatesFromForeground 必须是布尔值')
+      }
+      if (foregroundVariableUpdates !== undefined && typeof foregroundVariableUpdates !== 'boolean') {
+        throw new TypeError('foregroundVariableUpdates 必须是布尔值')
+      }
+      const resolvedHideAllUpdates = typeof hideAllUpdatesFromForeground === 'boolean'
+        ? hideAllUpdatesFromForeground
+        : (typeof foregroundVariableUpdates === 'boolean' ? !foregroundVariableUpdates : undefined)
+      if (hideDirectoryFromForeground !== undefined && typeof hideDirectoryFromForeground !== 'boolean') {
+        throw new TypeError('hideDirectoryFromForeground 必须是布尔值')
+      }
+      if (foregroundVariableDirectory !== undefined && typeof foregroundVariableDirectory !== 'boolean') {
+        throw new TypeError('foregroundVariableDirectory 必须是布尔值')
+      }
+      const resolvedHideDirectory = typeof hideDirectoryFromForeground === 'boolean'
+        ? hideDirectoryFromForeground
+        : (typeof foregroundVariableDirectory === 'boolean' ? !foregroundVariableDirectory : undefined)
+      if (modulate !== undefined && typeof modulate !== 'function') throw new TypeError('modulate 必须是函数')
+      if (tick !== undefined && typeof tick !== 'function') throw new TypeError('tick 必须是函数')
+      if (derive !== undefined && typeof derive !== 'function') throw new TypeError('derive 必须是函数')
+      return register.call(
+        this,
+        mvuControllers,
+        owner + '\u0000' + name,
+        {
+          owner,
+          name,
+          classification: normalizedClassification,
+          derived: derived || null,
+          derivedGraph,
+          foregroundHidden: normalizedForegroundHidden,
+          foregroundVisible: normalizedForegroundVisible,
+          hideCodeUpdatesFromForeground: typeof hideCodeUpdatesFromForeground === 'boolean' ? hideCodeUpdatesFromForeground : undefined,
+          hideAllUpdatesFromForeground: resolvedHideAllUpdates,
+          hideDirectoryFromForeground: resolvedHideDirectory,
+          modulate: modulate || null,
+          tick: tick || null,
+          derive: derive || null
+        },
+        'tavern.registerMvuController()',
+        'MVU 控制器 ' + name + ' 已注册'
+      )
     },
 
     registerGalleryProvider({ list, read, remove } = {}) {
@@ -932,25 +1242,57 @@ export function createTavernPluginApi(deps) {
 
     async saveTurnData({ gameId, turn, textVersion, data } = {}) {
       const owner = ownerOf(this), game = await requireGame(gameId), at = positiveTurn(turn)
-      const key = await deps.currentKey(game.sessionId, at)
+      const target = deps.currentTarget ? await deps.currentTarget(game.sessionId, at)
+        : { key: await deps.currentKey(game.sessionId, at) }
+      const key = target?.key
       if (!key) throw fail('这一轮不存在', 'TAVERN_PLUGIN_TURN_UNAVAILABLE')
       if (textVersion !== undefined && textVersion !== key) throw fail('textVersion 不是这一轮当前显示的正文版本', 'TAVERN_PLUGIN_STALE_VERSION')
       if (data === undefined) throw new TypeError('data 不能省略；要清除这一轮的数据请传 null')
-      await deps.data.saveTurn({ chatId: game.chatId, owner, turn: at, key, data })
+      await deps.data.saveTurn({ chatId: game.chatId, owner, turn: at, key, messageUid: target.messageUid, data })
       return { turn: at, textVersion: key }
     },
 
     async readTurnData({ gameId, turn } = {}) {
-      const record = await readLatestTurnRecord(gameId, ownerOf(this), positiveTurn(turn))
+      const record = await readLatestTurnRecord(gameId, ownerOf(this), positiveTurn(turn), { matchFloor: true })
       return record ? { turn: record.turn, textVersion: record.key, data: structuredClone(record.data) } : null
     },
 
-    async publishOutput({ gameId, turn, name, value } = {}) {
+    async listTurnData({ gameId, turn, textVersion, from = 1, to = turn, limit = 20, cursor } = {}) {
+      const owner = ownerOf(this), game = await requireEnabledGame(owner, gameId)
+      const first = positiveTurn(from), last = to === 0 && turn === 0 ? 0 : positiveTurn(to)
+      if (last !== 0 && last < first) throw new RangeError('to 不能小于 from')
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_TURN_DATA_PAGE) throw new RangeError('limit 必须是 1 至 50 的整数')
+      const story = await openPluginStoryRead({ sessionId: game.sessionId, turn, textVersion, turnState, readStoryRevision: deps.readStoryRevision })
+      const version = createHash('sha256').update(JSON.stringify([owner, game.sessionId, story.revision, turn, textVersion, first, last])).digest('hex')
+      if (cursor !== undefined && (cursor?.version !== version || !Number.isSafeInteger(cursor?.before) || cursor.before <= first || cursor.before > last)) {
+        throw staleStoryVersion()
+      }
+      const ceiling = Math.min(last, story.throughTurn, cursor === undefined ? last : cursor.before - 1)
+      const records = ceiling >= first ? (await deps.data.turnsUpTo({ chatId: game.chatId, owner, turn: ceiling })).filter(record => record.turn >= first) : []
+      const targets = await deps.currentTargets(game.sessionId, [...new Set(records.map(record => record.turn))])
+      const selected = []
+      let nextCursor = null
+      for (const record of records) {
+        const target = targets.get(record.turn)
+        if (!record.messageUid || target?.messageUid !== record.messageUid || target.key !== record.key) continue
+        if (selected.length === limit) {
+          nextCursor = { version, before: selected.at(-1).turn }
+          break
+        }
+        targets.delete(record.turn)
+        selected.push({ turn: record.turn, textVersion: record.key, data: structuredClone(record.data) })
+      }
+      await story.check()
+      return { records: selected, nextCursor }
+    },
+
+    async publishOutput({ gameId, turn, name, textVersion, value } = {}) {
       const owner = ownerOf(this)
       if (typeof name !== 'string' || !OWN_EVENT_NAME.test(name)) throw new Error('产出名只能用小写字母、数字、点、下划线和连字符，最多 64 个字符')
       const game = await requireGame(gameId), at = positiveTurn(turn)
       const key = await deps.currentKey(game.sessionId, at)
       if (!key) throw fail('这一轮不存在', 'TAVERN_PLUGIN_TURN_UNAVAILABLE')
+      if (textVersion !== undefined && key !== textVersion) throw fail('产出的正文版本已变化', 'TAVERN_PLUGIN_STALE_VERSION')
       if (value === undefined) throw new TypeError('value 不能省略；要清除请传 null')
       if (JSON.stringify(value).length > MAX_OUTPUT) throw new Error('产出最多 64 KB')
       await deps.data.saveTurn({ chatId: game.chatId, owner: outputOwner(owner, name), turn: at, key, data: value })
@@ -971,7 +1313,14 @@ export function createTavernPluginApi(deps) {
 
     async readGameData({ gameId } = {}) {
       const owner = ownerOf(this), game = await deps.resolveGame(gameIdOf(gameId))
-      return game ? deps.data.readGame({ chatId: game.chatId, owner }) : null
+      if (!game) return writingPreparation.has(owner) ? { enabled: false } : null
+      const saved = await deps.data.readGame({ chatId: game.chatId, owner })
+      if (saved !== null) return saved
+      if (writingPreparation.has(owner)) {
+        const defaultOn = await deps.writingPreparationDefaultForGame?.(game.sessionId)
+        return { enabled: defaultOn === true }
+      }
+      return null
     },
 
     async savePluginData({ data } = {}) {
@@ -1019,10 +1368,11 @@ export function createTavernPluginApi(deps) {
       deps.settingsChanged?.(game.sessionId, owner)
     },
 
-    async getGameSettings({ gameId } = {}) {
+    async getGameSettings({ gameId, raw = false } = {}) {
       const owner = ownerOf(this), entry = gameSettingDefs.get(owner)
       if (!entry) return {}
-      return settingValues(entry, (await deps.data.readSettings((await requireGame(gameId)).chatId)).values[owner])
+      const stored = (await deps.data.readSettings((await requireGame(gameId)).chatId)).values[owner]
+      return raw === true ? settingOverrides(entry, stored) : settingValues(entry, stored)
     },
 
     async getTurn({ gameId, turn } = {}) {
@@ -1033,6 +1383,11 @@ export function createTavernPluginApi(deps) {
     },
 
     async getTurnState({ gameId } = {}) { return await turnState(gameId) },
+    async getReplyPrefix({ gameId, turn } = {}) {
+      const game = await requireGame(gameId)
+      const at = turn === undefined ? undefined : positiveTurn(turn)
+      return String((await deps.readReplyPrefix?.(game.sessionId, at)) ?? '')
+    },
     async getDefaultPlayerName() { return String(await deps.readDefaultPlayerName() || '').trim() || '你' },
     async getPlayerName({ gameId } = {}) { return String(await deps.readPlayerName((await requireGame(gameId)).sessionId) || '').trim() || '你' },
 
@@ -1076,6 +1431,31 @@ export function createTavernPluginApi(deps) {
     async getCardContext({ gameId, turn } = {}) { return await deps.readCardContext(await requireTurn(gameId, turn, this)) },
     async getStorySettingPrefix({ gameId } = {}) { return (await deps.readStorySettingPrefix?.((await requireGame(gameId)).sessionId)) ?? '' },
     async getRequestContext({ gameId, turn } = {}) { return structuredClone((await deps.readRequestContext?.((await requireGame(gameId)).sessionId, positiveTurn(turn))) ?? null) },
+
+    // Name-only figure references, using the same installed catalogue as a game stage lease.
+    async resolveStageFigures({gameId, names} = {}) {
+      if (!Array.isArray(names) || names.length > 24 || names.some(name => typeof name !== 'string' || !name.trim() || name.length > 40)) {
+        throw new TypeError('最多可查找 24 个人物，每个名字须为 1–40 字')
+      }
+      const game = await requireGame(gameId)
+      const cardPath = await deps.cardPathOf?.(game.sessionId)
+      return (await deps.resolveStageFigures?.(names.map(name => name.trim()), cardPath)) ?? names.map(() => null)
+    },
+
+    // The stage lease's own voice language, without a voice handle or the generic fallback.
+    async getStageVoiceLanguage(options) { return stageVoiceLanguage(options) },
+
+    // `names`: the people the line may name (a game's whole table); the reading dictionary's entries for them join the rules.
+    async getStageVoicePrompt({ names, ...options } = {}) {
+      if (names !== undefined && (!Array.isArray(names) || names.length > 24 || names.some(name => typeof name !== 'string' || !name.trim() || name.length > 40))) {
+        throw new TypeError('names 最多 24 个名字，每个须为 1–40 字')
+      }
+      const language = await stageVoiceLanguage(options)
+      if (language === null) return null
+      const rules = language === 'ja' ? JAPANESE_STAGE_VOICE_INSTRUCTIONS : VOICE_TEXT_INSTRUCTIONS
+      const readings = names?.length ? await deps.voiceNameReadings(names.map(name => name.trim()), language) : []
+      return { language, instructions: readings.length ? rules + '\n' + nameReadingInstruction(readings) : rules }
+    },
 
     async getCard({ gameId } = {}) {
       const card = await deps.readCard((await requireGame(gameId)).sessionId)
@@ -1374,6 +1754,14 @@ export function createTavernPluginApi(deps) {
     },
     async removeCardPack({ card, id } = {}) { return await deps.removeCardPack(cardIdOf(card), String(id || '')) },
 
+    beforeCardImport({ id, transform } = {}) {
+      const owner = ownerOf(this)
+      sectionName(id)
+      if (typeof transform !== 'function') throw new TypeError('beforeCardImport 需要 transform 函数')
+      const key = owner + '/' + id
+      return register.call(this, cardImportTransforms, key, { owner, transform }, 'tavern.beforeCardImport()', '导入前处理 ' + key + ' 已注册')
+    },
+
     cardImporter({ id, label, extensions, convert, imported } = {}) {
       const owner = ownerOf(this)
       sectionName(id)
@@ -1516,6 +1904,15 @@ export function createTavernPluginApi(deps) {
       return await deps.readHistory(game.sessionId, first, Math.min(last, first + MAX_HISTORY_TURNS - 1))
     },
 
+    async getStorySummaries({ gameId, turn, textVersion } = {}) {
+      await requireGlobal(this, '只有全局安装的插件可以读取模型上下文摘要')
+      const game = await requireEnabledGame(ownerOf(this), gameId)
+      const story = await openPluginStoryRead({ sessionId: game.sessionId, turn, textVersion, turnState, readStoryRevision: deps.readStoryRevision })
+      const volumes = await deps.readStorySummaries(game.sessionId, story.throughTurn)
+      await story.check()
+      return volumes
+    },
+
     async setVariables({ gameId, turn, textVersion, variables } = {}) {
       const owner = ownerOf(this), material = await writableTurn(owner, gameId, turn, textVersion, 'setVariables')
       if (!isPlainObj(variables)) throw new TypeError('variables 必须是对象')
@@ -1550,6 +1947,32 @@ export function createTavernPluginApi(deps) {
       const result = await deps.regenerateLatest(game.sessionId, text, { turn: wanted, textVersion })
       if (result.aborted) throw fail('重新生成已停止', 'TAVERN_PLUGIN_ABORTED')
       return { turn: result.turn, textVersion: result.textVersion }
+    },
+
+    async generateCandidates(input = {}) {
+      const owner = ownerOf(this)
+      if (typeof deps.generateCandidates !== 'function') throw fail('当前版本不支持插件生成候选项', 'TAVERN_PLUGIN_NOT_FOUND')
+      if (!isPlainObj(input)) throw new TypeError('参数必须是对象')
+      const { gameId, guidance = '', count = 3, transient = true, signal } = input
+      const game = await requireEnabledGame(owner, gameId)
+      if (typeof guidance !== 'string') throw new TypeError('guidance 必须是字符串')
+      const text = guidance.trim()
+      if (text.length > MAX_GUIDANCE) throw new Error('guidance 不能超过 ' + MAX_GUIDANCE + ' 字')
+      if (typeof count !== 'number' || !Number.isFinite(count)) throw new TypeError('count 必须是有限数字')
+      const clampedCount = Math.min(6, Math.max(1, Math.floor(count)))
+      if (typeof transient !== 'boolean') throw new TypeError('transient 必须是布尔值')
+      if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.aborted !== 'boolean')) {
+        throw new TypeError('signal 必须是 AbortSignal')
+      }
+      signal?.throwIfAborted()
+      const result = await deps.generateCandidates({
+        gameId: game.sessionId,
+        guidance: text,
+        count: clampedCount,
+        transient,
+        signal
+      })
+      return structuredClone(result)
     },
 
     async sendPlayerInput({ gameId, text } = {}) {
@@ -1669,10 +2092,11 @@ export function createTavernPluginApi(deps) {
     async foregroundModel({ gameId } = {}) { return formatModel(await deps.foregroundModel?.((await requireGame(gameId)).sessionId)) },
     async getPlayMaterial({ gameId } = {}) { return structuredClone((await deps.readPlayMaterial?.((await requireGame(gameId)).sessionId)) ?? null) },
 
-    async decisionJudgeStatus() {
-      ownerOf(this)
+    async decisionJudgeStatus({ gameId } = {}) {
+      const owner = ownerOf(this)
       if (!deps.decisionJudge?.status) return { available: false, provider: '', model: '', capabilities: { noul: false, choice: false, score: false }, reason: 'UNAVAILABLE' }
-      const s = await deps.decisionJudge.status()
+      if (gameId !== undefined) await requireEnabledGame(owner, gameId)
+      const s = await deps.decisionJudge.status(owner, gameId === undefined ? undefined : gameIdOf(gameId))
       return {
         available: Boolean(s?.available), provider: String(s?.provider || ''), model: String(s?.model || ''),
         capabilities: { noul: Boolean(s?.capabilities?.noul), choice: Boolean(s?.capabilities?.choice), score: Boolean(s?.capabilities?.score) },
@@ -1696,11 +2120,11 @@ export function createTavernPluginApi(deps) {
       }
       try {
         return await deps.decisionJudge.judge({
-          input, questions,
+          ...(gameId !== undefined ? { gameId: gameIdOf(gameId) } : {}), input, questions,
           ...(desensitize !== undefined ? { desensitize: Boolean(desensitize) } : {}),
           ...(signal ? { signal } : {}),
           ...(boundedTimeoutMs !== undefined ? { timeoutMs: boundedTimeoutMs } : {})
-        })
+        },owner)
       } catch (cause) {
         throw fail(String(cause?.message || '决策判定请求失败'), DECISION_CODE_MAP[cause?.code] || 'TAVERN_PLUGIN_DECISION_FAILED')
       }
@@ -1708,6 +2132,9 @@ export function createTavernPluginApi(deps) {
 
     async readDamperSettings() { ownerOf(this); return requireDamperSettings().read() },
     async updateDamperSettings({ patch } = {}) { ownerOf(this); return requireDamperSettings().update(patch) },
+    // 这一局自己的开关：读写当前对局，不动别的对局，也不动全局默认。
+    async readDamperGameConfig({ gameId } = {}) { ownerOf(this); const game = await requireGame(gameId); return requireDamperSettings(true).read({ chatId: game.chatId }) },
+    async updateDamperGameConfig({ gameId, values, reset = false } = {}) { ownerOf(this); const game = await requireGame(gameId); return requireDamperSettings(true).updateGameConfig(game.chatId, { values, reset }) },
     async setDamperKey({ provider, value } = {}) { ownerOf(this); return requireDamperSettings().setKey({ provider, value }) },
     async testDamperConnection({ config } = {}) { ownerOf(this); return requireDamperSettings().test(config) },
 
@@ -1736,9 +2163,35 @@ export function createTavernPluginApi(deps) {
       const owner = ownerOf(this), material = await requireTurn(gameId, turn, this)
       if (typeof textVersion !== 'string' || textVersion === '') throw new Error('textVersion 必须是 onTurnSettled 或 getTurn 给出的值')
       const record = await deps.media.attach({ chatId: material.chatId, sessionId: material.sessionId, owner, turn: material.turn, key: textVersion, currentKey: material.key, item })
+      deps.media.clearStreaming?.({ sessionId: material.sessionId, owner, turn: material.turn })
       await changed(material.sessionId)
       pictureReady(material.sessionId, record)
       return { id: record.id }
+    },
+
+    async publishStreamingMedia({ gameId, turn, item, itemId } = {}) {
+      const owner = ownerOf(this), game = await requireEnabledGame(owner, gameId)
+      const at = turn !== undefined ? positiveTurn(turn) : await deps.readStreamingTurn?.(game.sessionId)
+      if (!Number.isSafeInteger(at) || at < 1) throw fail('当前没有正在生成的轮次，请传入 turn', 'TAVERN_PLUGIN_TURN_UNAVAILABLE')
+      if (itemId !== undefined && (typeof itemId !== 'string' || !itemId.trim())) throw new TypeError('itemId 必须是非空字符串')
+      if (typeof deps.media?.publishStreaming !== 'function') throw fail('当前版本不支持流式临时媒体', 'TAVERN_PLUGIN_NOT_FOUND')
+      const record = deps.media.publishStreaming({ sessionId: game.sessionId, owner, turn: at, item, ...(itemId !== undefined ? { itemId: itemId.trim() } : {}) })
+      await changed(game.sessionId)
+      return { id: record.id, turn: record.turn, item: publicPluginMedia(record) }
+    },
+
+    async clearStreamingMedia({ gameId, turn, itemId } = {}) {
+      const owner = ownerOf(this), game = await requireGame(gameId)
+      const at = turn === undefined ? undefined : positiveTurn(turn)
+      if (itemId !== undefined && (typeof itemId !== 'string' || !itemId.trim())) throw new TypeError('itemId 必须是非空字符串')
+      const removed = deps.media?.clearStreaming?.({
+        sessionId: game.sessionId,
+        owner,
+        ...(at !== undefined ? { turn: at } : {}),
+        ...(itemId !== undefined ? { itemId: itemId.trim() } : {})
+      }) || 0
+      if (removed > 0) await changed(game.sessionId)
+      return { removed }
     },
 
     async update(itemId, changes) {
@@ -1793,7 +2246,8 @@ export function createTavernPluginApi(deps) {
     compactionSection(input) { return registerTextSection(this, compactionSections, 'compactionSection', '压缩说明段落', input) },
     worldbookScanText(input) { return registerTextSection(this, worldbookScanSections, 'worldbookScanText', '世界书扫描文本', input) },
 
-    settlementTool({ name, description, parameters, enabledFor, execute } = {}) {
+    // wanted(context) → true: this turn needs a settlement run for the tool although posture and variables are off.
+    settlementTool({ name, description, parameters, enabledFor, wanted, required = false, execute } = {}) {
       const owner = ownerOf(this)
       if (typeof name !== 'string' || !TOOL_NAME.test(name)) throw new Error('工具名只能用小写字母、数字和下划线，以字母开头，3–48 个字符')
       if (reservedToolNames.has(name)) throw new Error('工具名 ' + name + ' 是 Tavern 自己的工具，请换一个名字')
@@ -1801,8 +2255,10 @@ export function createTavernPluginApi(deps) {
       if (!isPlainObj(parameters) || parameters.type !== 'object') throw new Error('parameters 必须是 type 为 object 的 JSON Schema')
       assertToolParameterKeys(name, parameters)
       if (enabledFor !== undefined && typeof enabledFor !== 'function') throw new TypeError('enabledFor 必须是函数')
+      if (wanted !== undefined && typeof wanted !== 'function') throw new TypeError('wanted 必须是函数')
+      if (typeof required !== 'boolean') throw new TypeError('required 必须是布尔值')
       if (typeof execute !== 'function') throw new TypeError('execute 必须是函数')
-      const entry = { owner, name, enabledFor, tool: Object.freeze({ name, description: description.trim(), parameters: structuredClone(parameters), countsTowardLimit: false }), execute }
+      const entry = { owner, name, enabledFor, wanted, required, tool: Object.freeze({ name, description: description.trim(), parameters: structuredClone(parameters), countsTowardLimit: false, required }), execute }
       return register.call(this, settlementTools, name, entry, 'tavern.settlementTool()', '结算工具 ' + name + ' 已被注册')
     },
 
@@ -1810,12 +2266,6 @@ export function createTavernPluginApi(deps) {
       const owner = ownerOf(this)
       if (typeof settle !== 'function') throw new TypeError('settle 必须是函数')
       return register.call(this, replacements.settlement, owner, { owner, settle }, 'tavern.replaceSettlement()', '本插件已经注册了结算替换')
-    },
-
-    replaceLedger({ consolidate } = {}) {
-      const owner = ownerOf(this)
-      if (typeof consolidate !== 'function') throw new TypeError('consolidate 必须是函数')
-      return register.call(this, replacements.ledger, owner, { owner, consolidate }, 'tavern.replaceLedger()', '本插件已经注册了台账整理替换')
     },
 
     handle(name, handler) {
@@ -1887,6 +2337,29 @@ export function createTavernPluginApi(deps) {
       sectionName(name)
       if (typeof entries !== 'function') throw new TypeError('entries 必须是函数')
       return register.call(this, worldbookPools, owner + '\u0000' + name, { owner, name, entries }, 'tavern.worldbookEntries()', '世界书条目来源 ' + name + ' 已注册')
+    },
+
+    registerWorldbookGate(fn) {
+      const owner = ownerOf(this)
+      if (typeof fn !== 'function') throw new TypeError('registerWorldbookGate 需要一个函数')
+      const id = ++worldbookGateSeq
+      return register.call(
+        this,
+        worldbookGates,
+        owner + '\u0000' + id,
+        { owner, id, fn },
+        'tavern.registerWorldbookGate()',
+        '世界书门控已注册'
+      )
+    },
+
+    get worldbook() {
+      const caller = this
+      return Object.freeze({
+        listEntries: gameId => listBoundWorldbookEntries(caller, gameId),
+        setEntryEnabled: (gameId, selector, enabled) => setBoundWorldbookEntryEnabled(caller, gameId, selector, enabled),
+        updateEntry: (gameId, selector, patch) => updateBoundWorldbookEntry(caller, gameId, selector, patch)
+      })
     }
   }
 
@@ -1949,6 +2422,20 @@ export function createTavernPluginApi(deps) {
     dispatch(cardHandlers, { card: cardPath, revision }, 'onCardChanged', elsewhere)
   }
 
+  /** Transform only the incoming working copy, never the stored original or another card's plugin. */
+  async function transformImportedCard(workspace, prepare) {
+    for (const [key, entry] of [...cardImportTransforms].sort(([a], [b]) => a.localeCompare(b))) {
+      try {
+        if (await accessScope(entry.owner) || cardImportTransforms.get(key) !== entry) continue
+        const card = await bounded(entry.transform({ card: structuredClone(workspace.raw) }), '导入前处理')
+        if (card === undefined) continue
+        if (!card || typeof card !== 'object' || Array.isArray(card)) throw new TypeError('导入前处理必须返回人物卡 JSON 对象')
+        workspace = prepare(card)
+      } catch (error) { recordError(null, entry.owner, '导入前处理', error) }
+    }
+    return workspace
+  }
+
   async function cardImporterFor(name) {
     const extension = (/\.[^./\\]+$/.exec(String(name || '').toLowerCase()) || [''])[0]
     if (!extension || NATIVE_CARD_EXTENSIONS.has(extension)) return null
@@ -2007,6 +2494,7 @@ export function createTavernPluginApi(deps) {
   function gameRemoved(gameId) {
     if (!gameId) return
     gameModes.stop(gameId)
+    deps.media?.clearStreaming?.({ sessionId: gameId })
     for (const key of Array.from(publishedStates.keys())) if (key.startsWith(gameId + '\u0000')) publishedStates.delete(key)
     void checkVersions(gameId, { all: true })
     dispatch(removedHandlers, { gameId }, 'onGameRemoved')
@@ -2014,10 +2502,19 @@ export function createTavernPluginApi(deps) {
 
   function timelineChanged(gameId, change = {}) {
     if (!gameId || !TIMELINE_KINDS.has(change.kind)) return
-    if (change.kind !== 'fork') void checkVersions(gameId).catch(() => {})
+    if (change.kind !== 'fork') {
+      const changedTurn = Number(change.turn)
+      const cleared = deps.media?.clearStreaming?.({
+        sessionId: gameId,
+        ...(Number.isSafeInteger(changedTurn) && changedTurn > 0 ? { fromTurn: changedTurn } : {})
+      }) || 0
+      if (cleared > 0) void changed(gameId).catch(() => {})
+      void checkVersions(gameId).catch(() => {})
+    }
     if (!timelineHandlers.size) return
     const turn = Number(change.turn), known = Number.isSafeInteger(turn) && turn > 0
-    void Promise.all([choicesFor(gameId), known ? deps.currentKey(gameId, turn).catch(() => null) : null]).then(([{ disabled }, textVersion]) =>
+    // Regeneration waits for listener dispatch before starting the replacement's settlement.
+    return Promise.all([choicesFor(gameId), known ? deps.currentKey(gameId, turn).catch(() => null) : null]).then(([{ disabled }, textVersion]) =>
       dispatch(timelineHandlers, { gameId, kind: change.kind, ...(known ? { turn } : {}), ...(textVersion ? { textVersion } : {}), ...(change.fromGameId ? { fromGameId: String(change.fromGameId) } : {}) }, 'onTimelineChanged', disabled))
   }
 
@@ -2075,34 +2572,9 @@ export function createTavernPluginApi(deps) {
     } finally { finish?.() }
   }
 
-  async function replaceLedger(input) {
-    const entry = await replacementFor('ledger', input.gameId)
-    if (!entry) return null
-    const controller = new AbortController()
-    ledgerRuns.set(input.gameId, controller)
-    const finish = input.onStart?.(entry.owner)
-    try {
-      const fields = structuredClone({ gameId: input.gameId, from: input.from, through: input.through, text: input.text, ledger: input.ledger, rules: input.rules, tool: input.tool })
-      const value = await bounded(untilAborted(entry.consolidate({ ...fields, signal: controller.signal }), controller.signal), '台账整理替换', REPLACEMENT_TIMEOUT_MS)
-      if (value === null) return null
-      if (!isPlainObj(value) || !isPlainObj(value.delta)) throw new Error('consolidate 必须返回 { delta } 或 null')
-      input.apply(value.delta)
-      return { owner: entry.owner, delta: structuredClone(value.delta) }
-    } catch (error) {
-      if (controller.signal.aborted) throw controller.signal.reason
-      recordError(input.gameId, entry.owner, '台账整理替换（已改用 Tavern 自己的整理）', error)
-      return null
-    } finally {
-      if (ledgerRuns.get(input.gameId) === controller) ledgerRuns.delete(input.gameId)
-      finish?.()
-    }
-  }
-
   function stopAllTasks(gameId) {
-    const ledger = ledgerRuns.get(gameId)
-    ledger?.abort(new Error('玩家停止了台账整理'))
     const body = bodyGenerators.stop(gameId)
-    return stopTasks(gameId) || Boolean(ledger) || body
+    return stopTasks(gameId) || body
   }
 
   async function presentedGameSettings(entry, gameId, stored) {
@@ -2225,13 +2697,17 @@ export function createTavernPluginApi(deps) {
       .map(g => ({ ...g, text: g.text.slice(0, 2000) }))
   }
 
-  async function turnContext({ gameId, turn, input, target = 'story', subject, signal, storyTurn }) {
+  async function turnContext({ gameId, turn, input, target = 'story', subject, signal, storyTurn, foregroundCandidates }) {
     const sectionCandidates = Array.from(turnSections.values()).filter(e => (e.target || 'story') === (target || 'story'))
     const sourceCandidates = Array.from(worldbookSources.values()).filter(e => e.target === target)
     if (!sectionCandidates.length && !sourceCandidates.length) return []
     const context = { gameId, turn, input: String(input || ''), ...(target === 'story' ? {} : { target, subject }) }
     const disabled = await disabledForEntries(gameId, [...sectionCandidates, ...sourceCandidates])
-    const result = await collectSections(turnSections, Number.isSafeInteger(storyTurn) ? { ...context, storyTurn } : context, '本轮上下文段落', disabled, signal)
+    const result = await collectSections(turnSections, {
+      ...context,
+      ...(Number.isSafeInteger(storyTurn) ? { storyTurn } : {}),
+      ...(foregroundCandidates === true ? { foregroundCandidates: true } : {}),
+    }, '本轮上下文段落', disabled, signal)
     const sourceSections = await Promise.all(sourceCandidates.filter(e => !disabled.has(e.owner)).sort(byOwnerName).map(async source => {
       let entries
       try { entries = await bounded(source.entries(structuredClone(context)), '世界书来源') }
@@ -2288,9 +2764,12 @@ export function createTavernPluginApi(deps) {
   }
 
   const candidate = Object.freeze({
-    async sections({ gameId, turn }) {
-      const entries = Array.from(candidateSections.values())
-      return entries.length ? collectSections(candidateSections, { gameId, turn }, '候选说明段落', await disabledForEntries(gameId, entries)) : []
+    async sections({ gameId, turn, source, settledReply = null }) {
+      const registry = source === 'background' ? candidateSections
+        : new Map([...candidateSections].filter(([, entry]) => !entry.requestOnly))
+      const entries = Array.from(registry.values())
+      return entries.length ? collectSections(registry, { gameId, turn, source, settledReply },
+        '候选说明段落', await disabledForEntries(gameId, entries)) : []
     }
   })
 
@@ -2323,21 +2802,31 @@ export function createTavernPluginApi(deps) {
     return result
   }
 
-  async function settlementToolEnabled(entry, context, disabled) {
-    if (disabled.has(entry.owner)) return false
+  // Whether a tool of this game's list is switched on this turn (its plugin is in effect: settlementToolsFor).
+  async function settlementToolEnabled(entry, context) {
     if (!entry.enabledFor) return true
     try { return await bounded(entry.enabledFor(context), '结算工具开关 ' + entry.name) === true }
     catch (error) { recordError(context.gameId, entry.owner, '结算工具开关 ' + entry.name, error); return false }
   }
 
+  // Card plugins' tools exist only in their own games; stable order keeps the request prefix cacheable.
+  async function settlementToolsFor(gameId) {
+    const { disabled } = await choicesFor(gameId)
+    return Array.from(settlementTools.values()).filter(entry => !disabled.has(entry.owner)).sort((a, b) => a.name.localeCompare(b.name))
+  }
   const settlement = Object.freeze({
-    tools: () => Array.from(settlementTools.values()).sort((a, b) => a.name.localeCompare(b.name)).map(e => e.tool),
-    has: name => settlementTools.has(name),
-    async toolNames({ gameId, turn }) {
-      const { disabled } = await choicesFor(gameId)
-      const names = Array.from(settlementTools.values()).sort((a, b) => a.name.localeCompare(b.name))
-      const enabled = await Promise.all(names.map(e => settlementToolEnabled(e, { gameId, turn }, disabled)))
-      return { available: names.filter((_, i) => enabled[i]).map(e => e.name), unavailable: names.filter((_, i) => !enabled[i]).map(e => e.name) }
+    async tools({ gameId, turn }) {
+      const entries = await settlementToolsFor(gameId)
+      const enabled = await Promise.all(entries.map(entry => settlementToolEnabled(entry, { gameId, turn })))
+      return entries.filter((_, i) => enabled[i]).map(entry => entry.tool)
+    },
+    async wanted({ gameId, turn }) {
+      for (const entry of await settlementToolsFor(gameId)) {
+        if (!entry.wanted) continue
+        try { if (await bounded(entry.wanted({ gameId, turn }), '结算工具需求 ' + entry.name) === true && await settlementToolEnabled(entry, { gameId, turn })) return true }
+        catch (error) { recordError(gameId, entry.owner, '结算工具需求 ' + entry.name, error) }
+      }
+      return false
     },
     async sections({ gameId, turn }) {
       const pending = deps.readPendingTurn ? await deps.readPendingTurn(gameId).catch(() => null) : null
@@ -2353,7 +2842,7 @@ export function createTavernPluginApi(deps) {
         try {
           const { disabled } = await choicesFor(gameId)
           if (disabled.has(entry.owner)) return toolErr('插件 ' + entry.owner + ' 不在本局生效，不要调用它的工具；以结算任务里列出的可用插件工具为准')
-          if (!await settlementToolEnabled(entry, { gameId, turn }, disabled) || settlementTools.get(name) !== entry) return toolErr('插件工具 ' + name + ' 当前未启用')
+          if (!await settlementToolEnabled(entry, { gameId, turn }) || settlementTools.get(name) !== entry) return toolErr('插件工具 ' + name + ' 当前未启用')
           if (++count > MAX_TOOL_CALLS_PER_SETTLEMENT) return toolErr('本轮插件工具调用次数已达上限，请继续完成结算')
           const value = await bounded(entry.execute({ gameId, turn, arguments: structuredClone(args ?? {}) }), '插件工具 ' + name)
           return (typeof value === 'string' ? value : JSON.stringify(value ?? { ok: true })).slice(0, MAX_TOOL_RESULT)
@@ -2423,6 +2912,101 @@ export function createTavernPluginApi(deps) {
   }
 
   const mvuProviderRegistered = owner => typeof owner === 'string' && Array.from(mvuSettlementProviders.values()).some(e => e.owner === owner)
+
+  async function preparePlayerAction({ gameId, owner, name, payload, requestId }) {
+    const key = owner + '\u0000' + name
+    const entry = playerActions.get(key)
+    if (!entry) throw new Error('行动未注册或已卸载')
+    await requireEnabledGame(owner, gameId)
+    const { turn, textVersion, busy, settled } = await turnState(gameId)
+    if (busy || (turn && !settled)) throw new Error('请等待正文和结算完成')
+    if (payload?.turn !== turn || (payload.textVersion || null) !== (textVersion || null)) throw new Error('行动版本已变化，请刷新后重新确认')
+    const material = turn ? await requireTurn(gameId, turn) : null
+    if (material && material.key !== textVersion) throw new Error('行动版本已变化')
+    const variables = material ? await deps.readVariables(material) : null
+    const state = { turn, textVersion, variables: structuredClone(variables) }
+    const result = await bounded(entry.prepare({ gameId, requestId, payload: structuredClone(payload), state }), '玩家行动 ' + name)
+    return { result, variables, current: () => playerActions.get(key) === entry }
+  }
+
+  async function variableReceiptAction({ gameId, turn, diagnosticId, owners }) {
+    if (!Number.isSafeInteger(turn) || turn < 1 || typeof diagnosticId !== 'string' || !diagnosticId ||
+      !Array.isArray(owners) || !owners.some(owner => typeof owner === 'string')) return null
+    const { own } = await choicesFor(gameId)
+    if (!owners.some(owner => own.has(owner))) return null
+    const material = await readableTurn(gameId, turn)
+    if (!material) return null
+    const saved = await deps.readReceiptAction(material, diagnosticId)
+    if (!saved || !own.has(saved.action.owner) || !owners.includes(saved.action.owner)) return null
+    const { owner, name, data } = saved.action
+    const key = owner + '\u0000' + name
+    const entry = playerActions.get(key)
+    if (!entry?.receiptPaths) return null
+    const visibility = await deps.readReceiptVisibility(material)
+    const paths = entry.receiptPaths({ data: structuredClone(data) })
+    if (typeof paths?.then === 'function') { Promise.resolve(paths).catch(() => {}); return null }
+    if (!Array.isArray(paths) || paths.length > 64) return null
+    const values = {}
+    for (const pointer of paths) {
+      if (typeof pointer !== 'string' || !pointer.startsWith('/stat_data/') || pointer.length > 1024 ||
+        /~(?![01])/.test(pointer) || matchMvuVisibilityRule(visibility, pointer, null)) continue
+      const segments = pointerSegments(pointer).slice(1)
+      if (segments.some(segment => !segment || segment.startsWith('$'))) continue
+      const value = segments.reduce((node, segment) => node && typeof node === 'object' &&
+        Object.hasOwn(node, segment) ? node[segment] : undefined, saved.statData)
+      if (value === null || typeof value === 'boolean' || Number.isFinite(value) ||
+        (typeof value === 'string' && value.length <= 4096)) values[pointer] = value
+    }
+    if (playerActions.get(key) !== entry || !Object.keys(values).length) return null
+    return { owner, name, values }
+  }
+
+  async function mvuControllersFor(gameId) {
+    if (!mvuControllers.size) return []
+    const choices = await choicesFor(gameId)
+    return Array.from(mvuControllers.values())
+      .filter(e => !choices.disabled.has(e.owner))
+      .sort(byOwnerName)
+      .map(e => ({
+        owner: e.owner,
+        name: e.name,
+        classification: e.classification ? structuredClone(e.classification) : null,
+        derived: e.derived || null,
+        derivedGraph: e.derivedGraph || null,
+        foregroundHidden: Array.isArray(e.foregroundHidden) ? [...e.foregroundHidden] : null,
+        foregroundVisible: Array.isArray(e.foregroundVisible) ? [...e.foregroundVisible] : null,
+        ...(typeof e.hideCodeUpdatesFromForeground === 'boolean' ? { hideCodeUpdatesFromForeground: e.hideCodeUpdatesFromForeground } : {}),
+        ...(typeof e.hideAllUpdatesFromForeground === 'boolean' ? { hideAllUpdatesFromForeground: e.hideAllUpdatesFromForeground } : {}),
+        ...(typeof e.hideDirectoryFromForeground === 'boolean' ? { hideDirectoryFromForeground: e.hideDirectoryFromForeground } : {}),
+        modulate: e.modulate,
+        tick: e.tick,
+        derive: e.derive
+      }))
+  }
+
+  async function getMvuDependencyGraph(gameId, { card = null, inlineState = null, externalClassification = null } = {}) {
+    const controllers = await mvuControllersFor(gameId)
+    const classification = resolveMvuClassification({
+      card,
+      inlineState,
+      externalClassification,
+      pluginClassification: controllers.map(item => item?.classification).filter(Boolean)
+    })
+    return buildMvuDependencyGraph(controllers, { classification })
+  }
+
+  async function worldbookGatesFor(gameId) {
+    if (!worldbookGates.size) return []
+    const choices = await choicesFor(gameId)
+    return Array.from(worldbookGates.values())
+      .filter(e => !choices.disabled.has(e.owner))
+      .sort((a, b) => a.owner.localeCompare(b.owner) || a.id - b.id)
+      .map(e => ({ owner: e.owner, id: e.id, fn: e.fn }))
+  }
+
+  function recordWorldbookGateError(gameId, owner, error) {
+    recordError(gameId || null, owner || 'unknown', '世界书门控', error)
+  }
 
   function taskCatalog() {
     const item = (entry, kind) => ({
@@ -2534,10 +3118,13 @@ export function createTavernPluginApi(deps) {
 
   return Object.freeze({
     resolveReadCapability, hostBehavior, writingPreparation, gameModes, bodyGenerators, requestRewriters, taskCatalog, workbenchTasks, service,
-    mvuProvider, mvuProviderActive, mvuProviderRegistered, capabilities, toolModesFor, playPluginToolNames,
+    mvuProvider, mvuProviderActive, mvuProviderRegistered, preparePlayerAction, variableReceiptAction, mvuControllersFor, getMvuDependencyGraph, worldbookGatesFor, recordWorldbookGateError, capabilities, toolModesFor, playPluginToolNames,
     toolInstructionSections, toolSkillsFor, toolNetworkFor: name => toolNetworks.get(name)?.capability,
     callHandler, turnState, exportGame, importGame, turnSettled, castAnnotated, castAssetSources,
     gameRemoved, mediaRemoved, onPictureReady, imageGates, collectDamperQuestions,
+    // A plugin is in use in a game while it runs (a guarded user plugin, or one the host loaded that has called in)
+    // and the game's card does not leave it out.
+    async pluginInGame(owner, gameId) { return Boolean(runtimeIdentity(owner) || loaderOrigins.has(owner)) && !(await choicesFor(gameId)).disabled.has(owner) },
     listGalleryProviderItems, readGalleryProviderImage, removeGalleryProviderItems,
     imageCharacters: (op, input) => imageCatalog.record(op, {}, input),
     imageCharacterLibraries: () => imageCatalog.recordLibraries({}),
@@ -2550,8 +3137,9 @@ export function createTavernPluginApi(deps) {
     imageProviders: () => Array.from(imageProviders.values()),
     pricingProviders: () => Array.from(pricingProviders.values()),
     timelineChanged, checkVersions, pluginState, cardChanged, cardImporterFor, convertCard, cardImported,
+    transformImportedCard,
     gameForked, forkTurns, promptSections, turnContext, guideSections, worldbookPoolEntries, worldbookScanTexts,
-    settlement, candidate, compactionNotes, replaceSettlement, replaceLedger,
+    settlement, candidate, compactionNotes, replaceSettlement,
     runSettlementTasks, hasSettlementTasks, manualTaskFor, runManualTask, stopTasks: stopAllTasks, runningTask,
     gamePlugins, setGamePlugin, resetGamePluginSettings, pluginGameSettings
   })

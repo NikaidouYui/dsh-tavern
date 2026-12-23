@@ -92,6 +92,8 @@ export function createForegroundHandoff(options = {}) {
     if (openingPending(chat)) {
       options.demandScriptRuntime?.(input.sessionId)
       await options.scriptDispatch.waitUntilReady(input.sessionId)
+    } else if (chat !== undefined) {
+      options.demandScriptRuntimeOnSend?.(input.sessionId, chat)
     }
     // The tasks the next turn waits for (blocksNextTurn: settlement, plugin tasks) finish first.
     if (chat !== undefined) await options.beforeNextTurn?.(chat)
@@ -181,16 +183,25 @@ export function createForegroundHandoff(options = {}) {
   }
 
   // startedBefore: when this process started; work begun since then is live, not left over.
-  async function recover(chatIds, { startedBefore } = {}) {
+  async function recover(chatIds, { startedBefore, prefetched, shouldYield, isCancelled } = {}) {
     if (typeof store.readChat !== 'function' || typeof tasks.recover !== 'function') return
     for (const chatId of chatIds || []) {
+      if (isCancelled?.()) return
+      if (shouldYield?.()) {
+        await new Promise(resolve => { const t = setTimeout(resolve, 60); t.unref?.() })
+        if (isCancelled?.()) return
+      }
       try {
-        const chat = await (store.readState || store.readChat)(chatId)
+        const cached = prefetched?.get?.(chatId)
+        const chat = cached ?? await (store.readState || store.readChat)(chatId)
         if (chat === undefined) continue
-        await tasks.recover(chat, {
+        const result = await tasks.recover(chat, {
           ...(startedBefore ? { startedBefore } : {}),
-          ...(store.readState ? { prefetchedState: chat } : {})
+          ...(cached || store.readState ? { prefetchedState: chat } : {})
         })
+        if (cached && result?.status && result.status !== 'unchanged' && result.chat) {
+          prefetched.set(chatId, result.chat)
+        }
       } catch (error) {
         logger.error('dsh-tavern: 恢复后台周期失败 ' + str(chatId), error && error.message || error)
       }

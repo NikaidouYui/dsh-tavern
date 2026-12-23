@@ -1,9 +1,11 @@
 // Desktop profile switching and Tavern installation management.
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import test from 'node:test'
 import { JSDOM } from 'jsdom'
 import sharp from 'sharp'
@@ -205,6 +207,49 @@ test('成就库补读后来添加的封面并保留历史解锁记录', async t 
   await setCover(addedPath, '#1c7f3f')
   assert.notEqual((await readAchievementLibrary(home))[0].cover, refreshed[0].cover)
   assert.deepEqual((await store.read(medalPlugin)).achievements, achievements)
+})
+
+test('成就封面在独立编码进程生成 WebP、拒绝坏图，且不在宿主进程加载 sharp/libvips (#1841)', async t => {
+  const exec = promisify(execFile)
+  const home = await mkdtemp(join(tmpdir(), 'tavern-achievement-cover-isolation-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const dataRoot = join(home, 'profile-data', 'tavern', 'data')
+  const files = createFileResourceStore({ dataRoot })
+  await files.ensure()
+
+  const validCard = 'cards/大图封面.json'
+  const brokenCard = 'cards/坏图封面.json'
+  await files.writeWorking(validCard, '{"name":"大图封面"}')
+  await files.writeWorking(brokenCard, '{"name":"坏图封面"}')
+  const bigPng = await sharp({ create: { width: 960, height: 1440, channels: 3, background: '#5279aa' } }).png().toBuffer()
+  await files.setCardCover(validCard, bigPng)
+  await files.setCardCover(brokenCard, bigPng)
+  await writeFile(join(dataRoot, 'card-covers', '坏图封面.png'), Buffer.from('\x89PNG\r\n\x1a\ncorrupted-payload'))
+
+  const readerUrl = new URL('../tavern-plugin/lib/domain/achievement-cover.js', import.meta.url).href
+  const script = `
+    const { createAchievementCoverReader } = await import(${JSON.stringify(readerUrl)})
+    const readCover = createAchievementCoverReader(${JSON.stringify(dataRoot)})
+    const valid = await readCover(${JSON.stringify(validCard)})
+    const broken = await readCover(${JSON.stringify(brokenCard)})
+    const loaded = process.report.getReport().sharedObjects.filter(name => /sharp|libvips/i.test(name))
+    console.log(JSON.stringify({ valid, broken, loaded }))
+  `
+  const { stdout } = await exec(process.execPath, ['--input-type=module', '--eval', script], {
+    windowsHide: true,
+    env: process.env,
+  })
+  const result = JSON.parse(stdout)
+  assert.deepEqual(result.loaded, [], '宿主进程不应加载 sharp 或 libvips 动态库')
+  assert.match(result.valid, /^data:image\/webp;base64,/)
+  assert.equal(result.broken, undefined, '坏图应返回 undefined')
+
+  const decoded = Buffer.from(result.valid.slice('data:image/webp;base64,'.length), 'base64')
+  assert.ok(decoded.length <= 150_000)
+  const meta = await sharp(decoded).metadata()
+  assert.equal(meta.format, 'webp')
+  assert.equal(meta.width, 480)
+  assert.equal(meta.height, 720)
 })
 
 test('启动器从旧存档补记成就，保留原卡片并继续提示新结算的成就', async t => {
@@ -423,6 +468,17 @@ test('重开页面后切换失败显示在折叠日志之外；文本不会解�
   page.dispose()
 })
 
+test('切换已完成后启动失败，提示手动打开桌面并保留实际配置', async () => {
+  const page = await mount({ appKind: 'desktop', desktopApp: true, activeIsLink: true, linkTargetName: 'tavern',
+    profiles: [tavernProfile], backups: ['desktop.fresh-test'],
+    lastResult: { status: 'failed', mode: 'link', code: 'relaunch-failed', message: '切换完成。请手动启动。' } })
+  try {
+    assert.match(page.text(), /当前配置 · DSH 酒馆/)
+    assert.match(page.text(), /桌面启动失败.*手动启动/)
+    assert.doesNotMatch(page.text(), /上次切换失败/)
+  } finally { await page.dispose() }
+})
+
 test('等待退出时禁用重复切换，超时结果不需要重新打开页面即可看到', async () => {
   let status = { appKind: 'desktop', profiles: [tavernProfile], lastResult: { status: 'pending', stamp: '1' } }
   const page = await mount(status, [], { rpc: async () => ({ ok: true, value: status }) })
@@ -432,6 +488,37 @@ test('等待退出时禁用重复切换，超时结果不需要重新打开页�
   assert.match(page.dom.window.document.querySelector('[role="alert"]').textContent, /等待桌面退出超时/)
   assert.equal(page.button().disabled, false)
   page.dispose()
+})
+
+test('启动器轮询遇到临时缺失的结果仍能显示退出超时并恢复切换按钮', async () => {
+  const base = { appKind: 'desktop', desktopApp: true, profiles: [tavernProfile] }
+  let status = base
+  const page = await mount(base, [], { rpc: async endpoint => ({ ok: true, value: endpoint === 'status'
+    ? status : endpoint === 'link' ? { stamp: 'one', closesApp: true } : [] }) })
+  try {
+    await page.act(async () => page.button().click())
+    await page.act(async () => { await new Promise(resolve => setTimeout(resolve, 1600)) })
+    assert.equal(page.button(), null)
+    status = { ...base, lastResult: { mode: 'link', status: 'failed', stamp: 'one', message: '退出超时' } }
+    await page.act(async () => { await new Promise(resolve => setTimeout(resolve, 1600)) })
+    assert.match(page.dom.window.document.querySelector('[role="alert"]').textContent, /退出超时/)
+    assert.equal(page.button().disabled, false)
+  } finally { await page.dispose() }
+})
+
+test('默认配置损坏时可独立重置，仍可切换并看到清理警告', async () => {
+  const status = { appKind: 'desktop', desktopApp: true, profiles: [tavernProfile], defaultProfileError: 'bad JSON',
+    lastResult: { status: 'succeeded', mode: 'unlink', warning: '旧链接未能清理' } }
+  const page = await mount(status, [], { rpc: async endpoint => ({ ok: true, value: endpoint === 'status'
+    ? status : endpoint === 'set-default' ? { defaultProfile: null } : [] }) })
+  try {
+    assert.match(page.text(), /旧链接未能清理/)
+    assert.equal(page.button().disabled, false)
+    await page.act(async () => namedButton(page, '重置默认配置').click())
+    assert.deepEqual(page.calls.at(-1), ['set-default', { profile: null }])
+    assert.doesNotMatch(page.text(), /无法读取默认启动配置/)
+    assert.match(page.text(), /下次从官方入口启动时打开原版 DSH/)
+  } finally { await page.dispose() }
 })
 
 const managedStatus = {
@@ -473,6 +560,10 @@ test('CLI 复用启动器更新面板，连接中断后继续跟踪安装结果'
     await page.act(async () => namedButton(page, '检查更新').click())
     assert.match(page.text(), /最新发布v3\.4\.1/)
     assert.match(page.text(), /自动重启酒馆服务/)
+    page.dom.window.confirm = () => false
+    await page.act(async () => namedButton(page, '更新酒馆').click())
+    assert.equal(page.calls.filter(([endpoint]) => endpoint === 'start-update').length, 0)
+    page.dom.window.confirm = () => true
     await page.act(async () => namedButton(page, '更新酒馆').click())
     assert.equal(namedButton(page, '检查更新'), undefined)
     update = { ...update, phase: 'completed', currentVersion: '3.4.1' }
@@ -497,14 +588,15 @@ test('官方酒馆启动器按提交检查同版本更新，并跟踪安装到�
     return { ok: true, value: update }
   } })
   try {
-    assert.match(page.text(), /当前安装v3\.2\.8 · 12345678/)
+    assert.match(page.text(), /DSH Tavernv3\.2\.8 · 12345678/)
     await page.act(async () => namedButton(page, '检查更新').click())
     assert.match(page.text(), /已是最新版本/)
     assert.equal(namedButton(page, '更新酒馆'), undefined)
 
     checkResult = { ...latest, phase: 'update-available' }
     await page.act(async () => namedButton(page, '检查更新').click())
-    assert.match(page.text(), /最新发布v3\.2\.8 · abcdef12发现新版本/)
+    assert.match(page.text(), /最新发布v3\.2\.8 · abcdef12/)
+    assert.match(page.text(), /发现新版本/)
     assert.equal([...page.dom.window.document.querySelectorAll('.pb-builds a')].at(-1).href, `https://github.com/NikaidouYui/dsh-tavern/commit/${latest.latestCommit}`)
 
     await page.act(async () => {

@@ -4,6 +4,7 @@ import { saveSessionIds } from '../domain/save-upgrade.js'
 import { exportSessionDiagnostics } from '../domain/session-diagnostics.js'
 import { resolveTavernDataRoot } from '../domain/tavern-data.js'
 import { isTavernAgentSession } from '../domain/tavern-agent-scope.js'
+import { requestDesktopQuit } from '../../packages/dsh-tavern/lib/quit.mjs'
 import path from 'node:path'
 
 // Save upgrade, host patch, app update and diagnostics requests.
@@ -12,7 +13,7 @@ export function createMaintenanceHandlers(deps) {
   const { TAVERN_PACKAGE_VERSION, agentRegistry, applicationUpdater, attachPlayChatDebug,
     backgroundAgentRunner, chatForSession, chatHeaderForSession, compatibilityDiagnostics, ctx,
     displayRuntimeCaptures, exportTavernLogs, hostCompatibility, llm, modelRequestLog, modelSelection,
-    mvuDiagnostics, pluginApi, preparedSaveSessions, readChat, readChatCard, readSessionMap,
+    mvuDiagnostics, offlineUpdateUploads, pluginApi, preparedSaveSessions, readChat, readChatCard, readSessionMap,
     readTavernSettings, saveUpgrade, sessionPatch, sessionStateForSession, sessionStore, str,
     worldbookRecallLog } = deps
   let storageConversion = null
@@ -81,14 +82,49 @@ export function createMaintenanceHandlers(deps) {
     async getUpdateStatus(args) {
       return { status: await applicationUpdater.status() }
     },
+    async setUpdateSource(args) {
+      return { status: await applicationUpdater.setUpdateSource(args?.source) }
+    },
     async checkUpdate(args) {
-      return { status: await applicationUpdater.check() }
+      return { status: await applicationUpdater.check(args?.source ? { source: args.source } : undefined) }
     },
     async startUpdate(args) {
-      return { status: await applicationUpdater.start() }
+      return { status: await applicationUpdater.start(args?.source ? { source: args.source } : undefined) }
+    },
+    async inspectOfflineUpdate(args) {
+      if (!offlineUpdateUploads) throw new Error('离线升级上传服务未就绪')
+      const uploadId = str(args?.uploadId)
+      const taken = await offlineUpdateUploads.take(uploadId)
+      try {
+        const inspection = await applicationUpdater.inspectOffline(taken.file)
+        return { uploadId, inspection }
+      } catch (error) {
+        await taken.remove().catch(() => {})
+        throw error
+      }
+    },
+    async startOfflineUpdate(args) {
+      if (!offlineUpdateUploads) throw new Error('离线升级上传服务未就绪')
+      const uploadId = str(args?.uploadId)
+      const taken = await offlineUpdateUploads.take(uploadId)
+      try {
+        return { status: await applicationUpdater.startOffline(taken.file, { cleanupArchive: true }) }
+      } catch (error) {
+        await taken.remove().catch(() => {})
+        throw error
+      }
     },
     async cancelUpdate(args) {
       return { status: await applicationUpdater.cancel() }
+    },
+    async restartDesktopUpdate(args) {
+      const status = await applicationUpdater.status()
+      if (!status.awaitingDesktopExit) throw new Error('新版尚未准备好，或当前更新已结束。')
+      if (!process.versions.electron || !process.send || process.ppid <= 1) {
+        throw new Error('请在官方 DeepSeek Harness 中重启应用。')
+      }
+      const closesApp = await requestDesktopQuit({ pid: process.ppid, executable: process.execPath })
+      return { status, closesApp }
     },
     async getTavernTrajectoryPolicy(args) {
       const sessionId = str(args?.sessionId)
@@ -118,22 +154,30 @@ export function createMaintenanceHandlers(deps) {
       const knownId = str(args?.knownId)
       const knownStatus = str(args?.knownStatus)
       const includeMeta = args?.includeMeta === true
-      const dedupeKey = JSON.stringify([sessionId, requestedScope, knownId, knownStatus, includeMeta])
+      const summaryOnly = args?.summaryOnly === true
+      const hasMeta = args?.hasMeta === true
+      const dedupeKey = JSON.stringify([sessionId, requestedScope, knownId, knownStatus, includeMeta, summaryOnly, hasMeta])
       const existing = latestContextInFlight.get(dedupeKey)
       if (existing) return existing
       const work = (async () => {
         const background = backgroundAgentRunner.requestContext(sessionId)
         const session = sessionStore.get(sessionId) || agentRegistry.get(sessionId)?.session
+        // 仅读取定位 chatId 与解析后台模型所需的 4 个极窄头字段，避免每次刷新上下文面板都全历史扫描 sessionSummaries。
+        const requestContextHeaderFields = ['id', 'modelSetVersion', 'backgroundModelRevision', 'backgroundModelSelection']
+        const readContextChat = typeof chatHeaderForSession === 'function'
+          ? id => chatHeaderForSession(id, requestContextHeaderFields)
+          : sessionStateForSession
         // A forked game has a parentSession too, but its requests are filed under its own chat.
-        const own = background ? undefined : await sessionStateForSession(sessionId)
-        const chat = own || await sessionStateForSession(background?.parentSessionId || session?.header?.parentSession || sessionId)
+        const own = background ? undefined : await readContextChat(sessionId)
+        const chat = own || await readContextChat(background?.parentSessionId || session?.header?.parentSession || sessionId)
         const effectiveScope = background ? 'background' : (requestedScope || 'foreground')
         const latestOptions = {
           ...(knownStatus ? { knownStatus } : {}),
+          ...(summaryOnly ? { summaryOnly: true } : {}),
           ...(background ? {} : (own || requestedScope ? { scope: effectiveScope } : {}))
         }
         const record = await modelRequestLog.latestForSession(sessionId, knownId, chat?.id, Object.keys(latestOptions).length ? latestOptions : undefined)
-        if (record?.unchanged && !includeMeta) return { record }
+        if (record?.unchanged && (!includeMeta || hasMeta)) return { record }
 
         const settings = typeof readTavernSettings === 'function' ? await readTavernSettings().catch(() => null) : null
         const compactionPolicy = settings?.contextCompaction || null
@@ -154,6 +198,17 @@ export function createMaintenanceHandlers(deps) {
           const info = await Promise.resolve(modelResolver.resolveModelInfo(route.provider, route.model)).catch(() => null)
           const cw = Number(info?.context?.contextWindow)
           if (Number.isFinite(cw) && cw > 0) contextWindow = cw
+        }
+        if (summaryOnly) {
+          return {
+            record,
+            meta: {
+              scope: effectiveScope,
+              contextWindow,
+              compactionPolicy,
+              summaryOnly: true
+            }
+          }
         }
         const entries = chat?.id && typeof modelRequestLog?.list === 'function'
           ? await modelRequestLog.list(chat.id).catch(() => [])

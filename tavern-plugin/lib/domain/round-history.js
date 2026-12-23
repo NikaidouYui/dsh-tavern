@@ -30,6 +30,8 @@ import { compactUserInput, frameUserInput } from './agent-input-frame.js'
 import { legacyMessageUid } from './message-uid.js'
 import { nextPlainDamperState, readDamperStateSnapshot, summarizeDamperRulingOutcome } from './narrative-damper.js'
 import { trimChatCompactionForTurn } from './chat-compaction.js'
+import { extractTurnForegroundToolResults } from './foreground-tool-results.js'
+import { activeHistoryWorldbookEntries, mergeWorldbookHistoryEntries } from './worldbook-auto-injection.js'
 
 // Both regeneration paths (native and plugin) read the same tail rule.
 export { unansweredTailIndex }
@@ -74,11 +76,12 @@ export function regenerationInputText(userText, guidance, rewriteBody) {
   return input + (guide !== '' ? '\n\n' + promptSection('turn_extra_request', guide) : '')
 }
 
-async function candidateRegenerationFrame(chat, operationId, nativeTurn, storyTurn, inputText, prepareFrame, reuse = null, priorScriptReference = null, scriptUserText = '') {
+async function candidateRegenerationFrame(chat, operationId, nativeTurn, storyTurn, inputText, prepareFrame, reuse = null, priorScriptReference = null, scriptUserText = '', replayAction = null) {
   if (typeof prepareFrame !== 'function') throw new Error('当前宿主未提供正文重新生成准备接口')
   const prepared = reuse?.frame
     ? { frame: reuse.frame, userText: str(frameUserInput(reuse.frame).projectedText) }
     : await prepareFrame({
+      ...(replayAction ? { replayAction } : {}),
       ...(isObj(reuse?.arguments) ? reuse.arguments : {}),
       sessionId: chat.sessionId, turn: nativeTurn, storyTurn, requestId: 'regeneration:' + operationId,
       userText: inputText, userContent: { role: 'user', content: [{ type: 'text', text: inputText }] },
@@ -264,7 +267,8 @@ function commitOfRound(commits, assistant, userText) {
 export function createRoundHistory({
   chats, sessions, scripts, timeline, queueSettlement, replyCommitted, cancelSettlement, present, diagnostics, sessionPatch,
   readRegenerationMaterials, prepareRegenerationFrame, prepareRegenerationFrameCache, prepareRegenerationReply,
-  extractForegroundChoices = extractForegroundStoryChoices, notifyRegeneration, trace, chatBackedPlay = false
+  extractForegroundChoices = extractForegroundStoryChoices, notifyRegeneration, trace, chatBackedPlay = false,
+  toolNetworkFor, extractWorldbookReadEntries
 }) {
   const isChatBackedPlay = chat => Boolean(chatBackedPlay && ['story', 'script'].includes(chat?.mode || 'story'))
   const { read: readChat, forSession: chatForSession, readCard: readChatCard, readState: readChatState, readRevision: readChatRevision, update: updateChat } = chats
@@ -310,9 +314,9 @@ export function createRoundHistory({
   }
 
   async function regenerate(chatId, guidance, sessionId, options = {}) {
-    if (sessionPatch && !sessionPatch.replacementAllowed()) throw new Error(sessionPatch.blockReason())
     const chat = await stage('regen.load', () => loadFullChat(sessionId, chatId))
     if (!chat) throw new Error('聊天不存在: ' + chatId)
+    assertReplacementAllowed(chat)
     if (pendingRegenerations.has(chat.id) || pendingRollbacks.has(chat.id)) throw new Error('正文正在重新生成，请等待完成')
     const reusable = chat.regenInProgress ? null : chat
     await stage('regen.recover', () => regenerationRecovery.recover(chat.id, chat))
@@ -441,9 +445,9 @@ export function createRoundHistory({
   }
 
   async function regenBody(chatId, guidance, sessionId, initialChat, options = {}) {
-    if (sessionPatch && !sessionPatch.replacementAllowed()) throw new Error(sessionPatch.blockReason())
     let chat = initialChat || await stage('regen.load-body', () => loadFullChat(sessionId, chatId))
     if (chat === undefined) throw new Error('聊天不存在: ' + chatId)
+    assertReplacementAllowed(chat)
     chat = restoreDiscardedRegeneration(chat)
     const activeRound = Object.values(storyTimeline.inspect({ chat }).operations || {}).find(op =>
       op?.kind === 'body' && op.status === 'completed' && op.background && ['pending', 'running'].includes(str(op.background.phase)))
@@ -457,6 +461,7 @@ export function createRoundHistory({
   }
 
   async function regenerateInSession(chat, card, storedSessionId, sessionId, activeRound, guidance, options, agent) {
+    const chatId = chat.id
     const effectiveSessionId = chat.sessionId
     if (!agent?.session) throw new Error('无法访问 DSH 会话: ' + effectiveSessionId)
     if (agent.phase?.kind === 'running') throw new Error('前台正在生成，请完成或停止后再重新生成')
@@ -503,7 +508,7 @@ export function createRoundHistory({
     if (activeRound !== undefined && typeof cancelSettlement === 'function') await cancelSettlement(chat.id)
     const sourceState = activeRound === undefined && typeof readChatState === 'function' ? await stage('regen.source-state', () => readChatState(chat.id)) : null
     const sourceUnchanged = activeRound === undefined && sourceState && Number.isSafeInteger(sourceState._storageRevision) && Number.isSafeInteger(chat._storageRevision) && sourceState._storageRevision === chat._storageRevision
-    if (!sourceUnchanged) chat = await stage('regen.source', () => readChat(chat.id))
+    if (!sourceUnchanged) chat = await stage('regen.source', () => readChat(chatId))
     chat = restoreDiscardedRegeneration(chat)
     if (chat === undefined) throw new Error('聊天不存在: ' + chatId)
     chat.sessionId = effectiveSessionId
@@ -529,7 +534,7 @@ export function createRoundHistory({
     const candidateFrame = await stage('regen.prepare-frame', () => candidateRegenerationFrame(
       originalChat, operationId, candidateTurn, storyTurn, syntheticText, prepareRegenerationFrame,
       cached?.key === cacheKey ? cached : (cacheProbe?.arguments ? { arguments: cacheProbe.arguments } : null),
-      priorScriptReference, originalUserText
+      priorScriptReference, originalUserText, msgs0[oldAssistantIndex]?.playerAction
     ))
     const previewScriptState = candidateFrame?.source?.regenerationState?.scriptState
     const previewPrepared = previewScriptState?.prepared
@@ -629,11 +634,35 @@ export function createRoundHistory({
         : (rollbackIntent?.beforeChat?.messages || legacyBefore?.messages || [])
       const previousVariables = lastTavernHelperVariables(originalUser ? [originalUser] : []) ?? lastTavernHelperVariables(beforeMessages)
       const oldRow = oldAssistantIndex >= 0 ? originalChat.messages[oldAssistantIndex] : null
+      let regenToolResults = []
+      try {
+        regenToolResults = extractTurnForegroundToolResults(session, syntheticTurn, { capabilityFor: toolNetworkFor })
+      } catch (error) {
+        console.warn('dsh-tavern: 提取重生成前台工具结果失败，已降级忽略', session?.id, syntheticTurn, error?.message || error)
+        regenToolResults = []
+      }
+      let regenReadEntries = []
+      if (typeof extractWorldbookReadEntries === 'function') {
+        try {
+          regenReadEntries = extractWorldbookReadEntries(session, syntheticTurn)
+        } catch (error) {
+          console.warn('dsh-tavern: 提取重生成世界书主动读取记录失败，已降级忽略', session?.id, syntheticTurn, error?.message || error)
+          regenReadEntries = []
+        }
+      }
+      const regenWorldbookEntries = mergeWorldbookHistoryEntries(
+        candidateFrame?.source?.worldBook?.automaticEntries,
+        regenReadEntries,
+        activeHistoryWorldbookEntries(draft)
+      )
       const row = {
         role: 'assistant', ...prose, native: true, turn: storyTurn, ts: Date.now(), swipeId: 0, swipes: [prose.projectionText],
+        ...(failedTail ? { messageUid: operationId } : {}),
         ...(oldRow?.nativeAnchor ? { nativeAnchor: cloneJsonLike(oldRow.nativeAnchor) } : {}),
         ...(Array.isArray(oldRow?.modToolResults) && oldRow.modToolResults.length ? { modToolResults: cloneJsonLike(oldRow.modToolResults) } : {}),
         ...(oldRow?.worldbookLookups ? { worldbookLookups: cloneJsonLike(oldRow.worldbookLookups) } : {}),
+        ...(regenToolResults.length > 0 ? { foregroundToolResults: regenToolResults } : {}),
+        ...(regenWorldbookEntries.length > 0 ? { worldbookEntries: regenWorldbookEntries } : {}),
         ...(keptStreamed ? { incomplete: true, incompleteReason: '这次重新生成被中断，保留了已生成的部分正文' } : {})
       }
       const officialMvu = draft.mvu?.enabled && draft.mvu.owner === 'official'
@@ -704,7 +733,11 @@ export function createRoundHistory({
             ? { kind: 'append-round', storyTurn, native: appendAnchor, operationId }
             : placeRegeneration(session, oldSeq, eventStart, replyData, operationId, { allowStreamedAttempt: keptStreamed })
       if (extractedForegroundChoices.choices) {
-        const regenMessageId = appending && !rewriteFailedTail ? (str(assistantResultForTurn(session, syntheticTurn)?.event?.data?.message?.id) || ('tavern-regen:' + operationId)) : 'tavern-regen:' + operationId
+        // chatBackedPlay（chatOnlyPlay）下不往原生 session.surface 写入 tavern-regen 替换事件，
+        // 宿主视图与最新消息 ID 仍指向本次生成轮（syntheticTurn）的真实消息。
+        const regenMessageId = (chatOnlyPlay || (appending && !rewriteFailedTail))
+          ? (str(assistantResultForTurn(session, syntheticTurn)?.event?.data?.message?.id) || ('tavern-regen:' + operationId))
+          : 'tavern-regen:' + operationId
         if (regenMessageId !== '') {
           next.candidates = {
             messageId: regenMessageId, choices: extractedForegroundChoices.choices, generatedAt: Date.now(), script: undefined,
@@ -713,6 +746,8 @@ export function createRoundHistory({
             traceMode: 'one-shot', basedOn: { branchId: next.timeline.branchId, revision: next.timeline.revision }
           }
         }
+      } else if (next.candidates) {
+        delete next.candidates
       }
 
       committedChat = await stage('regen.commit', () => attempt.commit({
@@ -731,6 +766,7 @@ export function createRoundHistory({
     const pluginRegeneration = expectedReply && (stopped ? { aborted: true } : { turn: storyTurn, textVersion: computeSceneTarget(committedChat, storyTurn).key })
     const settledChat = await finishRegeneratedRound({
       attempt, committed: committedChat,
+      notify: () => notifyRegeneration?.(effectiveSessionId, { turn: storyTurn }),
       waitForSettlement: settlement => stage('regen.settlement', () => Promise.race([settlement.then(() => true), new Promise(resolve => setTimeout(resolve, REGEN_SETTLEMENT_WAIT_MS, false))])),
       readSettled: id => stage('regen.settled-read', () => readChat(id)),
       failureSource: 'settlement.regen-failed',
@@ -765,6 +801,7 @@ export function createRoundHistory({
   }
 
   async function withRollbackSessionLock(chat, work) {
+    if (pendingRegenerations.has(chat.id)) throw new Error('正文正在重新生成，请先完成恢复或生成')
     if (pendingRollbacks.has(chat.id)) throw new Error('正在回退本轮，请等待完成')
     pendingRollbacks.add(chat.id)
     let handle
@@ -858,7 +895,7 @@ export function createRoundHistory({
     const merged = { ...last, turn: first.turn, beforeRevision: first.beforeRevision, foreground: { ...last.foreground, nodes: first.foreground.nodes }, background: [...background.values()] }
     if (first.before) merged.before = first.before; else delete merged.before
     const revision = Number(chat._storageRevision || 0)
-    const head = typeof chats.patch === 'function' ? await chats.patch(chatId, revision, [{ op: 'set', path: ['rollbackUndo'], value: { ...merged, storageRevision: revision + 1 } }], { source: 'rollback.undo-point' }) : undefined
+    const head = typeof chats.patch === 'function' ? await chats.patch(chatId, revision, [{ op: 'set', path: ['rollbackUndo'], value: { ...merged, storageRevision: revision + 1 } }], { source: 'rollback.undo-point', returnProjection: ['id', '_storageRevision', 'updatedAt', 'rollbackUndo'] }) : undefined
     const saved = head ? { ...chat, ...head, messages: chat.messages } : await updateChat(chatId, current => {
       if (!isDeepStrictEqual(current.rollbackUndo, last)) return current
       current.rollbackUndo = { ...merged, storageRevision: Number(current._storageRevision || 0) + 1 }
@@ -1058,7 +1095,7 @@ export function createRoundHistory({
     if (changes.some(c => c.path[0] === 'messages' || c.path[0] === 'id')) return undefined
     if (count > restoredCount) changes.push({ op: 'splice', path: ['messages'], index: restoredCount, deleteCount: count - restoredCount, items: [] })
     restoredIndices.forEach((index, offset) => { if (index < restoredCount) changes.push({ op: 'set', path: ['messages', index], value: restoredRows.chat.messages[offset] }) })
-    const saved = await chats.patch(chat.id, revision, changes, { source: 'rollback' })
+    const saved = await chats.patch(chat.id, revision, changes, { source: 'rollback', returnProjection: ['id', '_storageRevision', 'updatedAt'] })
     if (!saved) return undefined
     const committed = { ...rolled, _storageRevision: saved._storageRevision, updatedAt: saved.updatedAt, messages: createScopedMessages(restoredCount) }
     return await finishRollback({
@@ -1074,7 +1111,7 @@ export function createRoundHistory({
       },
       saveUndoPoint: async () => {
         const point = readyRollbackUndo(undo, committed, session, saved._storageRevision + 1)
-        const head = await chats.patch(chat.id, saved._storageRevision, [{ op: 'set', path: ['rollbackUndo'], value: point }], { source: 'rollback.undo-point' })
+        const head = await chats.patch(chat.id, saved._storageRevision, [{ op: 'set', path: ['rollbackUndo'], value: point }], { source: 'rollback.undo-point', returnProjection: ['id', '_storageRevision', 'updatedAt', 'rollbackUndo'] })
         if (head) return { ...committed, ...head, messages: committed.messages }
         return updateChat(chat.id, current => {
           if (current.timeline?.branchId !== committed.timeline.branchId || current.timeline?.revision !== committed.timeline.revision) return current
@@ -1115,6 +1152,7 @@ export function createRoundHistory({
       && [chats.patch, chats.changedSince, chats.rowsAt].every(fn => typeof fn === 'function') ? await undoPoint(chat, chat.rollbackUndo) : undefined
     if (!bounded) chat = await loadFullChat(sessionId, chatId)
     if (!chat || pendingRollbacks.has(chat.id)) throw new Error('没有可撤销的回退，或正在处理回退')
+    if (pendingRegenerations.has(chat.id)) throw new Error('正文正在重新生成，请先完成恢复或生成')
     pendingRollbacks.add(chat.id)
     const handles = [], changed = []
     let committed = false
@@ -1160,13 +1198,13 @@ export function createRoundHistory({
         const result = undo({ ...header, messages: [] }), changes = headerDiff({ ...header, messages: [] }, result)
         if (changes.some(c => c.path[0] === 'messages' || c.path[0] === 'id')) throw new Error('找不到回退前的恢复点')
         changes.push(...bounded.changes)
-        let head = await chats.patch(chat.id, chat._storageRevision, changes, { source: 'rollback.undo' })
+        let head = await chats.patch(chat.id, chat._storageRevision, changes, { source: 'rollback.undo', returnProjection: ['id', '_storageRevision', 'updatedAt'] })
         if (!head) {
           const latest = await chats.readRecent(chat.id), moved = await chats.changedSince(chat.id, chat._storageRevision)
           if (!latest || !moved || moved.indices.length !== 0 || latest.rollbackUndo?.id !== chat.rollbackUndo?.id
             || latest.timeline?.branchId !== chat.timeline?.branchId || Number(latest.timeline?.revision) !== Number(chat.timeline?.revision)
             || latest.messages.length !== chat.messages.length) throw new Error('回退期间聊天已被其他操作修改，请刷新后重试')
-          head = await chats.patch(chat.id, moved.revision, changes, { source: 'rollback.undo' })
+          head = await chats.patch(chat.id, moved.revision, changes, { source: 'rollback.undo', returnProjection: ['id', '_storageRevision', 'updatedAt'] })
         }
         if (!head) throw new Error('回退期间聊天已被其他操作修改，请刷新后重试')
         restored = { ...result, ...head, messages: createScopedMessages(bounded.count) }

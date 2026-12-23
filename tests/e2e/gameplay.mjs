@@ -17,6 +17,7 @@ import { storageAuditChecks } from './storage-audit.mjs'
 import { brokenSaveChecks } from './broken-save.mjs'
 import { nativeRepairChecks } from './native-repair.mjs'
 import { editCandidatesChecks } from './edit-candidates.mjs'
+import { foregroundCandidatesChecks } from './foreground-candidates.mjs'
 import { failureResilienceChecks } from './failure-resilience.mjs'
 import { incrementalMvuChecks } from './mvu-incremental.mjs'
 import {openingUpdateChecks} from './opening-update.mjs'
@@ -48,12 +49,16 @@ import { spawn } from 'node:child_process'
 import { chromium } from 'playwright'
 import { createChatJournalStore } from '../../tavern-plugin/lib/domain/chat-journal-store.js'
 import { currentSessionLogs, dropOtherGenerations } from './session-files.mjs'
+import { installBundledTavernPlugins } from '../../bin/bundled-tavern-plugins.mjs'
+import { memoryBookLifecycle } from './memory-book-lifecycle.mjs'
 
+const memoryBookScenario = process.argv.includes('--memory-book-lifecycle')
 const pinScenario = process.argv.includes('--pin-panel')
 const displayScenario = pinScenario || process.argv.includes('--display-regression')
 const recoveryScenario = process.argv.includes('--surface-recovery')
 const helperApiScenario = process.argv.includes('--helper-api')
 const startupSmokeScenario = process.argv.includes('--startup-smoke')
+const foregroundCandidatesScenario = process.argv.includes('--foreground-candidates')
 // Story body submitted through the submit_story tool (global input/output switches, off by default).
 const storyToolScenario = process.argv.includes('--story-tool')
 const storyWriteScenario = process.argv.includes('--story-write-ops')
@@ -95,7 +100,7 @@ const output = await mkdtemp(join(outputBase, 'run-'))
 // home) be restored as is: TAVERN_E2E_HOME + TAVERN_E2E_RESTORE_DATA (a .tar.gz).
 const root = process.env.TAVERN_E2E_HOME
   ? (await rm(process.env.TAVERN_E2E_HOME, { recursive: true, force: true }), await mkdir(process.env.TAVERN_E2E_HOME, { recursive: true }), process.env.TAVERN_E2E_HOME)
-  : await mkdtemp(join(tmpdir(), 'tavern-e2e-'))
+  : await realpath(await mkdtemp(join(tmpdir(), 'tavern-e2e-')))
 const restoredSave = process.env.TAVERN_E2E_RESTORE_DATA || ''
 const profile = join(root, 'profiles/tavern'), data = join(root, 'profile-data/tavern/data')
 const directoryLink = process.platform === 'win32' ? 'junction' : 'dir'
@@ -213,7 +218,7 @@ try {
       'dsh-tavern-plugin': process.env.TAVERN_E2E_PLUGIN_SOURCE || join(applicationSource, 'tavern-plugin'),
       'dsh-tavern-stage': join(applicationSource, 'tavern-plugin/packages/dsh-tavern-stage'),
       'dsh-tavern-remote': join(applicationSource, 'tavern-plugin/packages/dsh-tavern-remote'),
-      'dsh-web-mobile': join(source, 'node_modules/dsh-web-mobile')
+      'dsh-web-mobile': process.env.TAVERN_E2E_MOBILE || join(applicationSource, 'tavern-plugin/packages/dsh-web-mobile')
     })) if (!(stageIsolation === 'absent' && name === 'dsh-tavern-stage')) await symlink(target, join(profile, 'node_modules', name), directoryLink)
     const sidebar = process.env.TAVERN_E2E_SIDEBAR || join(source, 'node_modules/dsh-better-sidebar')
     const sidebarVersion = JSON.parse(await readFile(join(sidebar, 'package.json'), 'utf8')).version
@@ -253,6 +258,15 @@ try {
       name: ${JSON.stringify(join(source,'tests/e2e/stage-lifecycle-host.mjs'))}
 `)
     }
+    if (memoryBookScenario) {
+      const { dsh } = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'))
+      await writeFile(join(profile, 'package.json'), JSON.stringify({ name: 'tavern', dsh }))
+      await mkdir(data, { recursive: true })
+      const fixed = { provider: 'tavern-e2e', model: 'fixed' }
+      await writeFile(join(data, 'tavern-settings.json'), JSON.stringify({ defaultForegroundModel: fixed, defaultBackgroundModel: fixed }))
+      const [memory] = installBundledTavernPlugins({ sourceRoot: source, dataRoot: data, profileDir: profile, packageName: 'dsh-tavern-memory-book' })
+      assert.equal(memory?.action, 'installed')
+    }
     await mkdir(join(data, 'resources/presets'), { recursive: true })
     for (const key of ['A', 'B']) await writeFile(join(data, `resources/presets/E2E-${key}.json`), JSON.stringify({
       prompts: [{ identifier: 'main', name: `E2E ${key}`, role: 'system', content: `E2E_PRESET_${key}_ACTIVE`, enabled: true }],
@@ -275,6 +289,9 @@ try {
         // A permanent player-input rule: the saved input differs from what was typed.
         ...(process.argv.includes('--regen-template') ? [{ id: 'e2e-input-rule', scriptName: '整理输入', findRegex: '/ZZ(\\d)/g', replaceString: '〔$1〕', placement: [1], disabled: false }] : [])] }
     } }))
+    if (memoryBookScenario) await writeFile(join(data, 'resources/cards/e2e.json'), JSON.stringify({
+      spec: 'chara_card_v2', spec_version: '2.0', data: { name: 'E2E 奖励验收', first_mes: '欢迎领取奖励。', extensions: {} }
+    }))
     if (stageUserSwitch) await writeFile(join(data, 'resources/cards/e2e-traditional.json'), JSON.stringify({
       spec: 'chara_card_v2', spec_version: '2.0', data: { name: 'E2E 传统人物卡', first_mes: '你好。', extensions: {} }
     }))
@@ -303,14 +320,15 @@ try {
           TAVERN_PERF_HISTORY_READY: process.env.TAVERN_PERF_HISTORY_READY || (process.argv.includes('--storage-audit') ? '1' : ''),
           TAVERN_PERF_BODY_REPEATS: process.env.TAVERN_PERF_BODY_REPEATS || '',
           TAVERN_E2E_BACKGROUND_DIR: (process.argv.includes('--background-lifecycle') || process.argv.includes('--background-failure')) ? output : '',
+          TAVERN_E2E_MEMORY_BOOK_GATE: memoryBookScenario ? join(output, 'release-memory-book-model') : '',
           TAVERN_E2E_REQUEST_AUDIT: join(output, 'preset-requests.jsonl'),
           TAVERN_E2E_STORY_TOOL_LOG: storyToolScenario ? join(output, 'story-tool.jsonl') : '',
           TAVERN_E2E_STORY_TOOL_LONG: storyToolScenario ? (process.env.TAVERN_E2E_STORY_TOOL_LONG || '60') : '',
           TAVERN_E2E_SETTLEMENT_DUMP: process.env.TAVERN_E2E_SETTLEMENT_DUMP || '',
           TAVERN_E2E_BACKGROUND_DUMP: process.argv.includes('--edit-candidates') ? join(output, 'background-requests.jsonl') : '',
           TAVERN_E2E_CAST: castScenario ? '1' : '',
-          TAVERN_E2E_MEMORY_AUDIT: process.argv.includes('--card-memory') ? join(output, 'memory-requests.jsonl') : '',
-          TAVERN_E2E_CONTEXT_AUDIT: workbenchForkScenario || inlineOpeningScenario || process.argv.includes('--native-repair') || process.argv.includes('--failure-resilience') ? join(output, 'context-requests.jsonl') : '',
+          TAVERN_E2E_MEMORY_AUDIT: (memoryBookScenario || process.argv.includes('--card-memory')) ? join(output, 'memory-requests.jsonl') : '',
+          TAVERN_E2E_CONTEXT_AUDIT: foregroundCandidatesScenario || workbenchForkScenario || inlineOpeningScenario || process.argv.includes('--native-repair') || process.argv.includes('--failure-resilience') ? join(output, 'context-requests.jsonl') : '',
           TAVERN_E2E_LLM_MODULE: join(modules, '@deepseek-ai/dsh-llm/lib/index.js'),
           // Server card scripts are the default; ordinary scenarios keep exercising the page path.
           DSH_TAVERN_SERVER_SCRIPTS: process.argv.includes('--server-scripts') ? '1' : '0',
@@ -332,6 +350,8 @@ try {
       assert.ok(url, 'DSH startup timeout')
       return url
     }
+    const checkPagePlugin = process.argv.includes('--page-plugin-update')
+      ? await (await import('./page-plugin-update.mjs')).installPagePlugin(data, root) : null
     const url = await launchServer()
     restartServer = async (whileStopped) => {
       const current = new URL(page.url())
@@ -363,7 +383,7 @@ try {
       return {bootMs,openStarted,openSessionStarted}
     }
     browser = await chromium.launch({ headless: true, ...(stagePluginScenario ? {args:['--use-angle=swiftshader', '--enable-unsafe-swiftshader']} : {}) })
-    context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: process.env.TAVERN_E2E_LOCALE || 'en-US', ...(recoveryScenario ? { hasTouch: true } : {}) })
+    context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: process.env.TAVERN_E2E_LOCALE || (startupSmokeScenario ? 'en-US' : 'zh-CN'), ...(recoveryScenario ? { hasTouch: true } : {}) })
     context.setDefaultTimeout(timeout)
     if (!process.argv.includes('--settlement-performance')) await context.tracing.start({ screenshots: true, snapshots: true, sources: true })
     if(stageAudioLifecycle)await context.addInitScript(installStageAudioProbe)
@@ -402,12 +422,23 @@ try {
       if(stageIsolation === 'activation' && message.text().includes('[dsh-tavern-stage] activation failed') && message.text().includes('E2E stage activation failure')) {report.activationFailureObserved=true;return}
       if (message.type() === 'error' && /slot entry crashed|Minified React error|activation failed|ReferenceError:/.test(message.text())) errors.push(message.text())
     })
+    if (checkPagePlugin) {
+      page.on('dialog', dialog => { errors.push(dialog.message()); void dialog.dismiss() })
+    }
     await page.goto(url, { waitUntil: 'domcontentloaded' })
-    await page.getByRole('button', { name: 'Continue', exact: true }).click()
+    await page.getByRole('button', { name: /^(Continue|继续)$/ }).click()
+    if (checkPagePlugin) await checkPagePlugin(page)
   })
+  if (process.argv.includes('--page-plugin-update')) {
+    assert.deepEqual(errors, [])
+    report.status = 'passed'
+    delete report.currentStep
+    break scenario
+  }
   if (startupSmokeScenario) {
     await step('在真实 DSH 中打开发布包的酒馆界面', async () => {
       assert.notEqual(applicationSource, source, '启动验收必须使用解压后的发布包')
+      assert.doesNotMatch(log, /skipping profile bundle "(?:dsh-web-mobile|dsh-better-sidebar)"/, '发布包应加载配套的移动端和侧栏插件')
       const rpc = async method => {
         const response = await page.request.post(new URL('/api/dsh-tavern/' + method, page.url()).href, { data: {} })
         assert.ok(response.ok(), `${method} 返回 HTTP ${response.status()}`)
@@ -444,7 +475,8 @@ try {
       const sourceTitle = await activeTitle.innerText()
       const firstTail = chat.locator('[data-dsh-tavern-workbench-actions]').first()
       await firstTail.getByRole('button', { name: /^(Copy|复制)$/ }).waitFor()
-      await firstTail.getByRole('button', { name: 'Good response' }).waitFor()
+      // RC.1's local test provider has no native feedback controls.
+      await firstTail.locator('.dsh-tavern-message-fork').waitFor()
       assert.equal(await firstTail.getByRole('button', { name: /Branch into a new conversation|在新对话中分支/ }).count(), 1)
       await branch.first().click()
       await page.waitForFunction(id => {
@@ -563,12 +595,19 @@ try {
     await page.getByText(report.card || 'E2E 奖励验收', { exact: true }).first().click()
     await page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ }).waitFor()
     await page.getByRole('dialog', { name: '选择人物卡开始游玩' }).waitFor({ state: 'hidden' })
-    if (inlineOpeningScenario) return
+    if (inlineOpeningScenario || memoryBookScenario) return
     if (process.argv.includes('--real-gameplay')) return
     await openStatus()
     await page.frameLocator('.dsh-tavern-status-runtime iframe.dsh-tavern-message-frame:not([aria-hidden="true"])')
       .locator('#e2e-gold').filter({ hasText: /^金币：0$/ }).waitFor()
   })
+  if (memoryBookScenario) {
+    await memoryBookLifecycle({ page, output, step, savedChat })
+    assert.deepEqual(errors, [])
+    report.status = 'passed'
+    delete report.currentStep
+    break scenario
+  }
   if (inlineOpeningScenario) {
     const nav = page.getByRole('group', { name: '切换开场白' })
     const next = nav.getByRole('button', { name: '下一条开场白' })
@@ -794,6 +833,8 @@ try {
     await failureResilienceChecks({ page, step, savedChat, output, report, root, restartServer })
   } else if (process.argv.includes('--edit-candidates')) {
     await editCandidatesChecks({ page, step, savedChat, output, report })
+  } else if (foregroundCandidatesScenario) {
+    await foregroundCandidatesChecks({ page, step, savedChat, output, serverLog: () => log })
   } else if (process.argv.includes('--native-repair')) {
     await nativeRepairChecks({ page, step, savedChat, output, report, data, restartServer })
   } else if (process.argv.includes('--broken-save')) {
@@ -1306,10 +1347,21 @@ try {
   } else if (!process.argv.includes('--card-memory') && !process.argv.includes('--message-rendering-only') && !process.argv.includes('--sidebar-only') && !process.argv.includes('--card-update') && !process.argv.includes('--card-variables')) {
     await step('生成候选项并选择行动，再玩一轮', async () => {
       await page.getByRole('button', { name: '生成候选项', exact: true }).click()
-      await page.getByText('5 个', { exact: true }).waitFor()
-      assert.deepEqual(inspectSaved(await savedChat()), report.afterReload, '生成候选不能修改正文或金币')
       const candidates = page.locator('.dsh-tavern-candidate-question')
-      if (await candidates.getByTitle('展开行动列表', { exact: true }).isVisible()) await candidates.getByTitle('展开行动列表', { exact: true }).click()
+      await page.getByRole('button', { name: '重新生成候选项', exact: true }).waitFor()
+      const heading = candidates.locator('.dsh-tavern-question-head')
+      const choices = candidates.locator('.dsh-tavern-question-option')
+      // The final session projection can collapse the provisional candidate list.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (await heading.getAttribute('aria-expanded') === 'false') await heading.click()
+        await choices.first().or(candidates.locator('[aria-expanded="false"]')).first().waitFor()
+        const count = await choices.count()
+        if (count || attempt === 2) {
+          assert.equal(count, 5)
+          break
+        }
+      }
+      assert.deepEqual(inspectSaved(await savedChat()), report.afterReload, '生成候选不能修改正文或金币')
       // Picking a candidate appends it to the input directly.
       await page.getByRole('button', { name: /再次领取奖励/ }).click()
       const composer = page.getByRole('textbox', { name: /下一步行动|Next action|发消息|Message/ })
@@ -1326,7 +1378,8 @@ try {
       await page.getByRole('button', { name: '生成并替换正文', exact: true }).click()
       await page.getByText('雨夜里，你重新领取了奖励。', { exact: true }).filter({ visible: true }).first().waitFor()
       await page.frameLocator('.dsh-tavern-status-runtime iframe:not([aria-hidden="true"])').locator('#e2e-gold').filter({ hasText: /^金币：30$/ }).waitFor()
-      assert.equal(await page.getByText('雨夜里，你重新领取了奖励。', { exact: true }).filter({ visible: true }).count(), 1)
+      // The sidebar also previews the latest reply; count only the conversation body.
+      assert.equal(await page.locator('[data-conversation-content]').getByText('雨夜里，你重新领取了奖励。', { exact: true }).filter({ visible: true }).count(), 1)
       await inspectRound('regenerated', 30, '雨夜里，你重新领取了奖励。')
       assert.equal(await page.getByText('你再次领取了奖励，金币累计二十枚。', { exact: true }).filter({ visible: true }).count(), 0)
     })
@@ -1513,8 +1566,13 @@ try {
     report.storyAlignment = result.alignment ?? result
     assert.ok(result.ok !== false, '核对接口失败：' + JSON.stringify(result))
     assert.ok(!result.alignment || result.alignment.aligned, '存档与模型上下文不一致：' + JSON.stringify(result.alignment))
-    // Rounds played in this run record where they entered the native session.
-    if (result.alignment) assert.ok(result.alignment.anchors.checked > 0 || !chat.messages.some(row => row.role === 'assistant' && !row.greeting), '新回合应记录原生锚点')
+    // Chat-backed play does not traverse the native surface. Check the durable
+    // rounds themselves rather than the number of surface lookups performed.
+    if (result.alignment) {
+      assert.deepEqual(result.alignment.anchors.lost, [])
+      const replies = chat.messages.filter(row => row.role === 'assistant' && !row.greeting)
+      assert.ok(replies.every(row => Number.isSafeInteger(row.turn)), '存档正文应记录回合号')
+    }
   })
   assert.deepEqual(errors, [], '整个验收不得出现未捕获浏览器异常')
   assert.doesNotMatch(log, /服务端模板进程异常|Unsupported or expired template RPC/, '验收期间模板子进程不得异常退出')
@@ -1543,7 +1601,7 @@ try {
     if(captured?.profile)await writeFile(join(output,'browser.cpuprofile'),JSON.stringify(captured.profile))
   }
   // Read-only evidence, independent of the status iframe and its UI assertions.
-  const chat = process.argv.includes('--settlement-performance') || startupSmokeScenario || storyWriteScenario || workbenchForkScenario || batchImportScenario ? null : await savedChat().catch(error => { report.savedStateError = String(error.message || error); return null })
+  const chat = process.argv.includes('--settlement-performance') || startupSmokeScenario || storyWriteScenario || workbenchForkScenario || batchImportScenario || memoryBookScenario ? null : await savedChat().catch(error => { report.savedStateError = String(error.message || error); return null })
   if (chat) await writeFile(join(output, 'saved-state.json'), JSON.stringify({ id: chat.id, posture: chat.posture, contextCompaction: chat.contextCompaction, timeline: chat.timeline,
     messages: chat.messages.map(message => ({ role: message.role, text: message.sourceText ?? message.text, turn: message.turn, variables: message.variables, mvu: message.mvu, ...(displayScenario ? {tavernPluginData:message.tavernPluginData} : {}) })) }, null, 2))
   await context?.tracing.stop({ path: join(output, 'trace.zip') }).catch(() => {})

@@ -10,7 +10,8 @@ export const ASSET_CONTENT_FIELDS = Object.freeze({
   // 视频 - one stage video (stage-video.cjs): its 'video' bundle (the video and its poster), duration,
   // default loop, soundtrack mixer layer, intrinsic size and fit. Referenced by id from entrances (and later performances, skins).
   videos: ['bundleKey', 'entry', 'poster', 'durationMs', 'loop', 'audio', 'size', 'fit', 'volume', 'loudness', 'alpha'],
-  backgrounds: ['media', 'pendingMedia', 'tags', 'stageTheme'],
+  // relight: optional maps aligned with the picture ({depth, normal, glow?}: image hashes) the stage lights it by (stage-relight.md).
+  backgrounds: ['media', 'pendingMedia', 'tags', 'stageTheme', 'relight'],
   // caption: optional words laid over the picture while it shows (title, one line, how they appear).
   cg: ['media', 'pendingMedia', 'description', 'focusHints', 'caption'],
   props: ['media', 'pendingMedia'],
@@ -20,6 +21,9 @@ export const ASSET_CONTENT_FIELDS = Object.freeze({
   ambience: ['media', 'loop', 'durationMs', 'volume', 'tags', 'loudness'],
   looks: ['layer', 'event', 'params'],
   skins: ['bundleKey', 'entry'],
+  // 其他 - one folder (its 'other' bundle) a card's own plugin reads files of by path (enemy pictures, frame strips, icons,
+  // its own JSON); entry is one file of the folder, only for the bundle's shape. No director fields.
+  other: ['bundleKey', 'entry'],
   performances: ['bundleKey', 'entry', 'background'],
   widgets: ['bundleKey', 'entry', 'settingsDefaults']
 })
@@ -44,6 +48,7 @@ export function assetContentMedia(entry) {
   for (const content of assetContents(entry)) {
     add(content.media, ['music', 'sfx', 'ambience'].includes(entry.kind) ? 'audio/' : 'image/')
     if (entry.kind === 'looks') walk(content.params)
+    if (entry.kind === 'backgrounds' && content.relight) for (const key of ['depth', 'normal', 'glow']) add(content.relight[key], 'image/')
   }
   return [...refs.values()]
 }

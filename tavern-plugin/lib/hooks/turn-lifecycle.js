@@ -5,7 +5,7 @@ import { inputEventForTurn, turnStartIndex } from '../domain/session-turn-input.
 import { roundAnchor } from '../domain/round-anchor.js'
 import { inputAttachments } from '../domain/player-input-content.js'
 import { prependSystemInstruction } from '../domain/system-append.js'
-import { markTavernSectionsLiteral } from '../domain/literal-sections.js'
+import { markTavernSectionsLiteral, stableTavernSectionOrder } from '../domain/literal-sections.js'
 import { sessionStablePrefixSections, withCurrentWorldbook } from '../domain/session-stable-prefix.js'
 import { variableDirectoryOpen } from '../domain/session-variable-directory.js'
 import { synchronizeBodyEdits } from '../domain/body-editor.js'
@@ -13,9 +13,11 @@ import { synchronizeTemplateHistory } from '../domain/template-history.js'
 import { turnRepliedByModel } from '../domain/story-alignment.js'
 import { isReservingStoryTurns, isSurfaceEditTurn, sessionEvents } from '../domain/session-events.js'
 import { agentForSession } from '../domain/agent-lookup.js'
+import { abortedTurnReturnedInboxIds } from '../domain/aborted-inbox-cleanup.js'
 import { VIRTUAL_WORLDBOOK_SECTION, withVirtualWorldbook } from '../domain/worldbook-virtual-surface.js'
 import { appendStorySubmissionReminder, STORY_SUBMIT_TOOL_NAME } from '../domain/story-tool-submission.js'
 import { extractStreamedToolReplyContent, parsePartialToolReplyJson } from '../domain/tool-reply-stream-parser.js'
+import { extractTurnForegroundToolResults } from '../domain/foreground-tool-results.js'
 
 // A provider can stop mid-stream (SAFETY, an idle timeout) and DSH then keeps only the
 // attempt's stream, never an assistant/message: the turn looks empty even though the
@@ -76,6 +78,69 @@ function reachedOutputLimit(assistant) {
   })
 }
 
+// DSH 0.2.3 commits incremental system/message updates with contentIndex/state and keeps any omitted
+// section active forever. Emit explicit empty-text withdrawals for committed Tavern sections that dropped out.
+function activeCommittedIndexedSections(session) {
+  const events = sessionEvents(session)
+  let indexed = false
+  const committed = new Map()
+  for (const event of events) {
+    if (event?.type === 'compaction/summary') {
+      if (indexed) committed.clear()
+      continue
+    }
+    if (event?.type !== 'system/message') continue
+    const message = event.data?.message
+    const source = message?.source
+    const sections = source?.sections
+    if (sections === undefined) {
+      if (indexed) committed.clear()
+      continue
+    }
+    if (!Array.isArray(sections)) continue
+    const messageIndexed = sections.some(section =>
+      typeof section?.contentIndex === 'number'
+      || Array.isArray(section?.noticeIndex)
+      || section?.state === 'active'
+      || section?.state === 'retired')
+    if (source.reset && indexed) committed.clear()
+    if (!messageIndexed) continue
+    indexed = true
+    if (source.reset) committed.clear()
+    for (const section of sections) {
+      if (!section?.name) continue
+      if (section.state === 'retired') {
+        committed.delete(section.name)
+      } else if (Number.isInteger(section.contentIndex)) {
+        const text = String(message.content?.[section.contentIndex]?.text ?? '')
+        if (text.length > 0) {
+          committed.set(section.name, {
+            name: section.name,
+            order: typeof section.order === 'number' && Number.isFinite(section.order) ? section.order : stableTavernSectionOrder(section),
+          })
+        } else {
+          committed.delete(section.name)
+        }
+      }
+    }
+  }
+  return indexed ? committed : new Map()
+}
+
+function appendWithdrawnCommittedSections(assembly, session) {
+  const committed = activeCommittedIndexedSections(session)
+  if (committed.size === 0) return assembly
+  const sections = Array.isArray(assembly.sections) ? assembly.sections.slice() : []
+  const present = new Set(sections.map(section => section?.name))
+  let changed = false
+  for (const [name, meta] of committed) {
+    if (!(name.startsWith('tavern:') || name.startsWith('tavern-plugin:')) || present.has(name)) continue
+    sections.push({ name, order: meta.order, text: '', interpolate: false })
+    changed = true
+  }
+  return changed ? { ...assembly, sections } : assembly
+}
+
 export function registerTurnLifecycleHooks({
   autoChoices,
   pluginBodyGeneration,
@@ -90,6 +155,7 @@ export function registerTurnLifecycleHooks({
   foregroundHandoff,
   foregroundStrategies,
   flushQueuedBodyEdits,
+  mvuForegroundPolicyFor,
   nativeWorldBookTemplateContext,
   persistClearedBodyEdits,
   pluginPromptSections,
@@ -100,15 +166,23 @@ export function registerTurnLifecycleHooks({
   requestIdForTurn,
   requestPerformance,
   runtimePrompt,
+  systemAppend,
   sessionStore,
   storyOutputToolCall,
   writingPreparation,
   turnOrchestrator,
   turnStarted,
   userMessageForTurn,
+  toolNetworkFor,
+  extractWorldbookReadEntries,
+  foregroundWorldbookLimit,
   chatBackedPlay = false,
 }) {
-  const hostTools = createHostToolPolicy(ctx)
+  const hostTools = createHostToolPolicy(ctx, { reserveCall: foregroundWorldbookLimit?.reserve })
+  if (foregroundWorldbookLimit) ctx.on('agent/pre-step', (payload, next) => {
+    foregroundWorldbookLimit.beforeStep(payload)
+    return next()
+  }, { prepend: true })
 
   // Reply rewrites that reached the save while a turn ran wait for the Agent to go
   // idle (template-history.js); this writes them once it has.
@@ -171,6 +245,22 @@ export function registerTurnLifecycleHooks({
     }
     const projectedMessageId = assistant.storyToolSubmission ? 'tavern-tool-reply:' + randomUUID() : randomUUID()
     let replyMessageId = String(assistant.event?.data?.message?.id || '')
+    let foregroundToolResults = []
+    try {
+      foregroundToolResults = extractTurnForegroundToolResults(session, payload.turn, { capabilityFor: toolNetworkFor })
+    } catch (error) {
+      console.warn('dsh-tavern: 提取本轮前台工具结果失败，已降级忽略', sessionId, payload.turn, error?.message || error)
+      foregroundToolResults = []
+    }
+    let worldbookReadEntries = []
+    if (typeof extractWorldbookReadEntries === 'function') {
+      try {
+        worldbookReadEntries = extractWorldbookReadEntries(session, payload.turn)
+      } catch (error) {
+        console.warn('dsh-tavern: 提取本轮世界书主动读取记录失败，已降级忽略', sessionId, payload.turn, error?.message || error)
+        worldbookReadEntries = []
+      }
+    }
     const finalize = () => foregroundHandoff.finalize({
       sessionId,
       turn: payload.turn,
@@ -180,6 +270,8 @@ export function registerTurnLifecycleHooks({
       pluginBodyGeneration: assistant?.pluginBodyGeneration === true,
       assistantText: assistant === null ? '' : assistant.text,
       replyMessageId: projectedMessageId,
+      foregroundToolResults,
+      worldbookReadEntries,
       incomplete: interrupted || reachedOutputLimit(assistant),
       incompleteReason: '这次生成达到输出上限或被中断，保留了已生成的部分正文',
       nativeAnchor: roundAnchor(payload.turn, inputEventForTurn(session, payload.turn), assistant.event)
@@ -216,6 +308,18 @@ export function registerTurnLifecycleHooks({
     if (!event || event.type !== 'turn/end') return
     if (backgroundAgentRunner.owns(session.id)) return
     const reason = event.data && event.data.reason ? event.data.reason.kind : ''
+    if (!edit && reason === 'aborted' && event.data?.reason?.reason?.kind === 'user') {
+      const returnedIds = abortedTurnReturnedInboxIds(sessionEvents(session), event.data?.turn)
+      if (returnedIds.length > 0) {
+        queueMicrotask(() => {
+          const agent = agentForSession(ctx, session.id)
+          if (!agent?.inbox || typeof agent.inbox.remove !== 'function') return
+          for (const id of returnedIds) {
+            try { agent.inbox.remove(id) } catch (_error) { /* session or inbox closed */ }
+          }
+        })
+      }
+    }
     const committed = foregroundHandoff.end({ sessionId: session.id, turn: event.data && event.data.turn, reason, error: event.data?.reason?.error, edit })
     // Edits submitted while this turn ran are replayed now that the round cannot
     // move any more; a target that changed in between drops its text instead.
@@ -265,12 +369,19 @@ export function registerTurnLifecycleHooks({
     if (chat && chat.requestMode !== 'sillytavern' && ['story', 'script', 'card'].includes(mode)) {
       await timed('prefix', () => ensureNativeSystemPrefix(agent.session, chat))
     }
+    const foregroundPolicy = chat && ['story', 'script'].includes(mode) && typeof mvuForegroundPolicyFor === 'function'
+      ? await mvuForegroundPolicyFor(chat, agent.session.id).catch(() => null)
+      : null
     const pureWriter = ['story', 'script'].includes(mode) ? await writingPreparation?.forGame(agent.session.id) : null
     if (pureWriter) {
-      return hostTools.assemble(assembly, context, (value, tools) => foregroundStrategies.assembleSystemPrompt(value, {
+      const pureAssembled = await hostTools.assemble(assembly, context, (value, tools) => foregroundStrategies.assembleSystemPrompt(value, {
         sessionId: agent.session.id, toolDefinitions: tools, chat, pureWriter,
-        fixedSystemSections: sessionStablePrefixSections(agent.session, '', chat)
+        fixedSystemSections: sessionStablePrefixSections(agent.session, '', chat, foregroundPolicy)
       }))
+      const appendText = typeof systemAppend === 'function' ? systemAppend(agent.session.id) : (typeof runtimePrompt === 'function' ? runtimePrompt('system-append') : '')
+      return appendWithdrawnCommittedSections(
+        markTavernSectionsLiteral(prependSystemInstruction(pureAssembled, chat ? appendText : '')),
+        agent.session)
     }
     const needWorldbook = Boolean(chat && ['story', 'script'].includes(chat.mode || 'story'))
     const nativeWorldbook = needWorldbook && chat.requestMode !== 'sillytavern'
@@ -294,7 +405,7 @@ export function registerTurnLifecycleHooks({
         }))
         : Promise.resolve([])
     ])
-    let fixedSystemSections = sessionStablePrefixSections(agent.session, '', chat)
+    let fixedSystemSections = sessionStablePrefixSections(agent.session, '', chat, foregroundPolicy)
     let deferWorldbook = false
     if (needWorldbook && projectedWorldbook) {
       deferWorldbook = nativeWorldbook && !!context.signal && projectedWorldbook.visibilityPending === true
@@ -311,6 +422,7 @@ export function registerTurnLifecycleHooks({
       workspaceProjection,
       fixedSystemSections
     })))
+    if (nativeWorldbook) foregroundWorldbookLimit?.track(context, assembled.tools)
     // Third-party plugin sections join the play prompt only, after Tavern's own.
     if (extraPluginSections && extraPluginSections.length) {
       assembled.sections = [...(assembled.sections || []), ...extraPluginSections]
@@ -318,10 +430,16 @@ export function registerTurnLifecycleHooks({
     // The final reminder goes after those sections, so their length cannot bury
     // the one contract that must be the last thing the model reads.
     const pluginContract = assembled.sections?.find(section => section.name === 'tavern:plugin-body-generation')
-    if (pluginContract) assembled.sections = [...assembled.sections, { ...pluginContract, name: 'tavern:plugin-body-generation-reminder' }]
+    if (pluginContract) {
+      const { order: _order, ...reminderBase } = pluginContract
+      assembled.sections = [...assembled.sections, { ...reminderBase, name: 'tavern:plugin-body-generation-reminder' }]
+    }
     const hasSubmission = (assembled.sections || []).some(section => section.name === 'tavern:story-tool-submission')
-    const outputToolCall = hasSubmission && typeof storyOutputToolCall === 'function' ? (await storyOutputToolCall()) === true : false
-    const result = markTavernSectionsLiteral(prependSystemInstruction(appendStorySubmissionReminder(assembled, outputToolCall), chat ? runtimePrompt('system-append') : ''))
+    const outputToolCall = hasSubmission && typeof storyOutputToolCall === 'function' ? (await storyOutputToolCall(chat)) === true : false
+    const appendText = typeof systemAppend === 'function' ? systemAppend(agent.session.id) : runtimePrompt('system-append')
+    const result = appendWithdrawnCommittedSections(
+      markTavernSectionsLiteral(prependSystemInstruction(appendStorySubmissionReminder(assembled, outputToolCall), chat ? appendText : '')),
+      agent.session)
     if (deferWorldbook) foregroundStrategies.stageWorldbookSection(context, result.sections.find(section => section.name === VIRTUAL_WORLDBOOK_SECTION))
     foregroundStrategies.recordSystemSections?.(agent.session.id, result.sections)
     const totalMs = Date.now() - startedAt

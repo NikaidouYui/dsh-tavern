@@ -2,11 +2,15 @@ import { settlementTurn } from './chat-session-state.js'
 import { collectMvuHelperContext } from './mvu-background-settlement.js'
 import { applyMvuSettlementEffect } from './mvu-settlement-effect.js'
 import { cardMvuLimits } from './mvu-limits.js'
+import { resolveMvuClassification } from './mvu-classification.js'
+import { mergeDerivedAutoClassification } from './mvu-derived-graph.js'
+import { extractCardMvuVisibility } from './mvu-visibility.js'
 import { projectAgentMessageText } from './runtime-content-projection.js'
 import { pendingMvuTarget } from './settlement-turn.js'
 import { settledVariables } from './read-variables.js'
 import { normalizeBackgroundTasks } from './tavern-settings.js'
 import { settlementBudgetRuleText } from './narrative-damper.js'
+import { normalizeDebugDirective, parseDebugPrefix } from './debug-prefix.js'
 import { resolveTurnGuides } from './turn-guides.js'
 
 function str(value) {
@@ -60,18 +64,50 @@ export function createMvuSettlementEngine(deps) {
       })
     }
     const turnNumber = settlementTurn(snapshot)
-    const persistedDamper = Object.values(snapshot.foregroundFrames || {})
+    const matchingFrame = Object.values(snapshot.foregroundFrames || {})
       .filter(item => item && item.kind === 'foreground' && Number(item.turn) === Number(turnNumber) && (!taskRun.basedOn.branchId || item.branchId === taskRun.basedOn.branchId))
-      .at(-1)?.source?.narrativeDamper || null
+      .at(-1) || null
+    const persistedDamper = matchingFrame?.source?.narrativeDamper || null
     const activeDamper = deps.narrativeDamper?.activeRuling?.(snapshot.id, turnNumber)?.ruling || persistedDamper
+    const turnUserMessage = Array.isArray(snapshot.messages)
+      ? snapshot.messages.slice(0, mvuTarget.messageId).findLast(message => message?.role === 'user')
+      : null
+    const parsedDebugUser = parseDebugPrefix(turnUserMessage?.sourceText ?? turnUserMessage?.text)
+    const debugDirective = matchingFrame?.source?.debugDirective
+      || (parsedDebugUser.active
+        ? (parsedDebugUser.forceBypass
+          ? { instruction: parsedDebugUser.instruction, mode: 'force', forceBypass: true }
+          : { instruction: parsedDebugUser.instruction })
+        : null)
+    const forceBypass = normalizeDebugDirective(debugDirective)?.forceBypass === true
     const baseUpdateRules = await mvuUpdateRules(snapshot, card, mvuTarget)
-    const damperBudgetRule = activeDamper ? settlementBudgetRuleText(activeDamper) : ''
+    const damperBudgetRule = !forceBypass && activeDamper ? settlementBudgetRuleText(activeDamper) : ''
     const baseline = settledVariables(snapshot, mvuTarget.messageId)
     const toolTurns = { after: baseline.turn, upTo: Number(mvuTarget.message.turn) }
+    const mvuControllers = typeof deps.pluginApi?.mvuControllersFor === 'function'
+      ? (await deps.pluginApi.mvuControllersFor(snapshot.sessionId) || [])
+      : []
+    const baseClassification = resolveMvuClassification({
+      card,
+      pluginClassification: mvuControllers.map(item => item?.classification).filter(Boolean)
+    })
+    const variableClassification = mvuControllers.length
+      ? mergeDerivedAutoClassification(baseClassification, mvuControllers)
+      : baseClassification
+    const mvuVisibility = (typeof deps.mvuVisibilityFor === 'function' ? await deps.mvuVisibilityFor(snapshot, card).catch(() => null) : null)
+      ?? extractCardMvuVisibility(card)
+      ?? snapshot.mvuVisibility
+      ?? snapshot.mvu?.visibility
+      ?? null
+    const playerAction = mvuTarget.message.playerAction
+    if (playerAction && !mvuControllers.some(c => c.owner === playerAction.owner && c.tick)) throw new Error('行动插件未启用，请恢复插件后重新结算')
     const settlementInput = {
+      ...(playerAction ? { playerAction } : {}),
       onSubmission: submission => saveDelivery(submission),
       onPrepared: prepared => saveDelivery(prepared.submission, prepared),
       guidance: mvuTarget.message.mvu.guidance || '',
+      ...(debugDirective ? { debugDirective } : {}),
+      ...(forceBypass ? { forceBypass: true } : {}),
       onPersistentSessionReady: id => taskRun.bindSession(id, { stateOnly: true }),
       backgroundTasks: backgroundTasksSettings,
       operationId: taskRun.operationId,
@@ -100,6 +136,9 @@ export function createMvuSettlementEngine(deps) {
         ...(typeof deps.extraVariableLimits === 'function' ? (await deps.extraVariableLimits(card, snapshot) || []) : [])
       ],
       variableConstraints: deps.variableConstraints?.(card, snapshot) || null,
+      ...(variableClassification ? { variableClassification } : {}),
+      ...(mvuVisibility ? { mvuVisibility } : {}),
+      ...(mvuControllers.length ? { mvuControllers } : {}),
       charName: card && card.name,
       macroState: snapshot.macroState,
       updateRules: damperBudgetRule ? [...(Array.isArray(baseUpdateRules) ? baseUpdateRules : []), damperBudgetRule] : baseUpdateRules,
@@ -194,9 +233,9 @@ export function createMvuSettlementEngine(deps) {
     trace.sessionId = str(mvuResult.traceSessionId) || trace.sessionId
     trace.boundary = Number.isSafeInteger(mvuResult.traceBoundary) ? mvuResult.traceBoundary : null
     if (mvuResult.receipt?.status === 'pending') {
-      const runtimeState = tavernScriptDispatch.status(snapshot.sessionId)
+      const runtimeState = tavernScriptDispatch.status(snapshot.sessionId, Number(snapshot.tavernHelperLifecycleRevision) || 0)
       if (runtimeState.initializationError) throw new Error(runtimeState.initializationError)
-      await taskRun.defer({
+      const saved = await taskRun.defer({
         participant: taskRun.participant({ sessionId: trace.sessionId, boundary: trace.boundary }),
         apply(draft) {
           const target = draft.messages[mvuTarget.messageId]
@@ -206,6 +245,8 @@ export function createMvuSettlementEngine(deps) {
           draft.settleError = null
         }
       })
+      // The model has finished its tools; only variable delivery is deferred.
+      if (saved?.status === 'deferred') deps.settlementParticipants?.toolsFinished(snapshot, signal)
       return { deferred: true }
     }
     if (['error', 'partial'].includes(mvuResult.receipt?.status)) {
@@ -237,7 +278,8 @@ export function createMvuSettlementEngine(deps) {
               pending: false,
               modified: receipt.status === 'updated',
               diagnostics: [...(receipt.status === 'stale' || receipt.toolOnly ? [{ message: receipt.summary }] : []),
-                ...(receipt.backfillRefused || []).map(message => ({ message: '正文与规则不一致：' + message }))],
+                ...(receipt.backfillRefused || []).map(message => ({ message: '正文与规则不一致：' + message })),
+                ...(receipt.missingRequiredTools || []).map(name => ({ message: '必交插件结算工具未提交：' + name }))],
               events: receipt.status === 'stale' ? [] : ['MESSAGE_RECEIVED'],
               receipt
             }

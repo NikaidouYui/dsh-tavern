@@ -7,7 +7,7 @@ export function createConversationHandlers(deps) {
   return {
     async listSessions(args) {
       const settings = await readTavernSettings()
-      return { sessions: (await listTavernSessions()).filter(chat => chat.requestMode !== 'sillytavern'), capabilities: { trustedCardMode: settings.trustedCardMode } }
+      return { sessions: (await listTavernSessions()).filter(chat => chat.requestMode !== 'sillytavern'), capabilities: { trustedCardMode: settings.trustedCardMode !== false } }
     },
     async loadSessionPreviews(args) {
       const chatIds = Array.isArray(args?.chatIds) ? args.chatIds.map(str).filter(Boolean) : []
@@ -23,6 +23,19 @@ export function createConversationHandlers(deps) {
       await deps.conversationRegistry.sync(saved)
       return { title: saved.title }
     },
+    async setConversationFavorite(args) {
+      const chat = await chatForSession(args && args.sessionId)
+      if (!chat) throw new Error('当前会话没有绑定 Tavern 对话')
+      const favorite = Boolean(args && args.favorite)
+      const saved = await updateChat(chat.id, current => {
+        const next = { ...current }
+        if (favorite) next.favorite = true
+        else delete next.favorite
+        return next
+      }, { source: 'conversation.favorite', metadataOnly: true, touchUpdatedAt: false })
+      await deps.conversationRegistry.sync(saved, { metadataOnly: true })
+      return { favorite: Boolean(saved.favorite) }
+    },
     async markConversationOpened(args) {
       return await deps.conversationRegistry.touch(args && args.sessionId, Date.now())
     },
@@ -30,9 +43,29 @@ export function createConversationHandlers(deps) {
     async gameTitles(args) {
       const ids = [...new Set((Array.isArray(args?.gameIds) ? args.gameIds : []).map(str).filter(Boolean))].slice(0, 500)
       const games = {}
+      if (!ids.length) return { games }
+      const bySession = new Map()
+      if (typeof listTavernSessions === 'function') {
+        const sessions = await listTavernSessions().catch(() => null)
+        if (Array.isArray(sessions)) {
+          for (const entry of sessions) {
+            if (entry && entry.sessionId) bySession.set(str(entry.sessionId), entry)
+          }
+        }
+      }
+      const missing = []
       for (const id of ids) {
-        const chat = await chatForSession(id).catch(() => undefined)
-        if (chat) games[id] = { title: str(chat.title), cardName: str(chat.cardName), cardPath: str(chat.cardPath) }
+        const hit = bySession.get(id)
+        if (hit) games[id] = { title: str(hit.title), cardName: str(hit.cardName), cardPath: str(hit.cardPath) }
+        else missing.push(id)
+      }
+      for (let i = 0; i < missing.length; i += 16) {
+        const batch = missing.slice(i, i + 16)
+        const results = await Promise.all(batch.map(id => chatForSession(id).catch(() => undefined)))
+        for (let j = 0; j < batch.length; j++) {
+          const chat = results[j]
+          if (chat) games[batch[j]] = { title: str(chat.title), cardName: str(chat.cardName), cardPath: str(chat.cardPath) }
+        }
       }
       return { games }
     },
@@ -58,7 +91,7 @@ export function createConversationHandlers(deps) {
       return await sessionInventory.read()
     },
     async exportConversation(args) {
-      return await exportConversation(args && args.chatId, args && args.sessionId, args && args.title)
+      return await exportConversation(args && args.chatId, args && args.sessionId, args && args.title, args && args.format)
     },
     async importGameSave(args) {
       if (!args?.uploadId) return await importGameSave(args)

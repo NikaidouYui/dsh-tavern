@@ -8,6 +8,8 @@ import { isWithdrawnEntryText } from './worldbook-virtual-state.js'
 import { promptSection, promptSectionBody } from './prompt-section.js'
 import { lastTavernHelperVariables, tavernPromptMessageVariables } from './tavern-helper-context.js'
 import { playerPersonaDescription } from './player-personas.js'
+import { trimChatCompactionForTurn } from './chat-compaction.js'
+import { resolveHistoryCompactionBoundary } from './chat-request-projection.js'
 
 const CARD_FIELDS = ['name', 'description', 'personality', 'scenario', 'mes_example', 'system_prompt', 'post_history_instructions']
 const STATE_FIELDS = ['macroState', 'variables', 'tavernHelperScriptVariables', 'tavernScriptPrompts', 'promptTemplateInput',
@@ -35,7 +37,7 @@ function effectiveCardContext(value, { worldbookPrefix, systemPromptText } = {})
 function virtualEntries(state) {
   const visible = Array.isArray(state?.visibility?.refs) ? new Set(state.visibility.refs) : null
   return Object.entries(object(state?.entries) ? state.entries : {}).flatMap(([ref, entry]) =>
-    (!visible || visible.has(ref)) && entry?.withdrawn !== true && text(entry?.text)
+    (!visible || visible.has(ref)) && entry?.withdrawn !== true && entry?.searchableOnly !== true && text(entry?.text)
       ? [{ ref, text: entry.text }] : [])
 }
 
@@ -98,8 +100,8 @@ function frozenProse(row) {
   // Editing a player floor updates text in place and intentionally leaves its
   // old template projection untouched. The visible edit is authoritative.
   if (row.role === 'user' && row.bodyEdit?.role === 'user') return text(row.text)
-  // Opted-in plugin replies use the saved model-context layer, just like the native session.
-  if ((row.bodyHostRegexApplied === true || row.bodyPluginProjection === true) && typeof row.text === 'string') return row.text
+  // Opted-in plugin replies and prompt-projected opening floors use the saved model-context layer.
+  if ((row.bodyHostRegexApplied === true || row.bodyPluginProjection === true || row.greeting === true) && typeof row.text === 'string') return row.text
   if (typeof row.projectionText === 'string') return row.projectionText
   const selected = Math.max(0, Number(row.swipeId) || 0)
   const source = row.swipes?.[selected] ?? row.sourceText ?? row.text
@@ -109,16 +111,17 @@ function frozenProse(row) {
 }
 
 /** Canonical saved floors own visible story; native logs contain hidden work and are never read here. */
-export function visibleBodyRegenerationHistory(chat, endIndex) {
+export function visibleBodyRegenerationHistory(chat, endIndex, { startIndex = 0, committedOnly = false } = {}) {
   if (!Array.isArray(chat?.messages) || !Number.isSafeInteger(endIndex) || endIndex < 0 || endIndex > chat.messages.length) fail('历史范围不完整')
   const suppressed = new Set((chat.suppressedDshTurns || []).map(Number))
   const replacing = new Set((chat.replacingDshTurns || []).map(Number))
   const mapped = chat.regeneratedDshTurns || {}
   const history = []
   let lastInput = ''
-  for (let index = 0; index < endIndex; index++) {
+  for (let index = startIndex; index < endIndex; index++) {
     const row = chat.messages[index]
     if (!row || row.stub) fail('历史正文尚未完整加载')
+    if (committedOnly && (row.placeholder === true || row.regenerationDiscarded === true)) continue
     const role = roleOf(row)
     if (!role) continue
     if (hidden(row)) {
@@ -132,8 +135,10 @@ export function visibleBodyRegenerationHistory(chat, endIndex) {
       // Ordinary saved player floors do not carry a turn. Associate them only
       // with their following ordinary reply, never a helper/system floor.
       for (let next = index + 1; next < endIndex; next++) {
-        if (chat.messages[next]?.role === 'user') break
-        if (chat.messages[next]?.role === 'assistant') { turn = storyTurn(chat.messages[next]); break }
+        const following = chat.messages[next]
+        if (committedOnly && (following?.placeholder === true || following?.regenerationDiscarded === true)) continue
+        if (following?.role === 'user') break
+        if (following?.role === 'assistant') { turn = storyTurn(following); break }
       }
     }
     if (turn !== null && suppressed.has(turn) && !mapped[String(turn)]) { lastInput = ''; continue }
@@ -149,6 +154,29 @@ export function visibleBodyRegenerationHistory(chat, endIndex) {
     history.push(entry)
   }
   return history
+}
+
+export function compactionBeforeBodyReplacement(chat, turn, assistantIndex, inputIndex) {
+  if (!chat.compaction) return undefined
+  const endIndex = inputIndex >= 0 ? inputIndex : assistantIndex
+  const boundary = resolveHistoryCompactionBoundary({ chat })
+  if (boundary.cutIndex >= 0 && boundary.cutIndex < endIndex && boundary.throughTurn < turn) return chat.compaction
+  return trimChatCompactionForTurn(chat.compaction, turn - 1, chat.messages.slice(0, endIndex))
+}
+
+function compactedBodyHistory(chat, historyMessages, { kind, turn, assistantIndex, inputIndex, targetInput }) {
+  if (!chat.compaction) return undefined
+  const compaction = kind === 'replace' ? compactionBeforeBodyReplacement(chat, turn, assistantIndex, inputIndex) : chat.compaction
+  const boundary = resolveHistoryCompactionBoundary({ chat: { ...chat, compaction } })
+  if (!boundary.summaryMessage || boundary.cutIndex < 0) return undefined
+  let endIndex = historyMessages.length
+  const tail = historyMessages.at(-1)
+  if (kind === 'failed' && tail?.role === 'user' && tail.text === targetInput.raw) endIndex--
+  if (boundary.startIndex > endIndex || (kind === 'replace' && inputIndex >= 0 && boundary.cutIndex >= inputIndex)) return undefined
+  return [
+    { kind: 'compaction', role: boundary.summaryMessage.role, text: boundary.summaryMessage.content.map(block => block.text).join('\n') },
+    ...visibleBodyRegenerationHistory({ ...chat, messages: historyMessages }, endIndex, { startIndex: boundary.startIndex, committedOnly: true })
+  ]
 }
 
 function restoredWorldbookEntries(frame, beforeChat) {
@@ -244,6 +272,9 @@ export function buildBodyRegenerationMaterials({ chat, beforeChat, card: _liveCa
     completeness: { history: 'all-visible', materials: captured?.version === 1 ? 'captured' : 'checkpoint' }
   }
   if (typeof frameUserInput(frame).sourceText !== 'string') fail('本轮原始输入快照不完整')
+  // Persisted candidates and receipts identify the same story inputs across upgrades.
   dto.digest = hash(dto)
+  const modelHistory = compactedBodyHistory(chat, historyMessages, { kind, turn: Number(turn), assistantIndex, inputIndex, targetInput })
+  if (modelHistory) dto.modelHistory = modelHistory
   return freezeJson(dto)
 }

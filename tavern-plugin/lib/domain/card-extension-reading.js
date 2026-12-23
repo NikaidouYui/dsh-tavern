@@ -1,6 +1,8 @@
 import { normalizeCardFrameSizing } from './frame-sizing.js'
 import { extractCardMvuVisibility } from './mvu-visibility.js'
+import { extractCardMvuClassification } from './mvu-classification.js'
 import { applyRegexOverrides } from './regex-manager.js'
+import { normalizeJsonCopy } from './copy-json-tree.js'
 
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
@@ -28,7 +30,7 @@ function pretty(value) {
 }
 
 function clone(value) {
-  return value === undefined ? undefined : JSON.parse(JSON.stringify(value))
+  return value === undefined ? undefined : normalizeJsonCopy(value)
 }
 
 function depth(value) {
@@ -51,7 +53,7 @@ export function regexScriptsOf(extensions) {
       markdownOnly: script.markdownOnly === true,
       promptOnly: script.promptOnly === true,
       runOnEdit: script.runOnEdit === true,
-      substituteRegex: script.substituteRegex === undefined ? null : script.substituteRegex,
+      substituteRegex: (script.substituteRegex ?? script.substitute_regex) === undefined ? null : (script.substituteRegex ?? script.substitute_regex),
       minDepth: depth(script.minDepth),
       maxDepth: depth(script.maxDepth)
     }
@@ -64,15 +66,30 @@ function buttonCount(value) {
   return value === undefined || value === null ? 0 : 1
 }
 
+function legacyHelperEntries(extensions) {
+  return Array.isArray(extensions?.TavernHelper_scripts) ? extensions.TavernHelper_scripts : []
+}
+
+function isLegacyHelperScript(entry) {
+  return object(entry) && entry.type === 'script' && object(entry.value)
+}
+
+function unwrapLegacyHelperScript(entry) {
+  return { ...entry.value, type: entry.type,
+    enabled: entry.enabled !== false && entry.disabled !== true && entry.value.enabled !== false && entry.value.disabled !== true }
+}
+
+export function readTavernHelperScriptTrees(value) {
+  const extensions = dataOf(value).extensions
+  const scripts = extensions?.tavern_helper?.scripts
+  if (Array.isArray(scripts)) return scripts
+  return legacyHelperEntries(extensions).map(entry => isLegacyHelperScript(entry) ? unwrapLegacyHelperScript(entry) : entry)
+}
+
 function helperScriptsOf(extensions) {
-  const helper = object(extensions.tavern_helper) ? extensions.tavern_helper : {}
-  // Prefer an explicit tavern_helper.scripts list, including an empty one.
-  // Some exports store scripts as {type, value} in TavernHelper_scripts.
-  const scripts = Array.isArray(helper.scripts) ? helper.scripts
-    : (Array.isArray(extensions.TavernHelper_scripts) ? extensions.TavernHelper_scripts : [])
-      .filter(entry => object(entry) && entry.type === 'script' && object(entry.value))
-      .map(entry => ({ ...entry.value, type: entry.type,
-        enabled: entry.enabled !== false && entry.disabled !== true && entry.value.enabled !== false && entry.value.disabled !== true }))
+  const source = extensions.tavern_helper?.scripts
+  // An explicit empty modern list takes precedence over legacy entries.
+  const scripts = Array.isArray(source) ? source : legacyHelperEntries(extensions).filter(isLegacyHelperScript).map(unwrapLegacyHelperScript)
   return scripts.filter(object).map(function (script, index) {
     const id = str(script.id).trim() || 'helper-' + (index + 1)
     const content = str(script.content)
@@ -97,10 +114,28 @@ function helperScriptsOf(extensions) {
   })
 }
 
-const MVU_PATTERN = /(?:\bmvu\b|magvarupdate|initvar|stat[_ -]?data|变量(?:更新|结构|列表|守卫))/i
+// Prefilter without \b or CJK so V8 uses 1-byte Boyer-Moore/SIMD scanning across large lorebooks;
+// only rare hits run the exact \bmvu\b / stat[_ -]?data regex.
+const MVU_ASCII_PREFILTER = /mvu|magvarupdate|initvar|stat/i
+const MVU_ASCII_PATTERN = /\bmvu\b|magvarupdate|initvar|stat[_ -]?data/i
+const MVU_CJK_PATTERN = /变量(?:更新|结构|列表|守卫)/
+
+function mvuMatchOne(value) {
+  if (typeof value !== 'string') {
+    if (value === undefined || value === null) return false
+    value = String(value)
+  }
+  if (value.length < 2) return false
+  if (value.includes('变量') && MVU_CJK_PATTERN.test(value)) return true
+  if (value.length < 3) return false
+  return MVU_ASCII_PREFILTER.test(value) && MVU_ASCII_PATTERN.test(value)
+}
 
 function mvuMatch(parts) {
-  return MVU_PATTERN.test(parts.map(str).join('\n'))
+  for (let i = 0; i < parts.length; i++) {
+    if (mvuMatchOne(parts[i])) return true
+  }
+  return false
 }
 
 function worldBookEntriesOf(data) {
@@ -183,11 +218,13 @@ export function inspectCardExtensions(value) {
     frameSizing: normalizeCardFrameSizing(tavern?.frameSizing),
     openingSetup: cardOpeningSetup(extensions),
     mvuVisibility: extractCardMvuVisibility(data),
+    mvuClassification: extractCardMvuClassification(data),
     extensionCount: regexScripts.length + helperScripts.length + otherExtensions.length + mvuResources.filter(function (item) { return item.kind === 'extension' }).length,
     regexScripts,
     helperScripts,
     mvuResources,
     otherExtensions,
+    xiaobaixTasks: extensions['xiaobaix-tasks'] !== undefined ? clone(extensions['xiaobaix-tasks']) : undefined,
     variables: object(tavernHelper.variables) ? clone(tavernHelper.variables) : {}
   }
 }

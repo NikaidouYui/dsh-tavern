@@ -11,7 +11,7 @@ import {validateUuid, validateHash, validateShortId, validateStateId} from '../.
 import {validateIdentitySettei} from '../../packages/dsh-asset-library/lib/asset-packs/identity-settei.js'
 import {validGenStyle} from '../../packages/dsh-asset-library/lib/asset-packs/manifest.js'
 import {createAssetGenStyle, genStyleUse, NO_STYLE, PACK_BACKGROUND_STYLE} from './asset-generation-style.js'
-import {imageKind, imageDimensions, pngSize} from '../../packages/dsh-asset-library/lib/pack-v2/media.js'
+import {imageKind, imageDimensions, pngSize, MEDIA_PURPOSE_LIMITS} from '../../packages/dsh-asset-library/lib/pack-v2/media.js'
 import {coverImageType, coverImageAsPng} from './card-cover-image.js'
 import {figureBaseSettei, figureDefaultOutfit} from './figure-sprite-reference.js'
 
@@ -25,7 +25,11 @@ const assert = (condition, code, message) => { if (!condition) fail(code, messag
 const path = id => ROOT + id + '.png'
 const referencePath = (id,index) => ROOT + id + '.ref-' + index
 const targetKey = target => JSON.stringify(target)
-const publicJob = job => clone(Object.fromEntries(Object.entries(job).filter(([key]) => !['slot','prompt','basePrompt','provider','output','anchor'].includes(key))))
+const publicJob = job => {
+  const view = clone(Object.fromEntries(Object.entries(job).filter(([key]) => !['slot','prompt','basePrompt','provider','output','anchor'].includes(key))))
+  if (view.candidate && ['avatar','avatar-sheet'].includes(job.target.kind)) view.candidate.avatarByteLimit = MEDIA_PURPOSE_LIMITS.avatar
+  return view
+}
 // A failed request in plain words: why, and what to change. The channel's own text goes along as `detail` (the tile's
 // tooltip), because it is often the only clue to what this channel refuses (a size, a reference picture, the balance).
 export function generationFailure(error, {size, references = 0} = {}) {
@@ -175,7 +179,7 @@ function inspectImage(bytes, mediaType, max) {
 export function createAssetGeneration({store, imageProvider = () => null, getLibrary, now = Date.now,
   readTemplate = kind => readFile(new URL(`../../presets/asset-gen/templates/${kind}.md`, import.meta.url), 'utf8'),
   planTtlMs = 15 * 60_000, candidateTtlMs = 24 * 60 * 60_000, timeoutMs = 5 * 60_000, linkedAppearance = async () => null, readCardStyle = async () => null}) {
-  const genStyle = createAssetGenStyle({imageProvider, getLibrary, readCardStyle})
+  const genStyle = createAssetGenStyle({imageProvider, getLibrary, readCardStyle, store})
   const plans = new Map(), pendingBytes = new Map(), controllers = new Map(), tasks = new Set()
   let jobs, queue = Promise.resolve(), disposed = false
   const save = () => store.updateJson(INDEX, () => jobs)
@@ -457,8 +461,8 @@ export function createAssetGeneration({store, imageProvider = () => null, getLib
       if (!preview) assert(images.length <= status.maxReferences, 'UNSUPPORTED_CHANNEL', status.maxReferences
         ? `当前生图渠道最多带 ${status.maxReferences} 张参考图，这次需要 ${images.length} 张；可在对话框里少选几张参考`
         : `当前生图渠道不能带参考图，${target.kind === 'avatar-sheet' ? '八个头像要照立绘或设定图一起画' : '这张素材要照 ' + images.length + ' 张参考图画'}；请在 设置 → 配图 换一个支持参考图的渠道`)
-      const output = assetOutput(target.kind,input.quality || ASSET_PRODUCTION_DEFAULTS.quality)
-      assert(ASSET_IMAGE_QUALITIES.includes(output.quality), 'INVALID_ARGUMENT', '无效的图片质量')
+      const output = assetOutput(target.kind, input.quality)
+      assert(input.quality === undefined || ASSET_IMAGE_QUALITIES.includes(input.quality), 'INVALID_ARGUMENT', '无效的图片质量')
       if (preview) return clone({preview:true,target,expectedRevision:pack.revision,prompt,promptBytes:Buffer.byteLength(prompt),style:{id:style,use},references:refs,output})
       await readKept()
       const key = output.background === 'transparent' ? await keyFor(status, prompt) : null
@@ -504,13 +508,14 @@ export function createAssetGeneration({store, imageProvider = () => null, getLib
     // One picture for a plugin (tavern.generateImage) on the image plugin's current channel; how many run at once is the image plugin's
     // own setting (its queue). Nothing is kept or retried here. `mayHaveCharged` is false only for a refusal
     // before dispatch or a failure the image plugin marks requestMayHaveSucceeded === false.
+    // Only an explicit quality overrides the image channel's settings.
     // promptPreset / usage name an image plugin style for the picture; without one the prompt is sent as written (no-style).
-    async image({prompt, width, height, background = 'auto', quality = 'auto', references = [], signal, promptPreset = 'no-style', usage} = {}, source = imageProvider()) {
+    async image({prompt, width, height, background = 'auto', quality, references = [], signal, promptPreset = 'no-style', usage} = {}, source = imageProvider()) {
       const status = source ? await source.status() : null
       assert(source, 'NOT_CONFIGURED', '生图由「配图」插件出图；请先安装并启用配图插件')
       assert(status.ready, 'NOT_CONFIGURED', status.reason || '请先在 配图 设置里配置生图渠道')
       assert(typeof prompt === 'string' && prompt.trim() && prompt.length <= 32000 && [width, height].every(n => Number.isInteger(n) && n > 0 && n <= 8192), 'INVALID_ARGUMENT', '需要提示词和图片尺寸')
-      assert(['auto','transparent','opaque'].includes(background) && ASSET_IMAGE_QUALITIES.includes(quality), 'INVALID_ARGUMENT', 'background 或 quality 无效')
+      assert(['auto','transparent','opaque'].includes(background) && (quality === undefined || ASSET_IMAGE_QUALITIES.includes(quality)), 'INVALID_ARGUMENT', 'background 或 quality 无效')
       assert(Array.isArray(references) && references.length <= Math.min(4, status.maxReferences), 'UNSUPPORTED_CHANNEL', `当前生图渠道最多带 ${status.maxReferences} 张参考图`)
       const images = references.map(reference => {
         const data = reference?.data, kind = data instanceof Uint8Array && data.length <= 8 * 1024 ** 2 ? imageKind(Buffer.from(data.buffer, data.byteOffset, data.byteLength)) : null
@@ -522,7 +527,7 @@ export function createAssetGeneration({store, imageProvider = () => null, getLib
       try {
         let reply
         const key = background === 'transparent' ? await keyFor(status, prompt) : null
-        try { reply = await source.generate({prompt:key ? keyedPrompt(prompt, key) : prompt, references:images, width, height, promptPreset, ...(usage ? {usage} : {}), background:key ? 'opaque' : background, quality, signal:AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])])}) }
+        try { reply = await source.generate({prompt:key ? keyedPrompt(prompt, key) : prompt, references:images, width, height, promptPreset, ...(usage ? {usage} : {}), background:key ? 'opaque' : background, ...(quality === undefined ? {} : {quality}), signal:AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])])}) }
         catch (error) { failed(error?.message, error?.requestMayHaveSucceeded !== false) }
         if (!(reply?.data instanceof Uint8Array) || reply.data.length > 20 * 1024 ** 2) failed('生图渠道没有返回有效图片', true)
         // A transparent picture comes back as a PNG: keyed out when it was drawn on a key colour; a background on an
@@ -539,25 +544,36 @@ export function createAssetGeneration({store, imageProvider = () => null, getLib
           cost:await charge(reply, status.model, {prompt, width, height, quality, references:images})}
       } finally { controllers.delete(key) }
     },
-    // 自动选角 (auto cast): the prompt and output of one automatic picture, from the same templates as the asset pictures. figure {ref, name, emotions}: its 外貌 is its 配图 人物库 record's (方案甲), else `appearance`
-    // Before the record exists, appearance comes from the assistant. 画风 follows the card and its 自动素材 pack.
-    async autoPrompt({kind, figure, emotionId, userPrompt = '', fromSettei = false, appearance = '', cardPath}) {
-      assert(['identity-settei','sprite'].includes(kind), 'INVALID_ARGUMENT', '未知素材类型')
-      const chain = await genStyle.links({cardPath})
+    // Automatic pictures use the same templates as asset pictures. Before the character record exists, appearance and
+    // clothing come from the casting assistant. 画风 is the card's chain (我的画风, the card, its packs).
+    async autoPrompt({kind, figure, emotionId, userPrompt = '', fromSettei = false, appearance = '', wear = '', cardPath}) {
+      assert(['identity-settei','sprite','background'].includes(kind), 'INVALID_ARGUMENT', '未知素材类型')
       const drawn = kind === 'identity-settei' ? 'settei' : kind
-      const use = assetStyleUse(drawn), style = genStyle.resolve(chain, genStyleUse(use)).id
+      const use = assetStyleUse(drawn), styled = genStyle.resolve(await genStyle.links({cardPath}), genStyleUse(use))
+      const promptPreset = styled.backgroundStyle ? NO_STYLE : styled.id
+      if (kind === 'background') {
+        assert(typeof userPrompt === 'string' && userPrompt.trim(), 'INVALID_ARGUMENT', '请描述需要的背景')
+        const backgroundStyle = styled.backgroundStyle
+        return {prompt:composeAssetPrompt(await readTemplate(kind), assetPromptValues({kind, userPrompt, backgroundStyle})), output:assetOutput(kind), promptPreset, usage:use}
+      }
       // A figure with no enabled outfit uses the character record's default.
       const stored = (await getLibrary()?.getPackSnapshot({packId:figure.ref.packId}))?.figures?.[figure.ref.figureId]
       const enabled = stored?.outfits.find(row => row.enabled)
       const linked = await linkedAppearance({packId:figure.ref.packId, figureId:figure.ref.figureId, outfitKey:enabled?.key ?? null})
       const emotion = emotionId === undefined ? undefined : matchBubbleMood(emotionId, figure.emotions || []) || figure.emotions?.find(row => row.id === emotionId)
       const values = assetPromptValues({kind:drawn, figure:{name:figure.name, emotions:figure.emotions, identityAppearance:linked?.identityAppearance || appearance, identityBack:linked?.identityBack || ''},
-        outfit:{label:enabled?.label || linked?.outfitName, outfitAppearance:linked?.outfitAppearance || '', outfitBack:linked?.outfitBack || '', base:true},
+        outfit:{label:enabled?.label || linked?.outfitName, outfitAppearance:linked?.outfitAppearance || wear, outfitBack:linked?.outfitBack || '', base:true},
         emotion, userPrompt, references:fromSettei ? [{role:roles.identityOutfit}] : []})
-      return {prompt:composeAssetPrompt(await readTemplate(drawn), values), output:assetOutput(drawn), promptPreset:style === PACK_BACKGROUND_STYLE ? NO_STYLE : style, usage:use}
+      return {prompt:composeAssetPrompt(await readTemplate(drawn), values), output:assetOutput(drawn), promptPreset, usage:use}
     },
     // 自动选角's cheap checks of one picture (decode, size, transparency, edge contact): the same as a drawn candidate's.
     autoCheck: (data, kind) => pictureChecks(data, kind),
+    // 自动背景's picture as a background is stored: PNG, cropped to 16:9 from the centre (the same as an accepted background).
+    async autoBackground(data) {
+      const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+      assert(coverImageType(bytes), 'GENERATION_FAILED', '生图渠道返回的不是 PNG、JPEG 或 WebP 图片')
+      return cropAssetBackground(await coverImageAsPng(bytes))
+    },
     // The 画风 menu of a pack (packId) or a card (cardPath): the styles it may choose (the card's and the pack's own, the image
     // plugin's that add a painting style), its stored values and what each use resolves to now, with where it comes from.
     // `kind` (an asset kind) adds `current`: the generation dialog's default for it, and its use.
@@ -568,6 +584,8 @@ export function createAssetGeneration({store, imageProvider = () => null, getLib
       return use ? {...menu, current:{...menu.resolved[use], use}} : menu
     },
     cardImageStyle: cardPath => genStyle.cardImageStyle(cardPath),
+    // 我的画风 of a card (cardPath) per kind: {use, style: a preset id | null}, or {style: null} for all; answers the card's 画风 menu.
+    savePlayerStyle: ({cardPath, use, style} = {}) => genStyle.setPlayerStyle({cardPath, use, style}),
     get: ({jobId}) => serial(() => publicJob(find(jobId))),
     list: ({packId}) => serial(() => { validateUuid(packId); return Object.values(jobs).filter(j => j.target.packId === packId).map(publicJob) }),
     read: ({jobId,emotionId,forImport = false}) => serial(async () => {
@@ -594,7 +612,7 @@ export function createAssetGeneration({store, imageProvider = () => null, getLib
         }
         bytes = alignAssetSprite(bytes,anchor)
       }
-      return {base64:bytes.toString('base64'),mediaType:job.candidate.mediaType,target:clone(job.target)}
+      return {base64:bytes.toString('base64'),mediaType:job.candidate.mediaType,target:clone(job.target),...(emotionId?{size:bytes.length}:{})}
     }),
     cancel: ({jobId}) => serial(async () => {
       const job = find(jobId)
@@ -632,7 +650,12 @@ export function createAssetGeneration({store, imageProvider = () => null, getLib
           if(pool){
             const manifest=pack.sprites[ctx.outfit.sprite.manifestKey]
             const source=id=>{const state=spriteEmotions.spriteEmotionState(manifest,id);return ctx.outfit.sprite.assets[state?.stage?.src || state?.src]}
-            const imported=[...pool.imageIds].reverse().find(id=>(job.target.kind==='avatar'?ctx.outfit.avatars?.[id]:source(id))===input.importedHash && (!job.target.imageId || source(id)===source(job.target.imageId)))
+            // Prefer the exact avatar slot. Paired imports may also name a copy of the selected sprite.
+            const selected=job.target.imageId || pool.defaultImageId
+            const sameSource=id=>!job.target.imageId || source(id)===source(job.target.imageId)
+            const imported=job.target.kind==='sprite' ? [...pool.imageIds].reverse().find(id=>source(id)===input.importedHash && sameSource(id)) :
+              pool.imageIds.includes(selected) && (ctx.slot===input.importedHash ? selected : job.target.imageId &&
+                [...pool.imageIds].reverse().find(id=>ctx.outfit.avatars?.[id]===input.importedHash && sameSource(id)))
             assert(imported,'IMPORT_REQUIRED','Import this candidate into its exact image pool first')
             job.acceptedImageId=imported
           }else assert(ctx.slot === input.importedHash, 'IMPORT_REQUIRED', '请先通过原槽位图片导入完成裁切、对齐和写入')
@@ -667,9 +690,17 @@ export function createAssetGeneration({store, imageProvider = () => null, getLib
       return publicJob(job)
     }),
     async dispose() {
+      disposed = true
       clearInterval(timer)
       for (const controller of controllers.values()) controller.abort()
-      await Promise.allSettled([...tasks]); await queue; disposed = true; plans.clear(); pendingBytes.clear()
+      while (true) {
+        const pendingTasks = [...tasks]
+        const currentQueue = queue
+        if (pendingTasks.length) await Promise.allSettled(pendingTasks)
+        await currentQueue
+        if (tasks.size === 0 && queue === currentQueue) break
+      }
+      plans.clear(); pendingBytes.clear()
     }
   }
   const timer = setInterval(() => { serial(() => {}).catch(() => {}) }, 60_000)

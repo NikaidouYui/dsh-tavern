@@ -6,6 +6,11 @@ import { sessionEvents } from './session-events.js'
 import { storyEventTurn } from './session-upgrade-references.js'
 import { isDeepStrictEqual } from 'node:util'
 import { buildGuideRequest } from './turn-guides.js'
+import { prompt } from '../prompt-catalog.js'
+import { promptSection } from './prompt-section.js'
+import { assistantResultForTurn } from './session-turn-result.js'
+import { mvuStatusConfirmed } from './status-view-declaration.js'
+import { verifiedWidgetSnapshot } from './widget-variable-transaction.js'
 
 // Prompt prose source: task-specific additions.
 const TASK_PROMPT_PROSE = Object.freeze({
@@ -44,8 +49,8 @@ function messageText(message, card, chat) {
   })
 }
 
-function parseJsonLenient(text) {
-  if (text === undefined || text === null || text === '') return {}
+function parseJsonLenient(text, fallback = {}) {
+  if (text === undefined || text === null || text === '') return fallback
   let source = str(text).trim()
   if (source.startsWith('```')) {
     const newline = source.indexOf('\n')
@@ -65,7 +70,7 @@ function parseJsonLenient(text) {
       if (value !== null && typeof value === 'object') return value
     } catch (error) {}
   }
-  return {}
+  return fallback
 }
 
 function choiceType(value) {
@@ -102,6 +107,13 @@ const MAX_ACTIONS_PER_ACTOR = 3
 const MAX_FEATURED_CHOICES = 4
 const MAX_SAVED_STORY_CHOICES = 20
 
+class CandidateValidationError extends Error {
+  constructor(reason, message) {
+    super(message)
+    this.reason = reason
+  }
+}
+
 function cleanCandidateText(value, card, chat) {
   return decodeLiteralUnicodeEscapes(projectCandidateIdentityMacros(value, card, chat)).trim()
 }
@@ -110,7 +122,7 @@ function cleanRouteTag(value, card, chat) {
   return cleanCandidateText(value, card, chat).replace(/^[【〔\[]+|[】〕\]]+$/g, '').slice(0, 12).trim()
 }
 
-function validatedChoices(source, scriptMode, logger) {
+function validatedChoices(source, scriptMode, logger, minActions = 4) {
   const choices = []
   for (const item of Array.isArray(source) ? source : []) {
     if (item === null || typeof item !== 'object') continue
@@ -138,8 +150,11 @@ function validatedChoices(source, scriptMode, logger) {
   }
   const actions = choices.filter(function (choice) { return choice.type === 'action' })
   const scenes = choices.filter(function (choice) { return choice.type === 'scene' })
-  if (actions.length < 4 || scenes.length < 1) {
-    throw new Error('模型没有返回至少 4 个行动候选和 1 个场景候选')
+  if (actions.length < minActions || scenes.length < 1) {
+    throw new CandidateValidationError(
+      actions.length < minActions ? 'insufficient-actions' : 'missing-scene',
+      `模型没有返回至少 ${minActions} 个行动候选和 1 个场景候选`
+    )
   }
   if ((actions.length > 4 || scenes.length > 1) && logger && typeof logger.warn === 'function') {
     logger.warn(`dsh-tavern: 模型候选项返回 ${actions.length} 个行动候选和 ${scenes.length} 个场景候选，已裁剪为 4 + 1。`)
@@ -214,10 +229,10 @@ function parseSubmittedChoices(args, { card, chat, scriptMode = false, expanded,
     for (const [name, actions] of actorMap.entries()) {
       if (actions.length > 0) groups.push({ name, actions })
     }
-    // An in-flight or older foreground reply can still carry the grouped format.
+    // Older grouped foreground replies cap a lone actor at three actions.
     if (expanded === false) {
       const actions = groups.flatMap(group => group.actions.map(item => ({ type: 'action', ...item })))
-      return validatedChoices(actions.concat(scenes.map(item => ({ type: 'scene', ...item }))), false, logger)
+      return validatedChoices(actions.concat(scenes.map(item => ({ type: 'scene', ...item }))), false, logger, 3)
     }
     const featuredChoices = []
     const rawFeatured = Array.isArray(payload.featured) ? payload.featured : []
@@ -255,7 +270,7 @@ function parseSubmittedChoices(args, { card, chat, scriptMode = false, expanded,
     }
     const totalActorActions = groups.reduce(function (sum, group) { return sum + group.actions.length }, 0)
     if (groups.length === 0 || totalActorActions < 3) {
-      throw new Error('模型没有返回至少 3 条有效角色行动候选（actors）')
+      throw new CandidateValidationError('insufficient-actor-actions', '模型没有返回至少 3 条有效角色行动候选（actors）')
     }
     if (!lenientGlobal && groups.some(function (group) { return group.actions.length < 2 })) {
       throw new Error('每个在场角色分组（actors）至少需要提供 2 条行动候选')
@@ -267,7 +282,7 @@ function parseSubmittedChoices(args, { card, chat, scriptMode = false, expanded,
       throw new Error('多角色场景下 featured 至少需要提供 2 条结合多个角色或事件/场景的精选组合')
     }
     if (lenientGlobal && events.length < 1 && scenes.length < 1) {
-      throw new Error('模型没有返回有效的全局候选项（event 或 scene）')
+      throw new CandidateValidationError('missing-global-choice', '模型没有返回有效的全局候选项（event 或 scene）')
     }
     const choices = []
     for (const group of groups) {
@@ -388,13 +403,14 @@ export const FOREGROUND_CHOICES_OPEN_TAG = '<story_choices>'
 export const FOREGROUND_CHOICES_CLOSE_TAG = '</story_choices>'
 
 const FOREGROUND_CANDIDATE_GUIDE = 'Apply the current Guide to the directions and wording of the choices. Start from the state reached in the completed prose. An event proposed by the Guide that has yet to play out can be a next-turn possibility.'
+const EXPANDED_FOREGROUND_CHOICES = promptSection('story_choices',
+  '{"actors":[{"name":"...","actions":["...","...","..."]},{"name":"...","actions":["...","...","..."]}],"event":"...","scene":"...","featured":[{"actors":["...","..."],"event":false,"scene":false,"text":"..."}]}')
+const COMPACT_FOREGROUND_CHOICES = promptSection('story_choices', '{"actions":["...","...","...","..."],"scene":"..."}')
 
 export const FOREGROUND_CANDIDATES_PROMPT = [
   '<foreground_story_candidates>',
   'After finishing the story prose for this turn, append a `<story_choices>` block at the very end on a new line (inside `submit_story` `content` if using tool submission, or at the end of your text reply):',
-  '<story_choices>',
-  '{"actors":[{"name":"...","actions":["...","...","..."]},{"name":"...","actions":["...","...","..."]}],"event":"...","scene":"...","featured":[{"actors":["...","..."],"event":false,"scene":false,"text":"..."}]}',
-  '</story_choices>',
+  EXPANDED_FOREGROUND_CHOICES,
   FOREGROUND_CANDIDATE_GUIDE,
   'Requirements for the choices (~40 characters each for individual items, ~50–70 characters for featured combinations, in the story\'s language):',
   '- Advance the story meaningfully while staying strictly faithful to its genre and tone (never force artificial conflict or intrigue where it does not belong): every choice should bring a clear next beat, decision, discovery, relationship step, or fresh shift—avoid pure micro-expressions, posture tweaks, passive waiting, or circling on recent turns\' back-and-forth.',
@@ -413,9 +429,7 @@ export const FOREGROUND_CANDIDATES_PROMPT = [
 const COMPACT_FOREGROUND_CANDIDATES_PROMPT = [
   '<foreground_story_candidates>',
   'After finishing the story prose, append exactly four distinct, story-advancing actions and one substantive scene transition for the next turn, in the story\'s language. Use this flat JSON block at the end of the prose (inside submit_story content when using tool submission):',
-  '<story_choices>',
-  '{"actions":["...","...","...","..."],"scene":"..."}',
-  '</story_choices>',
+  COMPACT_FOREGROUND_CHOICES,
   FOREGROUND_CANDIDATE_GUIDE,
   'Stay strictly faithful to the story\'s genre and tone without forcing artificial conflict. Give each choice a clear step forward (decision, progress, fresh angle, new element, or another character\'s initiative) instead of circling with micro-reactions or repeated banter; make `scene` jump past a spent moment to a new time, place, or situation. Keep each choice short and concrete (~40 characters). End the reply at the closing tag.',
   '</foreground_story_candidates>'
@@ -424,6 +438,11 @@ const COMPACT_FOREGROUND_CANDIDATES_PROMPT = [
 export function foregroundCandidatePrompt(chat, expanded = false) {
   if ((chat?.mode || 'story') !== 'story' || chat?.backgroundTasks?.foregroundCandidates !== true) return ''
   return expanded ? FOREGROUND_CANDIDATES_PROMPT : COMPACT_FOREGROUND_CANDIDATES_PROMPT
+}
+
+export function foregroundCandidateReminder(expanded) {
+  const example = expanded ? EXPANDED_FOREGROUND_CHOICES : COMPACT_FOREGROUND_CHOICES
+  return promptSection('story_choices_reminder', prompt('foreground-candidate-reminder').replace('{{storyChoices}}', example))
 }
 
 // What may follow the real choices block: whitespace, comments, and the card
@@ -453,13 +472,19 @@ export function extractForegroundStoryChoices(rawText, { card, chat, expanded, l
   if (close >= 0 && !CHOICES_TAIL_RE.test(tail)) return { proseText: source, choices: null, hadTag: false }
   const proseText = source.slice(0, open).trimEnd()
   const payload = str(source.slice(afterOpen, close >= 0 ? close : source.length)).trim()
-  if (payload === '') return { proseText, choices: null, hadTag: true }
-  try {
-    const parsed = parseJsonLenient(payload)
-    const choices = parseSubmittedChoices(parsed, { card, chat, expanded, lenientGlobal: true, logger })
-    return { proseText, choices, hadTag: true }
-  } catch (_error) {
+  function rejected(reason) {
+    const tier = expanded ? 'expanded' : 'compact'
+    logger?.warn?.(`dsh-tavern: 前台候选项提取失败 (${tier}, ${reason})`)
     return { proseText, choices: null, hadTag: true }
+  }
+  if (payload === '') return rejected('empty-payload')
+  const parsed = parseJsonLenient(payload, null)
+  if (parsed === null) return rejected('invalid-json')
+  try {
+    const choices = parseSubmittedChoices(parsed, { card, chat, expanded, lenientGlobal: true })
+    return { proseText, choices, hadTag: true }
+  } catch (error) {
+    return rejected(error instanceof CandidateValidationError ? error.reason : 'invalid-choices')
   }
 }
 
@@ -531,6 +556,120 @@ const COMPACT_CANDIDATE_SUBMIT_TOOL = Object.freeze({
     }
   }
 })
+
+function clampTransientCandidateCount(value) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return 3
+  return Math.min(6, Math.max(1, Math.floor(num)))
+}
+
+function buildPluginCandidateSubmitTool(count) {
+  const limit = clampTransientCandidateCount(count)
+  return Object.freeze({
+    name: CANDIDATE_SUBMIT_TOOL_NAME,
+    countsTowardLimit: false,
+    description: `提交 ${limit} 条符合本次场景引导词的候选项。candidates 数组每项包含 text（候选回复或行动文本）和可选 label（2–8 字简短标签/语气标签）。`,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['candidates'],
+      properties: {
+        candidates: {
+          type: 'array',
+          minItems: 1,
+          maxItems: limit,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['text'],
+            properties: {
+              text: { type: 'string', minLength: 1 },
+              label: { type: 'string' }
+            }
+          }
+        }
+      }
+    }
+  })
+}
+
+function transientCandidateTaskPrompt(count) {
+  const limit = clampTransientCandidateCount(count)
+  return [
+    `Generate ${limit} distinct candidate options tailored to this request using the full story context, character voices, and recent developments already present in this session.`,
+    'Strictly follow any custom scenario or interface instructions in `<regeneration_guidance>` (for example: phone/WeChat chat replies, short colloquial messages, or custom card UI choices).',
+    `Submit the result by calling \`${CANDIDATE_SUBMIT_TOOL_NAME}\` with \`candidates\`: an array of ${limit} items, each containing \`text\` (in the story's language) and an optional short \`label\` (2–8 characters describing tone or angle).`
+  ].join('\n')
+}
+
+function parsePluginSubmittedCandidates(args, { card, chat, count = 3 } = {}) {
+  const limit = clampTransientCandidateCount(count)
+  const payload = args !== null && typeof args === 'object' ? args : {}
+  const seen = new Set()
+  const out = []
+  function pushItem(rawText, extra = {}) {
+    if (out.length >= limit) return
+    const text = cleanCandidateText(rawText, card, chat)
+    if (text === '' || seen.has(text)) return
+    seen.add(text)
+    const label = cleanCandidateText(extra.label, card, chat).slice(0, 24).trim()
+    const routeTag = cleanRouteTag(extra.routeTag, card, chat)
+    const actor = cleanCandidateText(extra.actor, card, chat)
+    const type = choiceType(extra.type)
+    out.push({
+      text,
+      ...(label ? { label } : {}),
+      ...(type ? { type } : {}),
+      ...(actor ? { actor } : {}),
+      ...(routeTag ? { routeTag } : {})
+    })
+  }
+  if (Array.isArray(payload.candidates)) {
+    for (const item of payload.candidates) {
+      if (typeof item === 'string') pushItem(item)
+      else if (item && typeof item === 'object') {
+        pushItem(item.text, { label: item.label || item.tag || item.tone, routeTag: item.routeTag, actor: item.actor, type: item.type })
+      }
+    }
+  }
+  // Fallback: tolerate native candidate_submit_choices shapes if the model follows earlier turns in shared history.
+  if (out.length === 0 && Array.isArray(payload.actions)) {
+    for (const item of payload.actions) {
+      if (typeof item === 'string') pushItem(item, { type: 'action' })
+      else if (item && typeof item === 'object') pushItem(item.text, { label: item.label || item.routeTag, routeTag: item.routeTag, actor: item.actor, type: 'action' })
+    }
+  }
+  if (out.length === 0 && Array.isArray(payload.featured)) {
+    for (const item of payload.featured) {
+      if (item && typeof item === 'object') pushItem(item.text, { label: item.label || item.routeTag, routeTag: item.routeTag, type: 'featured' })
+    }
+  }
+  if (out.length === 0 && Array.isArray(payload.actors)) {
+    for (const entry of payload.actors) {
+      if (!entry || typeof entry !== 'object') continue
+      const actor = cleanCandidateText(entry.name || entry.actor, card, chat)
+      const actions = Array.isArray(entry.actions) ? entry.actions : []
+      const routeTags = Array.isArray(entry.routeTags) ? entry.routeTags : []
+      for (let i = 0; i < actions.length; i++) {
+        const raw = actions[i]
+        pushItem(typeof raw === 'string' ? raw : raw?.text, {
+          label: typeof raw === 'object' ? (raw?.label || raw?.routeTag) : routeTags[i],
+          routeTag: typeof raw === 'object' ? raw?.routeTag : routeTags[i],
+          actor,
+          type: 'action'
+        })
+      }
+    }
+  }
+  if (out.length === 0 && payload.event !== undefined) {
+    pushItem(typeof payload.event === 'string' ? payload.event : payload.event?.text, { type: 'event', routeTag: payload.eventRouteTag ?? payload.event?.routeTag })
+  }
+  if (out.length === 0 && payload.scene !== undefined) {
+    pushItem(typeof payload.scene === 'string' ? payload.scene : payload.scene?.text, { type: 'scene', routeTag: payload.sceneRouteTag ?? payload.scene?.routeTag })
+  }
+  if (out.length === 0) throw new Error('模型没有返回至少 1 个有效候选项')
+  return out
+}
 
 export const SCRIPT_READ_TOOL = Object.freeze({
   name: 'tavern_read_script',
@@ -626,6 +765,22 @@ export function createCandidateGenerator(options) {
     if (!chat) throw new Error('聊天不存在')
     const mode = chat.mode || 'story'
     if (mode === 'card') throw new Error('卡片模式不生成剧情候选项')
+    const reply = chat.messages?.findLast(message => message.role === 'assistant')
+    const turn = Number(reply?.turn) || 0
+    // Read the selected swipe from the same post-settlement Chat as the candidate body.
+    // The requested ID can be a Chat row UID or a native reply ID (auto generation).
+    let settledReply = null
+    if (turn > 0 && !chat.regenInProgress && !reply.placeholder && !reply.regenerationDiscarded
+      && !isHiddenHistoryMessage(reply) && (mvuStatusConfirmed(reply) || (reply.greeting && verifiedWidgetSnapshot(chat, reply)))) {
+      const messageId = str(input.messageId)
+      const swipeId = Number(reply.swipeId) || 0
+      const variables = reply.variables?.[swipeId]
+      if (variables && messageId && (messageId === str(reply.messageUid || reply.id)
+        || messageId === assistantResultForTurn(options.sessionFor?.(input.sessionId), turn)?.event?.data?.message?.id)) {
+        const textVersion = await options.replyTextVersion?.(input.sessionId, turn).catch(() => null)
+        settledReply = { messageId, swipeId, variables, textVersion }
+      }
+    }
     const expectedTimeline = { branchId: str(chat.timeline?.branchId), revision: Number(chat.timeline?.revision) || 0 }
     const cardPath = str(chat.cardPath || chat.cardId)
     const card = await store.readCard(cardPath, chat)
@@ -672,8 +827,7 @@ export function createCandidateGenerator(options) {
     if (scriptMode) {
       if (chat.macroState?.userName) request += `玩家是${chat.macroState.userName}，如有改名，以最新正文为准。`
     } else {
-      request = PROMPT_PROSE.p001 + TASK_PROMPT_PROSE.p006 +
-        (chat.messages?.findLast(message => message.role === 'assistant')?.turn || 0) + TASK_PROMPT_PROSE.p007
+      request = PROMPT_PROSE.p001 + TASK_PROMPT_PROSE.p006 + turn + TASK_PROMPT_PROSE.p007
       if (chat.macroState?.userName) request += TASK_PROMPT_PROSE.p008 + chat.macroState.userName + TASK_PROMPT_PROSE.p009
       if (previousChoices.length > 0) {
         request += TASK_PROMPT_PROSE.p010 + previousChoices.map(item => '- ' + item).join('\n')
@@ -719,7 +873,8 @@ export function createCandidateGenerator(options) {
       preparedWorldbook,
       sessionId: input.sessionId,
       task: 'candidate',
-      turn: Number(chat.messages?.findLast(message => message.role === 'assistant')?.turn) || 0,
+      turn,
+      settledReply,
       selection,
       temperature: previousChoices.length > 0 ? 0.95 : 0.8,
       system: context.taskText,
@@ -829,20 +984,165 @@ export function createCandidateGenerator(options) {
     return await prepared.execute()
   }
 
+  // Transient plugin candidate generation: reuses the game's resident candidateAgent
+  // (shared background Session + model selection + full story/worldbook prefix) without
+  // creating a durable timeline/mailbox operation or overwriting `chat.candidates`.
+  // `ephemeralTurn: true` instructs background-agent-task.js to rewind the session surface
+  // back to the pre-call boundary after completion/failure so main candidateAgent history
+  // remains clean and unpolluted.
+  async function generateTransient(input = {}) {
+    const signal = input.signal
+    signal?.throwIfAborted()
+    const count = clampTransientCandidateCount(input.count)
+    const guidance = str(input.guidance).trim().slice(0, 20000)
+    let chat = await store.chatForSession(input.sessionId)
+    if (chat === undefined || chat === null) throw new Error('当前会话没有绑定人物卡')
+    const mode = chat.mode || 'story'
+    if (mode === 'card') throw new Error('卡片模式不生成剧情候选项')
+    const cardPath = str(chat.cardPath || chat.cardId)
+    const card = await store.readCard(cardPath, chat)
+    if (card === undefined) throw new Error('人物卡不存在: ' + cardPath)
+    const selection = model.selection(chat)
+    if (selection === null || selection === undefined) throw new Error('没有可用的模型配置')
+    signal?.throwIfAborted()
+
+    const inspected = typeof timeline?.inspect === 'function' ? timeline.inspect({ chat }) : null
+    const branchId = str(inspected?.branchId ?? chat.timeline?.branchId)
+    const revision = Number(inspected?.revision ?? chat.timeline?.revision) || 0
+    const bgParticipant = inspected?.participants?.background || chat.timeline?.participants?.background || null
+    let persistentSessionId = ''
+    let rewindTo = null
+    let rewindFormatVersion
+    if (bgParticipant && bgParticipant.status === 'current' && str(bgParticipant.branchId) === branchId && str(bgParticipant.sessionId) !== '') {
+      persistentSessionId = str(bgParticipant.sessionId)
+    } else if (bgParticipant && str(bgParticipant.sessionId) !== '') {
+      persistentSessionId = str(bgParticipant.sessionId)
+      rewindTo = Number.isSafeInteger(bgParticipant.rewindTo) ? bgParticipant.rewindTo : (Number.isSafeInteger(bgParticipant.boundary) ? bgParticipant.boundary : null)
+      if (bgParticipant.formatVersion) rewindFormatVersion = bgParticipant.formatVersion
+    } else if (chat.candidateAgent && str(chat.candidateAgent.sessionId) !== '') {
+      persistentSessionId = str(chat.candidateAgent.sessionId)
+    }
+
+    const preparedWorldbook = typeof options.worldBookContext === 'function' ? await options.worldBookContext(chat, card) : undefined
+    const constantWorldBookContext = preparedWorldbook !== undefined ? preparedWorldbook.context : typeof options.stableWorldBookContext === 'function'
+      ? await options.stableWorldBookContext(chat, card) : ''
+    const context = await planner.plan({
+      purpose: 'candidate',
+      card,
+      chat,
+      task: transientCandidateTaskPrompt(count),
+      constantWorldBookContext,
+      guideRequest: buildGuideRequest({ stage: 'candidate', chat })
+    })
+    signal?.throwIfAborted()
+
+    const latestTurn = Number(chat.messages?.findLast(message => message.role === 'assistant')?.turn) || 0
+    let request = `${PROMPT_PROSE.p001} Submit ${count} distinct candidates for this transient request based on the story up to turn ${latestTurn}.`
+    if (chat.macroState?.userName) request += TASK_PROMPT_PROSE.p008 + chat.macroState.userName + TASK_PROMPT_PROSE.p009
+
+    const submitTool = buildPluginCandidateSubmitTool(count)
+    let submittedCandidates = null
+    let submissionError = null
+    let submitAttempts = 0
+    async function onToolCall(call) {
+      if (call && call.name === CANDIDATE_SUBMIT_TOOL_NAME) {
+        if (++submitAttempts > CANDIDATE_SUBMIT_ATTEMPTS) {
+          return JSON.stringify({ ok: false, retryable: false, error: '候选已提交 ' + CANDIDATE_SUBMIT_ATTEMPTS + ' 次仍未通过，本轮结束。' })
+        }
+        try {
+          const args = call.arguments !== null && typeof call.arguments === 'object' ? call.arguments : parseJsonLenient(call.arguments)
+          submittedCandidates = parsePluginSubmittedCandidates(args, { card, chat, count })
+          submissionError = null
+          return JSON.stringify({ ok: true, accepted: submittedCandidates.length })
+        } catch (error) {
+          submittedCandidates = null
+          submissionError = error
+          return JSON.stringify({ ok: false, retryable: true, error: str(error && error.message || error) })
+        }
+      }
+      return JSON.stringify({ ok: false, retryable: true, error: '当前候选任务只允许调用 candidate_submit_choices' })
+    }
+
+    const callOptions = {
+      ...options.requestAnchor?.(chat, { basedOn: { branchId, revision } }),
+      preparedWorldbook,
+      sessionId: input.sessionId,
+      task: 'candidate',
+      turn: latestTurn,
+      selection,
+      temperature: 0.8,
+      system: context.taskText,
+      backgroundContext: context.stableText,
+      turnContext: context.dynamicText,
+      systemPromptText: context.systemPromptText,
+      postHistoryText: context.postHistoryText,
+      messages: buildMessages(chat, card, selection, now, 3, { includeUser: true }),
+      candidateRequest: { text: request, guideText: context.guideText, guidance, scriptMode: false, transient: true, count },
+      persistent: true,
+      persistentSessionId,
+      ...(rewindTo !== null ? { rewindTo } : {}),
+      ...(rewindFormatVersion !== undefined ? { rewindFormatVersion } : {}),
+      ephemeralTurn: true,
+      ...(signal ? { signal } : {}),
+      webSearchEnabled: chat.webSearchEnabled === true
+    }
+
+    let run
+    try {
+      run = await model.runCandidate(Object.assign({}, callOptions, {
+        tools: [submitTool],
+        onToolCall,
+        stopToolsWhen: function () { return submittedCandidates !== null },
+        acceptWithoutText: function () { return submittedCandidates !== null }
+      }))
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason || error
+      if (logger && typeof logger.error === 'function') logger.error('dsh-tavern: 插件候选项生成失败:', str(error && error.message || error))
+      throw candidateFailure('generating', '候选 Agent 生成失败', error)
+    }
+
+    if (submittedCandidates === null) {
+      const error = submissionError || new Error('模型未调用 candidate_submit_choices 提交有效候选项')
+      if (logger && typeof logger.error === 'function') {
+        logger.error('dsh-tavern: 插件候选项输出无效:', str(error && error.message || error))
+        logger.error('dsh-tavern: 插件候选项原始输出:', str(run?.text).slice(0, 1200))
+      }
+      throw candidateFailure('validating', '候选输出无效', error)
+    }
+
+    const traceSessionId = str(run?.traceSessionId)
+    return {
+      ok: true,
+      candidates: submittedCandidates,
+      mode,
+      ...(traceSessionId ? { traceSessionId } : {}),
+      transient: true
+    }
+  }
+
   function sameReply(chat, sessionId, askedId, savedId) {
     const events = sessionEvents(options.sessionFor?.(sessionId))
     const reply = id => events.findLast(event => event?.type === 'assistant/message' && event.data?.message?.id === id)
     const asked = reply(askedId)
     if (!asked) return false
     const saved = reply(savedId)
-    // Foreground choices can be committed before the replacement reaches the host surface.
+    // Foreground choices can be committed before the replacement reaches the host surface,
+    // or under chatBackedPlay where regeneration keeps the synthetic host turn on session.surface.
     const operation = chat.timeline?.operations?.[chat.candidates.operationId]
     const savedTurn = saved ? storyEventTurn(saved) : operation?.kind === 'body' ? Number(operation.turn) : 0
-    return savedTurn > 0 && storyEventTurn(asked) === savedTurn
+    if (savedTurn <= 0) return false
+    const askedTurn = storyEventTurn(asked)
+    if (askedTurn === savedTurn) return true
+    return !saved && Number(chat.regeneratedDshTurns?.[String(savedTurn)]) === askedTurn
   }
 
+  const CANDIDATE_FIND_HEADER_FIELDS = ['mode', 'regenInProgress', 'candidates', 'regeneratedDshTurns', 'timeline.operations']
+
   async function find(input) {
-    const chat = await (store.stateForSession || store.chatForSession)(input.sessionId)
+    // 仅读取候选项与匹配校验所需的 5 个窄头字段，避免每次切换会话走 readSessionState 全历史扫描。
+    const chat = typeof store.headerForSession === 'function'
+      ? await store.headerForSession(input.sessionId, CANDIDATE_FIND_HEADER_FIELDS)
+      : await (store.stateForSession || store.chatForSession)(input.sessionId)
     if (chat === undefined || chat.candidates === null || typeof chat.candidates !== 'object') return null
     const asked = str(input.messageId)
     const savedId = str(chat.candidates.messageId)
@@ -892,5 +1192,5 @@ export function createCandidateGenerator(options) {
     }
   }
 
-  return Object.freeze({ prepare, generate, find })
+  return Object.freeze({ prepare, generate, generateTransient, find })
 }

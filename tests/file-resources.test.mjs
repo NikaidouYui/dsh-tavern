@@ -6,7 +6,9 @@ import test from 'node:test'
 
 import { createCardStorage } from '../tavern-plugin/lib/card-storage.js'
 import { createCardDeletion } from '../tavern-plugin/lib/domain/card-deletion.js'
-import { createFileResourceStore, stripPngTextChunks } from '../tavern-plugin/lib/domain/file-resources.js'
+import { createFileResourceStore, isBinaryMediaResourcePath, stripPngTextChunks } from '../tavern-plugin/lib/domain/file-resources.js'
+import { createScriptReader } from '../tavern-plugin/lib/domain/script-reader.js'
+import { createScriptLibrary } from '../tavern-plugin/lib/domain/script-library.js'
 import { createProfileDataStore } from '../tavern-plugin/lib/profile-data-store.js'
 
 function pngCardBuffer(card) {
@@ -51,13 +53,14 @@ for (const interrupted of [false, true]) {
       if (side === 'after' && index === 1) throw Object.assign(new Error('write stopped'), { code: interrupted ? 'DSH_TAVERN_SIMULATED_CRASH' : 'ENOSPC' })
     } })
     const cardPath = 'cards/test.json', text = '{"name":"test"}', card = JSON.parse(text)
-    await assert.rejects(resources.importCard({ name: 'test.json', text }, card), /write stopped/)
+    const pngBytes = pngCardBuffer(card)
+    await assert.rejects(resources.importCard({ name: 'test.png', kind: 'png', fileBytes: pngBytes, text }, card), /write stopped/)
     assert.deepEqual(await resources.list('card'), [])
     const restarted = createFileResourceStore({ dataRoot })
     await restarted.ensure()
     assert.deepEqual(await restarted.list('card'), interrupted ? [cardPath] : [])
     assert.deepEqual(await restarted.readCard(cardPath), interrupted ? card : undefined)
-    assert.equal((await restarted.originalCardPayload(cardPath))?.text, interrupted ? text : undefined)
+    assert.deepEqual(await restarted.readCardImage(cardPath), interrupted ? stripPngTextChunks(pngBytes) : undefined)
   })
 }
 
@@ -131,10 +134,11 @@ test('人物卡副本保留当前工作数据和大写 PNG，独立 ID 且重名
   const card = { kind: 'tavern-card-workspace', version: 1, meta: { id: 'source-id' }, raw: { name: 'source', data: { name: 'source', description: 'current edits', extensions: { preserved: true } } } }
   await store.writeWorking('cards/source.json', JSON.stringify(card))
   const image = pngCardBuffer({ name: 'old original' })
+  await mkdir(path.join(root, 'originals/cards'), { recursive: true })
   await writeFile(path.join(root, 'originals/cards/source.PNG'), image)
   const copied = await store.copyCard('cards/source.json', 'copy')
   assert.equal(copied.imageCopied, true)
-  assert.deepEqual(await store.readCardImage(copied.path), image)
+  assert.deepEqual(await store.readCardImage(copied.path), stripPngTextChunks(image))
   const preview = await store.cardImagePreview(copied.path)
   assert.match(preview.revision, /^"[0-9a-z]+-[0-9a-z]+"$/)
   const thumbnail = await preview.read()
@@ -160,14 +164,14 @@ for (const kind of ['worldbook', 'json', 'png']) {
     const store = createFileResourceStore({ dataRoot: root })
     const resource = kind === 'worldbook'
       ? await store.importWorldBook({ name: 'old.json' }, { entries: {} })
-      : await store.importCard({ name: 'old.' + kind, kind, fileB64: Buffer.from('image').toString('base64') }, { name: 'old', character_book: { entries: [] } })
-    const original = kind === 'png' ? 'cards/old.png' : resource
-    await utimes(path.join(root, 'originals', original), 1600000000, 1600000000)
+      : await store.importCard({ name: 'old.' + kind, kind, fileB64: pngCardBuffer({ name: 'old' }).toString('base64') }, { name: 'old', character_book: { entries: [] } })
+    if (kind === 'worldbook') await utimes(path.join(root, 'originals', resource), 1600000000, 1600000000)
     await utimes(path.join(root, 'resources', resource), 1600000100, 1600000100)
     const before = await store.metadata(resource)
     const renamed = await store.rename(resource, 'new')
     assert.deepEqual(await store.metadata(renamed.path), before)
-    await rm(path.join(root, 'originals', kind === 'png' ? 'cards/new.png' : renamed.path))
+    if (kind === 'png') assert.equal(await store.hasCardImage(renamed.path), true)
+    if (kind === 'worldbook') await rm(path.join(root, 'originals', renamed.path))
     const fallback = await store.metadata(renamed.path)
     const again = await store.rename(renamed.path, 'again')
     assert.deepEqual(await store.metadata(again.path), fallback)
@@ -273,6 +277,23 @@ test('直接放入 materials/ 和 scripts/ 的 GBK/UTF-16 文本自动探测编�
   // 无法解码的二进制/含 NUL 文件应明确拒绝
   await writeFile(path.join(root, 'resources', 'materials', '损坏.txt'), Buffer.from([0x41, 0x00, 0x42, 0x00]))
 
+  // 额外中文编码：Big5 繁体、无 BOM UTF-16LE、UTF-32LE（带 BOM）、HZ-GB-2312
+  const big5Sample = Buffer.from([
+    0xb2, 0xc4, 0xa4, 0x40, 0xb3, 0xb9, 0x20, 0xc1, 0x63, 0xc5, 0xe9, 0xa4, 0xa4, 0xa4, 0xe5,
+    0xa4, 0x70, 0xbb, 0xa1, 0xa1, 0x41, 0xb3, 0x6f, 0xac, 0x4f, 0xb4, 0xfa, 0xb8, 0xd5, 0xa1, 0x43
+  ])
+  await writeFile(path.join(root, 'resources', 'materials', '繁體.txt'), big5Sample)
+  await writeFile(
+    path.join(root, 'resources', 'materials', '无bom-utf16.txt'),
+    Buffer.from('第一章 夜雨重逢\r\n这是无 BOM 的 UTF-16LE 剧本正文。', 'utf16le')
+  )
+  const utf32Text = '第一章 UTF-32 剧本'
+  const utf32Buf = Buffer.alloc(4 + Array.from(utf32Text).length * 4)
+  utf32Buf[0] = 0xff; utf32Buf[1] = 0xfe; utf32Buf[2] = 0x00; utf32Buf[3] = 0x00
+  Array.from(utf32Text).forEach((ch, idx) => utf32Buf.writeUInt32LE(ch.codePointAt(0), 4 + idx * 4))
+  await writeFile(path.join(root, 'resources', 'materials', 'utf32.txt'), utf32Buf)
+  await writeFile(path.join(root, 'resources', 'materials', 'hz.txt'), Buffer.from('~{5ZR;UB~} ~{VPND>g1>~}', 'ascii'))
+
   // 角色卡 JSON 中的 U+FFFD 装饰字符不受影响
   await writeFile(path.join(root, 'resources', 'cards', 'glitch.json'), JSON.stringify({ name: '信号\uFFFD中断' }))
 
@@ -280,6 +301,10 @@ test('直接放入 materials/ 和 scripts/ 的 GBK/UTF-16 文本自动探测编�
   assert.equal(await store.readText('scripts/角色/旧剧本.txt'), '★☆★☆★☆轻小\r\n生命')
   assert.equal(await store.readText('materials/utf16.txt'), '雨夜灯火')
   assert.equal(await store.readText('materials/utf8-bom.txt'), '第一章 启程')
+  assert.equal(await store.readText('materials/繁體.txt'), '第一章 繁體中文小說，這是測試。')
+  assert.equal(await store.readText('materials/无bom-utf16.txt'), '第一章 夜雨重逢\r\n这是无 BOM 的 UTF-16LE 剧本正文。')
+  assert.equal(await store.readText('materials/utf32.txt'), utf32Text)
+  assert.equal(await store.readText('materials/hz.txt'), '第一章 中文剧本')
   await assert.rejects(store.readText('materials/损坏.txt'), err => err?.code === 'DSH_TAVERN_TEXT_ENCODING' && /UTF-8/.test(err.message))
   assert.deepEqual(await store.readCard('cards/glitch.json'), { name: '信号\uFFFD中断' })
 
@@ -310,4 +335,85 @@ test('直接放入 materials/ 和 scripts/ 的 GBK/UTF-16 文本自动探测编�
   const bound = await store.importBoundScript(card, { name: '损坏.txt', text: '正常新剧本' })
   assert.equal(bound, 'materials/损坏 (1).txt')
   assert.equal(await store.readText(bound), '正常新剧本')
+})
+
+test('materials/ 允许挂载大量图片，剧本列举与读取按类型过滤、探测前 4KB 二进制头、限制单文件大小与并发并缓存摘要', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-tavern-materials-filter-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const store = createFileResourceStore({ dataRoot: root, maxTextBytes: 1024 })
+  await store.ensure()
+
+  const materialsDir = path.join(root, 'resources', 'materials')
+  await mkdir(path.join(materialsDir, 'gallery'), { recursive: true })
+  const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+  for (let i = 0; i < 20; i++) {
+    await writeFile(path.join(materialsDir, 'gallery', `cg-${i}.png`), pngHeader)
+    await writeFile(path.join(materialsDir, 'gallery', `bg-${i}.webp`), Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 '))
+  }
+  await writeFile(path.join(materialsDir, 'plain-no-ext'), Buffer.from('第一章 旅途\n无扩展名纯文本剧本。', 'utf8'))
+  await writeFile(path.join(materialsDir, 'binary-no-ext'), Buffer.concat([pngHeader, Buffer.alloc(64, 1)]))
+  await writeFile(path.join(materialsDir, 'oversized.txt'), Buffer.from('甲'.repeat(600), 'utf8'))
+  for (let i = 0; i < 8; i++) {
+    await writeFile(path.join(materialsDir, `story-${i}.txt`), Buffer.from(`第${i + 1}章 序幕\n这是第 ${i + 1} 份正常剧本文本。`, 'utf8'))
+  }
+
+  assert.equal(isBinaryMediaResourcePath('materials/gallery/cg-0.png'), true)
+  assert.equal(isBinaryMediaResourcePath('materials/plain-no-ext'), false)
+
+  // list('source') 自动跳过媒体扩展名，但保留无扩展名文本（图片本体仍完整存在于磁盘上）
+  const listed = await store.list('source')
+  assert.equal(listed.some(p => p.endsWith('.png') || p.endsWith('.webp')), false)
+  assert.equal(listed.includes('materials/plain-no-ext'), true)
+  assert.equal((await store.list('source', { includeBinary: true })).filter(p => p.endsWith('.png')).length, 20)
+
+  // readText 对媒体扩展名、无扩展名二进制头、超限文件均提前拒绝
+  await assert.rejects(store.readText('materials/gallery/cg-0.png'), err => err?.code === 'DSH_TAVERN_NON_TEXT_RESOURCE')
+  await assert.rejects(store.readText('materials/binary-no-ext'), err => err?.code === 'DSH_TAVERN_NON_TEXT_RESOURCE')
+  await assert.rejects(store.readText('materials/oversized.txt'), err => err?.code === 'DSH_TAVERN_TEXT_TOO_LARGE')
+  assert.match(await store.readText('materials/plain-no-ext'), /无扩展名纯文本剧本/)
+
+  // script-library 并发池上限 + 按 version 缓存摘要 + 过滤非文本
+  const versions = new Map()
+  let activeReads = 0, maxActiveReads = 0, readCalls = 0
+  const baseReader = createScriptReader({
+    resources: store,
+    version: async p => versions.get(p) || 'v1'
+  })
+  const trackingReadScript = async p => {
+    readCalls++
+    activeReads++
+    maxActiveReads = Math.max(maxActiveReads, activeReads)
+    try {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      return await baseReader(p)
+    } finally {
+      activeReads--
+    }
+  }
+  const library = createScriptLibrary({
+    fileResources: store,
+    readScript: trackingReadScript,
+    version: async p => versions.get(p) || 'v1',
+    listConcurrency: 3
+  })
+
+  const first = await library.listSources()
+  assert.ok(maxActiveReads <= 3, `并发度不应超过 3，实际为 ${maxActiveReads}`)
+  assert.equal(first.some(item => item.path.endsWith('.png') || item.path === 'materials/binary-no-ext'), false)
+  assert.equal(first.some(item => item.path === 'materials/plain-no-ext' && item.sourceChars > 0), true)
+  assert.equal(first.some(item => item.path === 'materials/oversized.txt' && Boolean(item.readError)), true)
+  assert.equal(first.filter(item => item.path.startsWith('materials/story-')).length, 8)
+
+  // 同版本二次列出命中摘要缓存，不再重读已缓存文本
+  const readsAfterFirst = readCalls
+  const second = await library.listSources()
+  assert.equal(second.length, first.length)
+  // 只有未缓存的 binary-no-ext / oversized.txt 会再探查，已缓存的 9 份正常剧本全部命中缓存
+  assert.equal(readCalls - readsAfterFirst, 2)
+
+  // 修改单份剧本版本后仅重读该份
+  versions.set('materials/story-0.txt', 'v2')
+  const readsBeforeBump = readCalls
+  await library.listSources()
+  assert.equal(readCalls - readsBeforeBump, 3)
 })

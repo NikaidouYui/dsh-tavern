@@ -1,10 +1,12 @@
 import { compactionPolicy } from './auto-compaction.js'
 import { normalizeBackgroundModel } from './background-model-selection.js'
 import { applyCardPersonaChange, presentCardPersonas } from './card-personas.js'
+import { applyModelPresetChange, applyModelPresetToDefaults, findModelPreset, readModelPresets } from './model-presets.js'
 import { applyPlayerPersonaChange, playerPersonas } from './player-personas.js'
 import { patchCandidateGuidanceShortcuts, readCandidateGuidanceShortcuts } from './candidate-guidance.js'
 import { normalizeDisabledForegroundTools } from './foreground-tools.js'
-import { normalizeNarrativeDamperConfig, validateNarrativeDamperConfig } from './narrative-damper.js'
+import { DAMPER_PROVIDERS, validateNarrativeDamperConfig } from './narrative-damper.js'
+import { decisionConfig, decisionConnections, DECISION_SLOTS } from './model-slots.js'
 import {
   MAX_BACKGROUND_TASK_MIN_CHARS,
   MIN_BACKGROUND_TASK_MIN_CHARS,
@@ -12,6 +14,13 @@ import {
 } from './background-task-min-chars.js'
 
 import { DEFAULT_PROVIDER_PARALLELISM, MAX_PROVIDER_PARALLELISM } from './provider-concurrency.js'
+import {
+  normalizeModelProviderRouting,
+  normalizeProviderRoutingEntry,
+  resolveModelProviderRouting,
+} from './provider-routing.js'
+
+export { resolveModelProviderRouting }
 
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
@@ -234,7 +243,7 @@ export function presentPromptSets(document) {
 
 export function normalizeBackgroundTasks(value) {
   const tasks = object(value)
-  return { variables: tasks.variables !== false, ledger: false, foregroundCandidates: tasks.foregroundCandidates === true, preset: tasks.preset === true, worldbookScreening: false }
+  return { variables: tasks.variables !== false, foregroundCandidates: tasks.foregroundCandidates === true, preset: tasks.preset === true, worldbookScreening: false }
 }
 
 
@@ -250,7 +259,8 @@ export function normalizePlayDefaults(value, legacyCandidateTabs) {
     statusBarPlacement: input.statusBarPlacement === 'body' ? 'body' : 'sidebar',
     candidateTabs: typeof input.candidateTabs === 'boolean' ? input.candidateTabs : legacyCandidateTabs === true,
     backgroundTasks: normalizeConfiguredBackgroundTasks(input.backgroundTasks),
-    webSearchEnabled: input.webSearchEnabled === true }
+    webSearchEnabled: input.webSearchEnabled === true,
+    whiteGloveEnabled: input.whiteGloveEnabled === true }
 }
 
 function readPlayDefaults(document) {
@@ -266,8 +276,17 @@ export function conversationUsesExpandedCandidates(chat, legacyCandidateTabs) {
   return typeof chat?.candidateTabs === 'boolean' ? chat.candidateTabs : legacyCandidateTabs === true
 }
 
+export function conversationUsesStoryOutputToolCall(chat, globalEnabled) {
+  return typeof chat?.storyOutputToolCall === 'boolean' ? chat.storyOutputToolCall : globalEnabled === true
+}
+
+export function conversationUsesWhiteGlove(chat, defaultEnabled) {
+  return typeof chat?.whiteGloveEnabled === 'boolean' ? chat.whiteGloveEnabled : defaultEnabled === true
+}
+
 export function applyTavernSettingsPatch(current, patch) {
-  const next = Object.assign({}, object(current))
+  const document = object(current)
+  const next = {...document}
   const input = object(patch)
   if (Object.hasOwn(input, 'scriptChunkSize')) {
     if (!Number.isSafeInteger(input.scriptChunkSize) || input.scriptChunkSize < 100 || input.scriptChunkSize > 10000) throw new Error('每轮推进字数须为 100–10000 的整数')
@@ -280,6 +299,7 @@ export function applyTavernSettingsPatch(current, patch) {
   if (Object.hasOwn(input, 'defaultPlaySettings')) {
     const patch = object(input.defaultPlaySettings)
     if (Object.hasOwn(patch, 'webSearchEnabled') && typeof patch.webSearchEnabled !== 'boolean') throw new Error('默认开关必须为布尔值')
+    if (Object.hasOwn(patch, 'whiteGloveEnabled') && typeof patch.whiteGloveEnabled !== 'boolean') throw new Error('默认开关必须为布尔值')
     if (Object.hasOwn(patch, 'playerName') && (typeof patch.playerName !== 'string' || patch.playerName.length > 80)) throw new Error('玩家称呼最多 80 字')
     if (Object.hasOwn(patch, 'statusBarPlacement') && !['body', 'sidebar'].includes(patch.statusBarPlacement)) throw new Error('状态栏位置无效')
     for (const key of ['foregroundCandidates', 'preset']) if (Object.hasOwn(object(patch.backgroundTasks), key) && typeof patch.backgroundTasks[key] !== 'boolean') throw new Error('默认结算开关必须为布尔值')
@@ -321,6 +341,9 @@ export function applyTavernSettingsPatch(current, patch) {
     if(model && selection.reasoningEffort===null)model.reasoningEffort=null
     next.modModels={...object(next.modModels),[modId]:{...object(next.modModels?.[modId]),[slotId]:model}}
   }
+  if (Object.hasOwn(input, 'modelPreset')) applyModelPresetChange(next, object(input.modelPreset))
+  // Applying a preset writes its uses into the defaults new games copy; the caller writes the open game.
+  if (Object.hasOwn(input, 'applyModelPreset')) applyModelPresetToDefaults(next, findModelPreset(next, input.applyModelPreset))
   // opt-in global automatic candidates, stored beside dismissal preferences.
   
   if (Object.hasOwn(input, 'candidateAutoGenerate')) {
@@ -370,6 +393,10 @@ export function applyTavernSettingsPatch(current, patch) {
     if (typeof input.storyPluginOutputRegex !== 'boolean') throw new Error('插件正文宿主正则设置无效')
     next.storyPluginOutputRegex = input.storyPluginOutputRegex
   }
+  if (Object.hasOwn(input, 'antigravityDisableCompaction')) {
+    if (typeof input.antigravityDisableCompaction !== 'boolean') throw new Error('Antigravity 压缩阈值设置无效')
+    next.antigravityDisableCompaction = input.antigravityDisableCompaction
+  }
   if (next.storyGenerationMode?.startsWith('plugin-') && !next.storyGenerationProvider?.trim()) throw new Error('请先选择正文生成插件')
   // Two independent directions: input replays the history that is sent to the
   // model, output turns this turn's body into a submission call. Legacy switches
@@ -417,6 +444,31 @@ export function applyTavernSettingsPatch(current, patch) {
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PROVIDER_PARALLELISM) throw new Error('最大并行数必须是 1 到 ' + MAX_PROVIDER_PARALLELISM + ' 的整数')
     next.providerParallelism = { ...object(next.providerParallelism), [provider]: limit }
   }
+  // One (provider, model) per patch:
+  // { modelProviderRouting: { provider: 'id', model: 'model-id', only: ['creekside'], allowFallbacks: false } }
+  // Passing empty `only` or `routing: null` clears that model's routing override.
+  if (Object.hasOwn(input, 'modelProviderRouting')) {
+    const change = object(input.modelProviderRouting)
+    const provider = change.provider
+    const model = change.model
+    if (typeof provider !== 'string' || !provider || provider.length > 200 || RESERVED_KEYS.has(provider)) throw new Error('无效的模型服务')
+    if (typeof model !== 'string' || !model || model.length > 240 || RESERVED_KEYS.has(model)) throw new Error('无效的模型标识')
+    const rawEntry = Object.hasOwn(change, 'routing')
+      ? change.routing
+      : { only: change.only, allowFallbacks: change.allowFallbacks }
+    const entry = normalizeProviderRoutingEntry(rawEntry, { strict: true })
+    const all = normalizeModelProviderRouting(next.modelProviderRouting)
+    const byProvider = { ...object(all[provider]) }
+    if (entry === null) {
+      delete byProvider[model]
+    } else {
+      byProvider[model] = entry
+    }
+    if (Object.keys(byProvider).length === 0) delete all[provider]
+    else all[provider] = byProvider
+    if (Object.keys(all).length === 0) delete next.modelProviderRouting
+    else next.modelProviderRouting = all
+  }
   if (Object.hasOwn(input, 'retryOnFailure')) {
     if (typeof input.retryOnFailure !== 'boolean') throw new Error('自动重试设置必须是布尔值')
     next.retryOnFailure = input.retryOnFailure
@@ -424,6 +476,19 @@ export function applyTavernSettingsPatch(current, patch) {
   if (Object.hasOwn(input, 'allowCdnFakeIp')) {
     if (typeof input.allowCdnFakeIp !== 'boolean') throw new Error('CDN Fake-IP 兼容设置必须是布尔值')
     next.allowCdnFakeIp = input.allowCdnFakeIp
+  }
+  // ST 兼容层安全开关：默认关闭；按需在设置或环境变量中放行本地代理、私网模型端点或明文密钥读取。
+  if (Object.hasOwn(input, 'stCompatAllowLocalProxy')) {
+    if (typeof input.stCompatAllowLocalProxy !== 'boolean') throw new Error('ST 兼容层本地代理开关必须是布尔值')
+    next.stCompatAllowLocalProxy = input.stCompatAllowLocalProxy
+  }
+  if (Object.hasOwn(input, 'stCompatAllowPrivateCompletions')) {
+    if (typeof input.stCompatAllowPrivateCompletions !== 'boolean') throw new Error('ST 兼容层私网模型端点开关必须是布尔值')
+    next.stCompatAllowPrivateCompletions = input.stCompatAllowPrivateCompletions
+  }
+  if (Object.hasOwn(input, 'stCompatAllowKeysExposure')) {
+    if (typeof input.stCompatAllowKeysExposure !== 'boolean') throw new Error('ST 兼容层明文密钥读取开关必须是布尔值')
+    next.stCompatAllowKeysExposure = input.stCompatAllowKeysExposure
   }
   // 长按发送键 2 秒直接重新生成本轮正文；默认关闭，避免误触改写正文。
   if (Object.hasOwn(input, 'longPressSendRegenerate')) {
@@ -541,12 +606,42 @@ export function applyTavernSettingsPatch(current, patch) {
     if (Object.keys(overrides).length === 0) delete next.promptOverrides
     else next.promptOverrides = overrides
   } else if (input.resetSystemPrompts === true) delete next.promptOverrides
-  if (Object.hasOwn(input, 'narrativeDamper')) {
-    if (!input.narrativeDamper || typeof input.narrativeDamper !== 'object' || Array.isArray(input.narrativeDamper)) {
-      throw new Error('叙事阻尼器设置无效')
+  const slot = input.modModelSelection
+  const decision = slot?.modId === 'dsh.core' && DECISION_SLOTS.some(row => row.id === slot.slotId)
+  if (Object.hasOwn(input,'narrativeDamper') || Object.hasOwn(input,'decisionConnection') || decision) {
+    const patch = Object.hasOwn(input,'narrativeDamper') ? input.narrativeDamper : {}
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('叙事阻尼器设置无效')
+    const routes = {...decisionConnections(document)}
+    const base = decisionConfig(document)
+    const selections = {...next.modModels?.['dsh.core']}
+    const selection = ({provider,model}) => ({provider,model})
+    const saveConnection = value => {
+      const {provider,model,keyName,baseUrl} = value
+      routes[provider] = {provider,model,keyName,baseUrl}
+      for (const {id} of DECISION_SLOTS) if (selections[id]?.provider === provider) selections[id] = {provider,model}
     }
-    const base = normalizeNarrativeDamperConfig(next.narrativeDamper)
-    next.narrativeDamper = validateNarrativeDamperConfig({ ...base, ...input.narrativeDamper })
+    selections.decision ||= selection(base)
+    if (Object.hasOwn(input,'decisionConnection')) {
+      const connection = input.decisionConnection
+      if (!Object.hasOwn(DAMPER_PROVIDERS,connection?.provider)) throw new Error('决策模型提供方无效')
+      saveConnection(validateNarrativeDamperConfig({...routes[connection.provider],...connection}))
+    }
+    // The legacy connection editor changes the default, never an explicit use override.
+    const {provider,model,keyName,baseUrl,...options} = validateNarrativeDamperConfig({
+      ...base,...(patch.provider && patch.provider !== base.provider ? {model:DAMPER_PROVIDERS[patch.provider]?.model,keyName:'',baseUrl:''} : {}),...patch
+    })
+    if (['provider','model','keyName','baseUrl'].some(key=>Object.hasOwn(patch,key))) {
+      saveConnection({provider,model,keyName,baseUrl})
+      selections.decision = {provider,model}
+    }
+    if (decision && slot.selection) {
+      const chosen = routes[slot.selection.provider]
+      if (!chosen || chosen.model !== slot.selection.model) throw new Error('请先在模型页配置该决策模型')
+      selections[slot.slotId] = selection(chosen)
+    }
+    next.narrativeDamper = options
+    next.decisionConnections = routes
+    next.modModels = {...next.modModels,'dsh.core':selections}
   }
   return next
 }
@@ -575,6 +670,7 @@ export function presentTavernSettings(document, defaults) {
     defaultDisabledForegroundTools: normalizeDisabledForegroundTools(object(document).defaultDisabledForegroundTools),
     defaultPluginGameSettings: normalizeDefaultPluginGameSettings(object(document).defaultPluginGameSettings),
     modModels: structuredClone(object(document).modModels || {}),
+    modelPresets: readModelPresets(document),
     defaultForegroundModel: normalizeBackgroundModel(object(document).defaultForegroundModel),
     defaultBackgroundModel: normalizeBackgroundModel(object(document).defaultBackgroundModel),
     polishModel: normalizeBackgroundModel(object(document).polishModel),
@@ -604,14 +700,19 @@ export function presentTavernSettings(document, defaults) {
     storyToolThinking: storyToolCalls.thinking,
     storyToolHistoryMode: storyToolCalls.historyMode,
     providerParallelism: { ...object(object(document).providerParallelism) },
+    modelProviderRouting: normalizeModelProviderRouting(object(document).modelProviderRouting),
     // A failed model request is resent once by default (tavern-retry-limiter); off means
     // the turn ends right there and the reply is only remade when the player asks.
     retryOnFailure: object(document).retryOnFailure !== false,
     allowCdnFakeIp: object(document).allowCdnFakeIp !== false,
+    stCompatAllowLocalProxy: object(document).stCompatAllowLocalProxy === true,
+    stCompatAllowPrivateCompletions: object(document).stCompatAllowPrivateCompletions === true,
+    stCompatAllowKeysExposure: object(document).stCompatAllowKeysExposure === true,
     // 长按 1 秒发送键直接重新生成正文；默认关闭。
     longPressSendRegenerate: object(document).longPressSendRegenerate === true,
     // 设置 › 高级 › 关闭回车键发送消息：默认关闭。
     disableEnterSend: object(document).disableEnterSend === true,
+    antigravityDisableCompaction: object(document).antigravityDisableCompaction !== false,
     experimentalSqliteStorage: object(document).experimentalSqliteStorage !== false,
     // Only the latest floors run a card's HTML interface; 0 renders every floor.
     autoOpenStatusPanel: object(document).autoOpenStatusPanel !== false,
@@ -636,7 +737,8 @@ export function presentTavernSettings(document, defaults) {
     promptSets: presentPromptSets(object(document)),
     cardPersonas: presentCardPersonas(object(document)),
     playerPersonas: personas,
-    narrativeDamper: normalizeNarrativeDamperConfig(object(document).narrativeDamper),
+    narrativeDamper: decisionConfig(object(document)),
+    decisionConnections: decisionConnections(object(document)),
     storyPrompt: story.text,
     storyPromptCustomized: story.customized
   }

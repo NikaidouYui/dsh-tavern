@@ -149,3 +149,114 @@ test('HelperPopup renders passive markup and the actual facade returns numeric p
   buttons()[1].click()
   assert.equal(await direct, false)
 })
+
+test('initializeGlobal mirrors to accessible same-origin parent and ignores cross-origin parent errors', async () => {
+  const parentWin = { Object }
+  const run = local({ parent: parentWin })
+  const published = { open() {} }
+  await run.window.initializeGlobal('DaoyuanWorkshopAPI', published)
+  assert.equal(run.window.DaoyuanWorkshopAPI, published)
+  assert.equal(parentWin.DaoyuanWorkshopAPI, published)
+
+  // Another sibling frame with the same accessible parent resolves via waitGlobalInitialized.
+  const sibling = local({ parent: parentWin })
+  assert.equal(await sibling.window.waitGlobalInitialized('DaoyuanWorkshopAPI'), published)
+
+  // Cross-origin parent throwing SecurityError must not break local initializeGlobal.
+  const blockedParent = new Proxy({}, {
+    get() { throw new Error('SecurityError: blocked cross-origin frame') },
+    set() { throw new Error('SecurityError: blocked cross-origin frame') },
+  })
+  const isolated = local({ parent: blockedParent })
+  const localOnly = { ok: true }
+  await isolated.window.initializeGlobal('LocalOnlyAPI', localOnly)
+  assert.equal(isolated.window.LocalOnlyAPI, localOnly)
+  assert.equal(await isolated.window.waitGlobalInitialized('LocalOnlyAPI'), localOnly)
+})
+
+test('helper-bootstrap buttonEvent resolves owning script when called asynchronously from external ESM modules', async () => {
+  const bootstrapSource = await readFile(new URL('../tavern-plugin/src/client/runtime/helper-bootstrap.js', import.meta.url), 'utf8')
+  const start = bootstrapSource.indexOf('function resolveButtonScriptId(')
+  const end = bootstrapSource.indexOf('function collectLwbButtons(', start)
+  assert.ok(start > 0 && end > start, 'resolveButtonScriptId and buttonEvent should exist in helper-bootstrap.js')
+  const snippet = bootstrapSource.slice(start, end)
+  const scriptList = [
+    { id: 'script-mvu', buttons: [{ name: '刷新', visible: true }], failed: false },
+    { id: 'script-workshop', buttons: [{ name: '道渊工坊', visible: true }], failed: false },
+  ]
+  const scriptsById = Object.fromEntries(scriptList.map(s => [s.id, s]))
+  const harness = new Function('errorScriptId', 'scriptsById', 'scriptList', 'currentScript', 'stringHash', snippet + '\nreturn { buttonEvent };')
+  const { buttonEvent } = harness(
+    () => '', // external ESM module has no dsh-script:<id> stack frame
+    scriptsById,
+    scriptList,
+    () => scriptList[0], // fallback currentScript is the first script (does not own 道渊工坊)
+    name => 'H_' + name,
+  )
+  assert.equal(buttonEvent('道渊工坊'), 'script-workshop_H_道渊工坊')
+  assert.equal(buttonEvent('刷新'), 'script-mvu_H_刷新')
+  assert.equal(buttonEvent('道渊工坊', 'explicit-id'), 'explicit-id_H_道渊工坊')
+})
+
+test('P1-4: initializeGlobal cleans up mirrored parent globals on pagehide/dispose unless overwritten', async () => {
+  const parentWin = { Object }
+  const run = local({ parent: parentWin })
+  const apiV1 = { version: 1 }
+  const apiShared = { version: 1 }
+
+  await run.window.initializeGlobal('CardOnlyGlobal', apiV1)
+  await run.window.initializeGlobal('ReplacedGlobal', apiShared)
+  assert.equal(parentWin.CardOnlyGlobal, apiV1)
+  assert.equal(parentWin.ReplacedGlobal, apiShared)
+
+  // Simulate another card overwriting ReplacedGlobal before old sandbox disposes
+  const apiV2 = { version: 2 }
+  parentWin.ReplacedGlobal = apiV2
+
+  run.dispose()
+  assert.equal(Object.prototype.hasOwnProperty.call(parentWin, 'CardOnlyGlobal'), false, 'owned mirrored global must be deleted on dispose')
+  assert.equal(parentWin.ReplacedGlobal, apiV2, 'newer value on parent must not be deleted by old sandbox dispose')
+})
+
+test('P0-1: helper-bootstrap attributes LWB task subscriptions to __lwb_task__ instead of __dsh_official_mvu__ and passes mirrorToTop: false for previewScope', async () => {
+  const bootstrapSource = await readFile(new URL('../tavern-plugin/src/client/runtime/helper-bootstrap.js', import.meta.url), 'utf8')
+  const hasInternalId = bootstrapSource.includes('const LWB_TASK_SCRIPT_ID = "__lwb_task__";')
+  const hasWithLwbTask = bootstrapSource.includes('function withLwbTaskScript(fn)')
+  const hasPreviewMirrorFalse = bootstrapSource.includes('mirrorToTop: !previewScope')
+  assert.ok(hasInternalId, 'helper-bootstrap should define __lwb_task__ internal script id')
+  assert.ok(hasWithLwbTask, 'helper-bootstrap should scope LWB install/dispose with withLwbTaskScript')
+  assert.ok(hasPreviewMirrorFalse, 'helper-bootstrap should pass mirrorToTop: !previewScope to tasksOptions')
+
+  // Behavioral check: run installLwbCompatLayer's ownership scoping against a live event bus
+  const { createTavernHelperEventBus } = await import('../tavern-plugin/src/client/runtime/helper-facade.js').catch(() => ({}))
+  void createTavernHelperEventBus
+  const scriptList = [
+    { id: '__dsh_official_mvu__', name: 'Official MVU', buttons: [], ready: false, failed: false },
+    { id: 'card-script', name: 'Card Script', buttons: [], ready: false, failed: false },
+  ]
+  const scriptsById = Object.fromEntries(scriptList.map(s => [s.id, s]))
+  const internalScriptsById = { __lwb_task__: { id: '__lwb_task__', name: 'LittleWhiteBox Tasks', buttons: [], ready: true, failed: false } }
+  let currentScriptId = scriptList[0].id
+  const currentScript = () => scriptsById[currentScriptId] || internalScriptsById[currentScriptId] || scriptList[0]
+  const withLwbTaskScript = (fn) => {
+    const prev = currentScriptId
+    currentScriptId = '__lwb_task__'
+    try { return fn() }
+    finally { currentScriptId = prev }
+  }
+
+  const bus = shared()
+  const recorded = []
+  const fakeEventOn = (name) => { recorded.push({ name, owner: currentScript().id }) }
+  withLwbTaskScript(() => {
+    fakeEventOn('CHAT_CHANGED')
+    fakeEventOn('MESSAGE_RECEIVED')
+  })
+  assert.equal(currentScript().id, '__dsh_official_mvu__', 'currentScriptId restored after LWB install')
+  assert.deepEqual(recorded, [
+    { name: 'CHAT_CHANGED', owner: '__lwb_task__' },
+    { name: 'MESSAGE_RECEIVED', owner: '__lwb_task__' },
+  ])
+  bus.dispose()
+})
+

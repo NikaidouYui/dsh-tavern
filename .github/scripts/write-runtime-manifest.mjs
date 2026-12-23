@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
+import { excludedRuntimeAsset } from './runtime-asset-exclusions.mjs'
 
 const root = process.cwd()
 const revision = String(process.argv[2] || '')
@@ -16,7 +17,7 @@ const executables = []
 const developmentOnly = [
   { prefix: 'bin/build-website.mjs' },
   { prefix: 'bin/sync-wiki-references.mjs' },
-  { prefix: 'android/native/' },
+  { prefix: 'android/native/', keep: ['shims/android-preload.cjs', 'shims/termux-preload.cjs', 'shims/node-addon-require-builtin/lib/index.js', 'shims/node-addon-system/lib/flock.js'] },
   { prefix: 'tavern-plugin/packages/dsh-tavern-image-bundled/src/client/' },
   // These packages run from lib/. Their build inputs stay in source archives.
   { prefix: 'tavern-plugin/packages/dsh-asset-library/src/' },
@@ -35,6 +36,7 @@ const developmentOnly = [
   { prefix: 'tavern-plugin/packages/dsh-tavern-input-escape/src/' },
   { prefix: 'tavern-plugin/packages/dsh-tavern-input-escape/build.mjs' },
   { prefix: 'tavern-plugin/packages/dsh-tavern-input-escape/cordis.patch.yml' },
+  { prefix: 'tavern-plugin/packages/dsh-web-mobile/src/' },
   // These pure contracts are also imported by the server and must survive CDN packaging.
   { prefix: 'tavern-plugin/src/', keep: ['client/bubble-line.cjs', 'client/widget-contracts.cjs', 'client/stage-page-index.cjs', 'client/mod-projection.cjs', 'client/stage-performance-kinds.cjs', 'client/stage-auto-timing.cjs', 'client/stage-widgets.cjs', 'client/widget-definitions.cjs', 'client/widgets/countdown.cjs', 'client/widgets/notification.cjs', 'client/widgets/note.cjs', 'client/widgets/chat-thread.cjs'] },
   // Locales are inlined into tavern-plugin/lib/client.js at build time and unused on disk at runtime.
@@ -56,9 +58,7 @@ async function collect(relative) {
     if (
       /^tavern-plugin\/(?:packages\/dsh-dream-skin\/)?fonts\/.*\.(?:woff2?|ttf|otf)$/i.test(portable) ||
       // Optional 3D/Stage/FontAwesome browser libraries are verified by SHA-256 and cached on demand.
-      /^tavern-plugin\/lib\/vendor\/runtime-assets\/fontawesome\/webfonts\/.*\.(?:ttf|woff2)$/i.test(portable) ||
-      /^tavern-plugin\/lib\/vendor\/runtime-assets\/three\/build\/three\.(?:core|module)\.js$/i.test(portable) ||
-      portable === 'tavern-plugin/lib/vendor/runtime-assets/pixi/pixi.min.js' ||
+      excludedRuntimeAsset(portable) ||
       // Monaco editor chunks for ST Prompt Template settings are verified against manifest.json and cached on demand.
       /^tavern-plugin\/lib\/vendor\/st-prompt-template\/host-build\/artifact\/.*\.(?:js|ttf)$/i.test(portable) ||
       /\.d\.ts$/i.test(portable) ||

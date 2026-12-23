@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from 'node:util'
+import { acknowledgeCommittedWrite } from './commit-recovery.js'
+import { assertNativeWorldbook, mergeWorldbookWrite, nativeWorldbookChange, worldbookSourceKey, worldbookWriteIntent, worldbookWriteKey } from './worldbook-write.js'
 import { createMvuSettlementTransactions, mutationIsCurrent } from './mvu-settlement-transactions.js'
 import { admitMvuWrite } from './mvu-write-gate.js'
+import { currentMvuPanelFloor, derivePanelEdit, pendingPanelUpdate, restorePanelSnapshots } from './mvu-panel-derived.js'
 import { applyRegexOverrides } from './regex-manager.js'
 import { templateStateFields } from './template-window-reader.js'
 import { createScopedMessages } from './scoped-messages.js'
@@ -17,12 +20,16 @@ import { exportSillyTavernWorldBook, inspectWorldBookDocument, updateWorldBookDo
 import { worldbookContentDigest } from './worldbook-version.js'
 import { cardContentDigest } from './play-card-snapshots.js'
 import { applyChatPluginData, validateChatPluginRequest, assertPluginJson } from './tavern-chat-plugin-data.js'
+import { advanceStoryRevision } from './story-timeline.js'
 import {
   appendTavernHelperMessages,
+  deleteTavernHelperMessages,
   lastTavernHelperVariables,
   normalizeMessageId,
   projectTavernHelperContext,
   projectTavernHelperMessage,
+  projectTavernHelperWindow,
+  STORY_OPENING_WINDOW,
   replaceTavernHelperMessages,
   replaceTavernHelperVariables
 } from './tavern-helper-context.js'
@@ -45,9 +52,7 @@ const chatConflict = message => Object.assign(new Error(message), { code: 'DSH_T
 const variableConflict = () => chatConflict('变量写入目标或字段已变化，请重新读取后重试')
 const messageConflict = () => chatConflict('消息写入目标或字段已变化，请重新读取后重试')
 const isOfficialMvuData = value => isPlainObj(value) && value.stat_data !== undefined && value.schema !== undefined
-const worldbookEntries = value => (isPlainObj(value) && isPlainObj(value.entries) ? value.entries : null)
 const worldbookScope = record => (record.localChatId ? 'session' : record.source.kind === 'card' ? 'card' : 'worldbook')
-const worldbookKey = record => (record.localChatId ? 'chat:' + record.localChatId : record.source.kind === 'card' ? 'card:' + record.source.cardPath : 'standalone:' + record.source.path)
 const remapPathIndex = (changes, root, mapIndex) =>
   changes.map(c => (c.path[0] === root ? { ...c, path: [root, mapIndex(c.path[1]), ...c.path.slice(2)] } : c))
 
@@ -73,6 +78,16 @@ function variableMutationFields(type) {
     ...(type === 'chat' ? ['variables', 'macroState'] : type === 'script' ? ['tavernHelperScriptVariables'] : [])
   ]
 }
+
+const windowedVariableMutationFields = ['cardDefinitionSnapshot', 'card', 'extensions', 'regexOverrides']
+const variableWindowFields = [
+  'id', 'sessionId', 'cardPath', '_storageRevision', 'tavernHelperLifecycleRevision', 'tavernScriptPrompts',
+  'tavernPluginMetadata', 'mvu.enabled', 'mvu.owner', 'variables', 'tavernHelperScriptVariables',
+  'macroState.userName', 'chatWorldbook',
+  ...['cardDefinitionSnapshot', 'cardDefinitionSnapshot.data', 'cardDefinitionSnapshot.raw.data',
+    'cardDefinitionSnapshot.raw', 'card.data', 'card'].map(path => path + '.extensions.xiaobaix-tasks'),
+  'extensions.xiaobaix-tasks'
+]
 
 function variableChanges(target, before, current) {
   const prefix = target.type === 'message' ? ['messages', target.messageId] : []
@@ -107,25 +122,6 @@ function layOpeningStartValues(chat, updated) {
   return true
 }
 
-// Entry-by-entry three-way merge for whole-document worldbook writes.
-function mergeWorldbookWrite(expected, current, desired) {
-  const base = worldbookEntries(expected), latest = worldbookEntries(current), wanted = worldbookEntries(desired)
-  if (!base || !latest || !wanted) return null
-  const merged = { ...structuredClone(desired), entries: {} }
-  for (const [id, entry] of Object.entries(latest)) merged.entries[id] = structuredClone(entry)
-  for (const id of new Set([...Object.keys(base), ...Object.keys(latest), ...Object.keys(wanted)])) {
-    const before = base[id], now = latest[id], want = wanted[id]
-    if (isDeepStrictEqual(before, want)) continue
-    if (isDeepStrictEqual(before, now)) {
-      if (want === undefined) delete merged.entries[id]
-      else merged.entries[id] = structuredClone(want)
-      continue
-    }
-    if (!isDeepStrictEqual(now, want)) return null
-  }
-  return merged
-}
-
 /**
  * Translate the Tavern-shaped host API exposed to card scripts into mutations
  * of dsh-tavern's authoritative chat and worldbook state.
@@ -136,15 +132,20 @@ export function createTavernScriptHostAdapter(options = {}) {
   }
 
   const syncTemplateState = createFullPromptTemplateSync()
-  const templateCharacters = createJsonValueProjectionCache({ capacity: mobileScaled(8, 2), maxBytes: mobileScaled(64, 16) * 1024 * 1024 })
+  const templateCharacters = createJsonValueProjectionCache({ capacity: mobileScaled(2, 1), maxBytes: mobileScaled(4, 2) * 1024 * 1024 })
   const mutationTails = new Map()
   const messageCreations = new Map()
   const writtenWorldbooks = new Map()
+  // Named compatibility books imported/created in this host runtime are
+  // addressable through SillyTavern's loadWorldInfo/saveWorldInfo without
+  // treating every arbitrary library path as a compatible target.
+  const compatNamedWorldbooks = new Map()
 
   const settlement = createMvuSettlementTransactions({
     resolveChat, resolveSettlementBase: options.resolveSettlementBase,
     resolveChatSlice: options.resolveChatSlice, resolveChangedChatSlice: options.resolveChangedChatSlice,
     scriptDispatch: options.scriptDispatch, diagnostics: options.diagnostics, context,
+    issueHistory: options.issueHelperHistoryAccess,
     readGlobalVariables: () => options.globalVariables.read()
   })
   const { ensureRows, fullContext, mutationChat, result: transactionResult } = settlement
@@ -155,6 +156,7 @@ export function createTavernScriptHostAdapter(options = {}) {
     observeResourceSave(summary, work, s => options.recordResourceSave?.(sessionId, s))
   const patchMetadata = (source, sessionId, eventId, makeConflict) => ({
     source,
+    returnProjection: ['id', '_storageRevision', 'updatedAt'],
     assertCurrent() {
       settlement.assertEvent(sessionId, eventId)
       if (settlement.has(str(sessionId))) throw makeConflict()
@@ -198,13 +200,13 @@ export function createTavernScriptHostAdapter(options = {}) {
     finally { if (mutationTails.get(key) === current) mutationTails.delete(key) }
   }
 
-  async function withConflictFallback(sessionId, expectedLifecycleRevision, work) {
+  async function withConflictFallback(sessionId, expectedLifecycleRevision, work, stale = staleMutation, readCurrent = options.resolveChat) {
     try { return { ok: true, value: await work() } }
     catch (error) {
       if (error?.code === 'DSH_TAVERN_CHAT_CONFLICT') {
-        const latest = await options.resolveChat(str(sessionId))
+        const latest = await readCurrent(str(sessionId))
         if (latest !== undefined && !mutationIsCurrent(latest, expectedLifecycleRevision)) {
-          return { ok: false, stale: await staleMutation(latest) }
+          return { ok: false, stale: await stale(latest) }
         }
       }
       throw error
@@ -212,7 +214,7 @@ export function createTavernScriptHostAdapter(options = {}) {
   }
 
   async function updatePrompts(sessionId, operation, expectedLifecycleRevision, eventId) {
-    return serializeMutation('script-prompts:' + sessionId, async () => {
+    return serializeMutation('chat:' + sessionId, async () => {
       const chat = await mutationChat(sessionId, eventId)
       await assertScriptEnabled(chat)
       if (!mutationIsCurrent(chat, expectedLifecycleRevision)) return staleMutation(chat)
@@ -222,22 +224,27 @@ export function createTavernScriptHostAdapter(options = {}) {
       }
       const transactional = await transactionResult(sessionId, { type: 'prompts' }, false, eventId)
       if (transactional !== null) return transactional
-      const saved = options.patchChat && Number.isSafeInteger(chat._storageRevision) && chat._storageRevision > 0
-        ? await options.patchChat(chat.id, chat._storageRevision, [
-          { op: 'set', path: ['tavernScriptPrompts'], value: chat.tavernScriptPrompts }
-        ], { source: 'tavern-helper.prompts' })
-        : null
-      if (!saved) await options.writeChat(chat, { source: 'tavern-helper.prompts' })
-      else { chat._storageRevision = saved._storageRevision; chat.updatedAt = saved.updatedAt }
+      const written = await withConflictFallback(sessionId, expectedLifecycleRevision, async () => {
+        const saved = options.patchChat && Number.isSafeInteger(chat._storageRevision) && chat._storageRevision > 0
+          ? await options.patchChat(chat.id, chat._storageRevision, [
+            { op: 'set', path: ['tavernScriptPrompts'], value: chat.tavernScriptPrompts }
+          ], { source: 'tavern-helper.prompts', returnProjection: ['id', '_storageRevision', 'updatedAt'] })
+          : null
+        if (!saved) await options.writeChat(chat, { source: 'tavern-helper.prompts' })
+        else { chat._storageRevision = saved._storageRevision; chat.updatedAt = saved.updatedAt }
+        return chat
+      })
+      if (!written.ok) return written.stale
       return { updated: true, context: await fullContext(chat) }
     })
   }
 
-  async function updateVariables(sessionId, option, variables, expectedLifecycleRevision, eventId, contextBaseline, source = 'script') {
-    const admitted = {}
-    const result = await serializeMutation('variables:' + sessionId, () =>
-      updateVariablesNow(sessionId, option, variables, expectedLifecycleRevision, eventId, contextBaseline, true, source, admitted)
+  async function updateVariables(sessionId, option, variables, expectedLifecycleRevision, eventId, contextBaseline, source = 'script', panelEdit) {
+    const admitted = { panelEdit: source === 'panel' ? panelEdit : undefined }
+    const result = await serializeMutation('chat:' + sessionId, () =>
+      updateVariablesNow(sessionId, option, variables, expectedLifecycleRevision, eventId, contextBaseline, !admitted.panelEdit, source, admitted)
     )
+    if (admitted.panelEdit) return result
     return admitted.clamped?.length && result?.updated ? { ...result, variables: admitted.variables, clamped: admitted.clamped } : result
   }
 
@@ -245,21 +252,26 @@ export function createTavernScriptHostAdapter(options = {}) {
     settlement.assertEvent(sessionId, eventId)
     if (!baseline || !options.patchChat || !options.resolveChatSlice || settlement.has(str(sessionId))
       || !['message', 'chat', 'script'].includes(option?.type)) return null
-    const fields = variableMutationFields(option.type)
+    const windowed = baseline.historyWindowVersion === 1 && options.resolveVariableWindow
+    const fields = variableMutationFields(option.type).concat(windowed || baseline.displayFrameVersion === 1 ? windowedVariableMutationFields : [])
     let selected = await options.resolveChatSlice(str(sessionId), [], fields)
-    const matches = value => value?.denseMessages && value.chat.id === baseline.chatId
+    const matches = value => value?.denseMessages && (windowed || (value.chat.id === baseline.chatId
       && value.chat._storageRevision === baseline.stateRevision
       && (value.chat.tavernHelperLifecycleRevision || 0) === baseline.lifecycleRevision
-      && mutationIsCurrent(value.chat, expectedLifecycleRevision) && value.chat.mvu?.enabled === true
+      && mutationIsCurrent(value.chat, expectedLifecycleRevision) && value.chat.mvu?.enabled === true))
     if (!matches(selected)) return null
+    if (windowed && (!mutationIsCurrent(selected.chat, expectedLifecycleRevision) || selected.chat.id !== baseline.chatId)) {
+      return { chat: selected.chat }
+    }
     let messageId
     if (option.type === 'message') {
       const raw = option.message_id === undefined || option.message_id === null || option.message_id === 'latest' ? -1 : Number(option.message_id)
       messageId = raw < 0 ? selected.messageCount + raw : raw
       if (!Number.isInteger(messageId) || messageId < 0 || messageId >= selected.messageCount) return null
-      const count = selected.messageCount
+      const { messageCount, chat: header } = selected
       selected = await options.resolveChatSlice(str(sessionId), [messageId], fields)
-      if (!matches(selected) || selected.messageCount !== count || !selected.chat.messages?.[0]) return null
+      if (!matches(selected) || selected.messageCount !== messageCount || !selected.chat.messages?.[0]
+        || !sameChatScope(selected.chat, header) || selected.chat._storageRevision !== header._storageRevision) return null
     }
     if (settlement.has(str(sessionId))) return null
     selected.chat.messages = createScopedMessages(selected.messageCount, messageId === undefined ? [] : [[messageId, selected.chat.messages[0]]])
@@ -267,6 +279,33 @@ export function createTavernScriptHostAdapter(options = {}) {
   }
 
   async function updateVariablesNow(sessionId, option, variables, expectedLifecycleRevision, eventId, contextBaseline, allowSlice = true, source = 'script', admitted = {}) {
+    const issueHistory = contextBaseline?.historyWindowVersion === 1 ? options.issueHelperHistoryAccess : undefined
+    const displayFrame = contextBaseline?.displayFrameVersion === 1
+    const matchesScope = chat => mutationIsCurrent(chat, expectedLifecycleRevision)
+      && (!(issueHistory || displayFrame) || contextBaseline.chatId === chat.id)
+    const variableContext = async current => {
+      if (issueHistory && !displayFrame && !settlement.has(str(sessionId))) {
+        const window = await options.resolveVariableWindow?.(str(sessionId), STORY_OPENING_WINDOW, variableWindowFields)
+        if (window) {
+          const { chat, from, to, messageCount, revision } = window
+          const historyWindow = { onDemand: true, from, to, messageCount, revision }
+          const helper = { ...projectTavernHelperContext(chat), ...characterResources(chat) }
+          if (chat.macroState?.userName) helper.playerName = chat.macroState.userName
+          return { contextWindow: { historyWindow, tavernHelper: projectTavernHelperWindow(helper, historyWindow, issueHistory) } }
+        }
+        // An unsupported or replaced save must be reloaded before using old floors.
+        if (!current || scoped || resourceHeader) current = await resolveChat(sessionId)
+      }
+      // The display protocol can apply a single delta, or a complete compatible
+      // snapshot when a write starts from a different storage revision.
+      if (displayFrame && scoped && current) current = await resolveChat(sessionId)
+      const context = await fullContext(current ?? await resolveChat(sessionId))
+      if (displayFrame && issueHistory) {
+        context.historyAccess = issueHistory({ chatId: context.chatId, revision: context.stateRevision, messageCount: context.messages.length })
+      }
+      return { context }
+    }
+    const stale = async current => ({ updated: false, stale: true, ...(displayFrame ? {} : await variableContext(current)) })
     const scoped = allowSlice ? await variableMutationSlice(sessionId, option, expectedLifecycleRevision, eventId, contextBaseline) : null
     let resourceHeader
     if (['global', 'character'].includes(option?.type) && !settlement.has(str(sessionId))) {
@@ -275,10 +314,26 @@ export function createTavernScriptHostAdapter(options = {}) {
     }
     const chat = scoped?.chat || resourceHeader?.chat || await mutationChat(sessionId, eventId)
     await assertScriptEnabled(chat)
+    const panelFloor = admitted.panelEdit && currentMvuPanelFloor(chat)
+    if (admitted.panelEdit) {
+      const panel = admitted.panelEdit
+      if (settlement.has(str(sessionId)) || option.localMutation !== undefined || chat.id !== panel.chatId ||
+        (panel.revision !== undefined && chat._storageRevision !== panel.revision) ||
+        !panelFloor || panelFloor.messageId !== option.message_id || panelFloor.swipeId !== option.swipe_id ||
+        panelFloor.turn !== panel.afterTurn) {
+        return { updated: false, stale: true }
+      }
+      // Header reads have no floors. Restore both snapshots from the same authoritative swipe.
+      const stat_data = restorePanelSnapshots(panel, panelFloor.statData, variables.stat_data)
+      if (!isDeepStrictEqual(panelFloor.statData, panel.before)) return { updated: false, stale: true }
+      variables = { ...panelFloor.variables, stat_data }
+    }
     if (scoped && settlement.has(str(sessionId))) {
       return updateVariablesNow(sessionId, option, variables, expectedLifecycleRevision, eventId, contextBaseline, false, source, admitted)
     }
-    if (!mutationIsCurrent(chat, expectedLifecycleRevision)) return staleMutation(resourceHeader ? await resolveChat(sessionId) : chat)
+    if (!matchesScope(chat)) {
+      return stale(resourceHeader && !issueHistory ? await resolveChat(sessionId) : chat)
+    }
     if (option?.type === 'global') {
       if (typeof options.globalVariables?.save !== 'function') throw new Error('全局变量存储未连接')
       const transactional = await settlement.updateGlobals(sessionId, variables)
@@ -315,6 +370,14 @@ export function createTavernScriptHostAdapter(options = {}) {
     }
     const updated = replaceTavernHelperVariables(chat, { option, variables })
     const startApplied = layOpeningStartValues(chat, updated)
+    // Commit the pending prompt in the same revision as its floor, before another editor can save.
+    const previousUpdate = chat.variableUpdate
+    if (admitted.panelEdit) {
+      variables = variablesBefore(chat, option)
+      const next = pendingPanelUpdate(previousUpdate, panelFloor, admitted.panelEdit, variables.stat_data)
+      if (next) chat.variableUpdate = next
+      else delete chat.variableUpdate
+    }
     const beforeOpening = chat.mvu?.openingInitialization
     const initializedChat = updated.type === 'chat' && !chat.messages?.length
       && chat.mvu?.owner === 'official' && isOfficialMvuData(chat.variables)
@@ -325,12 +388,18 @@ export function createTavernScriptHostAdapter(options = {}) {
     const outcome = await withConflictFallback(sessionId, expectedLifecycleRevision, async () => {
       if (!canPatch) { await options.writeChat(chat, { source: 'tavern-helper.variables' }); return null }
       const changes = variableChanges(updated, before, row ?? chat)
+      if (admitted.panelEdit && !isDeepStrictEqual(previousUpdate, chat.variableUpdate)) {
+        changes.push(chat.variableUpdate ? { op: 'set', path: ['variableUpdate'], value: chat.variableUpdate }
+          : { op: 'delete', path: ['variableUpdate'] })
+      }
       const openingChange = initializedChat ? [{ op: 'set', path: ['mvu', 'openingInitialization'], value: chat.mvu.openingInitialization }] : []
       const startChange = startApplied ? [{ op: 'delete', path: ['mvu', 'openingStartVariables'] }] : []
       const metadata = patchMetadata('tavern-helper.variables', sessionId, eventId, variableConflict)
       const receipt = await commitChatFields(options.patchChat, chat.id, metadata, async attempt => {
         if (attempt === 0) return { revision: baseRevision, changes: changes.concat(openingChange, startChange) }
         metadata.assertCurrent()
+        // A concurrent edit may have changed a read-only dependency of a panel calculation.
+        if (admitted.panelEdit) throw variableConflict()
         const selected = await options.resolveChatSlice?.(str(sessionId), messageId === undefined ? [] : [messageId], variableMutationFields(updated.type))
         const latest = selected?.denseMessages ? selected.chat : await resolveChat(sessionId)
         if (!sameChatScope(latest, chat)) throw variableConflict()
@@ -347,25 +416,29 @@ export function createTavernScriptHostAdapter(options = {}) {
         return { revision: latest._storageRevision, changes: pending }
       })
       if (!receipt) throw variableConflict()
-      if (receipt.rebased) return { updated: true, target: updated, context: await fullContext(await resolveChat(sessionId)) }
+      if (receipt.rebased) return { updated: true, target: updated, ...await variableContext() }
       const { messages: _messages, ...header } = receipt.saved
       Object.assign(chat, header)
       if (row) row.variables = JSON.parse(JSON.stringify(row.variables))
       return null
-    })
+    }, stale, issueHistory || displayFrame ? async id =>
+      (await options.resolveChatSlice?.(id, [], variableMutationFields(option?.type)))?.chat ?? await options.resolveChat(id) : undefined)
     if (!outcome.ok) return outcome.stale
     if (outcome.value) return outcome.value
+    if (admitted.panelEdit) return { updated: true, variables, clamped: admitted.clamped || [] }
     if (compact) {
+      const historyAccess = issueHistory?.({ chatId: chat.id, revision: chat._storageRevision, messageCount: chat.messages?.length || 0 })
       const changes = updated.type === 'message'
         ? { messageId: updated.messageId, message: { ...projectTavernHelperContext({ messages: [chat.messages[updated.messageId]] }).messages[0], message_id: updated.messageId } }
         : updated.type === 'chat' ? { chatVariables: structuredClone(chat.variables || {}) }
           : { scriptVariables: structuredClone(chat.tavernHelperScriptVariables || {}) }
       return {
         updated: true, target: updated,
-        contextDelta: { version: 1, chatId: chat.id, lifecycleRevision: chat.tavernHelperLifecycleRevision || 0, baseRevision, stateRevision: chat._storageRevision, ...changes }
+        contextDelta: { version: 1, chatId: chat.id, lifecycleRevision: chat.tavernHelperLifecycleRevision || 0,
+          baseRevision, stateRevision: chat._storageRevision, ...(historyAccess ? { historyAccess } : {}), ...changes }
       }
     }
-    return { updated: true, target: updated, context: await fullContext(chat) }
+    return { updated: true, target: updated, ...await variableContext(chat) }
   }
 
   function variablesBefore(chat, option) {
@@ -380,10 +453,11 @@ export function createTavernScriptHostAdapter(options = {}) {
   async function admitHostVariables(chat, option, variables, source, before = variablesBefore(chat, option), admitted = {}) {
     if (!variables?.stat_data || (option?.type && !['message', 'chat'].includes(option.type)) || option?.localMutation !== undefined) return variables
     const gate = await options.variableGate?.(chat)
-    if (!gate) return variables
+    if (!gate && !admitted.panelEdit?.nodes.length) return variables
     const from = source === 'script' && (chat.messages?.length ?? 0) <= 1 ? 'opening' : source
     try {
-      const checked = admitMvuWrite(gate, { source: from, before, after: variables })
+      let checked = admitMvuWrite(gate, { source: from, before, after: variables })
+      if (admitted.panelEdit?.nodes.length) checked = derivePanelEdit(admitted.panelEdit.nodes, gate, before, checked)
       if (checked.clamped.length) {
         admitted.clamped = [...(admitted.clamped || []), ...checked.clamped]
         await options.diagnostics?.record(chat.sessionId, { stage: 'variable-write-clamped', source: from, clamped: checked.clamped })
@@ -392,12 +466,19 @@ export function createTavernScriptHostAdapter(options = {}) {
     } catch (error) {
       if (error?.code === 'DSH_MVU_WRITE_REJECTED') {
         await options.diagnostics?.record(chat.sessionId, { stage: 'variable-write-rejected', source: from, failures: error.failures })
+        if (admitted.panelEdit?.visibility) throw new Error('变量未保存，请检查卡片的取值范围。')
       }
       throw error
     }
   }
 
   async function updateMessages(sessionId, messages, expectedLifecycleRevision, eventId) {
+    return serializeMutation('chat:' + sessionId, () =>
+      updateMessagesNow(sessionId, messages, expectedLifecycleRevision, eventId)
+    )
+  }
+
+  async function updateMessagesNow(sessionId, messages, expectedLifecycleRevision, eventId) {
     const chat = await mutationChat(sessionId, eventId)
     await assertScriptEnabled(chat)
     if (!mutationIsCurrent(chat, expectedLifecycleRevision)) return staleMutation(chat)
@@ -417,16 +498,14 @@ export function createTavernScriptHostAdapter(options = {}) {
         return next
       }))
     }
-    let before
-    if (canPatchChat(chat, sessionId)) {
-      const rows = new Map()
-      for (const patch of Array.isArray(patches) ? patches : []) {
-        if (!patch || typeof patch !== 'object') continue
-        const index = normalizeMessageId(chat.messages || [], patch.message_id)
-        if (!rows.has(index)) rows.set(index, structuredClone(chat.messages[index]))
-      }
-      before = { rows, header: structuredClone({ macroState: chat.macroState, mvu: chat.mvu }) }
+    const patchable = canPatchChat(chat, sessionId)
+    const rows = new Map()
+    for (const patch of Array.isArray(patches) ? patches : []) {
+      if (!patch || typeof patch !== 'object') continue
+      const index = normalizeMessageId(chat.messages || [], patch.message_id)
+      if (!rows.has(index)) rows.set(index, structuredClone(chat.messages[index]))
     }
+    const before = { rows, header: patchable ? structuredClone({ macroState: chat.macroState, mvu: chat.mvu }) : null }
     const updated = replaceTavernHelperMessages(chat, patches, await replyProjection(chat))
     for (const { messageId } of updated) if (layOpeningStartValues(chat, { type: 'message', messageId })) break
     if (!settlement.isVariableEdit(sessionId) && chat.mvu?.owner === 'official') {
@@ -437,14 +516,21 @@ export function createTavernScriptHostAdapter(options = {}) {
     }
     const transactional = await transactionResult(sessionId, updated, true, eventId)
     if (transactional !== null) return transactional
+    if (!patchable && [...rows].some(([index, original]) => !sameChatMessageStory(original, chat.messages[index]))) advanceStoryRevision(chat.timeline)
     const outcome = await withConflictFallback(sessionId, expectedLifecycleRevision, () =>
-      before ? saveHelperMessageChanges(sessionId, chat, before, eventId) : options.writeChat(chat, { source: 'tavern-helper.messages' })
+      patchable ? saveHelperMessageChanges(sessionId, chat, before, eventId) : options.writeChat(chat, { source: 'tavern-helper.messages' })
     )
     if (!outcome.ok) return outcome.stale
     return { updated: true, targets: updated, context: await fullContext(outcome.value || chat) }
   }
 
   async function saveHelperMessageChanges(sessionId, chat, before, eventId) {
+    const advance = (base, pending) => {
+      if (!pending.some(({ path }) => path[0] === 'messages' && ['text', 'sourceText', 'swipes', 'swipeId'].includes(path[2]))) return pending
+      const timeline = { ...base.timeline }
+      advanceStoryRevision(timeline)
+      return pending.concat(diffJson(base.timeline || {}, timeline).map(change => ({ ...change, path: ['timeline', ...change.path] })))
+    }
     const changes = helperMessageChanges(before, chat)
     const resetCaptures = [...before.rows]
       .filter(([i, original]) => !sameChatMessageStory(original, chat.messages[i]) || (original.displayRuntime !== undefined && chat.messages[i].displayRuntime === undefined))
@@ -454,7 +540,7 @@ export function createTavernScriptHostAdapter(options = {}) {
       .filter(i => { const row = rowAt(i); return row.displayRuntime !== undefined && sameChatMessageStory(before.rows.get(i), row) })
       .map(i => ({ op: 'delete', path: ['messages', i, 'displayRuntime'] }))
     const receipt = await commitChatFields(options.patchChat, chat.id, metadata, async attempt => {
-      if (attempt === 0) return { revision: chat._storageRevision, changes: changes.concat(captureDeletes(i => before.rows.get(i))) }
+      if (attempt === 0) return { revision: chat._storageRevision, changes: advance(chat, changes).concat(captureDeletes(i => before.rows.get(i))) }
       const latest = await resolveChat(sessionId)
       metadata.assertCurrent()
       if (!sameChatScope(latest, chat)) throw messageConflict()
@@ -466,7 +552,7 @@ export function createTavernScriptHostAdapter(options = {}) {
       }
       const pending = rebaseChatChanges(changes, helperMessageChanges(before, latest))
       if (!pending) throw messageConflict()
-      return { revision: latest._storageRevision, changes: pending.concat(captureDeletes(i => latest.messages[i])) }
+      return { revision: latest._storageRevision, changes: advance(latest, pending).concat(captureDeletes(i => latest.messages[i])) }
     })
     if (!receipt) throw messageConflict()
     if (receipt.rebased) return resolveChat(sessionId)
@@ -516,7 +602,7 @@ export function createTavernScriptHostAdapter(options = {}) {
     attempt.pending = (async () => {
       let saved = chat, result
       try {
-        await serializeMutation('script-message-create:' + sessionId, async () => {
+        await serializeMutation('chat:' + sessionId, async () => {
           if (!attempt.targets) {
             const appended = await saveCreatedMessages(chat, sessionId, messages, option, eventId)
             if (appended.stale) { result = appended; return }
@@ -560,8 +646,49 @@ export function createTavernScriptHostAdapter(options = {}) {
     }
   }
 
+  async function deleteMessages(sessionId, messageIds, expectedLifecycleRevision, eventId) {
+    assertCanCreateMessages(sessionId, eventId)
+    const chat = await resolveChat(sessionId)
+    await assertScriptEnabled(chat)
+    if (!mutationIsCurrent(chat, expectedLifecycleRevision)) return staleMutation(chat)
+    let saved = chat, deleted = [], staleResult = null
+    await serializeMutation('chat:' + sessionId, async () => {
+      const assertCurrent = () => assertCanCreateMessages(sessionId, eventId)
+      const lifecycle = chat.tavernHelperLifecycleRevision ?? 0
+      const metadata = { source: 'tavern-helper.messages.delete', assertCurrent }
+      if (options.updateChat) {
+        let outcome = null
+        const updated = await options.updateChat(chat.id, current => {
+          assertCurrent()
+          if (current.sessionId !== chat.sessionId) throw new Error('聊天绑定已变化，消息未删除')
+          if (!mutationIsCurrent(current, lifecycle) || current.timeline?.branchId !== chat.timeline?.branchId) return
+          outcome = deleteTavernHelperMessages(current, messageIds)
+          if (outcome.worldSelection) metadata.worldSelection = outcome.worldSelection
+          return outcome.deleted.length ? current : undefined
+        }, metadata)
+        if (!updated) throw new Error('聊天已不存在，消息未删除')
+        if (!outcome) { staleResult = staleMutation(updated); return }
+        saved = updated
+        deleted = outcome.deleted
+        return
+      }
+      assertCurrent()
+      const next = { ...chat, messages: [...(chat.messages || [])] }
+      const outcome = deleteTavernHelperMessages(next, messageIds)
+      if (outcome.worldSelection) metadata.worldSelection = outcome.worldSelection
+      if (!outcome.deleted.length) { saved = chat; deleted = []; return }
+      const written = await withConflictFallback(sessionId, lifecycle, async () => await options.writeChat(next, metadata) || next)
+      if (!written.ok) { staleResult = written.stale; return }
+      saved = written.value
+      deleted = outcome.deleted
+    })
+    if (staleResult) return staleResult
+    return { updated: deleted.length > 0, deleted, context: await fullContext(saved) }
+  }
+
   function scriptWorldbookVersion(record) {
-    return tavernHelperWorldbookVersion(projectTavernHelperWorldbook({ entries: record.view.entries.filter(e => !e.plugin) }).entries)
+    const { entries } = projectTavernHelperWorldbook({ entries: record.view.entries.filter(e => !e.plugin) })
+    return tavernHelperWorldbookVersion(entries, [worldbookWriteKey(record), record.generation])
   }
 
   async function worldbookRecord(sessionId, requestedName, template = false, suppliedChat, readOnly = false) {
@@ -570,16 +697,18 @@ export function createTavernScriptHostAdapter(options = {}) {
     const selected = readOnly && !suppliedChat && !draft && await options.resolveChatSlice?.(sessionId, [], 'settlement')
     const chat = suppliedChat || draft || selected?.chat || await resolveChat(sessionId)
     if (template) assertTemplateChat(chat); else await assertScriptEnabled(chat)
+    const name = str(requestedName).trim()
+    const named = !template && name && name !== "current" && await namedCompatibilityWorldbook(chat, name)
+    if (named) return { chat, record: named, transaction, sessionId, named: true }
     const card = await options.readCard(chat)
     const record = await options.worldBooks.bound(chat.cardPath, card, chat)
-    if (record === null) throw new Error('当前人物卡没有绑定世界书')
-    const name = str(requestedName).trim()
+    if (record === null) throw Object.assign(new Error('当前人物卡没有绑定世界书'), { code: 'WORLDBOOK_NOT_BOUND' })
     if (name !== '' && name !== 'current' && name !== str(record.view.displayName)) {
-      throw new Error('当前兼容层只能访问人物卡绑定的世界书: ' + name)
+      throw Object.assign(new Error('当前兼容层只能访问人物卡绑定的世界书: ' + name), { code: 'WORLDBOOK_NOT_BOUND' })
     }
     const written = transaction ? undefined : writtenWorldbooks.get(str(sessionId))
     if (written !== undefined) {
-      if (written.key === worldbookKey(record) && written.version === scriptWorldbookVersion(record)) {
+      if (written.key === worldbookWriteKey(record) && written.version === scriptWorldbookVersion(record)) {
         return { chat, record: written.record, transaction, sessionId }
       }
       writtenWorldbooks.delete(str(sessionId))
@@ -587,12 +716,36 @@ export function createTavernScriptHostAdapter(options = {}) {
     return { chat, record, transaction, sessionId }
   }
 
-  async function withLockedWorldbook(sessionId, name, template, work) {
-    const initial = await worldbookRecord(sessionId, name, template)
-    return serializeMutation(worldbookKey(initial.record), async () => {
-      const resolved = await worldbookRecord(sessionId, name, template)
-      if (worldbookKey(resolved.record) !== worldbookKey(initial.record)) throw new Error('世界书绑定已变化，请重新读取后重试')
-      return work(resolved, settlement.worldbookDraft(sessionId))
+  async function mutateBoundWorldbook(sessionId, resolve, prepare) {
+    const initial = await resolve()
+    const key = worldbookWriteKey(initial.record)
+    const pinned = isPinnedWorldbook(initial)
+    return serializeMutation(key, async () => {
+      let resolved, change
+      async function prepareLatest(current) {
+        resolved = await resolve()
+        if (worldbookWriteKey(resolved.record) !== key || !sameChatScope(resolved.chat, initial.chat)
+          || resolved.record.generation !== initial.record.generation || isPinnedWorldbook(resolved) !== pinned) {
+          throw new Error('世界书绑定已变化，请重新读取后重试')
+        }
+        if (pinned && scriptWorldbookVersion(current) !== scriptWorldbookVersion(resolved.record)) {
+          throw new Error('人物卡的世界书已在别处修改，本局还在用旧版：请先在本局更新人物卡再试')
+        }
+        change = await prepare(resolved, current ?? resolved.record)
+        if (change?.document === undefined) return
+        if (resolved.transaction && !resolved.record.localChatId) throw new Error('MVU 结算事务不能修改跨存储的世界书')
+        return change
+      }
+
+      const updated = await recordSave(sessionId, () => change?.summary, async () => {
+        if (initial.record.localChatId) {
+          const local = await prepareLatest()
+          return local ? await saveLocalWorldbook(resolved, local.document) : resolved.record
+        }
+        const afterWrite = pinned ? characterBook => syncPinnedWorldbook(resolved, characterBook) : undefined
+        return await options.worldBooks.mutate(initial.record.source, prepareLatest, { afterWrite })
+      })
+      return { resolved, updated, changed: change?.document !== undefined }
     })
   }
 
@@ -600,28 +753,32 @@ export function createTavernScriptHostAdapter(options = {}) {
     const resolved = await worldbookRecord(sessionId, name, template, undefined, true)
     const version = scriptWorldbookVersion(resolved.record)
     const worldbook = projectTavernHelperWorldbook(resolved.record.view)
-    if (knownVersion !== undefined && knownVersion === version) return { worldbook: { name: worldbook.name, version, unchanged: true } }
-    return { worldbook: { ...worldbook, version } }
+    if (knownVersion !== undefined && knownVersion === version) return { worldbook: { name: worldbook.name, version, unchanged: true }, ...(resolved.named ? { named: true } : {}) }
+    return { worldbook: { ...worldbook, version }, ...(resolved.named ? { named: true } : {}) }
   }
 
   async function writeWorldbook(sessionId, name, template, requestedFrom) {
-    return withLockedWorldbook(sessionId, name, template, async (resolved, transaction) => {
-      const before = projectTavernHelperWorldbook(resolved.record.view).entries
-      const entries = requestedFrom(before, scriptWorldbookVersion(resolved.record))
-      const operations = replaceTavernHelperWorldbookOperations(resolved.record.view, entries)
-      if (transaction && !resolved.record.localChatId && operations.length > 0) throw new Error('MVU 结算事务不能修改跨存储的世界书')
-      const updated = operations.length === 0
-        ? resolved.record
-        : await recordSave(sessionId, resourceSaveSummary('worldbook', worldbookScope(resolved.record), before, entries), () => updateBoundWorldbook(resolved, { operations }))
-      const plugins = updated === resolved.record ? [] : resolved.record.view.entries.filter(e => e.plugin)
-      const version = scriptWorldbookVersion(updated)
-      const revision = Number(resolved.chat?._storageRevision)
-      const mergedView = { ...updated.view, entries: [...updated.view.entries, ...plugins] }
-      if (!transaction && operations.length > 0 && Number.isFinite(revision)) {
-        writtenWorldbooks.set(str(sessionId), { key: worldbookKey(updated), revision, version, record: { ...updated, view: mergedView } })
+    let before
+    const { resolved, updated, changed } = await mutateBoundWorldbook(sessionId, () => worldbookRecord(sessionId, name, template), (latest, current) => {
+      // Keep plugin projections in the read contract, but apply the actual
+      // operations to the current document read by the resource queue.
+      before = projectTavernHelperWorldbook(latest.record.view).entries
+      const entries = requestedFrom(before, scriptWorldbookVersion(latest.record))
+      const operations = replaceTavernHelperWorldbookOperations(latest.record.view, entries)
+      if (!operations.length) return
+      return {
+        ...updateWorldBookDocument(current.document, { operations }),
+        summary: resourceSaveSummary('worldbook', worldbookScope(latest.record), before, entries),
       }
-      return { updated: operations.length > 0, before, version, worldbook: projectTavernHelperWorldbook(mergedView) }
     })
+    const plugins = resolved.record.view.entries.filter(entry => entry.plugin)
+    const version = scriptWorldbookVersion(updated)
+    const revision = Number(resolved.chat?._storageRevision)
+    const mergedView = changed ? { ...updated.view, entries: [...updated.view.entries, ...plugins] } : resolved.record.view
+    if (!resolved.transaction && !resolved.named && changed && Number.isFinite(revision)) {
+      writtenWorldbooks.set(str(sessionId), { key: worldbookWriteKey(updated), revision, version, record: { ...updated, view: mergedView } })
+    }
+    return { updated: changed, before, version, worldbook: projectTavernHelperWorldbook(mergedView) }
   }
 
   async function replaceWorldbook(sessionId, name, entries, expectedEntries, template = false) {
@@ -643,31 +800,42 @@ export function createTavernScriptHostAdapter(options = {}) {
     }
   }
 
-  async function updateBoundWorldbook(resolved, request, nativeDocument) {
-    if (!resolved.record.localChatId) {
-      const pinned = resolved.record.source.kind === 'card' && resolved.chat.mode !== 'card' && !!resolved.chat.cardDefinitionSnapshot
-      if (pinned && scriptWorldbookVersion(await options.worldBooks.bound(resolved.chat.cardPath, undefined, resolved.chat)) !== scriptWorldbookVersion(resolved.record)) {
-        throw new Error('人物卡的世界书已在别处修改，本局还在用旧版：请先在本局更新人物卡再试')
+  function isPinnedWorldbook(resolved) {
+    return !resolved.record.localChatId && resolved.record.source.kind === 'card'
+      && resolved.chat.mode !== 'card' && Boolean(resolved.chat.cardDefinitionSnapshot)
+  }
+
+  async function commitWorldbookChat(resolved, fields, source) {
+    const chat = { ...resolved.chat, ...fields }
+    const saved = await acknowledgeCommittedWrite(async () => {
+      if (canPatchChat(chat, resolved.sessionId)) {
+        const changes = Object.entries(fields).map(([key, value]) => ({ op: 'set', path: [key], value }))
+        const result = await options.patchChat(chat.id, chat._storageRevision, changes, { source, returnProjection: ['_storageRevision'] })
+        return result && { ...chat, ...result }
       }
-      const updated = nativeDocument === undefined
-        ? await options.worldBooks.update(resolved.record.source, request)
-        : await options.worldBooks.replaceNative(resolved.record.source, nativeDocument)
-      if (pinned) {
-        const snapshot = resolved.chat.cardDefinitionSnapshot, current = resolved.chat.cardContentDigest === cardContentDigest(snapshot)
-        snapshot.character_book = structuredClone((await options.readLibraryCard(resolved.chat.cardPath)).character_book)
-        if (current) resolved.chat.cardContentDigest = cardContentDigest(snapshot)
-        await options.writeChat(resolved.chat, { source: 'tavern-helper.card-worldbook' })
-      }
-      return updated
-    }
-    if (nativeDocument !== undefined) {
-      const entries = worldbookEntries(nativeDocument)
-      if (!entries) throw new Error('原生世界书需要 entries 对象')
-      for (const [key, entry] of Object.entries(entries)) {
-        if (!entry || !Number.isSafeInteger(entry.uid) || entry.uid < 0 || String(entry.uid) !== key) throw new Error('世界书条目编号无效或重复')
-      }
-    }
-    const document = nativeDocument === undefined ? updateWorldBookDocument(resolved.record.document, request).document : structuredClone(nativeDocument)
+      return await options.writeChat(chat, { source })
+    }, async () => {
+      // Summary/publish work can fail after the chat's durable commit.
+      const latest = await resolveChat(resolved.sessionId).catch(() => undefined)
+      if (!latest || !sameChatScope(latest, chat)
+        || (canPatchChat(chat, resolved.sessionId) && !(latest._storageRevision > chat._storageRevision))
+        || !Object.keys(fields).every(key => isDeepStrictEqual(latest[key], fields[key]))) return
+      return latest
+    })
+    if (!saved) throw Object.assign(new Error('宿主未保存本局世界书，请重新读取后重试'), { status: 409 })
+    resolved.savedWorldbookChat = saved
+    resolved.chat = saved
+  }
+
+  async function syncPinnedWorldbook(resolved, characterBook) {
+    const snapshot = resolved.chat.cardDefinitionSnapshot
+    const next = { ...snapshot, character_book: structuredClone(characterBook) }
+    const fields = { cardDefinitionSnapshot: next }
+    if (resolved.chat.cardContentDigest === cardContentDigest(snapshot)) fields.cardContentDigest = cardContentDigest(next)
+    await commitWorldbookChat(resolved, fields, 'tavern-helper.card-worldbook')
+  }
+
+  async function saveLocalWorldbook(resolved, document) {
     const view = inspectWorldBookDocument(document)
     replaceTavernHelperWorldbookOperations(view, projectTavernHelperWorldbook(view).entries)
     const snapshot = { ...(resolved.chat.openingWorldbookSnapshot || { version: 1, source: structuredClone(resolved.record.source) }), document }
@@ -675,40 +843,478 @@ export function createTavernScriptHostAdapter(options = {}) {
       snapshot.libraryDigest = worldbookContentDigest({ source: resolved.record.source, document: resolved.record.document })
     }
     if (resolved.transaction) settlement.writeWorldbookDraft(resolved.sessionId, resolved.transaction, snapshot)
-    else {
-      resolved.chat.openingWorldbookSnapshot = snapshot
-      await options.writeChat(resolved.chat, { source: 'tavern-helper.local-worldbook' })
-    }
-    return { ...resolved.record, document, view }
+    else await commitWorldbookChat(resolved, { openingWorldbookSnapshot: snapshot }, 'tavern-helper.local-worldbook')
+    return { ...resolved.record, generation: undefined, document, view }
   }
 
   const exportBoundWorldbook = async record =>
     record.document ? exportSillyTavernWorldBook(record.document) : (await options.worldBooks.export(record.source)).document
 
-  async function loadWorldInfo(sessionId, name) {
-    const resolved = await worldbookRecord(sessionId, name, false, undefined, true)
-    return { worldInfo: await exportBoundWorldbook(resolved.record) }
+  function worldbookBindingBooks(binding) {
+    if (!binding || binding.available === false) return []
+    if (binding.kind === 'multiple') return Array.isArray(binding.books)
+      ? binding.books.filter(book => book && book.available !== false && book.source)
+      : []
+    return binding.source ? [binding] : []
   }
 
-  async function saveWorldInfo(sessionId, name, worldInfo, expectedWorldInfo) {
-    if (!expectedWorldInfo) throw new Error('保存前请先读取世界书')
-    return withLockedWorldbook(sessionId, name, false, async (resolved, transaction) => {
-      const current = await exportBoundWorldbook(resolved.record)
-      const merged = isDeepStrictEqual(current, expectedWorldInfo) ? worldInfo : mergeWorldbookWrite(expectedWorldInfo, current, worldInfo)
-      if (!merged) throw new Error('世界书已被其他操作修改，请重新读取后重试')
-      if (transaction && !resolved.record.localChatId) throw new Error('MVU 结算事务不能修改跨存储的世界书')
-      const updated = await recordSave(sessionId, resourceSaveSummary('worldbook', worldbookScope(resolved.record), current.entries, merged.entries, true), () => updateBoundWorldbook(resolved, {}, merged))
-      return { updated: true, worldbook: projectTavernHelperWorldbook(updated.view), worldInfo: await exportBoundWorldbook(updated) }
+  function worldbookBindingIdentity(chat, binding) {
+    return JSON.stringify({
+      chatWorldbook: str(chat?.chatWorldbook).trim() || null,
+      chatSource: worldbookSourceKey(chat?.chatWorldbookSource) || null,
+      sources: worldbookBindingBooks(binding).map(book => worldbookSourceKey(book.source)).sort(),
     })
   }
 
-  async function saveChatData(sessionId, request) {
+  async function currentWorldbookBinding(chat) {
+    const card = await options.readCard(chat)
+    const binding = typeof options.worldBooks.binding === 'function'
+      ? await options.worldBooks.binding(chat.cardPath, { card }).catch(() => null)
+      : null
+    return { card, binding, identity: worldbookBindingIdentity(chat, binding) }
+  }
+
+  function worldInfoLogicalName(requestedName, document, record) {
+    const name = str(requestedName).trim()
+    if (name && name !== 'current') return name
+    return str(document?.name || record?.view?.displayName || '').trim()
+  }
+
+  function stWorldbookSnapshot(chat, record, document, bindingIdentity, logicalName) {
+    return {
+      chatId: str(chat.id),
+      lifecycleRevision: Math.max(0, Number(chat.tavernHelperLifecycleRevision) || 0),
+      name: logicalName,
+      worldbookName: str(document?.name || record?.view?.displayName || logicalName),
+      resourceKey: worldbookWriteKey(record),
+      sourceGeneration: record.generation,
+      source: structuredClone(record.source),
+      binding: bindingIdentity,
+      version: worldbookContentDigest({ source: record.source, document }),
+      baseline: structuredClone(document?.entries || {}),
+    }
+  }
+
+  async function namedCompatibilityWorldbook(chat, name) {
+    if (!options.worldBooks.get) return null
+    if (chat.chatWorldbook === name && chat.chatWorldbookSource) {
+      return await options.worldBooks.get(chat.chatWorldbookSource, { includeGeneration: true })
+    }
+    const tracked = compatNamedWorldbooks.get(name)
+    if (tracked) return await options.worldBooks.get(tracked, { includeGeneration: true })
+    if (!chat.chatWorldbookSource || chat.openingWorldbookSnapshot?.version === 1) return null
+    const { binding } = await currentWorldbookBinding(chat)
+    const matches = worldbookBindingBooks(binding).filter(book => book.name === name)
+    if (matches.length > 1) throw new Error("世界书名称不唯一: " + name)
+    return matches.length ? await options.worldBooks.get(matches[0].source, { includeGeneration: true }) : null
+  }
+
+  async function resolveStWorldInfoRecord(sessionId, name, readOnly = true) {
+    const key = str(name).trim()
+    let originalError = Object.assign(new Error('当前兼容层只能访问人物卡绑定的世界书: ' + key), { code: 'WORLDBOOK_NOT_BOUND' })
+    let directNamed = false
+    if (key && key !== 'current') {
+      const peekChat = await resolveChat(sessionId)
+      if (peekChat.openingWorldbookSnapshot?.version !== 1) {
+        const peekCard = await options.readCard(peekChat)
+        const peekBinding = typeof options.worldBooks.binding === 'function'
+          ? await options.worldBooks.binding(peekChat.cardPath, { card: peekCard }).catch(() => null)
+          : null
+        if (peekBinding?.kind === 'multiple') {
+          directNamed = worldbookBindingBooks(peekBinding).some(book => str(book.name).trim() === key)
+        }
+      }
+    }
+    if (!directNamed) {
+      try {
+        const resolved = await worldbookRecord(sessionId, name, false, undefined, readOnly)
+        const binding = await currentWorldbookBinding(resolved.chat)
+        const document = await exportBoundWorldbook(resolved.record)
+        return {
+          ...resolved,
+          bindingIdentity: binding.identity,
+          logicalName: worldInfoLogicalName(name, document, resolved.record),
+          exported: document,
+          full: !resolved.named,
+        }
+      } catch (error) {
+        originalError = error
+        if (!key || key === 'current' || (error?.code !== 'WORLDBOOK_NOT_BOUND' && !/只能访问人物卡绑定的世界书/.test(str(error?.message)))) throw error
+      }
+    }
+
+    // A multi-book binding has a joined displayName, so a named book still has
+    // to resolve to its own source. The same path serves a host-created
+    // compatibility book while never accepting a path from the client.
+    const chat = await resolveChat(sessionId)
+    await assertScriptEnabled(chat)
+    const { binding } = await currentWorldbookBinding(chat)
+    const sameNamed = (await listAllWorldbooks()).filter(book =>
+      str(book?.name || book?.displayName).trim() === key)
+    if (sameNamed.length > 1) throw new Error('世界书名称不唯一，请重新绑定或重新读取后再保存: ' + key)
+    const candidates = []
+    const seen = new Set()
+    const addCandidate = source => {
+      const identity = worldbookSourceKey(source)
+      if (!identity || seen.has(identity)) return
+      seen.add(identity)
+      candidates.push(source)
+    }
+    for (const book of worldbookBindingBooks(binding)) {
+      if (str(book.name).trim() === key) addCandidate(book.source)
+    }
+    const tracked = compatNamedWorldbooks.get(key)
+    if (tracked) addCandidate(tracked)
+    if (candidates.length === 0) throw originalError
+    if (candidates.length > 1) throw new Error('世界书名称不唯一，请重新绑定或重新读取后再保存: ' + key)
+    const loaded = typeof options.worldBooks.get === 'function'
+      ? await options.worldBooks.get(candidates[0], { includeGeneration: true }).catch(() => null)
+      : null
+    if (!loaded?.source || !loaded?.view) throw originalError
+    const record = loaded
+    const document = await exportBoundWorldbook(record)
+    return {
+      chat,
+      record,
+      transaction: undefined,
+      sessionId,
+      bindingIdentity: worldbookBindingIdentity(chat, binding),
+      logicalName: worldInfoLogicalName(name, document, record),
+      exported: document,
+      full: false,
+    }
+  }
+
+  function assertStWorldInfoSnapshot(expectedSnapshot, resolved, expectedWorldInfo) {
+    if (expectedSnapshot === undefined) return
+    if (!isPlainObj(expectedSnapshot)) throw new Error('世界书读取快照无效，请重新读取后重试')
+    if (str(expectedSnapshot.chatId) !== str(resolved.chat.id)) {
+      throw new Error('聊天已切换，世界书快照已过期，请重新读取后重试')
+    }
+    if (Number(expectedSnapshot.lifecycleRevision || 0) !== Math.max(0, Number(resolved.chat.tavernHelperLifecycleRevision) || 0)) {
+      throw new Error('聊天历史版本已变化，世界书快照已过期，请重新读取后重试')
+    }
+    if (str(expectedSnapshot.name) !== resolved.logicalName) {
+      throw new Error('世界书名称已变化，请重新读取后重试')
+    }
+    if (str(expectedSnapshot.resourceKey) !== worldbookWriteKey(resolved.record)
+      || (expectedSnapshot.source !== undefined && worldbookSourceKey(expectedSnapshot.source) !== worldbookSourceKey(resolved.record.source))
+      || (expectedSnapshot.sourceGeneration !== undefined && expectedSnapshot.sourceGeneration !== resolved.record.generation)
+      || str(expectedSnapshot.binding) !== resolved.bindingIdentity) {
+      throw new Error('世界书绑定或存储资源已变化，请重新读取后重试')
+    }
+    if (expectedSnapshot.baseline !== undefined
+      && !isDeepStrictEqual(expectedSnapshot.baseline, expectedWorldInfo?.entries)) {
+      throw new Error('世界书读取快照与基线不一致，请重新读取后重试')
+    }
+    if (expectedSnapshot.version !== undefined
+      && str(expectedSnapshot.version) !== worldbookContentDigest({ source: resolved.record.source, document: expectedWorldInfo })) {
+      throw new Error('世界书读取版本与基线不一致，请重新读取后重试')
+    }
+  }
+
+  async function loadWorldInfo(sessionId, name) {
+    const resolved = await resolveStWorldInfoRecord(sessionId, name)
+    return {
+      worldInfo: resolved.exported,
+      snapshot: stWorldbookSnapshot(resolved.chat, resolved.record, resolved.exported, resolved.bindingIdentity, resolved.logicalName),
+    }
+  }
+
+  const ST_POSITION_CODE = Object.freeze({
+    before_character_definition: 0,
+    after_character_definition: 1,
+    before_author_note: 2,
+    after_author_note: 3,
+    at_depth: 4,
+    before_example_messages: 5,
+    after_example_messages: 6,
+  })
+  const ST_ROLE_CODE = Object.freeze({ system: 0, user: 1, assistant: 2 })
+  const ST_LOGIC_CODE = Object.freeze({ and_any: 0, not_all: 1, not_any: 2, and_all: 3 })
+
+  function helperEntriesToStWorldbook(bookName, entries) {
+    const out = {}
+    const list = Array.isArray(entries) ? entries : []
+    list.forEach((raw, index) => {
+      const e = raw && typeof raw === 'object' ? raw : {}
+      const uid = Number.isInteger(Number(e.uid)) ? Number(e.uid) : index
+      const posType = str(e.position?.type || 'after_character_definition')
+      const roleName = str(e.position?.role || 'system')
+      const logicName = str(e.strategy?.keys_secondary?.logic || 'and_any')
+      const keys = Array.isArray(e.strategy?.keys)
+        ? e.strategy.keys.map(v => str(v)).filter(Boolean)
+        : (Array.isArray(e.key) ? e.key.map(v => str(v)).filter(Boolean) : [])
+      const secondaryKeys = Array.isArray(e.strategy?.keys_secondary?.keys)
+        ? e.strategy.keys_secondary.keys.map(v => str(v)).filter(Boolean)
+        : (Array.isArray(e.keysecondary) ? e.keysecondary.map(v => str(v)).filter(Boolean) : [])
+      out[String(uid)] = {
+        uid,
+        key: keys,
+        keysecondary: secondaryKeys,
+        comment: str(e.name ?? e.comment ?? ''),
+        content: str(e.content ?? ''),
+        constant: e.strategy?.type === 'constant' || e.constant === true,
+        vectorized: e.strategy?.type === 'vectorized' || e.vectorized === true,
+        selective: e.strategy?.type !== 'constant',
+        selectiveLogic: ST_LOGIC_CODE[logicName] ?? 0,
+        order: Number.isFinite(Number(e.position?.order ?? e.order)) ? Number(e.position?.order ?? e.order) : 100,
+        position: ST_POSITION_CODE[posType] ?? 1,
+        disable: e.enabled === false || e.disable === true,
+        excludeRecursion: Boolean(e.recursion?.prevent_incoming ?? e.excludeRecursion),
+        preventRecursion: Boolean(e.recursion?.prevent_outgoing ?? e.preventRecursion),
+        delayUntilRecursion: e.recursion?.delay_until ?? e.delayUntilRecursion ?? false,
+        probability: Number.isFinite(Number(e.probability)) ? Number(e.probability) : 100,
+        useProbability: true,
+        depth: Number.isFinite(Number(e.position?.depth ?? e.depth)) ? Number(e.position?.depth ?? e.depth) : 4,
+        role: ST_ROLE_CODE[roleName] ?? 0,
+        sticky: e.effect?.sticky ?? e.sticky ?? 0,
+        cooldown: e.effect?.cooldown ?? e.cooldown ?? 0,
+        delay: e.effect?.delay ?? e.delay ?? 0,
+        scanDepth: e.strategy?.scan_depth === 'same_as_global' ? null : (e.strategy?.scan_depth ?? null),
+      }
+    })
+    return { name: str(bookName).trim() || 'Untitled', entries: out }
+  }
+
+  async function listAllWorldbooks() {
+    if (typeof options.worldBooks?.catalog === 'function') {
+      const res = await options.worldBooks.catalog()
+      return [
+        ...(Array.isArray(res?.standalone) ? res.standalone : []),
+        ...(Array.isArray(res?.embedded) ? res.embedded : []),
+      ]
+    }
+    if (typeof options.worldBooks?.list === 'function') {
+      const res = await options.worldBooks.list()
+      return Array.isArray(res) ? res : []
+    }
+    return []
+  }
+
+  function findWorldbookByName(allBooks, name) {
+    const target = str(name).trim()
+    if (!target) return null
+    return allBooks.find(b => str(b?.name).trim() === target || str(b?.displayName).trim() === target)
+      || allBooks.find(b => str(b?.path).trim() === target || str(b?.cardPath).trim() === target)
+      || null
+  }
+
+  function locatorOfBook(book) {
+    if (!book) return null
+    if (book.source) return book.source
+    if (book.kind === 'embedded' || book.kind === 'card') {
+      return { kind: 'card', cardPath: book.cardPath || book.path }
+    }
+    return book.path ? { kind: 'standalone', path: book.path } : null
+  }
+
+  async function createWorldbook(sessionId, name, entries, expectedLifecycleRevision, eventId, opts = {}) {
+    settlement.assertEvent(sessionId, eventId)
+    if (settlement.has(str(sessionId))) throw new Error('MVU 结算事务不能创建世界书')
+    const chat = await resolveChat(sessionId)
+    await assertScriptEnabled(chat)
+    if (!mutationIsCurrent(chat, expectedLifecycleRevision)) return staleMutation(chat)
+    const bookName = str(name).trim()
+    if (!bookName) throw new Error('世界书名称不能为空')
+    if (typeof options.worldBooks?.import !== 'function') throw new Error('当前宿主不支持创建世界书')
+
+    const stDoc = helperEntriesToStWorldbook(bookName, entries)
+    return await serializeMutation("worldbook-create:" + bookName, async () => {
+      const latest = await resolveChat(sessionId)
+      if (latest.id !== chat.id || !mutationIsCurrent(latest, expectedLifecycleRevision)) return staleMutation(latest)
+      settlement.assertEvent(sessionId, eventId)
+      const allBooks = await listAllWorldbooks()
+      const existing = findWorldbookByName(allBooks, bookName)
+      if (existing) {
+        if (!opts?.overwrite) {
+          return { created: false, existed: true, name: str(existing.name || existing.displayName || bookName).trim(), path: existing.path || null }
+        }
+        const locator = locatorOfBook(existing)
+        if (locator && typeof options.worldBooks.replaceNative === 'function') {
+          await options.worldBooks.replaceNative(locator, stDoc)
+          compatNamedWorldbooks.set(bookName, locator)
+          writtenWorldbooks.delete(str(sessionId))
+          return { created: true, updated: true, name: str(existing.name || existing.displayName || bookName).trim(), path: existing.path || null }
+        }
+      }
+      const imported = await options.worldBooks.import({
+        name: bookName.endsWith('.json') ? bookName : `${bookName}.json`,
+        text: JSON.stringify(stDoc, null, 2),
+      })
+      if (imported?.path) compatNamedWorldbooks.set(bookName, { kind: 'standalone', path: imported.path })
+      writtenWorldbooks.delete(str(sessionId))
+      return {
+        created: true,
+        updated: true,
+        name: str(imported?.name || bookName).trim(),
+        path: imported?.path || null,
+      }
+    })
+  }
+
+  async function rebindWorldbooks(sessionId, binding, expectedLifecycleRevision, eventId) {
+    settlement.assertEvent(sessionId, eventId)
+    if (settlement.has(str(sessionId))) throw new Error('MVU 结算事务不能重绑世界书')
+    const chat = await resolveChat(sessionId)
+    await assertScriptEnabled(chat)
+    if (!mutationIsCurrent(chat, expectedLifecycleRevision)) return staleMutation(chat)
+    if (!chat.cardPath) throw new Error('当前对话未绑定人物卡，无法重绑世界书')
+
+    const allBooks = await listAllWorldbooks()
+    const card = await options.readCard(chat)
+    const embeddedName = str(card?.character_book?.name || card?.name).trim()
+
+    if (binding?.mode === 'chat') {
+      const nextChatBookName = typeof binding.chatWorldbook === 'string' ? binding.chatWorldbook.trim() : ''
+      const matches = allBooks.filter(book => [book.name, book.displayName, book.path, book.cardPath].some(value => str(value).trim() === nextChatBookName))
+      const trackedSource = compatNamedWorldbooks.get(nextChatBookName)
+      if (nextChatBookName && !trackedSource && matches.length > 1) throw new Error("世界书名称不唯一: " + nextChatBookName)
+      const source = nextChatBookName ? trackedSource || locatorOfBook(matches[0]) : null
+      if (nextChatBookName && !source) throw new Error("找不到要绑定的聊天世界书: " + nextChatBookName)
+      const matchedChatName = source ? str(matches[0]?.name || matches[0]?.displayName || nextChatBookName).trim() : null
+
+      const saved = await serializeMutation("chat:" + sessionId, async () => {
+        const latest = await resolveChat(sessionId)
+        if (latest.id !== chat.id || !mutationIsCurrent(latest, expectedLifecycleRevision)) return null
+        const next = { ...latest, chatWorldbook: matchedChatName, chatWorldbookSource: source }
+        const result = await options.writeChat(next, { source: "tavern-helper.chat-worldbook" })
+        writtenWorldbooks.delete(str(sessionId))
+        return result || next
+      })
+      if (!saved) return staleMutation(await resolveChat(sessionId))
+
+      const refreshedCard = await options.readCard(saved)
+      const record = await options.worldBooks.bound(saved.cardPath, refreshedCard, saved)
+      const projected = record ? projectTavernHelperWorldbook(record.view) : null
+      return {
+        updated: true,
+        chatWorldbook: matchedChatName,
+        worldbook: projected,
+        context: await fullContext(saved)
+      }
+    }
+
+    if (!options.worldBooks?.setBindings) throw new Error('当前宿主不支持重绑多本世界书')
+    const primary = typeof binding?.primary === 'string' ? binding.primary.trim() : ''
+    const additional = Array.isArray(binding?.additional)
+      ? binding.additional.map(v => str(v).trim()).filter(Boolean)
+      : []
+    const requestedNames = [...new Set([primary, ...additional].filter(Boolean))]
+
+    const locators = []
+    const matchedNames = []
+    if (requestedNames.length) {
+      for (const name of requestedNames) {
+        const hit = findWorldbookByName(allBooks, name)
+        if (hit) {
+          locators.push(hit.kind === 'embedded' || hit.kind === 'card'
+            ? { kind: 'card', cardPath: hit.cardPath || hit.path }
+            : (hit.path || hit.source))
+          matchedNames.push(str(hit.name || hit.displayName || name).trim())
+        } else if (card?.character_book && (name === embeddedName || name === chat.cardPath)) {
+          locators.push({ kind: 'card', cardPath: chat.cardPath })
+          matchedNames.push(embeddedName || name)
+        } else {
+          throw new Error('找不到要绑定的世界书: ' + name)
+        }
+      }
+    }
+
+    await serializeMutation('chat:' + sessionId, async () => {
+      await options.worldBooks.setBindings(chat.cardPath, locators)
+      writtenWorldbooks.delete(str(sessionId))
+    })
+
+    const refreshedCard = await options.readCard(chat)
+    const record = await options.worldBooks.bound(chat.cardPath, refreshedCard, chat)
+    const projected = record ? projectTavernHelperWorldbook(record.view) : null
+    return {
+      updated: true,
+      binding: { primary: matchedNames[0] || null, additional: matchedNames.slice(1) },
+      worldbook: projected,
+      context: await fullContext(chat)
+    }
+  }
+
+  async function saveWorldInfo(sessionId, name, worldInfo, expectedWorldInfo, expectedSnapshot, lastSubmitted) {
+    if (!expectedWorldInfo) throw new Error('保存前请先读取世界书')
+    assertNativeWorldbook(worldInfo)
+    const intended = worldbookWriteIntent(worldInfo, expectedWorldInfo, lastSubmitted)
+    const { resolved, updated, changed } = await mutateBoundWorldbook(sessionId, () => resolveStWorldInfoRecord(sessionId, name, false), (latest, current) => {
+      assertStWorldInfoSnapshot(expectedSnapshot, latest, expectedWorldInfo)
+      const document = exportSillyTavernWorldBook(current.document)
+      const merged = mergeWorldbookWrite(expectedWorldInfo, document, intended)
+      if (isDeepStrictEqual(document, merged)) return
+      const change = current.localChatId ? { document: merged } : nativeWorldbookChange(current, merged)
+      return {
+        ...change,
+        summary: resourceSaveSummary('worldbook', worldbookScope(latest.record), expectedWorldInfo.entries, intended.entries, true),
+      }
+    })
+    if (changed) writtenWorldbooks.delete(str(sessionId))
+    const finalDocument = await exportBoundWorldbook(updated)
+    const result = {
+      updated: true,
+      changed,
+      ...(resolved.savedWorldbookChat && { snapshotSynced: true, storageRevision: resolved.savedWorldbookChat._storageRevision }),
+      worldInfo: finalDocument,
+      snapshot: stWorldbookSnapshot(
+        resolved.chat,
+        updated,
+        finalDocument,
+        resolved.bindingIdentity,
+        worldInfoLogicalName(name, finalDocument, updated),
+      ),
+    }
+    // Named books in a multi-book binding have their own resource receipt.
+    if (resolved.full) result.worldbook = projectTavernHelperWorldbook((changed ? updated : resolved.record).view)
+    return result
+  }
+
+  async function saveChatData(sessionId, request, historyWindowVersion) {
     const revisions = validateChatPluginRequest(request)
+    const assertNotSettling = () => { if (settlement.has(str(sessionId))) throw new Error('临时 MVU 结算期间不能保存聊天插件数据，请稍后重试') }
+    if (historyWindowVersion === 1 && request.messages.length === 1 && !request.metadata && !request.variableUpdates?.length
+      && options.resolveChatSlice && options.resolveChatSliceAt && options.patchChat && options.issueHelperHistoryAccess) {
+      const [target] = request.messages
+      const { message_id: id, stateRevision } = target
+      const fields = variableMutationFields('message').concat(windowedVariableMutationFields)
+      assertNotSettling()
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const selected = await options.resolveChatSlice(str(sessionId), [id], fields)
+        if (!selected?.denseMessages) break
+        const { chat: latest, messageCount } = selected
+        await assertScriptEnabled(latest)
+        if (latest.id !== request.chatId || latest.sessionId !== str(sessionId)
+          || (latest.tavernHelperLifecycleRevision || 0) !== request.lifecycleRevision) throw new Error('聊天已切换或历史版本已变化，插件数据未保存')
+        const revision = latest._storageRevision
+        assertNotSettling()
+        const baseline = revision === stateRevision ? selected : await options.resolveChatSliceAt(str(sessionId), stateRevision, [id],
+          ['id', 'sessionId', '_storageRevision', 'tavernHelperLifecycleRevision'])
+        // The same merge as full saves, with just the target row at compact index 0.
+        const next = applyChatPluginData(latest, new Map([[stateRevision, baseline?.chat]]),
+          {...request, messages: [{...target, message_id: 0}]})
+        const changes = diffJson(latest.messages[0].tavernPluginData, next.messages[0].tavernPluginData)
+          .map(change => ({...change, path: ['messages', id, 'tavernPluginData', ...change.path]}))
+        const saved = await options.patchChat(latest.id, revision, changes, {
+          source: 'tavern-helper.chat-plugin-data',
+          returnProjection: ['id', '_storageRevision'],
+          assertCurrent: assertNotSettling
+        })
+        if (!saved) continue
+        return { updated: true, contextDelta: {
+          version: 1, chatId: latest.id, lifecycleRevision: request.lifecycleRevision,
+          baseRevision: revision, stateRevision: saved._storageRevision, messageId: id,
+          historyAccess: options.issueHelperHistoryAccess({chatId: latest.id, revision: saved._storageRevision, messageCount}),
+          message: projectTavernHelperMessage(next.messages[0], id)
+        } }
+      }
+    }
     const chat = await resolveChat(sessionId)
     await assertScriptEnabled(chat)
     if (chat.id !== request.chatId) throw new Error('聊天已切换，插件数据未保存')
     if (!options.readChatRevision || !options.updateChat) throw new Error('插件聊天存储未连接')
-    const assertNotSettling = () => { if (settlement.has(str(sessionId))) throw new Error('临时 MVU 结算期间不能保存聊天插件数据，请稍后重试') }
     assertNotSettling()
     const baselines = new Map(await Promise.all(revisions.map(async rev => [rev, await options.readChatRevision(chat.id, rev)])))
     const saved = await options.updateChat(chat.id, async latest => {
@@ -890,15 +1496,63 @@ export function createTavernScriptHostAdapter(options = {}) {
     return patch ? { updated: true, statePatch: diffJson(request, state) } : { updated: true, state }
   }
 
-  async function saveExtensionSettings(sessionId, settings, expectedSettings) {
+  async function readExtensionSettings(sessionId) {
     await assertScriptEnabled(await resourcePermissionChat(sessionId))
     if (!options.extensionSettings) throw new Error('插件设置存储未连接')
-    const extensionSettings = await recordSave(sessionId, resourceSaveSummary('regex', 'global', expectedSettings?.regex, settings?.regex, true), () => options.extensionSettings.save(settings, expectedSettings))
-    if (typeof options.extensionSettingsChanged === 'function') await options.extensionSettingsChanged(str(sessionId))
+    return options.extensionSettings.read()
+  }
+
+  async function saveExtensionSettings(sessionId, settings, expectedSettings, compatibility) {
+    await assertScriptEnabled(await resourcePermissionChat(sessionId))
+    if (!options.extensionSettings) throw new Error('插件设置存储未连接')
+    const summary = resourceSaveSummary('regex', 'global', expectedSettings?.regex, settings?.regex, true)
+    const notify = () => options.extensionSettingsChanged?.(str(sessionId))
+    const extensionSettings = await recordSave(sessionId, summary, () => options.extensionSettings.save(settings, expectedSettings, {
+      mergeFields: Boolean(compatibility && !compatibility.restore),
+      commit: compatibility && (compatibility.commit ?? (() => {})),
+      isCommitted: compatibility?.isCommitted,
+    }))
+    if (compatibility) return { updated: true, extensionSettings, notify }
+    await notify()
     return { updated: true, extensionSettings }
   }
 
-  async function context(sessionId, chatValue, transientUserText = '', indices) {
+  async function syncCustomMacros(sessionId, macros) {
+    const sanitized = Object.create(null)
+    if (macros && typeof macros === 'object' && !Array.isArray(macros)) {
+      for (const [k, v] of Object.entries(macros)) {
+        const key = str(k).trim().toLowerCase()
+        if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue
+        if (v === undefined || v === null) continue
+        sanitized[key] = str(v)
+      }
+    }
+    const nextCustom = Object.assign({}, sanitized)
+    return await serializeMutation('chat:' + str(sessionId), async () => {
+      const chat = await resolveChat(sessionId)
+      const currentMacroState = chat.macroState && typeof chat.macroState === 'object'
+        ? chat.macroState
+        : { userName: '你', local: {}, global: {} }
+      chat.macroState = {
+        ...currentMacroState,
+        custom: nextCustom
+      }
+      if (typeof options.writeChat === 'function') {
+        await options.writeChat(chat, { source: 'tavern-helper.custom-macros' })
+      }
+      return { updated: true, macros: nextCustom }
+    })
+  }
+
+  function characterResources(chat) {
+    if (!chat.cardPath || !Number.isSafeInteger(chat._storageRevision) || !options.issueCharacterResource) return {}
+    return {
+      characterResourceAccess: options.issueCharacterResource(chat, 'card'),
+      characterScriptAccess: options.issueCharacterResource(chat, 'card-script-trees')
+    }
+  }
+
+  async function context(sessionId, chatValue, transientUserText = '', indices, contextOptions = {}) {
     const selected = !chatValue && !transientUserText && !indices ? await options.resolveHelperContext?.(sessionId) : undefined
     const chat = chatValue || selected?.chat || await resolveChat(sessionId)
     await ensureRows(chat, transientUserText ? undefined : indices)
@@ -912,11 +1566,39 @@ export function createTavernScriptHostAdapter(options = {}) {
       })
     }
     const projected = selected?.context || projectTavernHelperContext(indices ? { ...draft, messages: [] } : draft)
+    Object.assign(projected, characterResources(chat))
     if (indices) {
       projected.messages = indices.map(i => projectTavernHelperMessage(draft.messages[i], i))
       delete projected.turnMessageIds
     }
     if (typeof options.globalVariables?.read === 'function') projected.globalVariables = await options.globalVariables.read()
+    if (chat.chatWorldbook !== undefined) projected.chatWorldbook = chat.chatWorldbook || null
+    if (options.worldBooks && (typeof options.worldBooks.import === 'function' || typeof options.worldBooks.setBindings === 'function')) {
+      projected.hostWorldbookBridge = true
+    }
+    if (contextOptions?.includeCharacter === true) {
+      try {
+        const card = await options.readCard(chat)
+        if (card && typeof card === 'object') {
+          const clonedCard = structuredClone(card)
+          if (!clonedCard.path && chat.cardPath) clonedCard.path = str(chat.cardPath)
+          if (!clonedCard.avatar && clonedCard.path) clonedCard.avatar = clonedCard.path
+          projected.character = clonedCard
+          projected.characterName = str(clonedCard.name || chat.cardName || '')
+          projected.characterResourceAccess = null
+          if (projected.characterScriptAccess && clonedCard.extensions) {
+            delete clonedCard.extensions.TavernHelper_scripts
+            if (clonedCard.extensions.tavern_helper) delete clonedCard.extensions.tavern_helper.scripts
+          }
+          const presetRegexes = typeof options.presetRegexScripts === 'function'
+            ? applyRegexOverrides(await options.presetRegexScripts(chat) || [], chat.regexOverrides?.preset, 'preset')
+            : []
+          const characterRegexes = applyRegexOverrides(clonedCard.extensions?.regex_scripts || [], chat.regexOverrides?.card, 'card')
+          const globalRegexes = Array.isArray(projected.regexScripts?.global) ? projected.regexScripts.global : []
+          projected.regexScripts = { global: globalRegexes, preset: presetRegexes, character: characterRegexes }
+        }
+      } catch {}
+    }
     try {
       const resolved = await worldbookRecord(sessionId, 'current', false, chat)
       projected.worldbook = projectTavernHelperWorldbook(resolved.record.view)
@@ -932,9 +1614,103 @@ export function createTavernScriptHostAdapter(options = {}) {
   }
 
   const sd = options.scriptDispatch
+  const chatCreatedSignals = new Map()
+  let chatCreatedSequence = 0
+
+  function kickChatCreated(sessionId) {
+    const id = str(sessionId)
+    const signal = chatCreatedSignals.get(id)
+    if (!signal || signal.inFlight || signal.state === "executing" || signal.state === "completed") return
+    let task
+    try {
+      task = sd.dispatch(id, "CHAT_CREATED", [], null, { eventId: signal.eventId, queueWhenUnavailable: true })
+    } catch (error) {
+      signal.state = "pending"
+      return
+    }
+    signal.inFlight = task
+    Promise.resolve(task).then(function (result) {
+      if (signal.inFlight === task) signal.inFlight = null
+      if (chatCreatedSignals.get(id) !== signal) return
+      if (result && result.handled) {
+        signal.state = "completed"
+      } else if (result && (result.phase === "executing" || result.executionLost)) {
+        // It was actually started. Never run card creation side effects again
+        // merely because the receipt or runtime disappeared.
+        signal.state = "executing"
+      } else {
+        // Unavailable, busy, initialization-failed or an unclaimed offer are
+        // safe to retry under the same stable creation event identity.
+        signal.state = "pending"
+      }
+    }, function () {
+      if (signal.inFlight === task) signal.inFlight = null
+      if (chatCreatedSignals.get(id) === signal && signal.state !== "completed") signal.state = "pending"
+    })
+  }
+
+  function registerChatCreated(sessionId, chatId) {
+    const id = str(sessionId), chat = str(chatId)
+    if (!id || !chat) return null
+    const existing = chatCreatedSignals.get(id)
+    if (existing && existing.chatId === chat) return existing.eventId
+    if (existing) {
+      // A replacement chat discards an unstarted creation offer. A started
+      // event is deliberately kept executing (never replayed for the new chat).
+      try { sd.cancel?.(id, existing.eventId) } catch (_) {}
+    }
+    const signal = { eventId: "chat-created:" + chat + ":" + (++chatCreatedSequence), chatId: chat, state: "pending", inFlight: null }
+    chatCreatedSignals.set(id, signal)
+    kickChatCreated(id)
+    return signal.eventId
+  }
+
+  function chatCreatedState(sessionId) {
+    const signal = chatCreatedSignals.get(str(sessionId))
+    return signal ? { eventId: signal.eventId, chatId: signal.chatId, state: signal.state } : null
+  }
+
+  async function pruneChatCreated(sessionId) {
+    const id = str(sessionId), signal = chatCreatedSignals.get(id)
+    if (!signal) return
+    let chat
+    try { chat = await resolveChat(id) } catch (_) { chat = undefined }
+    if (!chat || str(chat.id) !== signal.chatId) {
+      try { sd.cancel?.(id, signal.eventId) } catch (_) {}
+      if (chatCreatedSignals.get(id) === signal) chatCreatedSignals.delete(id)
+    }
+  }
+
+  async function claimScriptWork(sessionId, runtimeId, ready, initError, baseline) {
+    await pruneChatCreated(sessionId)
+    kickChatCreated(sessionId)
+    const result = sd.claimWithContext
+      ? await sd.claimWithContext(sessionId, runtimeId, ready, initError, baseline)
+      : sd.claim(sessionId, runtimeId, ready, initError)
+    const signal = chatCreatedSignals.get(str(sessionId))
+    if (signal && result && result.event && result.event.id === signal.eventId) signal.state = "offered"
+    return result
+  }
+
+  function startScriptWork(sessionId, eventId, leaseToken, runtimeId) {
+    const result = sd.start(sessionId, eventId, leaseToken, runtimeId)
+    const signal = chatCreatedSignals.get(str(sessionId))
+    if (signal && result && result.started && str(eventId) === signal.eventId) signal.state = "executing"
+    return result
+  }
+
+  function completeScriptEvent(sessionId, eventId, args, runtimeId, leaseToken, error, diagnostics) {
+    const completed = sd.complete(sessionId, eventId, args, runtimeId, leaseToken, error, diagnostics)
+    const signal = chatCreatedSignals.get(str(sessionId))
+    if (signal && completed === true && str(eventId) === signal.eventId) signal.state = "completed"
+    return completed
+  }
+
   return Object.freeze({
     context,
     dispatchEvent,
+    registerChatCreated,
+    chatCreatedState,
     settleMvuUpdate: settlement.settle,
     editMvuVariables: async input => {
       const gate = await options.variableGate?.(await resolveChat(input.sessionId))
@@ -951,19 +1727,18 @@ export function createTavernScriptHostAdapter(options = {}) {
         } : undefined
       })
     },
-    updatePrompts, updateVariables, updateMessages, createMessages,
-    getWorldbook, replaceWorldbook, patchWorldbook,
+    updatePrompts, updateVariables, updateMessages, createMessages, deleteMessages,
+    getWorldbook, replaceWorldbook, patchWorldbook, createWorldbook, rebindWorldbooks,
     readFullPromptTemplateState, saveFullPromptTemplateState,
     saveFullPromptTemplateSettings, readGlobalPromptTemplateSettings, saveGlobalPromptTemplateSettings,
-    saveFullPromptTemplateGlobals, saveExtensionSettings, saveChatData,
+    saveFullPromptTemplateGlobals, readExtensionSettings, saveExtensionSettings, saveChatData, syncCustomMacros,
     loadWorldInfo, saveWorldInfo,
     transactionContext: settlement.context,
-    claimWork: (sessionId, runtimeId, ready, initError, baseline) =>
-      sd.claimWithContext ? sd.claimWithContext(sessionId, runtimeId, ready, initError, baseline) : sd.claim(sessionId, runtimeId, ready, initError),
-    startWork: (sessionId, eventId, leaseToken, runtimeId) => sd.start(sessionId, eventId, leaseToken, runtimeId),
+    claimWork: claimScriptWork,
+    startWork: startScriptWork,
     workState: (sessionId, eventId, leaseToken, runtimeId, keepAlive) => sd.workState(sessionId, eventId, leaseToken, runtimeId, keepAlive),
     heartbeatRuntime: (sessionId, runtimeId, ready, initError) => ({ active: sd.touch(sessionId, runtimeId, ready, initError) }),
-    completeEvent: (sessionId, eventId, args, runtimeId, leaseToken, error, diagnostics) => sd.complete(sessionId, eventId, args, runtimeId, leaseToken, error, diagnostics),
+    completeEvent: completeScriptEvent,
     releaseRuntime: (sessionId, runtimeId) => sd.dispose(sessionId, runtimeId)
   })
 }

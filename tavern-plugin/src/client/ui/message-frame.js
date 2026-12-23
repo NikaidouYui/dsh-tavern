@@ -198,6 +198,24 @@
 			const pendingDocument = state.pendingDocument;
 			const height = state.height;
 			const [activated, setActivated] = React.useState(props.eager === true);
+			const onReadyRef = React.useRef(props.onReady);
+			onReadyRef.current = props.onReady;
+			const notifiedReadyRef = React.useRef(false);
+			const loadFallbackTimerRef = React.useRef(null);
+			const notifyReadyOnce = React.useCallback(function () {
+				if (notifiedReadyRef.current) return;
+				notifiedReadyRef.current = true;
+				if (loadFallbackTimerRef.current !== null) { window.clearTimeout(loadFallbackTimerRef.current); loadFallbackTimerRef.current = null; }
+				onReadyRef.current?.();
+			}, []);
+			React.useEffect(function () {
+				if (state.ready === true) notifyReadyOnce();
+			}, [state.ready, notifyReadyOnce]);
+			React.useEffect(function () {
+				return function () {
+					if (loadFallbackTimerRef.current !== null) { window.clearTimeout(loadFallbackTimerRef.current); loadFallbackTimerRef.current = null; }
+				};
+			}, []);
 			React.useEffect(function () { return lifecycle.start(setState); }, [lifecycle]);
 			React.useEffect(function () { lifecycle.update(frameProps); });
 			React.useEffect(function () {
@@ -229,13 +247,20 @@
 				return React.createElement("iframe", {
 					key: document.token,
 					ref: document.ref,
-					className: "dsh-tavern-message-frame",
+					className: "dsh-tavern-message-frame xiaobaix-iframe",
 					title: hidden ? (globalThis.__dshTavernT?.("common.6e23d67e") ?? "正在准备人物卡消息界面") : (globalThis.__dshTavernT?.("common.018eb9be") ?? "人物卡消息界面"),
 					"aria-hidden": hidden || undefined,
-					sandbox: document.trustedCardMode ? undefined : "allow-scripts",
-					referrerPolicy: "no-referrer",
+					sandbox: document.trustedCardMode !== false ? undefined : "allow-scripts",
+					referrerPolicy: document.trustedCardMode !== false ? "strict-origin-when-cross-origin" : "no-referrer",
 					loading: "lazy",
 					srcDoc: document.html,
+					onLoad: hidden ? undefined : function () {
+						if (notifiedReadyRef.current || loadFallbackTimerRef.current !== null) return;
+						loadFallbackTimerRef.current = window.setTimeout(function () {
+							loadFallbackTimerRef.current = null;
+							notifyReadyOnce();
+						}, 1500);
+					},
 					style: hidden
 						? { position: "absolute", left: 0, top: 0, width: "100%", height: pendingHeight + "px", opacity: 0, pointerEvents: "none" }
 						: { height: height + "px", overflow: height >= TAVERN_FRAME_MAX_HEIGHT ? "auto" : "hidden" }
@@ -347,6 +372,7 @@
 				return !/^\/(?:delta_data|display_data|schema)(?:\/|$)/.test(String(change && change.path || ""));
 			});
 			const failures = Array.isArray(receipt.failures) ? receipt.failures : [];
+			const missingRequiredTools = Array.isArray(receipt.missingRequiredTools) ? receipt.missingRequiredTools.filter(Boolean) : [];
 			const status = ["pending", "updated", "partial", "error", "stale", "interrupted", "unchanged"].includes(receipt.status) ? receipt.status : "unchanged";
 			const sideEffectSuffix = sideEffects.length > 0 ? (globalThis.__dshTavernT ? globalThis.__dshTavernT("messageFrame.417c2a41", { p0: sideEffects.length }) : (" · 人物卡联动 " + sideEffects.length + " 项")) : "";
 			const labels = {
@@ -382,13 +408,14 @@
 			const retryButton = props.latest
 				? h("button", { type: "button", className: "dsh-tavern-mvu-retry", disabled: retrying || props.busy, onClick: retry }, props.busy ? (globalThis.__dshTavernT?.("common.87b143ef") ?? "结算中…") : retrying ? (globalThis.__dshTavernT?.("common.1a8933af") ?? "重试中…") : status === "pending" ? (globalThis.__dshTavernT?.("common.fd7386ab") ?? "重新投递结算") : ["error", "stale", "interrupted", "partial"].includes(status) ? (globalThis.__dshTavernT?.("common.3534f0c5") ?? "重试变量结算") : (globalThis.__dshTavernT?.("common.99ce49ca") ?? "重新结算变量"))
 				: null;
-			const hasDetails = String(receipt.summary || "") !== "" || changes.length > 0 || sideEffects.length > 0 || failures.length > 0 || retryButton;
+			const hasDetails = String(receipt.summary || "") !== "" || changes.length > 0 || sideEffects.length > 0 || failures.length > 0 || missingRequiredTools.length > 0 || retryButton;
 			if (!hasDetails && !props.dialog) return h("div", { className: "dsh-tavern-mvu-receipt", "data-status": status }, summary);
 			// dialog mode renders the same content unfolded inside the receipt dialog.
 			return h(props.dialog ? "div" : "details", { className: "dsh-tavern-mvu-receipt" + (props.dialog ? " fork-receipt-content" : ""), "data-status": status },
 				h(props.dialog ? "div" : "summary", { className: "dsh-tavern-mvu-receipt-summary" }, h("span", { className: "dsh-tavern-mvu-receipt-dot" }), h("span", null, labels[status])),
 				h("div", { className: "dsh-tavern-mvu-receipt-body" },
 					receipt.summary ? h("div", { className: "dsh-tavern-mvu-receipt-reason" }, (globalThis.__dshTavernT ? globalThis.__dshTavernT("messageFrame.5a6c5d1d", { p0: String(receipt.summary) }) : ("原因：" + String(receipt.summary)))) : null,
+					missingRequiredTools.length ? h("div", { className: "dsh-tavern-mvu-failure" }, "本轮有 " + missingRequiredTools.length + " 个必交插件结算工具未提交：" + missingRequiredTools.join("、")) : null,
 					changes.map(function (change, index) { return h("div", { key: "change:" + index, className: "dsh-tavern-mvu-change" },
 						h("div", { className: "dsh-tavern-mvu-change-path" }, (operationLabels[change.operation] || (globalThis.__dshTavernT?.("common.d9db02d0") ?? "更新")) + " " + String(change.path || "/")),
 						h("div", { className: "dsh-tavern-mvu-change-values" }, change && change.hidden && change.hidden.text ? String(change.hidden.text) : (String(change.before) + " → " + String(change.after)))
@@ -482,26 +509,34 @@
 				return h(TavernMessageFrame, Object.assign({}, options, { key: "opening-runtime", content: content, partIndex: 0, eager: options.eagerFrame }));
 			}
 			options.plugin?.prepare?.(parts);
+			let markdownOrdinal = 0, htmlOrdinal = 0;
 			return parts.map(function (part, index) {
 				if (part.kind === "markdown") {
+					const partKey = "markdown:" + String(markdownOrdinal++);
 					const renderMarkdown = function (text, key, offset = 0) { return h(bubblePublicationType(), { key: key, sessionId: options.sessionId, voiceScope: String(options.turn) + ":" + index + (offset ? ":plugin:" + key : ""), stageSource: options.forkStageSource, stageParaBase: parts.slice(0, index).reduce((n, part) => n + (part.kind === "markdown" ? galParagraphCount(part.text) : 0), 0), stageParaOffset: pluginTextPosition(part.text, offset), interrupted: options.interrupted, voiceAuto: options.voiceAuto, text: text, streaming: options.streaming, labels: tavernMarkdownLabels(options.codeLabels), codeLabels: options.codeLabels, fileMentions: options.mentions }); };
-					const scripted = options.scriptLayer && !options.streaming;
-					const markdown = options.plugin ? options.plugin.render(String(part.text || ""), index, renderMarkdown, scripted) : renderMarkdown(String(part.text || ""), index);
-					return scripted ? h(TavernScriptLayerPart, { key: index, layer: options.scriptLayer, partIndex: index, text: String(part.text || "") }, markdown) : markdown;
+					const scripted = Boolean(options.scriptLayer && !options.streaming);
+					const markdown = options.plugin ? options.plugin.render(String(part.text || ""), index, renderMarkdown, scripted) : renderMarkdown(String(part.text || ""), options.scriptLayer ? index : partKey);
+					if (options.scriptLayer) {
+						// 流式期间先保留同结构外壳、不挂载脚本层，结束时就地激活，避免整棵正文树卸载重挂载闪烁。
+						return h(TavernScriptLayerPart, { key: partKey, layer: options.scriptLayer, active: scripted, partIndex: index, text: String(part.text || "") }, markdown);
+					}
+					return options.plugin ? h(React.Fragment, { key: partKey }, markdown) : markdown;
 				}
+				const htmlKey = "html:" + String(htmlOrdinal++);
 				// Rounds past the render depth keep their prose; the card's HTML waits for one click.
 				if (typeof options.deferHtml === "function") {
 					if (parts.findIndex(function (item) { return item.kind === "html"; }) !== index) return null;
-					return h("button", { key: index, type: "button", className: "dsh-tavern-btn dsh-tavern-render-round", title: (globalThis.__dshTavernT?.("messageFrame.e96c7d7b") ?? "只有最近 3 轮渲染卡片界面，更早的轮次只显示文字；点击后渲染本轮"), onClick: options.deferHtml }, (globalThis.__dshTavernT?.("messageFrame.d754aaf2") ?? "渲染此轮"));
+					return h("button", { key: htmlKey, type: "button", className: "dsh-tavern-btn dsh-tavern-render-round", title: (globalThis.__dshTavernT?.("messageFrame.e96c7d7b") ?? "只有最近 3 轮渲染卡片界面，更早的轮次只显示文字；点击后渲染本轮"), onClick: options.deferHtml }, (globalThis.__dshTavernT?.("messageFrame.d754aaf2") ?? "渲染此轮"));
 				}
 				// Plugin markers inside card HTML cannot be split out; show them after that part.
 				const pluginHtml = options.plugin && !options.openingPreview ? options.plugin.renderHtmlMarkers(String(part.content !== undefined ? part.content : part.html || "")) : null;
 				const content = pluginHtml ? pluginHtml.html : String(part.content !== undefined ? part.content : part.html || "");
+				const onReady = typeof options.onFrameReady === "function" ? function () { options.onFrameReady(htmlKey, index); } : undefined;
 				// Keep the original frame identity when markers are moved after its HTML.
-				const html = options.trustedCardMode === true && !options.openingPreview && parseTavernInlineFragment(content, window.document)
-					? h(TavernInlineFragment, { key: index, content: content })
-					: h(TavernMessageFrame, { key: index, content: content, sessionId: options.sessionId, turn: options.turn, partIndex: index, frameOwner: options.frameOwner, frameSizing: options.frameSizing, helperContext: options.helperContext, helperContextReader: options.helperContextReader, openingPreview: options.openingPreview, onSelectOpening: options.onSelectOpening, onSubmitOpening: options.onSubmitOpening, trustedCardMode: options.trustedCardMode, eager: options.eagerFrame, executeSlash: options.executeSlash });
-				return pluginHtml && pluginHtml.after ? h(React.Fragment, { key: index }, html, pluginHtml.after) : html;
+				const html = options.trustedCardMode !== false && !options.openingPreview && parseTavernInlineFragment(content, window.document)
+					? h(TavernInlineFragment, { key: htmlKey, content: content })
+					: h(TavernMessageFrame, { key: htmlKey, content: content, sessionId: options.sessionId, turn: options.turn, partIndex: index, frameOwner: options.frameOwner, frameSizing: options.frameSizing, helperContext: options.helperContext, helperContextReader: options.helperContextReader, openingPreview: options.openingPreview, onSelectOpening: options.onSelectOpening, onSubmitOpening: options.onSubmitOpening, trustedCardMode: options.trustedCardMode, eager: options.eagerFrame, executeSlash: options.executeSlash, onReady: onReady });
+				return pluginHtml && pluginHtml.after ? h(React.Fragment, { key: htmlKey }, html, pluginHtml.after) : html;
 			});
 		}
 
@@ -517,23 +552,28 @@
 
 		function TavernScriptLayerPart(props) {
 			const native = React.useRef(null), layer = React.useRef(null);
+			const active = props.active !== false && Boolean(props.layer);
 			React.useLayoutEffect(function () {
+				if (!active || !native.current || !layer.current) return undefined;
 				const unmount = mountTavernScriptLayer({ native: native.current, layer: layer.current, sessionId: props.layer.sessionId, messageId: props.layer.messageId });
 				// Once a card script takes the layer over, the native prose (and its quote colors) is hidden;
 				// the layer is a copy of plain DOM and needs its own (#305). A hidden layer yields no ranges.
 				const colors = installTavernTextColors(layer.current, {}, findTavernQuoteRanges);
 				return function () { colors.dispose(); unmount(); };
-			}, [props.layer.sessionId, props.layer.messageId, props.partIndex, props.text]);
+			}, [active, props.layer && props.layer.sessionId, props.layer && props.layer.messageId, props.partIndex, props.text]);
 			// Visibility is toggled by the layer itself; React never sets `hidden` here.
 			return React.createElement("div", { className: "dsh-tavern-script-part" },
 				React.createElement("div", { ref: native }, props.children),
-				React.createElement("div", { ref: layer, className: "mes_text dsh-tavern-script-layer", "data-dsh-script-layer": "", "data-session": props.layer.sessionId, "data-mesid": String(props.layer.messageId) }));
+				active ? React.createElement("div", { ref: layer, className: "mes_text dsh-tavern-script-layer", "data-dsh-script-layer": "", "data-session": props.layer.sessionId, "data-mesid": String(props.layer.messageId) }) : null);
 		}
 
 		function TavernAssistantReasoningBox(props) {
 			const h = React.createElement;
 			const live = Boolean(props && props.live);
-			const text = String(props && props.text || "");
+			const rawText = String(props && props.text || "");
+			const text = typeof formatTavernReasoningText === "function"
+				? formatTavernReasoningText(rawText, { view: props && props.reasoningView, depth: props && props.depth })
+				: rawText;
 			const canHook = typeof React.useRef === "function";
 			const detailsRef = canHook ? React.useRef(null) : null;
 			const preRef = canHook ? React.useRef(null) : null;
@@ -608,6 +648,7 @@
 					syncToBottom();
 				}
 			}, [live, syncToBottom]) : undefined;
+			if (!text) return null;
 			return h("details", {
 				ref: detailsRef || undefined,
 				className: "dsh-tavern-assistant-reasoning",
@@ -649,14 +690,19 @@
 						return part.kind === "sketch" ? h(TavernHtmlSketch, { key: partIndex, html: part.html }) : h(TavernColoredMarkdown, { key: partIndex, text: part.text, streaming: input.streaming, labels: tavernMarkdownLabels(codeLabels), codeLabels: codeLabels, fileMentions: input.mentions });
 					})));
 					else {
+						const partKey = "markdown:" + String(index);
 						const renderMarkdown = function (text, key, offset = 0) { return h(bubblePublicationType(), { key: key, sessionId: input.sessionId, voiceScope: String(input.turn) + ":" + index + (offset ? ":plugin:" + key : ""), stageSource: input.forkStageSource, stageParaBase: (input.blocks || []).slice(0, index).reduce((n, block) => n + (block.kind === "text" ? galParagraphCount(block.text) : 0), 0), stageParaOffset: pluginTextPosition(block.text, offset), interrupted: input.interrupted, voiceAuto: input.voiceAuto, text: text, streaming: input.streaming, labels: tavernMarkdownLabels(codeLabels), codeLabels: codeLabels, fileMentions: input.mentions }); };
-						rendered.push(input.plugin ? input.plugin.render(String(block.text || ""), index, renderMarkdown) : renderMarkdown(String(block.text || ""), index));
+						const markdown = input.plugin ? input.plugin.render(String(block.text || ""), index, renderMarkdown) : renderMarkdown(String(block.text || ""), input.scriptLayer ? index : partKey);
+						const wrapped = input.scriptLayer
+							? h(TavernScriptLayerPart, { key: partKey, layer: input.scriptLayer, active: false, partIndex: index, text: String(block.text || "") }, markdown)
+							: (input.plugin ? h(React.Fragment, { key: partKey }, markdown) : markdown);
+						rendered.push(h(React.Fragment, { key: index }, [wrapped]));
 					}
 					projected = true;
 					continue;
 				}
 				if (block.kind === "reasoning") {
-					rendered.push(h(TavernAssistantReasoningBox, { key: index, live: Boolean(input.streaming && index === blocks.length - 1), text: String(block.text || "") }));
+					rendered.push(h(TavernAssistantReasoningBox, { key: index, live: Boolean(input.streaming && index === blocks.length - 1), text: String(block.text || ""), reasoningView: input.reasoningView, depth: input.depth }));
 					continue;
 				}
 				if (block.kind === "image") {
@@ -689,16 +735,89 @@
 			return null;
 		}
 
+		function tavernFormatAttachmentSize(bytes) {
+			if (typeof DshUi !== "undefined" && DshUi && typeof DshUi.fileSizeText === "function") {
+				try { return DshUi.fileSizeText(bytes); } catch (_) {}
+			}
+			const n = Number(bytes);
+			if (!Number.isFinite(n) || n < 0) return "";
+			if (n < 1024) return String(n) + " B";
+			if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+			return (n / (1024 * 1024)).toFixed(2) + " MB";
+		}
+
+		function tavernAttachmentExtension(name) {
+			if (typeof DshUi !== "undefined" && DshUi && typeof DshUi.fileExtension === "function") {
+				try { return String(DshUi.fileExtension(name) || "").toUpperCase().slice(0, 8); } catch (_) {}
+			}
+			const str = String(name || "");
+			const dot = str.lastIndexOf(".");
+			if (dot <= 0 || dot === str.length - 1) return "";
+			return str.slice(dot + 1).toUpperCase().slice(0, 8);
+		}
+
 		function userContentParts(content) {
 			const texts = [];
 			const images = [];
+			const files = [];
 			const rest = [];
 			for (const block of Array.isArray(content) ? content : []) {
 				if (block && block.type === "text" && typeof block.text === "string") texts.push(block.text);
-				else if (block && block.type === "image" && block.attachment !== undefined) images.push({ attachment: block.attachment });
+				else if (block && block.type === "image" && (block.attachment !== undefined || block.preview !== undefined)) {
+					images.push(block.attachment !== undefined ? { attachment: block.attachment } : { preview: block.preview });
+				}
+				else if (block && block.type === "file" && (block.attachment !== undefined || block.file !== undefined)) {
+					files.push(block.attachment !== undefined ? block.attachment : block.file);
+				}
 				else if (block) rest.push(block);
 			}
-			return { text: texts.join(""), images: images, rest: rest };
+			return { text: texts.join(""), images: images, files: files, rest: rest };
+		}
+
+		function openTavernAttachmentPreview(sessionId, file) {
+			if (!file || typeof window === "undefined" || typeof window.dispatchEvent !== "function" || typeof CustomEvent !== "function") return;
+			window.dispatchEvent(new CustomEvent("dsh-tavern-open-attachment-preview", {
+				detail: {
+					sessionId: String(sessionId || ""),
+					attachmentId: typeof file.attachmentId === "string" ? file.attachmentId : "",
+					name: String(file.name || "未命名文件"),
+					bytes: file.bytes !== undefined && file.bytes !== null ? Number(file.bytes) : null
+				}
+			}));
+		}
+
+		function renderTavernUserAttachments(props, attachments, align) {
+			const parts = Array.isArray(attachments) ? userContentParts(attachments) : (attachments || { images: [], files: [] });
+			const images = Array.isArray(parts.images) ? parts.images : [];
+			const files = Array.isArray(parts.files) ? parts.files : [];
+			if (images.length === 0 && files.length === 0) return null;
+			const h = React.createElement;
+			const sessionId = props && props.sessionId ? String(props.sessionId) : "";
+			const imageNodes = images.length > 0 ? renderTavernMessageImages(props, images, align || "end") : null;
+			const fileNodes = files.length > 0 ? files.map(function (file, index) {
+				const name = String(file && file.name || "未命名文件");
+				const ext = tavernAttachmentExtension(name);
+				const size = file && file.bytes !== undefined && file.bytes !== null ? tavernFormatAttachmentSize(file.bytes) : "";
+				const meta = [ext, size].filter(Boolean).join(" ");
+				const icon = typeof DshUi !== "undefined" && DshUi && typeof DshUi.FileTypeIcon === "function"
+					? h(DshUi.FileTypeIcon, { path: name, className: "dsh-tavern-user-file-icon" })
+					: h("span", { className: "dsh-tavern-user-file-icon dsh-tavern-user-file-icon-fallback", "aria-hidden": "true" }, ext || "FILE");
+				const canOpen = Boolean(sessionId && (file && (file.attachmentId || file.name)));
+				return h("button", {
+					key: "file:" + index,
+					type: "button",
+					className: "dsh-tavern-user-file-card",
+					title: canOpen ? ("点击预览 " + name) : name,
+					disabled: !canOpen,
+					onClick: canOpen ? function () { openTavernAttachmentPreview(sessionId, file); } : undefined
+				},
+					icon,
+					h("span", { className: "dsh-tavern-user-file-body" },
+						h("span", { className: "dsh-tavern-user-file-name" }, name),
+						meta ? h("span", { className: "dsh-tavern-user-file-meta" }, meta) : null));
+			}) : null;
+			if (!imageNodes && !fileNodes) return null;
+			return h("div", { className: "dsh-tavern-user-attachments", "data-message-attachments": "true" }, imageNodes, fileNodes);
 		}
 
 		function tavernUserTextForTurn(view, turn, content) {

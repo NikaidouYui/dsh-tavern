@@ -2,10 +2,12 @@ import {readFile} from 'node:fs/promises'
 import {openInterfaceSkins} from './fixtures/interface-skin-browser.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { DECISION_SLOTS } from '../tavern-plugin/lib/domain/decision-slots.js'
 import { openTavernSettings } from './fixtures/tavern-settings-browser.mjs'
 import { applyTavernSettingsPatch, presentTavernSettings } from '../tavern-plugin/lib/domain/tavern-settings.js'
 import { createResourceHandlers } from '../tavern-plugin/lib/rpc/resources.js'
 import { createSettingsHandlers } from '../tavern-plugin/lib/rpc/settings.js'
+import { createDamperSettings } from '../tavern-plugin/lib/domain/damper-settings.js'
 
 test('新存档默认使用新版格式，批量升级和转回需要手动确认', async t => {
   const { page, calls } = await openTavernSettings(t, { respond(method) {
@@ -151,6 +153,11 @@ test('状态栏位置是全局显示偏好，保存后通知现有对局刷新',
   assert.equal(await page.evaluate(() => window.__statusSettingsChanged), 1)
 })
 
+test('英文设置也标明状态栏位置对所有对局生效', async t => {
+  const { page } = await openTavernSettings(t, { respond: fixture().respond, contextOptions: { locale: 'en-US' } })
+  await page.getByRole('button', { name: 'Status Bar Position (All Sessions)：Sidebar', exact: true }).waitFor()
+})
+
 test('人物设计已整合进侧边导演，旧的全局显示设置不会恢复入口', async t => {
   const settingsDocument = { showCharacterDesignPanel: true }
   const respond = method => {
@@ -246,6 +253,14 @@ test('舞台引擎页没有卡片的基础设置和素材生图', async t => {
   assert.equal(calls.some(call => call.method === 'getAssetEngineSettings'), false)
 })
 
+// Exercise the engine's stylesheet insertion order, not an unrelated append to <head>.
+async function installCoreStyles(page, base, features) {
+  const source = await Promise.all(['host/selectors.js', 'stylesheet.js'].map(name =>
+    readFile(new URL('../tavern-plugin/src/client/' + name, import.meta.url), 'utf8')))
+  await page.evaluate(source.join('\n') + '\nwindow.installTavernStylesheet = installTavernStylesheet')
+  await page.evaluate(([base, features]) => window.installTavernStylesheet(document, base, features), [base, features])
+}
+
 test('皮肤：配色与 CSS 皮肤在同一排，一次只选一套', async t => {
   let index = { active: null, skins: [{ id: 'builtin:paper', name: '纸感', builtin: true }] }, css = ''
   const { page, calls } = await openInterfaceSkins(t, {
@@ -281,7 +296,7 @@ test('皮肤：配色与 CSS 皮肤在同一排，一次只选一套', async t =
   await page.waitForFunction(() => window.__dreamSet === 'tavern-terracotta')
   assert.deepEqual(await pressed(), ['纸感'])
   await page.waitForFunction(() => document.querySelector('style[data-plugin-css="dsh-dream-skin/interface-skin"]')?.textContent === 'paper-css')
-  await page.evaluate(() => {const style=document.createElement('style');style.textContent='body {color: blue}';document.head.appendChild(style)})
+  await installCoreStyles(page, 'body {color: blue}', '')
   await page.waitForFunction(() => document.head.lastElementChild?.dataset.pluginCss === 'dsh-dream-skin/interface-skin')
   await page.evaluate(() => {window.skinRoot.unmount();window.disposeSkin()})
   assert.equal(await page.locator('style[data-plugin-css="dsh-dream-skin/interface-skin"]').count(),0)
@@ -305,7 +320,10 @@ test('全局皮肤覆盖大 PR 视觉变量，移除插件后回到基础样式'
   const css = 'body {--dsh-tavern-accent: rgb(12, 34, 56); --dsh-tavern-radius-md: 23px; --dsh-tavern-font-sans: monospace;}'
   const {page}=await openInterfaceSkins(t,{respond:method=>method==='getActiveInterfaceSkin'?{id:'custom',css}:{active:'custom',skins:[]}})
   // Core styles can arrive after the independently loaded skin plugin.
-  for(const name of ['tavern.css','theme.css']) await page.addStyleTag({content:await readFile(new URL('../tavern-plugin/lib/client-assets/'+name,import.meta.url),'utf8')})
+  await page.locator('style[data-plugin-css="dsh-dream-skin/interface-skin"]').waitFor({ state: 'attached' })
+  const [base, features] = await Promise.all(['tavern.css', 'theme.css'].map(name =>
+    readFile(new URL('../tavern-plugin/lib/client-assets/' + name, import.meta.url), 'utf8')))
+  await installCoreStyles(page, base, features)
   await page.waitForFunction(()=>getComputedStyle(document.body).getPropertyValue('--fork-accent').trim()==='rgb(12, 34, 56)')
   assert.deepEqual(await page.evaluate(()=>{
     const style=getComputedStyle(document.body)
@@ -313,6 +331,21 @@ test('全局皮肤覆盖大 PR 视觉变量，移除插件后回到基础样式'
   }),['rgb(12, 34, 56)','23px','monospace','rgb(12, 34, 56)'])
   await page.evaluate(()=>{window.skinRoot.unmount();window.disposeSkin()})
   assert.notEqual(await page.evaluate(()=>getComputedStyle(document.body).getPropertyValue('--fork-radius').trim()),'23px')
+})
+
+test('皮肤 effect 清理后可以重新请求并应用皮肤', async t => {
+  const {page, calls} = await openInterfaceSkins(t, {
+    respond: method => method === 'getActiveInterfaceSkin' ? {css: 'body {--restored-skin: loaded}'} : {skins: [], active: null}
+  })
+  const style = page.locator('style[data-plugin-css="dsh-dream-skin/interface-skin"]')
+  await style.waitFor({state: 'attached'})
+  await page.evaluate(() => {
+    window.disposeSkin()
+    if (document.querySelector('style[data-plugin-css="dsh-dream-skin/interface-skin"]')) throw new Error('skin still applied')
+    window.runSkinEffect()
+  })
+  await style.waitFor({state: 'attached'})
+  assert.equal(calls.filter(call => call.method === 'getActiveInterfaceSkin').length, 2)
 })
 
 
@@ -335,6 +368,20 @@ test('酒馆插件恢复为独立设置页，加载原有插件列表', async t 
   await page.getByRole('button', {name:'打开插件文件夹', exact:true}).waitFor()
   assert.ok(calls.some(call=>call.method==='listUserPlugins'))
 })
+
+test('默认模型区显示决策模型和设置位置说明', async t => {
+  const settings = {defaultPlaySettings:{playerName:'你',backgroundTasks:{}}, narrativeDamper:{model:'gemini-decision-2'}}
+  const {page} = await openTavernSettings(t, {respond: method => method === 'getTavernSettings'
+    ? {settings, modelCatalog:[], modModelSlots:DECISION_SLOTS} : undefined})
+  const group = page.getByRole('region', {name:'默认模型', exact:true})
+  await group.getByText(/^决策模型\?/).waitFor()
+  assert.match(await group.innerText(), /gemini-decision-2/)
+  const help = group.getByRole('button', {name:'决策模型说明', exact:true})
+  await help.press('Enter')
+  await page.locator('[role="tooltip"]').filter({hasText:/各用途默认共用的决策模型.*设置 → 模型 → 决策模型/}).waitFor()
+  await page.keyboard.press('Escape')
+})
+
 
 // Stage and mod model slots live in the 舞台引擎 tab. 设置 › DSH Tavern shows the core's own.
 test('舞台引擎与模组的模型只在舞台引擎页展示，保存沿用原有模型槽', async t => {
@@ -442,4 +489,49 @@ test('候选项生成集中在独立分组，各项仍按原有范围保存', as
   await page.getByRole('menuitemradio', { name: '少量候选' }).click()
   await candidates.locator('button[aria-label="候选项数量：少量候选"]:enabled').waitFor()
   assert.deepEqual(calls.filter(call=>call.method==='updateTavernSettings').at(-1).args.patch, { defaultPlaySettings: { candidateTabs: false } })
+})
+
+test('设置 › DSH Tavern 只显示决策模型及其位置，不再重复连接编辑器', async t => {
+  const settings = {defaultPlaySettings:{playerName:'你',backgroundTasks:{}}, narrativeDamper:{model:'gemini-decision-2'}}
+  const {page} = await openTavernSettings(t, {respond: method => method === 'getTavernSettings'
+    ? {settings, modelCatalog:[], modModelSlots:DECISION_SLOTS} : undefined})
+  await page.getByText('gemini-decision-2').waitFor()
+  assert.equal(await page.getByRole('region', { name: '决策模型', exact: true }).count(), 0)
+  assert.equal(await page.getByRole('button', { name: '保存连接' }).count(), 0)
+})
+
+test('设置 › 模型 底部的决策模型管理连接和默认决策模型，密钥只交给宿主保存', async t => {
+  let document = {}
+  const keys = []
+  const damper = createDamperSettings({ readTavernSettings: async () => presentTavernSettings(document, {}), updateTavernSettings() {},
+    damper: { credentialStatus: async (provider, keyName) => ({ configured: keys.some(row => row.provider === provider), source: keys.length ? 'stored' : null, keyName }) } })
+  const respond = (method, args) => {
+    if (method === 'getTavernSettings') return { settings: presentTavernSettings(document, {}) }
+    if (method === 'updateTavernSettings') {
+      document = applyTavernSettingsPatch(document, args.patch)
+      return { settings: presentTavernSettings(document, {}) }
+    }
+    if (method === 'getNarrativeDamperSettings') return damper.read(args)
+    if (method === 'setNarrativeDamperKey') { keys.push({ provider: args.provider, value: args.value }); return {} }
+  }
+  const { page, calls } = await openTavernSettings(t, { respond, section: 'dsh-tavern: decision models on the models page' })
+  assert.deepEqual(await page.evaluate(() => window.__tavernTestSlots), ['settings.models.footer'])
+  const group = page.getByRole('region', { name: '决策模型', exact: true })
+  // a heading of the same rank and size as the host's 模型 heading (16px / 500 / 24px)
+  const heading = group.getByRole('heading', { level: 2, name: '决策模型' })
+  await heading.waitFor()
+  await page.addStyleTag({ content: await readFile(new URL('../tavern-plugin/lib/client-assets/tavern.css', import.meta.url), 'utf8') })
+  assert.deepEqual(await heading.evaluate(node => { const s = getComputedStyle(node); return [s.fontSize, s.fontWeight, s.lineHeight] }), ['16px', '500', '24px'])
+  await group.getByRole('button', { name: '决策模型：gemini-decision-2' }).waitFor()
+  await group.getByRole('button', { name: '服务提供方：Google Gemini' }).waitFor()
+  const key = group.getByRole('textbox', { name: 'API Key' })
+  await key.fill('test-key-123')
+  await key.press('Enter')
+  await group.getByRole('button', { name: '保存连接' }).click()
+  await group.getByRole('status').getByText('已保存').waitFor()
+  assert.deepEqual(calls.filter(call => call.method === 'updateTavernSettings').at(-1).args.patch,
+    { decisionConnection: { provider: 'gemini', model: 'gemini-decision-2', baseUrl: '' } })
+  assert.deepEqual(keys, [{ provider: 'gemini', value: 'test-key-123' }])
+  assert.equal(JSON.stringify(document).includes('test-key-123'), false)
+  assert.equal(await key.inputValue(), '')
 })

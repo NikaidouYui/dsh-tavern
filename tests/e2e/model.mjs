@@ -3,6 +3,7 @@ import { compactionStream, modelCapacity } from './compaction-model.mjs'
 // The only substituted boundary: fixed provider output. Tools execute normally.
 import { appendFile, readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
 const { LlmAdapter } = await import(pathToFileURL(process.env.TAVERN_E2E_LLM_MODULE))
 export const inject = ['llm']
 export function apply(ctx) {
@@ -42,11 +43,30 @@ export function apply(ctx) {
       }
       if (process.env.TAVERN_E2E_MEMORY_AUDIT) {
         await appendFile(process.env.TAVERN_E2E_MEMORY_AUDIT, JSON.stringify({ system: input.system, messages: input.messages, tools: input.tools }) + '\n')
-        if (tools.has('tavern_memory_search')) {
+        if (tools.has('memory_submit') && process.env.TAVERN_E2E_MEMORY_BOOK_GATE) {
+          const gate = process.env.TAVERN_E2E_MEMORY_BOOK_GATE
+          const released = () => readFile(gate, 'utf8').catch(() => '')
+          const done = input.messages.some(message => message.content?.some(block => block.type === 'tool-result' && block.toolCallId === 'e2e-memory-submit'))
+          if (!done) {
+            input.signal?.addEventListener('abort', () => { void appendFile(gate + '.events', 'aborted\n') }, { once: true })
+            // Emulate a provider that can still deliver a late response after cancellation.
+            for (let attempt = 0; attempt < 600 && !await released(); attempt++) await delay(50)
+            await appendFile(gate + '.events', 'late-result\n')
+          }
+          const block = done ? { type: 'text', text: '整理完成。' } : {
+            type: 'tool-call', id: 'e2e-memory-submit', name: 'memory_submit',
+            arguments: JSON.stringify({ entries: [{ kind: 'thing', title: '迟到的条目', text: 'E2E_MEMORY_BOOK_LATE_WRITE' }] })
+          }
+          yield { type: 'block-start', index: 0, blockType: block.type }
+          yield { type: 'block-end', index: 0, block }
+          yield { type: 'finish', reason: { kind: done ? 'stop' : 'tool-calls' } }
+          return
+        }
+        if (tools.has('tavern_memory')) {
           const text = JSON.stringify(input.messages)
           const done = input.messages.some(message => (message.content || []).some(block => block.type === 'tool-result' && block.toolCallId === 'memory-preference-save'))
           const block = text.includes('E2E_MEMORY_NEXT') ? { type: 'text', text: '已读取改卡偏好。' }
-            : text.includes('E2E_MEMORY_SAVE') && !done ? { type: 'tool-call', id: 'memory-preference-save', name: 'tavern_memory_preference', arguments: JSON.stringify({ action: 'add', content: '保留原卡结构，不重写开场白' }) }
+            : text.includes('E2E_MEMORY_SAVE') && !done ? { type: 'tool-call', id: 'memory-preference-save', name: 'tavern_memory', arguments: JSON.stringify({ action: 'preference_add', content: '保留原卡结构，不重写开场白' }) }
             : { type: 'text', text: done ? '改卡偏好已保存。' : '卡片工作台就绪。' }
           yield { type: 'block-start', index: 0, blockType: block.type }
           yield { type: 'block-end', index: 0, block }
@@ -79,6 +99,16 @@ export function apply(ctx) {
       }
       // Truncation scenario: only the latest user input decides, so later turns answer normally.
       const latestUser = JSON.stringify(input.messages.slice(input.messages.findLastIndex(message => message.role === 'assistant') + 1))
+      const candidateRound = latestUser.match(/E2E_FG_CHOICES_(COMPACT|EXPANDED|INVALID)/)?.[1]
+      if (candidateRound && !tools.has('mvu_submit_update') && !tools.has('candidate_submit_choices')) {
+        const grouped = { actors: [{ name: '黎娜', actions: ['黎娜校准罗盘', '黎娜展开旧地图', '黎娜检查舱门'] }], event: '岸边传来钟声', scene: '天亮后来到码头' }
+        const payload = candidateRound === 'INVALID' ? '{"actions":["INVALID_CANDIDATE_FIXTURE"' : JSON.stringify(grouped)
+        const text = '黎娜合上航海日志。' + candidateRound + '\n<story_choices>' + payload + '</story_choices>'
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
       if (process.env.E2E_TRUNCATE_LOG) await appendFile(process.env.E2E_TRUNCATE_LOG, JSON.stringify({ at: Date.now(), tools: [...tools], tail: input.messages.slice(-4).map(m => ({ role: m.role, content: JSON.stringify(m.content).slice(0, 160) })) }) + '\n')
       if (!tools.has('mvu_submit_update') && !tools.has('candidate_submit_choices')
         && /E2E_TRUNCATE_(TEXT|THINK|LOOP)/.test(latestUser)) {

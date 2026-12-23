@@ -1,9 +1,9 @@
-import { markTavernSectionsLiteral } from './literal-sections.js'
 import { promptSection } from './prompt-section.js'
 import { sessionStablePrefixSections, stableCardName, stableSectionBody } from './session-stable-prefix.js'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { projectPlayerContent } from './player-input-content.js'
-import { lastUserMessageOf, resolveRuntimePresetMacros } from './runtime-presets.js'
+import { presetMacroContext, resolveRuntimePresetMacros } from './runtime-presets.js'
+import { deriveMessageContext } from './tavern-macro-engine.js'
 import { projectRuntimePresetRequest } from './runtime-preset-lifecycle.js'
 import { BODY_GENERATION_PROMPT } from './plugin-body-generation.js'
 import {
@@ -16,7 +16,7 @@ import {
   STORY_SUBMIT_TOOL_NAME,
   buildStorySubmitWireSchema
 } from './story-tool-submission.js'
-import { NO_FOREGROUND_TOOLS_PROMPT, pluginToolModeAllows } from './foreground-tools.js'
+import { NO_FOREGROUND_TOOLS_PROMPT, pluginToolModeAllows, READ_ATTACHMENT_TOOL } from './foreground-tools.js'
 import { isPlayMode, selectPlayTools } from './play-request-policy.js'
 import { projectEnvelopeRequest, projectHistoryAsToolCalls } from './history-tool-call.js'
 import { projectCleanHistoryToolTraces } from './history-tool-trace-cleaner.js'
@@ -24,12 +24,13 @@ import { isAutoToolOnlyModel } from './tool-protocol-enforcement.js'
 import { markRequestHandled, requestHandledBy } from './request-lineage.js'
 import { inputKind } from './session-turn-input.js'
 import { isProducerSource, isSystemPromptSource } from './message-source.js'
-import { virtualWorldbookPromptText } from './worldbook-virtual-surface.js'
+import { markTavernSectionsLiteral } from './literal-sections.js'
+import { VIRTUAL_WORLDBOOK_SECTION, virtualWorldbookPromptText } from './worldbook-virtual-surface.js'
 import { frameUserInput } from './agent-input-frame.js'
 import { hasProviderContent } from './provider-message-content.js'
-import { appendSessionEvent } from './session-events.js'
-import { projectPureWritingRequest, pureWritingContext, pureWritingFixedSections, pureWritingInjection, pureWritingSystemSections, pureWritingTools, PURE_WRITING_REQUEST } from './pure-writing-request.js'
-import { projectChatBackedPlayMessages, projectChatHistoryMessages, resolveHistoryCompactionBoundary, splitCurrentTurnFromRequestMessages } from './chat-request-projection.js'
+import { appendSessionEvent, openTurnStep, sessionEvents } from './session-events.js'
+import { projectPureWritingRequest, pureWritingContext, pureWritingFixedSections, pureWritingInjection, pureWritingSystemSections, pureWritingTools, writingSkillInjection, PURE_WRITING_REQUEST } from './pure-writing-request.js'
+import { projectChatBackedPlayMessages, projectChatHistoryMessages, resolveHistoryCompactionBoundary, sanitizeFallbackPlayMessages, splitCurrentTurnFromRequestMessages } from './chat-request-projection.js'
 import { hasUnloadedMessages } from './scoped-messages.js'
 import { projectPriorWritingReferences, projectWithoutStyleReference } from './style-reference-request.js'
 import { STYLE_REFERENCE_TOOL_NAME } from './style-reference-protocol.cjs'
@@ -39,6 +40,321 @@ import systemPromptSections from './system-prompt-sections.cjs'
 const { buildSystemSectionSpans } = systemPromptSections
 
 const CARD_REFERENCE_SECTIONS = new Set(['tavern:character-card', 'tavern:card-system-prompt', 'tavern:constant-worldbook'])
+const CARD_REFERENCE_ORDERS = Object.freeze({
+  'tavern:character-card': 112,
+  'tavern:card-system-prompt': 114,
+  'tavern:constant-worldbook': 116,
+})
+const deferredWorldbookRestores = new WeakMap()
+
+function isIndexedPromptSource(source) {
+  if (!isSystemPromptSource(source) || !Array.isArray(source.sections)) return false
+  return source.sections.length === 0 || source.sections.some(section =>
+    typeof section?.contentIndex === 'number'
+    || Array.isArray(section?.noticeIndex)
+    || section?.state === 'active'
+    || section?.state === 'retired')
+}
+
+function committedIndexedWorldbookState(session) {
+  const events = sessionEvents(session)
+  let indexed = false
+  let needsRebuild = false
+  let text
+  for (const event of events) {
+    if (event?.type === 'compaction/summary') {
+      if (indexed) needsRebuild = true
+      continue
+    }
+    if (event?.type !== 'system/message') continue
+    const message = event.data?.message
+    const source = message?.source
+    if (!isSystemPromptSource(source)) continue
+    if (source.sections === undefined) {
+      text = undefined
+      needsRebuild = true
+      continue
+    }
+    if (!Array.isArray(source.sections) || !isIndexedPromptSource(source)) continue
+    indexed = true
+    if (!source.reset && source.sections.length === 0) continue
+    if (source.reset) {
+      text = undefined
+      needsRebuild = false
+    }
+    for (const entry of source.sections) {
+      if (entry?.name !== VIRTUAL_WORLDBOOK_SECTION) continue
+      if (entry.state === 'retired') text = undefined
+      else if (Number.isInteger(entry.contentIndex)) {
+        text = String(message.content?.[entry.contentIndex]?.text ?? '')
+      }
+    }
+  }
+  return { indexed, needsRebuild, hasCommitted: text !== undefined, text: text ?? '' }
+}
+
+function dropIndexedSection(message, nameOrSet, { keepUnattributed = false } = {}) {
+  const source = message?.source
+  const sections = Array.isArray(source?.sections) ? source.sections : []
+  const rawContent = Array.isArray(message?.content) ? message.content : []
+  const shouldDrop = nameOrSet instanceof Set
+    ? name => nameOrSet.has(name)
+    : name => name === nameOrSet
+  const dropped = new Set()
+  for (const entry of sections) {
+    if (!shouldDrop(entry?.name)) continue
+    if (Number.isInteger(entry.contentIndex)) dropped.add(entry.contentIndex)
+    if (Array.isArray(entry.noticeIndex)) {
+      for (const idx of entry.noticeIndex) {
+        if (Number.isInteger(idx)) dropped.add(idx)
+      }
+    }
+  }
+  const content = []
+  const indexMap = new Map()
+  for (let idx = 0; idx < rawContent.length; idx++) {
+    if (dropped.has(idx)) continue
+    indexMap.set(idx, content.length)
+    content.push(rawContent[idx])
+  }
+  const nextSections = sections
+    .filter(entry => !shouldDrop(entry?.name))
+    .map(entry => {
+      const next = { ...entry }
+      if (Number.isInteger(next.contentIndex)) {
+        const mapped = indexMap.get(next.contentIndex)
+        if (mapped !== undefined) next.contentIndex = mapped
+        else delete next.contentIndex
+      }
+      if (Array.isArray(next.noticeIndex)) {
+        const mapped = next.noticeIndex.map(idx => indexMap.get(idx)).filter(idx => idx !== undefined)
+        if (mapped.length > 0) next.noticeIndex = mapped
+        else delete next.noticeIndex
+      }
+      return next
+    })
+  if (nextSections.length === 0 && !(keepUnattributed && content.length > 0)) return null
+  return { ...message, content, source: { ...source, sections: nextSections } }
+}
+
+function isMutableIndexedTavernSection(name) {
+  return typeof name === 'string' && (name.startsWith('tavern:') || name.startsWith('tavern-plugin:'))
+}
+
+// DSH 0.3 records incremental instructions and later retirement notices.
+// Tavern replays all system messages before the story, so omit superseded or
+// retired mutable Tavern sections from the provider request without rewriting
+// session history or touching non-indexed system messages.
+export function projectCurrentIndexedSystemSections(messages) {
+  const seenNames = new Set()
+  let seenReset = false
+  let projected
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message?.role !== 'system' || !isIndexedPromptSource(message.source)) continue
+    const toDrop = new Set()
+    for (const entry of message.source.sections) {
+      const name = entry?.name
+      if (!isMutableIndexedTavernSection(name)) continue
+      if (seenReset || seenNames.has(name) || entry.state === 'retired') {
+        toDrop.add(name)
+      }
+      seenNames.add(name)
+    }
+    if (toDrop.size > 0) {
+      projected ??= messages.slice()
+      projected[i] = dropIndexedSection(message, toDrop)
+    }
+    if (message.source.reset) seenReset = true
+  }
+  return projected ? projected.filter(Boolean) : messages
+}
+
+export function projectCurrentPresetFront(messages) {
+  return projectCurrentIndexedSystemSections(messages)
+}
+
+// DSH sorts each admission, then persists updates as separate system messages.
+// Only the live system append has to lead the provider's assembled prefix.
+// Earlier versions were already removed by projectCurrentIndexedSystemSections.
+function prependIndexedSystemAppend(messages) {
+  const name = 'tavern:system-append'
+  let headIndex = -1
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]
+    if (message?.role !== 'system' || !isIndexedPromptSource(message.source) || !message.content?.length) continue
+    if (headIndex < 0) headIndex = index
+    const entry = message.source.sections.find(section => section?.name === name && Number.isInteger(section.contentIndex))
+    if (!entry) continue
+    const block = message.content[entry.contentIndex]
+    if (block?.type !== 'text' || typeof block.text !== 'string') return messages
+    const head = messages[headIndex]
+    // A whole-prompt reset may begin with an unattributed supersession notice.
+    const insertAt = head.source.reset && !head.source.sections.some(section =>
+      section?.contentIndex === 0 || section?.noticeIndex?.includes(0)) ? 1 : 0
+    const hasText = block.text.trim() !== ''
+    if (hasText && index === headIndex && entry.contentIndex === insertAt && !entry.noticeIndex?.length) return messages
+
+    const projected = messages.slice()
+    const rest = dropIndexedSection(message, name, { keepUnattributed: true })
+    projected[index] = rest
+    if (hasText) {
+      const target = index === headIndex ? rest : head
+      const content = (target?.content || []).slice()
+      content.splice(insertAt, 0, block)
+      const shift = i => i >= insertAt ? i + 1 : i
+      const sections = (target?.source.sections || []).map(section => ({
+        ...section,
+        ...(Number.isInteger(section.contentIndex) ? { contentIndex: shift(section.contentIndex) } : {}),
+        ...(section.noticeIndex ? { noticeIndex: section.noticeIndex.map(shift) } : {})
+      }))
+      const { noticeIndex: _noticeIndex, ...instruction } = entry
+      projected[headIndex] = { ...head, content, source: {
+        ...head.source, sections: [{ ...instruction, contentIndex: insertAt }, ...sections]
+      } }
+    }
+    return projected.filter(Boolean)
+  }
+  return messages
+}
+
+function installDeferredWorldbookAppend(session, signal, section, resolvedText) {
+  deferredWorldbookRestores.get(session)?.()
+  const body = String(resolvedText ?? '').trim()
+  if (!session || typeof session.append !== 'function' || body === '') return
+  const targetOrder = typeof section?.order === 'number' && Number.isFinite(section.order) ? section.order : 30
+  const hadOwn = Object.prototype.hasOwnProperty.call(session, 'append')
+  const ownDescriptor = hadOwn ? Object.getOwnPropertyDescriptor(session, 'append') : null
+  const originalAppend = session.append
+  let disposed = false
+  const restore = () => {
+    if (disposed) return
+    disposed = true
+    deferredWorldbookRestores.delete(session)
+    signal?.removeEventListener?.('abort', restore)
+    if (session.append !== wrappedAppend) return
+    if (hadOwn && ownDescriptor) Object.defineProperty(session, 'append', ownDescriptor)
+    else delete session.append
+  }
+  if (signal) {
+    if (signal.aborted) return
+    signal.addEventListener('abort', restore, { once: true })
+  }
+  const wrappedAppend = function (type, data, ...rest) {
+    if (type === 'assistant/message' || type === 'turn/end') {
+      restore()
+      return originalAppend.call(this, type, data, ...rest)
+    }
+    if (type === 'user/message') {
+      const prior = committedIndexedWorldbookState(this)
+      restore()
+      if (prior.indexed && !prior.needsRebuild && (!prior.hasCommitted || prior.text !== body)) {
+        const content = []
+        let noticeIndex
+        if (prior.hasCommitted) {
+          noticeIndex = [content.length]
+          content.push({ type: 'text', text: `The following replaces the earlier instructions from ${VIRTUAL_WORLDBOOK_SECTION}.` })
+        }
+        const contentIndex = content.length
+        content.push({ type: 'text', text: body })
+        const { turn, step } = openTurnStep(sessionEvents(this))
+        originalAppend.call(this, 'system/message', {
+          turn: turn ?? 1,
+          step: step ?? 1,
+          message: {
+            id: 'tavern-worldbook:' + randomUUID(),
+            role: 'system',
+            content,
+            source: {
+              kind: 'system-prompt',
+              sections: [{
+                name: VIRTUAL_WORLDBOOK_SECTION,
+                order: targetOrder,
+                state: 'active',
+                contentIndex,
+                ...(noticeIndex ? { noticeIndex } : {}),
+              }],
+            },
+          },
+        }, { surfaceOp: 'append' })
+      }
+      return originalAppend.call(this, type, data, ...rest)
+    }
+    if (type !== 'system/message') return originalAppend.call(this, type, data, ...rest)
+    const intent = rest[0]
+    const message = data?.message
+    const source = message?.source
+    // DSH 0.2.3 compaction rebuild clears prior addition nodes before appending the reset:true head.
+    // Pass those clearing writes through without disarming the one-shot injector.
+    const isAdditionClear = intent?.surfaceOp && typeof intent.surfaceOp === 'object'
+      && intent.surfaceOp.op === 'replace'
+      && !source?.reset
+      && Array.isArray(source?.sections) && source.sections.length === 0
+      && (!Array.isArray(message?.content) || message.content.length === 0)
+    if (isAdditionClear) return originalAppend.call(this, type, data, ...rest)
+    const prior = committedIndexedWorldbookState(this)
+    restore()
+    let nextData = data
+    if (isIndexedPromptSource(source)) {
+      if (!source?.reset && !prior.needsRebuild && prior.hasCommitted && prior.text === body) {
+        const stripped = dropIndexedSection(message, VIRTUAL_WORLDBOOK_SECTION)
+        if (!stripped) return undefined
+        return originalAppend.call(this, type, { ...data, message: stripped }, ...rest)
+      }
+      const content = Array.isArray(message.content) ? message.content.slice() : []
+      const sections = source.sections.slice()
+      const existingIndex = sections.findIndex(entry => entry?.name === VIRTUAL_WORLDBOOK_SECTION)
+      const existing = existingIndex >= 0 ? sections[existingIndex] : null
+      const rewriteRetiredNotice = entry => {
+        if (!Array.isArray(entry?.noticeIndex)) return
+        for (const noticeIdx of entry.noticeIndex) {
+          const notice = String(content[noticeIdx]?.text ?? '')
+          if (notice.includes('no longer apply')) {
+            content[noticeIdx] = { type: 'text', text: `The following replaces the earlier instructions from ${VIRTUAL_WORLDBOOK_SECTION}.` }
+          }
+        }
+      }
+      if (existing && Number.isInteger(existing.contentIndex)) {
+        if (String(content[existing.contentIndex]?.text ?? '') === '') {
+          content[existing.contentIndex] = { type: 'text', text: body }
+          rewriteRetiredNotice(existing)
+          nextData = { ...data, message: { ...message, content } }
+        }
+      } else if (existing) {
+        rewriteRetiredNotice(existing)
+        const idx = content.length
+        content.push({ type: 'text', text: body })
+        sections[existingIndex] = {
+          ...existing,
+          order: targetOrder,
+          state: 'active',
+          contentIndex: idx,
+        }
+        nextData = { ...data, message: { ...message, content, source: { ...source, sections } } }
+      } else {
+        let noticeIndex
+        if (!source?.reset && prior.hasCommitted) {
+          noticeIndex = [content.length]
+          content.push({ type: 'text', text: `The following replaces the earlier instructions from ${VIRTUAL_WORLDBOOK_SECTION}.` })
+        }
+        const idx = content.length
+        content.push({ type: 'text', text: body })
+        sections.push({
+          name: VIRTUAL_WORLDBOOK_SECTION,
+          order: targetOrder,
+          state: 'active',
+          contentIndex: idx,
+          ...(noticeIndex ? { noticeIndex } : {}),
+        })
+        nextData = { ...data, message: { ...message, content, source: { ...source, sections } } }
+      }
+    }
+    return originalAppend.call(this, type, nextData, ...rest)
+  }
+  Object.defineProperty(session, 'append', { value: wrappedAppend, writable: true, configurable: true, enumerable: false })
+  deferredWorldbookRestores.set(session, restore)
+}
+
 const RETIRED_PREFERENCE_TOOLS = new Set(['tavern_user_profile_read', 'tavern_user_profile_save', 'tavern_user_profile_save_draft', 'tavern_user_profile_confirm'])
 
 function isRetiredPreferenceCall(block) {
@@ -88,6 +404,44 @@ const CARD_PERSONA_SCOPE = '起始任务和 Skill 规定任务步骤、交付物
 export const CARD_REFERENCE_WORLDBOOK_LIMIT = 8000
 export const CARD_REFERENCE_SECTION_LIMIT = 8000
 export const TOOL_PROTOCOL_DIRECTIVE = Symbol.for('dsh-tavern.tool-protocol-directive')
+
+function projectToolsForAgentAdapter(tools, provider, { includeThink = false } = {}) {
+  if (str(provider).trim().toLowerCase() !== 'antigravity' || !Array.isArray(tools)) return tools
+  let changed = false
+  const next = tools.map(tool => {
+    if (!tool || tool.name !== STORY_SUBMIT_TOOL_NAME) return tool
+    const spec = buildStorySubmitWireSchema({ includeThink, thinkField: 'analysis' })
+    changed = true
+    return {
+      ...tool,
+      parameters: {
+        ...(tool.parameters && typeof tool.parameters === 'object' ? tool.parameters : {}),
+        type: 'object',
+        properties: spec.properties,
+        required: spec.required
+      }
+    }
+  })
+  return changed ? next : tools
+}
+
+function hostHandoffToolsFor(tools, storyOutputToolCall) {
+  if (!Array.isArray(tools) || tools.length === 0) return []
+  const names = new Set(tools.map(tool => str(tool?.name)).filter(Boolean))
+  const out = []
+  if (storyOutputToolCall === true && names.has(STORY_SUBMIT_TOOL_NAME)) out.push(STORY_SUBMIT_TOOL_NAME)
+  if (names.has(STORY_GENERATE_TOOL_NAME)) out.push(STORY_GENERATE_TOOL_NAME)
+  return out
+}
+
+function hostStepToolsFor(tools, { includeStoryContext = false } = {}) {
+  if (!Array.isArray(tools) || tools.length === 0) return []
+  const names = new Set(tools.map(tool => str(tool?.name)).filter(Boolean))
+  const out = []
+  if (includeStoryContext === true && names.has(STORY_CONTEXT_TOOL_NAME)) out.push(STORY_CONTEXT_TOOL_NAME)
+  if (names.has(READ_ATTACHMENT_TOOL)) out.push(READ_ATTACHMENT_TOOL)
+  return out
+}
 
 export function toolProtocolDirectiveOf(request) {
   return request && typeof request === 'object' ? request[TOOL_PROTOCOL_DIRECTIVE] || null : null
@@ -316,6 +670,9 @@ function labelPresetFront(messages, texts) {
   if (!Array.isArray(messages) || !texts?.length) return messages
   const index = messages.findIndex(message => message?.role === 'system' && isSystemPromptSource(message.source))
   const message = messages[index]
+  if (Array.isArray(message?.source?.sections) && message.source.sections.some(section => section?.name === 'tavern:runtime-preset-front')) {
+    return messages
+  }
   const body = (message?.content || []).map(block => block?.type === 'text' ? block.text : '').join('')
   if (index < 0 || !texts.every(text => body.includes(text))) return messages
   const copy = messages.slice()
@@ -329,8 +686,10 @@ function presetFrontSections(snapshot) {
   // "{{压缩相邻消息::...}}" from ecosystem preset tools) intentionally stay literal. DSH's strict
   // system-prompt variable scanner would reject any residual {{...}} as a malformed variable, so the
   // section must be non-interpolating to keep those macros verbatim instead of failing the turn.
-  return entries.filter(entry => str(entry?.content).trim() !== '')
-    .map(entry => ({ name: 'tavern:runtime-preset-front', text: str(entry.content) }))
+  // DSH 0.2.3 rejects duplicate assembled section names (`assertDistinctSections`), so combine multiple
+  // active front entries into one named section.
+  const texts = entries.map(entry => str(entry?.content)).filter(text => text.trim() !== '')
+  return texts.length > 0 ? [{ name: 'tavern:runtime-preset-front', text: texts.join('\n\n') }] : []
 }
 
 export function createNativePlayOrchestrationStrategy(options) {
@@ -346,9 +705,9 @@ export function createNativePlayOrchestrationStrategy(options) {
   const enteredSeriesPrompts = new Map()
   // Front texts of the step being prepared, only to label the request evidence.
   const frontTexts = new Map()
-  // Per-session dice seed: drawn on a turn's first step, so every step of one turn rolls
-  // the same and a new turn or regeneration rolls again.
-  const presetSeeds = new Map()
+  // System assembly normally precedes pre-step. Cache the front AND its local
+  // writes, so the following phases use the same projection without replay.
+  const presetFronts = new Map()
   // 单轮内跨 step 的权威 Chat 投影前缀缓存：
   // step 1 完成时 completeRequest 会清理 stagedRequests，但同一轮 step > 1 工具循环必须逐字节复用 step 1 的前缀，
   // 确保 Prompt Cache 命中与 Anthropic 当轮思考签名不被破坏；仅在轮次结束/报错（clearRequestState）或新轮首步覆盖时释放。
@@ -366,12 +725,27 @@ export function createNativePlayOrchestrationStrategy(options) {
     if (!key || typeof systemText !== 'string' || !systemText) return []
     return buildSystemSectionSpans(systemText, assembledSystemSections.get(key))
   }
-  function presetSeed(sessionId, turn, step) {
-    const current = presetSeeds.get(sessionId)
-    if (step > 1 && current && current.turn === turn) return current.seed
-    const seed = randomBytes(16).toString('hex')
-    presetSeeds.set(sessionId, { turn, seed })
-    return seed
+  function resolveFront(sessionId, raw, chat, context) {
+    if (!raw) return null
+    const card = context.card
+    const key = createHash('sha256').update(JSON.stringify([
+      chat?.id, chat?.timeline?.branchId, raw.front?.entries ?? (raw.middle || raw.back ? [] : raw.text),
+      context.charName, context.persona, context.macroState, card?.description, card?.personality,
+      card?.scenario, card?.mes_example, card?.system_prompt, card?.post_history_instructions
+    ])).digest('hex')
+    const previous = presetFronts.get(sessionId)
+    if (previous?.key === key) return previous.result
+    const { snapshot, macroState, diagnostics } = resolveRuntimePresetMacros(raw, { ...context, phases: ['front'] })
+    const result = { snapshot: { front: snapshot.front }, macroState, diagnostics }
+    presetFronts.set(sessionId, { key, result })
+    if (presetFronts.size > 128) presetFronts.delete(presetFronts.keys().next().value)
+    return result
+  }
+
+  async function assembleFront(input) {
+    const raw = await options.resolvePreset?.(input.chat)
+    const context = presetMacroContext(input.chat)
+    return presetFrontSections(resolveFront(input.sessionId, raw, input.chat, context)?.snapshot)
   }
 
   async function prepareStep(input) {
@@ -390,19 +764,16 @@ export function createNativePlayOrchestrationStrategy(options) {
       session: payload.agent?.session, disabledWritingSkills: input.chat?.disabledWritingSkills
     })
     const rawUserText = userTextOf(payload.messages)
-    const rawSnapshot = play ? await options.resolvePreset(input.chat) : null
-    // Render the three phases together; the persisted preset and prior messages stay authoritative.
-    const randomSeed = rawSnapshot ? presetSeed(sessionId, Math.max(0, Number(payload.turn) || 0), Math.max(1, Number(payload.step) || 1)) : undefined
-    const snapshot = resolveRuntimePresetMacros(rawSnapshot, {
-      charName: input.chat?.cardName,
-      macroState: input.chat?.macroState,
-      lastUserMessage: lastUserMessageOf(input.chat, rawUserText),
-      randomSeed
-    }).snapshot
-    const resolveAuthoritativeChat = async () => {
+    const turn = Math.max(0, Number(payload.turn) || 0)
+    const branchId = input.chat?.timeline?.branchId
+    const previousTurn = frozenTurnContexts.get(sessionId)
+    const sameTurn = play && !firstStep && previousTurn?.turn === turn && previousTurn.branchId === branchId && previousTurn.chat?.id === input.chat?.id
+    let historyStartIndex = 0
+    const loadHistory = async () => {
       const current = input.chat
       if (!current || !Array.isArray(current.messages)) return current
       const boundary = resolveHistoryCompactionBoundary({ chat: current, session: payload.agent?.session })
+      historyStartIndex = boundary.startIndex
       const needsFullAnchorScan = boundary.cutIndex < 0 && Boolean(boundary.summaryMessage)
       const startIndex = needsFullAnchorScan
         ? 0
@@ -412,25 +783,48 @@ export function createNativePlayOrchestrationStrategy(options) {
       }
       try {
         const loaded = await options.readRequestHistoryChat(sessionId, current, payload.agent?.session, startIndex)
+        if (loaded && needsFullAnchorScan) historyStartIndex = resolveHistoryCompactionBoundary({ chat: loaded, session: payload.agent?.session }).startIndex
         return loaded || current
       } catch {
         return current
       }
     }
+    const authoritativeChat = !play ? input.chat : sameTurn ? previousTurn.chat : await loadHistory()
+    let snapshot = sameTurn ? previousTurn.snapshot : null
+    let turnMacros = sameTurn ? previousTurn.turnMacros : null
+    if (play && !sameTurn) {
+      const raw = await options.resolvePreset(input.chat)
+      const regenerate = payload.messages?.some(message => inputKind(message) === 'regenerate') || input.chat?.regenInProgress === true
+      const messageContext = deriveMessageContext({ messages: authoritativeChat?.messages, historyStartIndex,
+        regenerationTarget: regenerate ? input.chat?.regenRecovery?.targetMessageUid : undefined,
+        currentInput: { text: rawUserText, requestId: input.requestId, regenerate } })
+      turnMacros = { messageContext, now: Date.now(), lastGenerationType: regenerate ? 'regenerate' : 'normal',
+        ...await options.resolveMacroModel?.(raw, input) }
+      if (raw) {
+        const context = presetMacroContext(input.chat)
+        snapshot = resolveRuntimePresetMacros(raw, {
+          ...context, ...turnMacros, resolvedFront: resolveFront(sessionId, raw, input.chat, context),
+          randomSeed: randomBytes(16).toString('hex')
+        }).snapshot
+      }
+    }
     const prepareTurn = () => options.prepareTurn({ sessionId, turn: payload.turn, requestId: input.requestId,
-      userText: rawUserText, userContent: userContentOf(payload.messages), runtimePresetSnapshot: snapshot, signal: payload.signal })
+      userText: rawUserText, userContent: userContentOf(payload.messages), runtimePresetSnapshot: snapshot, turnMacros, signal: payload.signal })
     if (pureWriter) {
       enteredSeriesPrompts.delete(sessionId)
       if (firstStep && typeof options.synchronizeTail === 'function') {
         await options.synchronizeTail({ sessionId, chat: input.chat, payload })
       }
       if (typeof options.ensureSessionPrefix === 'function') await options.ensureSessionPrefix(input)
-      const [prepared, authoritativeChat] = await Promise.all([prepareTurn(), resolveAuthoritativeChat()])
+      const prepared = await prepareTurn()
       if (prepared?.duplicate) throw new Error('该消息已由酒馆处理，请勿重复发送')
       const frame = prepared.frame
       agentMessages = replaceTurnInput(agentMessages, frameUserInput(frame).projectedText)
-      const baseFixed = pureWritingFixedSections(sessionStablePrefixSections(payload.agent.session, '', authoritativeChat), frame)
-      const appendText = str(options.systemAppend?.()).trim()
+      const foregroundPolicy = typeof options.mvuForegroundPolicyFor === 'function'
+        ? await options.mvuForegroundPolicyFor(authoritativeChat, sessionId).catch(() => null)
+        : null
+      const baseFixed = pureWritingFixedSections(sessionStablePrefixSections(payload.agent.session, '', authoritativeChat, foregroundPolicy), frame)
+      const appendText = str(options.systemAppend?.(payload.agent?.session?.id || sessionId)).trim()
       const hasAppend = baseFixed.some(section => section.name === 'tavern:system-append')
       const fixed = [
         ...(appendText && !hasAppend ? [{ name: 'tavern:system-append', text: promptSection('system_append', appendText) }] : []),
@@ -445,7 +839,7 @@ export function createNativePlayOrchestrationStrategy(options) {
       recordSystemSections(sessionId, writingSections)
       const system = writingSections.map(section => section.text).filter(Boolean).join('\n\n')
       const cleanHistoryToolTraces = typeof options.cleanHistoryToolTraces === 'function' ? (await options.cleanHistoryToolTraces()) === true : false
-      const storyOutputToolCall = typeof options.storyOutputToolCall === 'function' ? (await options.storyOutputToolCall()) === true : false
+      const storyOutputToolCall = typeof options.storyOutputToolCall === 'function' ? (await options.storyOutputToolCall(authoritativeChat)) === true : false
       const storyToolThinking = typeof options.storyToolThinking === 'function' ? (await options.storyToolThinking()) === true : false
       stagedRequests.set(sessionId, { pureWriter, frame, system, writingSections, chat: authoritativeChat, session: payload.agent.session, rawUserText, turn: Math.max(0, Number(payload.turn) || 0), cleanHistoryToolTraces, storyOutputToolCall, storyToolThinking })
       return { kind: 'enter', messages: agentMessages, startsRequestSeries: true }
@@ -459,12 +853,28 @@ export function createNativePlayOrchestrationStrategy(options) {
       // A replayed transcript calls a tool. Strict providers reject a call whose
       // declaration is missing, so replay only when this turn offers submit_story;
       // the per-game tool switch can still remove it after the global settings say on.
-      const historyWanted = typeof options.historyToolCall === 'function' ? (await options.historyToolCall()) === true : false
-      const pluginGeneration = (await options.bodyGeneration?.(sessionId))?.mode?.startsWith('plugin-')
-      const outputWanted = !pluginGeneration && typeof options.storyOutputToolCall === 'function' ? (await options.storyOutputToolCall()) === true : false
-      const thinkWanted = typeof options.storyToolThinking === 'function' ? (await options.storyToolThinking()) === true : false
-      const cleanHistoryToolTraces = typeof options.cleanHistoryToolTraces === 'function' ? (await options.cleanHistoryToolTraces()) === true : false
-      const visibleList = typeof options.visibleTools === 'function' ? await options.visibleTools(sessionId) : null
+      const [
+        historyWantedRaw,
+        bodyGenResult,
+        outputWantedRaw,
+        thinkWantedRaw,
+        cleanHistoryToolTracesRaw,
+        visibleList,
+        historyLayoutRaw
+      ] = await Promise.all([
+        typeof options.historyToolCall === 'function' ? options.historyToolCall() : false,
+        options.bodyGeneration?.(sessionId),
+        typeof options.storyOutputToolCall === 'function' ? options.storyOutputToolCall(input.chat) : false,
+        typeof options.storyToolThinking === 'function' ? options.storyToolThinking() : false,
+        typeof options.cleanHistoryToolTraces === 'function' ? options.cleanHistoryToolTraces() : false,
+        typeof options.visibleTools === 'function' ? options.visibleTools(sessionId) : null,
+        typeof options.historyLayout === 'function' ? options.historyLayout() : 'story'
+      ])
+      const historyWanted = historyWantedRaw === true
+      const pluginGeneration = bodyGenResult?.mode?.startsWith('plugin-')
+      const outputWanted = !pluginGeneration && outputWantedRaw === true
+      const thinkWanted = thinkWantedRaw === true
+      const cleanHistoryToolTraces = cleanHistoryToolTracesRaw === true
       const submitVisible = visibleList === null || visibleList.includes(STORY_SUBMIT_TOOL_NAME)
       const contextToolVisible = visibleList === null || visibleList.includes(STORY_CONTEXT_TOOL_NAME)
       const callableToolNames = Array.isArray(visibleList)
@@ -483,18 +893,19 @@ export function createNativePlayOrchestrationStrategy(options) {
         cleanHistoryToolTraces,
         contextToolVisible,
         callableToolNames,
-        historyLayout: typeof options.historyLayout === 'function' ? String(await options.historyLayout() || 'story') : 'story'
+        historyLayout: String(historyLayoutRaw || 'story')
       })
     }
     if (firstStep) {
-      const authoritativeChat = play ? await resolveAuthoritativeChat() : input.chat
       const prepared = await prepareTurn()
       if (prepared && prepared.duplicate) throw new Error('该消息已由酒馆处理，请勿重复发送')
       if (play) {
         const source = prepared.frame.source
         const worldbookPrefix = source?.regenerationMaterials?.worldbookPrefix
         if (worldbookSection && !input.chat?.regenInProgress && source?.worldBook?.virtualWorldbook && typeof worldbookPrefix === 'string') {
-          worldbookSection.text = virtualWorldbookPromptText(worldbookPrefix)
+          const resolved = virtualWorldbookPromptText(worldbookPrefix)
+          worldbookSection.text = resolved
+          installDeferredWorldbookAppend(payload.agent?.session, payload.signal, worldbookSection, resolved)
         }
         const hasPresetBack = Array.isArray(snapshot?.back?.entries) && snapshot.back.entries.some(entry => str(entry?.content).trim() !== '')
         agentMessages = replaceTurnInput(agentMessages, frameUserInput(prepared.frame).projectedText, { fallback: !hasPresetBack })
@@ -505,7 +916,7 @@ export function createNativePlayOrchestrationStrategy(options) {
         if (!keepOffSurface) agentMessages = adapted.messages
         options.recordFrame(sessionId, prepared.frame, adapted.receipt)
         frozenTurnContexts.set(sessionId, {
-          turn: Math.max(0, Number(payload.turn) || 0),
+          turn, branchId, snapshot, turnMacros,
           chat: authoritativeChat,
           session: payload.agent?.session,
           frame: prepared.frame,
@@ -517,6 +928,12 @@ export function createNativePlayOrchestrationStrategy(options) {
       } else if (str(prepared.text).trim() !== '') {
         agentMessages = agentMessages.concat([snapshotMessage(prepared.text)])
       }
+    } else if (play && !sameTurn) {
+      const keepOffSurface = options.keepTransientFramesOffSurface === true && Array.isArray(authoritativeChat?.messages)
+      frozenTurnContexts.set(sessionId, {
+        turn, branchId, snapshot, turnMacros, chat: authoritativeChat, session: payload.agent?.session,
+        frame: null, rawUserText, keepOffSurface, stagedTurnContext: [], projectedTurn: null
+      })
     }
     if (!play) return { kind: 'enter', messages: agentMessages }
     // Models that update the system prompt in history would otherwise append the
@@ -546,34 +963,44 @@ export function createNativePlayOrchestrationStrategy(options) {
       : null
     const rawMessages = chatHistory !== null && split
       ? [...chatHistory, split.currentInput]
-      : projectPriorWritingReferences(projectLegacyOpeningSources(projectRegenerationRequestMessages(projectRetiredPreferenceHistory(request.messages))))
+      : sanitizeFallbackPlayMessages(
+          projectPriorWritingReferences(projectLegacyOpeningSources(projectRegenerationRequestMessages(projectRetiredPreferenceHistory(request.messages)))),
+          staged.chat
+        )
     const messages = staged.cleanHistoryToolTraces === true ? projectCleanHistoryToolTraces(rawMessages) : rawMessages
     const context = pureWritingContext(staged.system, projectWithoutStyleReference({ messages }).messages, staged.writingSections)
     if (!staged.preparation) {
       const { provider, model, reasoningEffort } = request
       const foregroundSelection = provider && model ? { provider, model, reasoningEffort } : undefined
+      // Use the native /<skill-name> gesture on the original player input even
+      // on hosts that omit the native Skill reminder from tool-free requests.
+      const skillInvocations = [...staged.rawUserText.matchAll(/(^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g)].map(match => match[2])
+      const nativeInvocations = split?.rawTurnContext.filter(message => message.role === 'user'
+        && message.source?.kind === 'skill-invocation' && message.source.form === 'instructions')
+        .map(message => message.source.name) ?? []
       staged.preparation = options.writingPreparation.prepare(staged.pureWriter, {
-        gameId: sessionId, frame, chat: staged.chat, signal: request.signal, context, foregroundSelection
-      }).then(material => {
+        gameId: sessionId, frame, chat: staged.chat, signal: request.signal, context,
+        skillInvocations: [...skillInvocations, ...nativeInvocations], foregroundSelection
+      }).then(({ material, skills }) => {
         request.signal?.throwIfAborted()
         const injection = pureWritingInjection(frame, [frame.source?.worldBook?.automaticContext, material].filter(Boolean).join('\n\n'))
         // The player input is already on the native surface. Append the
         // receipt before the reply so later requests and forks keep its place.
         if (injection) appendSessionEvent(staged.session, 'user/message', injection, { surfaceOp: 'append' })
-        return injection
+        return { injection, skillInjection: writingSkillInjection(frame.frameId, skills) }
       })
     }
     const preparation = staged.preparation
-    let injection
+    let handoff
     try {
-      injection = await preparation
+      handoff = await preparation
     } catch (error) {
       if (staged.preparation === preparation) staged.preparation = undefined
       throw error
     }
-    options.recordFrame(sessionId, frame, { appended: Boolean(injection), reason: PURE_WRITING_REQUEST, frameId: frame.frameId })
-    const allowSubmitStory = staged.pureWriter.keepSubmitStory !== false
-    let projected = projectPureWritingRequest(request, { context, injection, frame, allowSubmitStory })
+    options.recordFrame(sessionId, frame, { appended: Boolean(handoff.injection || handoff.skillInjection), reason: PURE_WRITING_REQUEST, frameId: frame.frameId })
+    const allowSubmitStory = staged.storyOutputToolCall === true || staged.pureWriter.keepSubmitStory === true
+    let projected = projectPureWritingRequest(request, { context, ...handoff, frame, allowSubmitStory })
     const replayMessages = projectLegacyDeepSeekReasoningReplay(projected.messages, projected)
     if (replayMessages !== projected.messages) projected = Object.assign({}, projected, { messages: replayMessages })
     const passbackMessages = projectDeepSeekThinkingPassback(projected.messages, projected)
@@ -600,9 +1027,15 @@ export function createNativePlayOrchestrationStrategy(options) {
           return buildStorySubmitWireSchema({ includeThink, thinkField })
         }
       })
+      const projectedTools = projectToolsForAgentAdapter(projected.tools, targetProvider, {
+        includeThink: staged.storyToolThinking === true
+      })
+      const handoffTools = hostHandoffToolsFor(projectedTools, true)
       projected = Object.assign({}, projected, {
+        ...(projectedTools !== projected.tools ? { tools: projectedTools } : {}),
         system: [projected.system, submitPrompt].filter(Boolean).join('\n\n'),
         ...(forceToolChoice ? { toolChoice: 'any' } : {}),
+        ...(handoffTools.length > 0 ? { hostHandoffTools: handoffTools } : {}),
         [TOOL_PROTOCOL_DIRECTIVE]: directive
       })
     }
@@ -617,7 +1050,9 @@ export function createNativePlayOrchestrationStrategy(options) {
     // Empty surface tombstones preserve append-only history, but are not messages
     // for the provider. Remove them before choosing a regeneration target.
     const sourceMessages = optionsValue.messages || []
-    const priorMessages = projectRetiredPreferenceHistory(sourceMessages)
+    const priorMessages = projectRetiredPreferenceHistory(staged?.scope === 'foreground'
+      ? prependIndexedSystemAppend(projectCurrentIndexedSystemSections(sourceMessages))
+      : sourceMessages)
     const visibleMessages = priorMessages.filter(hasProviderContent)
     if (staged === undefined) {
       // Card workbench turns are not staged, but they may still carry the empty
@@ -641,7 +1076,9 @@ export function createNativePlayOrchestrationStrategy(options) {
           stagedTurnContext: turnContext.stagedTurnContext || []
         })
       : null
-    const regeneratedMessages = chatProjected !== null ? chatProjected : projectRegenerationRequestMessages(baseVisible)
+    const regeneratedMessages = chatProjected !== null
+      ? chatProjected
+      : sanitizeFallbackPlayMessages(projectRegenerationRequestMessages(baseVisible), turnContext?.chat)
     const currentMessages = staged.scope === 'foreground' ? projectPriorWritingReferences(regeneratedMessages) : regeneratedMessages
     const nativeMessages = currentMessages.some(isNativeStablePrefix) ? currentMessages.filter(message => !isNativeStablePrefix(message)) : currentMessages
     const nativeRequest = nativeMessages === optionsValue.messages
@@ -660,7 +1097,7 @@ export function createNativePlayOrchestrationStrategy(options) {
       ? staged.snapshot
       : (staged.snapshot ? { ...staged.snapshot, front: null } : null)
     let request = projectRuntimePresetRequest(baseRequest, projectionSnapshot, {
-      systemAppend: options.systemAppend?.(),
+      systemAppend: options.systemAppend?.(sessionId),
       scope: staged.scope,
       turn: staged.turn,
       step: staged.step
@@ -677,7 +1114,11 @@ export function createNativePlayOrchestrationStrategy(options) {
     const contextDeclared = !Array.isArray(request.tools)
       ? staged.contextToolVisible !== false
       : request.tools.some(tool => tool?.name === STORY_CONTEXT_TOOL_NAME)
-    const useEnvelope = staged.historyToolCall === true && staged.historyLayout === 'envelope' && contextDeclared
+    // Antigravity (dsh-agy-link) flattens synthetic tool-call/tool-result history into plain text,
+    // so when `storyInputToolCall` is enabled on antigravity we skip synthetic history rewriting
+    // and deliver the context via a real `read_story_context` MCP step tool instead.
+    const useAgyContextTool = targetProvider === 'antigravity' && staged.historyToolCall === true && contextDeclared
+    const useEnvelope = !useAgyContextTool && staged.historyToolCall === true && staged.historyLayout === 'envelope' && contextDeclared
 
     if (useEnvelope) {
       const labelledFirst = labelPresetFront(request.messages, frontTexts.get(sessionId))
@@ -704,7 +1145,7 @@ export function createNativePlayOrchestrationStrategy(options) {
         messages: enveloped.messages
       })
     } else {
-      if (staged.historyToolCall === true) {
+      if (staged.historyToolCall === true && !useAgyContextTool) {
         const source = request.messages
         let inputIndex = -1
         for (let index = source.length - 1; index >= 0; index--) {
@@ -754,10 +1195,36 @@ export function createNativePlayOrchestrationStrategy(options) {
           return buildStorySubmitWireSchema({ includeThink, thinkField })
         }
       })
+      const projectedTools = staged.storyOutputToolCall === true
+        ? projectToolsForAgentAdapter(request.tools, targetProvider, { includeThink: staged.storyToolThinking === true })
+        : request.tools
+      const handoffTools = hostHandoffToolsFor(projectedTools, staged.storyOutputToolCall === true)
+      const stepTools = hostStepToolsFor(projectedTools, { includeStoryContext: useAgyContextTool })
+      const agyFileAttachmentTool = targetProvider === 'antigravity' && stepTools.includes(READ_ATTACHMENT_TOOL)
+        ? READ_ATTACHMENT_TOOL
+        : undefined
       request = Object.assign({}, request, {
+        ...(projectedTools !== request.tools ? { tools: projectedTools } : {}),
         ...(forceToolChoice ? { toolChoice: 'any' } : {}),
+        ...(handoffTools.length > 0 ? { hostHandoffTools: handoffTools } : {}),
+        ...(stepTools.length > 0 ? { hostStepTools: stepTools } : {}),
+        ...(agyFileAttachmentTool ? { agyFileAttachmentTool } : {}),
+        ...(useAgyContextTool ? { agyStoryContextTool: true } : {}),
         [TOOL_PROTOCOL_DIRECTIVE]: directive
       })
+    } else {
+      const handoffTools = hostHandoffToolsFor(request.tools, false)
+      const stepTools = hostStepToolsFor(request.tools)
+      const agyFileAttachmentTool = targetProvider === 'antigravity' && stepTools.includes(READ_ATTACHMENT_TOOL)
+        ? READ_ATTACHMENT_TOOL
+        : undefined
+      if (handoffTools.length > 0 || stepTools.length > 0) {
+        request = Object.assign({}, request, {
+          ...(handoffTools.length > 0 ? { hostHandoffTools: handoffTools } : {}),
+          ...(stepTools.length > 0 ? { hostStepTools: stepTools } : {}),
+          ...(agyFileAttachmentTool ? { agyFileAttachmentTool } : {})
+        })
+      }
     }
     if (request === optionsValue) return null
     return markRequestHandled(request, PROJECTED)
@@ -773,19 +1240,26 @@ export function createNativePlayOrchestrationStrategy(options) {
   function clearRequestState(sessionId) {
     stagedRequests.delete(str(sessionId))
     frozenTurnContexts.delete(str(sessionId))
+    presetFronts.delete(str(sessionId))
     frontTexts.delete(str(sessionId))
     assembledSystemSections.delete(str(sessionId))
   }
 
   async function assembleSystemPrompt(assembly, input) {
-    if (input.pureWriter) return markTavernSectionsLiteral({
-      ...assembly,
-      sections: pureWritingFixedSections(input.fixedSystemSections || []),
-      contexts: [],
-      tools: pureWritingTools(input.toolDefinitions ?? assembly.tools, { allowSubmitStory: input.pureWriter.keepSubmitStory !== false })
-    })
+    if (input.pureWriter) {
+      const storyOutputToolCall = typeof options.storyOutputToolCall === 'function' ? (await options.storyOutputToolCall(input.chat)) === true : false
+      const allowSubmitStory = storyOutputToolCall || input.pureWriter.keepSubmitStory === true
+      const front = await assembleFront(input)
+      frontTexts.set(input.sessionId, front.map(section => section.text))
+      return markTavernSectionsLiteral({
+        ...assembly,
+        sections: [...front, ...pureWritingFixedSections(input.fixedSystemSections || [])],
+        contexts: [],
+        tools: pureWritingTools(input.toolDefinitions ?? assembly.tools, { allowSubmitStory })
+      })
+    }
     const mode = await options.modeFor(input.sessionId)
-    const visible = new Set(await options.visibleTools(input.sessionId))
+    const visible = new Set(await options.visibleTools(input.sessionId, input.chat))
     const playMode = isPlayMode(mode)
     // Play rules arrive in the foreground frame. Still replace the inherited
     // sections explicitly so removing play-mode cannot restore DSH's persona.
@@ -805,7 +1279,10 @@ export function createNativePlayOrchestrationStrategy(options) {
         if (reference.length) {
           const note = typeof options.cardReferencePrompt === 'function' ? options.cardReferencePrompt().trim() : ''
           if (note) sections.push({ name: 'tavern:card-reference', text: note })
-          sections.push(...reference.map(cardReferenceSection))
+          sections.push(...reference.map(section => {
+            const mapped = cardReferenceSection(section)
+            return { ...mapped, order: CARD_REFERENCE_ORDERS[mapped.name] ?? 118 }
+          }))
         }
       }
       if (inherit?.workspace !== false) {
@@ -814,8 +1291,7 @@ export function createNativePlayOrchestrationStrategy(options) {
       }
     }
     if (playMode) {
-      const raw = await options.resolvePreset(input.chat)
-      const front = presetFrontSections(resolveRuntimePresetMacros(raw, { charName: input.chat?.cardName, macroState: input.chat?.macroState, phases: ['front'] }).snapshot)
+      const front = await assembleFront(input)
       sections.unshift(...front)
       frontTexts.set(input.sessionId, front.map(section => section.text))
     }
@@ -858,7 +1334,7 @@ export function createNativePlayOrchestrationStrategy(options) {
     if (playMode) {
       const toolNames = new Set(finalTools.map(schema => schema.name))
       const callableCount = [...toolNames].filter(name => name !== STORY_CONTEXT_TOOL_NAME).length
-      const outputToolCall = typeof options.storyOutputToolCall === 'function' ? (await options.storyOutputToolCall()) === true : false
+      const outputToolCall = typeof options.storyOutputToolCall === 'function' ? (await options.storyOutputToolCall(input.chat)) === true : false
       const toolThinking = typeof options.storyToolThinking === 'function' ? (await options.storyToolThinking()) === true : false
       const pluginGeneration = visible.has(STORY_GENERATE_TOOL_NAME)
       if (pluginGeneration) {
@@ -875,6 +1351,17 @@ export function createNativePlayOrchestrationStrategy(options) {
         }
       } else if (knownTools && toolNames.size === 0) {
         sections.push({ name: 'tavern:no-foreground-tools', text: NO_FOREGROUND_TOOLS_PROMPT })
+      }
+      if (toolNames.has(READ_ATTACHMENT_TOOL)) {
+        sections.push({
+          name: 'tavern:attachment-access',
+          text: [
+            '<attachment_access>',
+            `本会话已上传文件附件。涉及附件内容时请使用 \`${READ_ATTACHMENT_TOOL}\` 工具：优先用 \`action="search"\` 配合 \`query\` 检索关键词定位，再按命中的 \`offset\` 用 \`action="read"\` 分页读取片段。`,
+            '不要使用内置 `read_file` 或 `bash` 读取附件，也不要跳过查阅直接臆测原文内容。',
+            '</attachment_access>'
+          ].join('\n')
+        })
       }
     }
     if (playMode) {

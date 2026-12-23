@@ -5,24 +5,12 @@ import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 
 import { createInitializationNative } from './fixtures/conversation-initialization-native.mjs'
-import { createUserPreferenceProfile } from '../tavern-plugin/lib/domain/user-preference-profile.js'
 import { createPlayCardSnapshots } from '../tavern-plugin/lib/domain/play-card-snapshots.js'
 import { createNativePlayOrchestrationStrategy, projectRetiredPreferenceHistory } from '../tavern-plugin/lib/domain/foreground-orchestration-strategies.js'
 import { registerTurnLifecycleHooks } from '../tavern-plugin/lib/hooks/turn-lifecycle.js'
 import { readSessionStablePrefix, ensureSessionStablePrefix, sessionStablePrefixSections, withoutLongTermPreference } from '../tavern-plugin/lib/domain/session-stable-prefix.js'
 import { ensureSessionVariableDirectory } from '../tavern-plugin/lib/domain/session-variable-directory.js'
 import { resourceWorkspaceContext } from '../tavern-plugin/lib/domain/workspace-resources.js'
-
-async function profiles() {
-  let value
-  const profile = createUserPreferenceProfile({ store: {
-    readJson: async () => structuredClone(value),
-    updateJson: async (_path, update) => { value = await update(structuredClone(value)); return structuredClone(value) }
-  } })
-  await profile.save({ content: '固定偏好：偏爱细腻的人物描写。' })
-  await profile.setDefaultEnabled(true, 'default')
-  return profile
-}
 
 test('归档的 Skill 和工具交换从模型历史中排除，普通内容仍保留', () => {
   const history = [
@@ -43,9 +31,8 @@ test('归档的 Skill 和工具交换从模型历史中排除，普通内容仍�
   assert.match(JSON.stringify(history), /旧偏好正文/)
 })
 
-test('真实卡片 Agent 请求沿用性格和建卡 Skill，忽略已保存的偏好', { skip: !process.env.DSH_BOOT_MODULE }, async t => {
-  const profile = await profiles()
-  const h = await createInitializationNative(process.env.DSH_BOOT_MODULE, { userPreferenceProfile: profile, assembleStablePrefix: false })
+test('真实卡片 Agent 请求沿用性格和建卡 Skill', { skip: !process.env.DSH_BOOT_MODULE }, async t => {
+  const h = await createInitializationNative(process.env.DSH_BOOT_MODULE, { assembleStablePrefix: false })
   t.after(() => h.dispose())
   const errors = []
   h.ctx.on('agent/error', ({ error }) => errors.push(error?.stack || String(error)))
@@ -53,14 +40,14 @@ test('真实卡片 Agent 请求沿用性格和建卡 Skill，忽略已保存的�
   const { SkillRegistry } = await import(new URL('../../dsh-skill/lib/index.js', bootUrl))
   const toolSkill = await import(new URL('../../dsh-tool-skill/lib/index.js', bootUrl))
   await h.ctx.plugin(SkillRegistry).await()
-  h.ctx.provide('workingDirectory', { ensure: async () => process.cwd() })
+  h.ctx.provide('workingDirectory', { ensure: async () => process.cwd(), environment: () => undefined, host: () => undefined })
   const content = await readFile(new URL('../presets/tavern/skills/create-card/SKILL.md', import.meta.url), 'utf8')
   h.ctx.skills.register({ name: 'create-card', description: '新建人物卡', content, source: 'runtime' })
   await h.ctx.plugin(toolSkill).await()
   let chat = await h.open().start({ ...h.input, mode: 'card', cardPath: '' })
   let append = '附加指令第一版'
   const persona = '叫自己阿刺，称呼用户为主编。回复使用英文。'
-  const snapshots = createPlayCardSnapshots({ userPreferenceProfile: profile, writeChat: async next => { chat = next; return next } })
+  const snapshots = createPlayCardSnapshots({ writeChat: async next => { chat = next; return next } })
   const source = await readFile(new URL('../tavern-plugin/lib/index.js', import.meta.url), 'utf8')
   const implementation = source.slice(source.indexOf('  async function ensureNativeSystemPrefix('), source.indexOf('  async function ensureNativeCardWorkspace('))
   const ensurePrefix = vm.runInNewContext(`(${implementation.trim()})`, {
@@ -84,13 +71,12 @@ test('真实卡片 Agent 请求沿用性格和建卡 Skill，忽略已保存的�
     append = value
     h.target.agent.followup({ id: crypto.randomUUID(), role: 'user', content: [{ type: 'text', text: input }], source: { kind: 'user' } })
     await h.target.agent.whenIdle()
-    await profile.save({ profileId: 'default', content: '不应自动替换的偏好' })
   }
   assert.deepEqual(errors, [])
   assert.equal(h.requests.length, 3)
   const skill = h.requests[0].messages.find(message => message.source?.kind === 'skill-invocation' && message.source.name === 'create-card')
   assert.ok(skill, '宿主展开了 /create-card')
-  assert.match(skill.content[0].text, /用当前工作台性格的口吻提问并撰写选项说明/)
+  assert.match(skill.content[0].text, /用该性格的口吻提问并撰写选项说明/)
   assert.match(skill.content[0].text, /桌宠按此格式生成按钮/)
   for (const [index, request] of h.requests.entries()) {
     assert.doesNotMatch(request.system, /固定偏好/)
@@ -99,8 +85,20 @@ test('真实卡片 Agent 请求沿用性格和建卡 Skill，忽略已保存的�
     assert.match(request.system, /If neither the user nor the workbench persona specifies a reply language/)
     assert.doesNotMatch(request.system, /不应自动替换|不可丢失的固定背景/)
     assert.ok(request.messages.filter(m => m.role !== 'system').every(m => !JSON.stringify(m.content).includes('固定偏好')))
-    if (index < 2) assert.ok(request.system.startsWith(index ? '<system_append>\n附加指令第二版\n</system_append>\n\n' : '<system_append>\n附加指令第一版\n</system_append>\n\n'))
-    else assert.doesNotMatch(request.system, /附加指令/)
+    const systemMessages = request.messages.filter(m => m.role === 'system')
+    if (systemMessages.length <= 1) {
+      if (index < 2) assert.ok(request.system.startsWith(index ? '<system_append>\n附加指令第二版\n</system_append>\n\n' : '<system_append>\n附加指令第一版\n</system_append>\n\n'))
+      else assert.doesNotMatch(request.system, /附加指令/)
+    } else {
+      const latestSystemText = systemMessages.at(-1).content.map(block => block.text || '').join('\n\n')
+      if (index === 1) {
+        assert.match(latestSystemText, /tavern:system-append/)
+        assert.ok(latestSystemText.includes('<system_append>\n附加指令第二版\n</system_append>'))
+      } else {
+        assert.match(latestSystemText, /tavern:system-append.*no longer apply/i)
+        assert.doesNotMatch(latestSystemText, /附加指令/)
+      }
+    }
   }
 })
 

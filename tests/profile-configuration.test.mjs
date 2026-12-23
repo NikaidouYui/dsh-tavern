@@ -96,7 +96,11 @@ for (const host of ['desktop', 'next', 'android', 'cli']) {
       // CLI ships no layout: only what Tavern managed before goes; user-installed layouts stay.
       const kept = selected ? [selected] : recorded ? ['@dsh-external/dsh-mobile-nav', 'dsh-pocket'] : ['dsh-pocket']
       if (selected) {
-        assert.equal(next.dependencies[selected], (source.dependencies[selected] ?? source.devDependencies[selected]))
+        const expectedSpec = source.dependencies[selected] ?? source.devDependencies[selected]
+        const resolvedSpec = typeof expectedSpec === 'string' && expectedSpec.startsWith('link:./tavern-plugin')
+          ? 'link:' + path.resolve('/app', expectedSpec.slice('link:'.length)).replaceAll(path.sep, '/')
+          : expectedSpec
+        assert.equal(next.dependencies[selected], resolvedSpec)
         assert.ok(next.dshTavern.managedBundles.includes(selected))
         assert.ok(next.dshTavern.managedDependencies.includes(selected))
       }
@@ -112,7 +116,7 @@ for (const host of ['desktop', 'next', 'android', 'cli']) {
       assert.deepEqual(fresh.dsh.profile.bundles.filter(name => names.includes(name)), selected ? [selected] : [])
       // Every bundle the repository links from tavern-plugin is installed with it (a bundle without its
       // dependency is skipped at startup, e.g. the asset library).
-      const linked = Object.entries(source.devDependencies).filter(([name, spec]) => spec.startsWith('link:./tavern-plugin') && source.dsh.profile.bundles.includes(name))
+      const linked = Object.entries(source.devDependencies).filter(([name, spec]) => spec.startsWith('link:./tavern-plugin') && fresh.dsh.profile.bundles.includes(name))
       assert.ok(linked.some(([name]) => name === 'dsh-asset-library'))
       for (const [name, spec] of linked) assert.equal(fresh.dependencies[name], 'link:' + path.resolve('/app', spec.slice('link:'.length)).replaceAll(path.sep, '/'), name)
       for (const manifest of [next, fresh]) {
@@ -142,6 +146,8 @@ test('侧栏版本和补丁跟随宿主，较早的 0.2.2 预发布版沿用旧�
     ['0.2.2-rc.2', '0.33.0'],
     ['0.2.2-rc.5', '0.33.0'],
     ['0.2.2', '0.33.0'],
+    ['0.3.0-rc.1', '0.35.1'],
+    ['0.3.0-rc.2', '0.35.1'],
   ]) {
     const manifest = mergeProfileManifest({ ...options, dshVersion })
     assert.equal(manifest.dependencies['dsh-better-sidebar'], sidebar, dshVersion)
@@ -180,4 +186,32 @@ test('首次迁移按 YAML 结构移除旧项目配置并保留用户覆盖', ()
     { id: 'user-extra', config: { enabled: true } },
     { insert: [{ id: 'user-insert', name: 'user-extra-plugin' }] },
   ])
+})
+
+test('酒馆 profile 升级时保留 dsh-agy-link（即使旧版 APK 曾误写入 managedBundles）', () => {
+  const sourceManifest = {
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-web-app', 'dsh-web-mobile', 'dsh-tavern-plugin'] } },
+    dependencies: { '@deepseek-ai/dsh-web-app': '0.2.1' },
+    devDependencies: { 'dsh-tavern-plugin': 'link:./tavern-plugin', 'dsh-web-mobile': 'link:./tavern-plugin/packages/dsh-web-mobile' },
+  }
+  const currentManifest = {
+    name: 'dsh-profile-tavern',
+    dependencies: {
+      'dsh-tavern-plugin': 'link:/old/tavern-plugin',
+      'dsh-agy-link': 'link:../../../../agy-link',
+    },
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-web-app', 'dsh-web-mobile', 'dsh-tavern-plugin', 'dsh-agy-link'] } },
+    dshTavern: { managedBundles: ['@deepseek-ai/dsh-web-app', 'dsh-web-mobile', 'dsh-tavern-plugin', 'dsh-agy-link'] },
+  }
+  const merged = mergeProfileManifest({
+    source: sourceManifest,
+    current: currentManifest,
+    pluginPath: '/tmp/src/tavern-plugin',
+    dataRoot: '/tmp/data',
+    host: 'cli',
+    mobileLayout: true,
+  })
+  assert.ok(merged.dsh.profile.bundles.includes('dsh-agy-link'), 'dsh.profile.bundles 保留 dsh-agy-link')
+  assert.equal(merged.dependencies['dsh-agy-link'], 'link:../../../../agy-link', 'dependencies 保留相对 link')
+  assert.ok(!merged.dshTavern.managedBundles.includes('dsh-agy-link'), 'managedBundles 不再包含 dsh-agy-link')
 })

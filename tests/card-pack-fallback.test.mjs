@@ -58,7 +58,7 @@ async function setup(t, channels = []) {
     assetPacks: createAssetPacks({ store: profileData, mediaStore: createMediaStore({ root: join(root, 'asset-packs') }) }),
     cardSummaries: createCardSummaryCache({ absolute: cardPath => fileResources.absolute(cardPath), read: async cardPath => projectCardSummary(await readCardWorkspace(cardPath)) }),
     worldBooks: { characterBookForCard: async () => undefined }, cardPlugins: createCardPlugins({ dataRoot: root, pluginsDir: join(root, 'plugins') }),
-    presetLibrary: {}, importPreset: () => assert.fail('no start defaults'), pluginApi: () => assert.fail('not a plugin format'), assetLibrary: () => service
+    presetLibrary: {}, importPreset: () => assert.fail('no start defaults'), pluginApi: () => ({ convertCard: () => assert.fail('not a plugin format') }), assetLibrary: () => service
   })
   const bindings = async cardPath => rawData((await readCardWorkspace(cardPath)).raw).extensions.dsh_tavern
   return { root, files, service, bindings, failWrites, castAssets, readCardWorkspace, fileResources, cardPreparation }
@@ -192,7 +192,7 @@ test('transfer bundles migrate a CHARX card using the native card archive; indiv
   assert.match(item.entry, /\.dshcard$/)
   const transfer = createTransferImport({ fileResources: target.fileResources, cardArchives: target.files.cardArchives,
     worldBooks: { catalog: async () => ({ standalone: [] }) }, presetLibrary: { catalog: async () => ({ presets: [] }) },
-    userPreferenceProfile: { read: async () => ({ profiles: [] }) }, regexManager: { read: async () => ({ global: [] }) },
+    regexManager: { read: async () => ({ global: [] }) },
     readTavernSettings: async () => ({}) })
   assert.equal((await transfer.preview(bundle.manifest, bundle.files)).canApply, true)
   const request = { manifest: bundle.manifest, files: bundle.files }

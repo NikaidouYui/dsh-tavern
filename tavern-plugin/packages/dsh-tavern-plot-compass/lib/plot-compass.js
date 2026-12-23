@@ -17,7 +17,9 @@ export const PLOT_COMPASS_PACES = Object.freeze(['foreshadow', 'natural', 'clima
 export const PLOT_COMPASS_STRENGTHS = Object.freeze(['soft', 'guided', 'strict'])
 export const PLOT_COMPASS_GOAL_HORIZON_LABELS = Object.freeze({ shortTerm: '短期', midTerm: '中期', longTerm: '长期' })
 export const PLOT_COMPASS_MAX_AUTO_UPDATE_INTERVAL = 100
-export const PLOT_COMPASS_MAX_GOAL_LENGTH = 300
+export const PLOT_COMPASS_RECOMMENDED_GOAL_LENGTH = 300
+export const PLOT_COMPASS_MAX_GOAL_LENGTH = 1000
+export const PLOT_COMPASS_MAX_GUIDANCE_LENGTH = Math.max(800, PLOT_COMPASS_MAX_GOAL_LENGTH + 400)
 export const PLOT_COMPASS_MIN_MAX_ROUTES = 1
 export const PLOT_COMPASS_DEFAULT_MAX_ROUTES = 4
 export const PLOT_COMPASS_MAX_MAX_ROUTES = 10
@@ -237,11 +239,28 @@ export function normalizeArchetypeList(values, options = {}) {
   return out
 }
 
+export function normalizePlotCompassGoalText(value, options = {}) {
+  const maxLength = Number.isFinite(Number(options.maxLength)) && Number(options.maxLength) > 0
+    ? Math.trunc(Number(options.maxLength))
+    : MAX_GOAL_TEXT_LENGTH
+  const cleaned = cleanText(value, { ...options, maxLength: 0 })
+  const truncated = cleaned.length > maxLength
+  const text = truncated ? cleaned.slice(0, maxLength).trim() : cleaned
+  return {
+    text,
+    truncated,
+    originalLength: cleaned.length,
+    savedLength: text.length,
+    maxLength,
+    recommendedLength: PLOT_COMPASS_RECOMMENDED_GOAL_LENGTH
+  }
+}
+
 export function normalizePlotCompassGoal(raw, options = {}) {
   const src = typeof raw === 'string' ? { text: raw, enabled: Boolean(raw.trim()) } : object(raw)
   if (!src) return { enabled: false, horizon: 'shortTerm', text: '' }
   const horizon = PLOT_COMPASS_HORIZONS.includes(src.horizon) ? src.horizon : 'shortTerm'
-  const text = cleanText(src.text, { ...options, maxLength: MAX_GOAL_TEXT_LENGTH })
+  const { text } = normalizePlotCompassGoalText(src.text, options)
   return { enabled: text ? (typeof src.enabled === 'boolean' ? src.enabled : true) : false, horizon, text }
 }
 
@@ -542,11 +561,18 @@ export function buildPlotCompassChatSubmitTool(maxRoutes = PLOT_COMPASS_DEFAULT_
 export const PLOT_COMPASS_CHAT_SUBMIT_TOOL = buildPlotCompassChatSubmitTool(PLOT_COMPASS_DEFAULT_MAX_ROUTES)
 
 export function parsePlotCompassSubmission(rawArgs, { scope = 'all', card, chat, playerName, maxRoutes = PLOT_COMPASS_DEFAULT_MAX_ROUTES } = {}) {
-  const payload = parseJsonLenient(rawArgs)
+  const isEmptyInput = rawArgs === undefined || rawArgs === null || (typeof rawArgs === 'string' && !rawArgs.trim())
+  const parsedValue = isEmptyInput ? {} : parseJsonValueLenient(rawArgs, { objectOnly: false })
+  if (!isEmptyInput && !object(parsedValue)) {
+    throw new Error(`${PLOT_COMPASS_SUBMIT_TOOL_NAME} 字段校验失败：工具参数不是有效 JSON 对象`)
+  }
+  const payload = object(parsedValue) || {}
   const opts = { card, chat, playerName }
   const limit = normalizePlotCompassMaxRoutes(maxRoutes) ?? PLOT_COMPASS_DEFAULT_MAX_ROUTES
   const minRequired = Math.min(2, limit)
-  const requestedTarget = PLOT_COMPASS_SCOPES.includes(payload.targetScope) ? payload.targetScope : ''
+  const rawTargetScope = payload.targetScope
+  const hasTargetScope = rawTargetScope !== undefined && rawTargetScope !== null && str(rawTargetScope).trim() !== ''
+  const requestedTarget = PLOT_COMPASS_SCOPES.includes(rawTargetScope) ? rawTargetScope : ''
   const effectiveScope = scope === 'chat' ? (requestedTarget || 'all') : (PLOT_COMPASS_SCOPES.includes(scope) ? scope : 'all')
 
   const norm = (arr, fn) => (Array.isArray(arr) ? arr : []).map((item, i) => fn(item, i, opts)).filter(Boolean).slice(0, limit)
@@ -554,12 +580,35 @@ export function parsePlotCompassSubmission(rawArgs, { scope = 'all', card, chat,
   const midTerm = norm(payload.midTerm, normalizeMidRoute)
   const longTerm = norm(payload.longTerm, normalizeLongRoute)
 
-  for (const [key, list, desc] of [
-    ['shortTerm', shortTerm, '今期规划（shortTerm）至少需要提供 ' + minRequired + ' 条不同方向的路线'],
-    ['midTerm', midTerm, '中期规划（midTerm）至少需要提供 ' + minRequired + ' 条不同方向的篇章路线'],
-    ['longTerm', longTerm, '长期规划（longTerm）至少需要提供 ' + minRequired + ' 条不同方向的终局蓝图']
+  const issues = []
+  if (scope === 'chat' && hasTargetScope && !requestedTarget) {
+    issues.push(`targetScope 无效（收到 "${str(rawTargetScope).trim().slice(0, 32)}"，应为 shortTerm / midTerm / longTerm / all）`)
+  }
+  const missingScopes = []
+  for (const [key, list, label] of [
+    ['shortTerm', shortTerm, '今期规划（shortTerm）'],
+    ['midTerm', midTerm, '中期规划（midTerm）'],
+    ['longTerm', longTerm, '长期规划（longTerm）']
   ]) {
-    if ((effectiveScope === 'all' || effectiveScope === key) && list.length < minRequired) throw new Error(desc)
+    if ((effectiveScope === 'all' || effectiveScope === key) && list.length < minRequired) {
+      const rawField = payload[key]
+      if (rawField === undefined || rawField === null) {
+        missingScopes.push(`${label}缺少 ${key} 字段`)
+      } else if (!Array.isArray(rawField)) {
+        missingScopes.push(`${label}的 ${key} 字段应为数组`)
+      } else if (rawField.length === 0) {
+        missingScopes.push(`${label}的 ${key} 路线为空（至少需要 ${minRequired} 条）`)
+      } else {
+        missingScopes.push(`${label}的 ${key} 有效路线不足（当前 ${list.length} 条，至少需要 ${minRequired} 条，请检查路线必填字段）`)
+      }
+    }
+  }
+  if (missingScopes.length > 0 && scope === 'chat' && !hasTargetScope) {
+    issues.push('缺少 targetScope 字段（未指定时默认按 all 校验全部层级）')
+  }
+  issues.push(...missingScopes)
+  if (issues.length > 0) {
+    throw new Error(`${PLOT_COMPASS_SUBMIT_TOOL_NAME} 字段校验失败：${issues.join('；')}`)
   }
 
   return {
@@ -676,7 +725,7 @@ export function applyPlotCompassGoal(previousRaw, { text, horizon, enabled, now 
     if (!PLOT_COMPASS_HORIZONS.includes(horizon)) throw new Error('无效的目标跨度选项：' + str(horizon))
     nextHorizon = horizon
   }
-  const nextText = text !== undefined ? cleanText(text, { maxLength: MAX_GOAL_TEXT_LENGTH }) : prevGoal.text
+  const nextText = text !== undefined ? normalizePlotCompassGoalText(text).text : prevGoal.text
   if (!nextText && enabled === true) throw new Error('请先输入目标内容后再开启目标导向')
   next.goal = {
     enabled: !nextText ? false : (enabled !== undefined ? Boolean(enabled) : (text !== undefined ? true : prevGoal.enabled)),
@@ -847,12 +896,12 @@ export function extractDormantWorldbookHooks(entries = [], context = {}, { limit
 
   const candidates = []
   for (const entry of entries) {
-    if (!entry || entry.enabled === false || entry.constant === true || entry.channel === 'prefix' || entry.channel === 'tail') continue
+    if (!entry || entry.enabled === false || entry.constant === true) continue
     if (isNativeFallbackWorldbookEntry(entry)) continue
     const title = str(entry.title || entry.comment).trim()
     const keys = (Array.isArray(entry.primaryKeys) ? entry.primaryKeys : (Array.isArray(entry.keys) ? entry.keys : []))
       .map(k => str(k).trim()).filter(Boolean).slice(0, 4)
-    const content = str(entry.content).replace(/\s+/g, ' ').trim()
+    const content = str(entry.content).replace(/\{\{\s*[!?~#/>]*\s*\/\/[^{}]*\}\}/g, '').replace(/\s+/g, ' ').trim()
     if (!content || content.length < 15 || (title && triggeredTitles.has(title.toLowerCase()))) continue
     candidates.push({ title: title || keys[0] || '未命名设定', keys, snippet: content.length > 140 ? content.slice(0, 140) + '…' : content })
   }
@@ -1300,7 +1349,7 @@ export function buildPlotCompassMaterial({
       compass.customArchetypes.length > 0
         ? `Player-specified Play Archetypes (MUST honor and build routes around these): ${compass.customArchetypes.join('、')}`
         : 'Infer 1–3 accurate Play Archetypes from the card, worldbook, variables, and story tone.',
-      guidance.trim() ? `Extra player inspiration request / guidance:\n${guidance.trim().slice(0, 800)}` : '',
+      guidance.trim() ? `Extra player inspiration request / guidance:\n${guidance.trim().slice(0, PLOT_COMPASS_MAX_GUIDANCE_LENGTH)}` : '',
       'FINAL TONE & FUN CHECK (MANDATORY): Match the actual vibe, humor, desires, and spice of `<card_profile>` and `<recent_story>`. Strictly reject preachiness, moral lessons, therapy-speak, forced tragic suffering, and boring "calmly observe / negotiate rationally" filler—make every single route carry a sharp, irresistible Playable Hook with bold flavor contrast. Call `plot_compass_submit` now.'
     ].filter(Boolean).join('\n\n')))
   }

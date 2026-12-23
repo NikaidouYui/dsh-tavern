@@ -15,7 +15,7 @@ import {decodeSkinSvgs} from './skin-svg.js'
 const {validateStageSkin, stageSkinFiles} = skinContract
 import { imageKind, audioKind, imageDimensions, pngSize, wavInfo, wavFileInfo, MEDIA_PURPOSE_LIMITS, STAGE_IMAGE_MAX_BYTES } from './media.js'
 import { modelReferences } from './model.js'
-import { BLOB_MIME_TYPES, FIGURE_IMAGE_EXTENSION, figureImageReferenceMedia, validatePackIdentities, validateFigureClosure, verifyPackHashes, verifyPackFiles, computeContentHash, computeBundleHash, canonicalJson, parseJson, sha256 } from '../asset-packs/index.js'
+import { BLOB_MIME_TYPES, BUNDLE_FILE_TYPES, FIGURE_IMAGE_EXTENSION, figureImageReferenceMedia, validatePackIdentities, validateFigureClosure, verifyPackHashes, verifyPackFiles, computeContentHash, computeBundleHash, canonicalJson, parseJson, sha256 } from '../asset-packs/index.js'
 import { check, relativePath, compareCodePoints, SpooledFile } from '../asset-packs/common.js'
 import { validateSpineBundle } from '../asset-packs/spine.js'
 
@@ -239,6 +239,20 @@ export async function verifyBytes(manifest, files, {limits = PACK_LIMITS, decode
       check(Math.abs(info.width / info.height - owner.size[0] / owner.size[1]) <= 0.01 * owner.size[0] / owner.size[1], poster, 'Poster aspect ratio differs from the video')
       continue
     }
+    // A 其他 folder (files a card's plugin reads by path): JSON documents and the pictures and sounds BUNDLE_FILE_TYPES names,
+    // each new or changed one taking the media checks once as it enters.
+    if (bundle.kind === 'other') {
+      check(assets.some(asset => asset.kind === 'other'), prefix, 'An other bundle belongs to an other entry', 'MISSING_DEPENDENCY')
+      for (const [name] of entries) {
+        const ext = path.posix.extname(name).slice(1).toLowerCase()
+        check(Object.hasOwn(BUNDLE_FILE_TYPES, ext), name, 'An other folder holds only JSON, pictures (PNG, WebP, JPEG) and sounds')
+        if (ext === 'json') { readDocument(files.get(name)); continue }
+        if (unchanged(name)) continue
+        const media = ext === 'jpg' ? 'jpeg' : ext, bytes = await materialize(name)
+        await inspectMedia(bytes, {ext:media, mime:BLOB_MIME_TYPES[media], size:bytes.length}, decodeMedia)
+      }
+      continue
+    }
     // embedded performance themes have the same closed resource validation.
     if (bundle.kind === 'skin' || bundle.kind === 'performance') {
       const prefix = 'bundles/' + key + '/', entry = prefix + bundle.entry
@@ -350,7 +364,7 @@ export async function verifyBytes(manifest, files, {limits = PACK_LIMITS, decode
   }
   // Retain the established per-use byte limits in addition to the aggregate cap.
   for (const asset of manifest.assets) if (asset.kind === 'backgrounds') for (const {hash} of assetContentMedia(asset)) check(manifest.blobs[hash].size <= MEDIA_PURPOSE_LIMITS.background, '$.backgrounds', 'Background byte limit', 'LIMIT_EXCEEDED')
-  for (const figure of Object.values(figures)) for (const outfit of figure.outfits) for (const hash of Object.values(outfit.avatars || {})) check(manifest.blobs[hash].size <= 3 * 1024 ** 2, '$.avatars', 'Avatar byte limit', 'LIMIT_EXCEEDED')
+  for (const figure of Object.values(figures)) for (const outfit of figure.outfits) for (const hash of Object.values(outfit.avatars || {})) check(manifest.blobs[hash].size <= MEDIA_PURPOSE_LIMITS.avatar, '$.avatars', 'Avatar byte limit', 'LIMIT_EXCEEDED')
   if (invalidSkinBundles.size) {
     beforeSkinNormalization ||= {manifest:structuredClone(manifest),files:new Map(files)}
     const removed = manifest.assets.filter(asset => asset.kind === 'skins' && assetContents(asset).some(content => invalidSkinBundles.has(content.bundleKey)))

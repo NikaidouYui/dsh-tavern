@@ -1,6 +1,7 @@
 import path from 'node:path'
+import {allocateFigureColor} from '../asset-packs/figure.js'
 import {authorAudioLoudness} from './audio-loudness.js'
-import {migrateCharacterEmotions, matchBubbleMood, figureDefaultEmotion} from '../asset-packs/figure-emotions.js'
+import {migrateCharacterEmotions, matchBubbleMood, figureDefaultEmotion, emotionPromptOptions} from '../asset-packs/figure-emotions.js'
 import {assetContent,assetContentMedia,assetContents,assetDocument} from '../shared/asset-variant-content.js'
 import {assetEntryEnabled,resolveAssetSnapshot,resolveFigureSnapshot} from '../shared/asset-pack-refs.js'
 import {importFigureVariants} from './import-figure-variants.js'
@@ -12,7 +13,7 @@ import {normalizePackImport} from './normalize-import.js'
 import {migrateFigureNames, migrateFigureNameBaselines, normalizeFigureAliases, coveredFigureAliases} from '../asset-packs/figure-names.js'
 import {normalizePackTags,normalizeEntryTags} from '../asset-packs/item-migration.js'
 import {migrateRecallPriorityManifest, migrateRecallPriorityFigure, migrateRecallPriorityBaselines} from '../asset-packs/recall-priority.js'
-import {BLOB_MIME_TYPES,verifyPackFiles,verifyPackHashes} from '../asset-packs/index.js'
+import {BLOB_MIME_TYPES,BUNDLE_FILE_TYPES,verifyPackFiles,verifyPackHashes} from '../asset-packs/index.js'
 import { randomUUID, createHash } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
 import { compose, Transform, Writable } from 'node:stream'
@@ -27,7 +28,7 @@ const CARD_URL_DEADLINE_MS = 20 * 60000
 import { assertPublicPackChain } from './public-export.js'
 import { createSimpleSprite } from './simple-sprite.js'
 import { cardMaterialPack, cardMaterialProjection } from './card-material.js'
-import { trimAuthoringImages, retireFigureBundles } from './image-closure.js'
+import { trimAuthoringImages } from './image-closure.js'
 import { applyStateImageMapping, retainPublishedStateImages } from './state-images.js'
 import {applyResolutionWrites} from './resolution-write.js'
 import { removeFigureEmotion } from './remove-figure-emotion.js'
@@ -423,17 +424,22 @@ export function createAssetPackService(options) {
     const current = await readRun([packId], () => metadata(packId), true)
     if (current) await edit({packId, expectedRevision:current.local.revision}, (manifest, files, before) => trimAuthoringImages(manifest, files, before.figures), true)
   }
-  async function removeInstalledPack(before) {
+  // A removed pack leaves every card that used it (cardTransactions.withPackUnbound, all or nothing): a card never keeps
+  // pointing at a pack the library deleted. expectedCards: the cards the caller showed (removePack `cards`).
+  async function removeInstalledPack(before, expectedCards) {
     const packId = before.manifest.id
-    if (before.local.stageSetupCardId || before.local.autoWrite?.cardId) await options.cardTransactions.unbindPack({packId})
-    const settings = before.local.autoWrite?.cardId ? options.settings?.read() : null
-    if (settings?.values.globalEnabledPackIds.includes(packId)) {
-      await options.settings.save({expectedRevision:settings.revision,globalEnabledPackIds:settings.values.globalEnabledPackIds.filter(id => id !== packId)})
+    const remove = async () => {
+      const settings = before.local.autoWrite?.cardId ? options.settings?.read() : null
+      if (settings?.values.globalEnabledPackIds.includes(packId)) {
+        await options.settings.save({expectedRevision:settings.revision,globalEnabledPackIds:settings.values.globalEnabledPackIds.filter(id => id !== packId)})
+      }
+      // Keep identities reusable on reinstall.
+      await storage.publish(packId, null, nextLocal(before.local))
+      emit(null, before)
+      return {status:'removed', packId}
     }
-    // Keep identities reusable on reinstall; only managed containers clear bindings.
-    await storage.publish(packId, null, nextLocal(before.local))
-    emit(null, before)
-    return {status:'removed', packId}
+    // a library without Tavern cards (a standalone tool's) has no bindings to clear.
+    return options.cardTransactions ? options.cardTransactions.withPackUnbound({packId, expectedCards}, remove) : remove()
   }
   // moved: the publication brings items moved in from another pack (moveItems): they may take back identities this pack
   // once retired (an item moved out and back), and the source pack still holding them is not a collision.
@@ -479,6 +485,9 @@ export function createAssetPackService(options) {
     const figure = {enabled:true,appearance:'live2d',recall:{mode:'keyword'},emotions:[],...copy(input.figure),id}
     if (manifest.schemaVersion === 2 && !figure.outfits?.some(outfit => outfit.sprite)) figure.schemaVersion = 2
     if (figure.aliases !== undefined) figure.aliases = normalizeFigureAliases(figure.name, figure.aliases)
+    if (input.id === undefined) figure.imageColor ??= allocateFigureColor([
+      ...(input.usedColors || []), ...manifest.figures.map(id => readDocument(files.get(`figures/${id}.json`)).imageColor)
+    ])
     manifest.figures.push(id); files.set(`figures/${id}.json`, jsonBytes(figure))
     return {figureId:id}
   }
@@ -1181,12 +1190,15 @@ export function createAssetPackService(options) {
         return {status:'moved',revisions:{source:sourceLocal.revision,target:targetLocal.revision},...plan}
       },input.dryRun === true)
     },
+    // cards (optional): [{path, revision}], the cards using the pack as the delete confirmation listed them
+    // (getAssetPackDependencies); the removal refuses when they changed.
     removePack(input) {
       validateUuid(input.packId)
+      if (input.cards !== undefined) check(Array.isArray(input.cards) && input.cards.every(card => card && typeof card.path === 'string' && typeof card.revision === 'string' && Object.keys(card).length === 2), '$.cards', 'Expected [{path, revision}]')
       return run([input.packId], async () => {
         const before = await metadata(input.packId); cas(before, input.expectedRevision)
         check(before, '$', 'Pack missing', 'ASSET_UNAVAILABLE')
-        return removeInstalledPack(before)
+        return removeInstalledPack(before, input.cards)
       })
     },
     putBlob(input) {
@@ -1365,7 +1377,6 @@ export function createAssetPackService(options) {
           }
         }
         trimAuthoringImages(left, leftFiles, source.figures)
-        retireFigureBundles(left, leftFiles, goneFigures.map(id => source.figures[id]), keptFigures)
         await sealPack(left, leftFiles, source, new Map())
         const rest = await install(await verify(left, leftFiles, source, true), source)
         return {packId, revision:target.snapshot.revision, sourceRevision:rest.snapshot.revision, moved:moved.map(({kind, fromId}) => ({kind, id:fromId}))}
@@ -1616,7 +1627,6 @@ export function createAssetPackService(options) {
         check(manifest.figures.includes(input.figureId), '$.figureId', 'Figure missing', 'ASSET_UNAVAILABLE')
         manifest.figures = manifest.figures.filter(id => id !== input.figureId); files.delete(`figures/${input.figureId}.json`)
         trimAuthoringImages(manifest, files, before.figures)
-        retireFigureBundles(manifest, files, [before.figures[input.figureId]], manifest.figures.map(id => before.figures[id]))
       })
     },
     resolveAssets:({refs}) => readRun(refs.map(ref => { validateAssetRef(ref); return ref.packId }), async () => {
@@ -1644,7 +1654,7 @@ export function createAssetPackService(options) {
         const figure = pack?.figures[ref.figureId]
         if (!figure?.enabled || isModConfigPack(pack)) return null
         const {name, description, guidance} = figure
-        return {name, work:pack.manifest.name, description, guidance}
+        return {name, work:pack.manifest.name, description, guidance, emotions:emotionPromptOptions(figure.emotions)}
       })
     },
     async inspectImportFile({file, copy}) {
@@ -1837,6 +1847,16 @@ export function createAssetPackService(options) {
         return {bytes,mime}
       })
     },
+    // Host-only: one file of a 其他 folder at the revision its reader resolved (tavernUi.packAssetUrl, plugin-pack-assets.js).
+    readOtherFile({packId,bundleKey,file,expectedRevision}) {
+      return readRun([packId],async()=>{
+        const pack=await metadata(packId,'manifest'),name='bundles/'+bundleKey+'/'+file,descriptor=pack?.manifest.files.find(row=>row.path===name)
+        check(pack?.manifest.bundles[bundleKey]?.kind==='other' && descriptor && pack.local.revision===expectedRevision,'$.file','Other file unavailable','ASSET_UNAVAILABLE')
+        const bytes=await storage.read('packs/'+packId+'/'+name,descriptor.size)
+        check(bytes,'$.file','Other file unavailable','ASSET_UNAVAILABLE')
+        return {bytes,mime:BUNDLE_FILE_TYPES[path.posix.extname(name).slice(1).toLowerCase()]}
+      })
+    },
     leaseMedia(input) {
       validateUuid(input.packId); validateHash(input.hash)
       return readRun([input.packId], async () => {
@@ -1855,7 +1875,7 @@ export function createAssetPackService(options) {
         // so are a skin's own WOFF2 font faces (font.faces).
         // and its static SVG images (validated inert by skin-svg.js).
         // and a 视频 bundle's video (signature-checked WebM / MP4 media, played by <video>).
-        const types = {json:'application/json', moc3:'application/octet-stream', ...(bundle.kind === 'spine' ? {skel:'application/octet-stream', atlas:'text/plain; charset=utf-8'} : {}), ...(bundle.kind === 'skin' ? {woff2:'font/woff2', svg:'image/svg+xml'} : {}), ...(bundle.kind === 'video' ? {webm:'video/webm', mp4:'video/mp4'} : {}), png:'image/png', webp:'image/webp', jpg:'image/jpeg', jpeg:'image/jpeg', wav:'audio/wav', mp3:'audio/mpeg', ogg:'audio/ogg', m4a:'audio/mp4', flac:'audio/flac'}
+        const types = {...BUNDLE_FILE_TYPES, moc3:'application/octet-stream', ...(bundle.kind === 'spine' ? {skel:'application/octet-stream', atlas:'text/plain; charset=utf-8'} : {}), ...(bundle.kind === 'skin' ? {woff2:'font/woff2', svg:'image/svg+xml'} : {}), ...(bundle.kind === 'video' ? {webm:'video/webm', mp4:'video/mp4'} : {})}
         const resources = pack.manifest.files.filter(f => f.path.startsWith(prefix) && types[f.path.split('.').at(-1).toLowerCase()]).map(f => ({name:f.path.slice(prefix.length), path:f.path, mime:types[f.path.split('.').at(-1).toLowerCase()], hash:f.sha256, size:f.size}))
         return leases.issue({...input, revision:pack.local.revision, contentHash:bundle.contentHash, resources, entry:bundle.entry, kind:'bundle'})
       })

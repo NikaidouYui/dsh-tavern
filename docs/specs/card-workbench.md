@@ -43,7 +43,7 @@ Better Sidebar 提供四个职责分离的库：
 - 世界书库：统一管理独立世界书与人物卡内置世界书；
 - 剧本库：保存小说、剧情大纲和故事素材，查看工作版，并与人物卡一对一绑定；剧本和人物卡都允许暂未绑定。
 
-资源首次导入时，原版进入 `data/originals/`，可编辑工作版进入 `data/resources/`。Agent 默认读取工作版；人物卡只能通过 Tavern 专属工具修改，剧本工作版可以在用户确认后通过原生文件工具修改。删除整个资源时，工作版和原版一并删除；从对话中移除引用不等于删除资源。
+人物卡首次导入时只保留一份工作卡进入 `data/resources/cards/`（若带封面则将纯 PNG 封面存入 `data/card-covers/`，不再另存原版副本）；其他文本资源保留原版到 `data/originals/`、工作版到 `data/resources/`。Agent 默认读取工作版；人物卡只能通过 Tavern 专属工具修改，剧本工作版可以在用户确认后通过原生文件工具修改。删除整个资源时，对应文件和封面一并删除；从对话中移除引用不等于删除资源。
 
 人物卡、预设、世界书和剧本通过结构化引用挂载到对话。独立世界书引用 `worldbooks/...`，人物卡内置世界书保留“世界书 + cards/... 来源”语义，不会退化为整张人物卡。引用只挂载目标，不自动把全文塞入上下文，也不自动建立剧本绑定。
 
@@ -68,7 +68,7 @@ Better Sidebar 提供四个职责分离的库：
 - `skill` 与 `tavern_save_skill`：按需使用或创建 Tavern 专属 Skill。
 - `cordis_inspect_*`、`cordis_define`、`cordis_run`、`cordis_stop` 与 `cordis_undefine`：复用 DSH 创造模式，在当前进程中检查 Runtime，并创建、运行或移除临时插件和工具；只向卡片 Agent 开放。
 
-任务专用工具按 Skill 提供。Cordis 工具在加载 `advanced-capabilities` 或 `tavern-plugin` 后可见，`tavern_save_skill` 随建 Skill 类 Skill 提供，`tavern_read_play_chat` 随 `debug-card` 提供。普通改卡不为这些 schema 每步付费，加载 Skill 时工具列表变化只造成一次缓存失效。
+任务专用工具按 Skill 提供。Cordis 工具在加载 `tavern-plugin` 后可见，`tavern_read_skill` / `tavern_save_skill` 随建 Skill 类 Skill 提供，`tavern_audit_card` / `tavern_mvu_overview` / `tavern_apply_mvu` 随 `adapt-dsht` 提供，`tavern_pack_dshcard` 随 `adapt-dsht` 与 `create-dsh-card` 提供，`tavern_read_play_chat` / `tavern_read_runtime_health` 随 `debug-card` 提供，生图与 STcontext 插件工具亦分别随对应 Skill 解锁；基础校验与封面工具（`tavern_validate_card`、`tavern_set_card_cover`）默认向卡片工作台开放。普通改卡不为专用 schema 每步付费，加载 Skill 时工具列表变化只造成一次缓存失效。
 
 目标预设只作为待编辑数据，不成为当前 Agent 的提示词，也不启用预设提示词或正则效果。游玩 Agent 和后台 Agent 不获得卡片工作区文件工具或 Skill。
 

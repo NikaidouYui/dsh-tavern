@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, symlinkSync, existsSync, renameSync, rmSync, readdirSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, symlinkSync, existsSync, renameSync, rmSync, readdirSync, cpSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { switchProfile, waitForExit } from '../tavern-plugin/packages/dsh-tavern/lib/helper.mjs'
@@ -42,7 +42,9 @@ test('CLI 启动器复用酒馆更新服务并拒绝桌面操作', async t => {
    connection: { rpc: { handle: (_channel, handler) => { handle = handler } } },
    effect() {},
  })
- assert.deepEqual((await handle('status')).value, { host: 'cli', updateSupported: false })
+ const launcherPackage = JSON.parse((await import('node:fs')).readFileSync(new URL('../tavern-plugin/packages/dsh-tavern/package.json', import.meta.url), 'utf8'))
+ const versions = { launcherVersion: launcherPackage.version, nodeVersion: process.versions.node }
+ assert.deepEqual((await handle('status')).value, { host: 'cli', updateSupported: false, ...versions })
  assert.equal((await handle('check-update')).error.code, 'update-unavailable')
  updater = {
    status: async () => ({ phase: 'idle' }),
@@ -50,7 +52,7 @@ test('CLI 启动器复用酒馆更新服务并拒绝桌面操作', async t => {
    start: async () => ({ phase: 'running' }),
    cancel: async () => ({ phase: 'cancelling' }),
  }
- assert.deepEqual((await handle('status')).value, { host: 'cli', updateSupported: true })
+ assert.deepEqual((await handle('status')).value, { host: 'cli', updateSupported: true, ...versions })
  for (const [action, phase] of [
    ['update-status', 'idle'], ['check-update', 'update-available'],
    ['start-update', 'running'], ['cancel-update', 'cancelling'],
@@ -74,7 +76,10 @@ test('统一启动器从 NEXT 宿主读取活动 Profile，拒绝目录链接切
    webServer: { register: route => routes.push(route) },
    effect: register => register(),
  })
- assert.equal(routes.length, 6)
+ assert.equal(routes.length, 7)
+ const offlineUploadRoute = routes.find(route => route.path === '/profile-bridge/offline-update-upload')
+ assert.equal(offlineUploadRoute?.kind, 'exact')
+ assert.equal(offlineUploadRoute?.auth, 'required')
  assert.equal(routes[0].kind, 'exact')
  assert.equal(routes[0].path, '/profile-bridge/logo.png')
  routes[0].handler({ method: 'GET' }, {
@@ -192,8 +197,7 @@ test('只能切到同样启用桥接的 profile，否则切过去后无法在应
  profile('desktop',['dsh-tavern']);profile('tavern',['@deepseek-ai/dsh-base','dsh-tavern']);profile('web',['@deepseek-ai/dsh-base'])
  for (const name of ['desktop','tavern']) {
    const dir = join(root,name,'node_modules','dsh-tavern')
-   mkdirSync(dir,{recursive:true})
-   writeFileSync(join(dir,'package.json'),readFileSync(new URL('../tavern-plugin/packages/dsh-tavern/package.json',import.meta.url)))
+   cpSync(new URL('../tavern-plugin/packages/dsh-tavern/',import.meta.url),dir,{recursive:true})
  }
  const paths={profilesDir:root,activeDir:join(root,'desktop'),activeName:'desktop'}
  assert.equal(validateTarget(paths,'tavern').name,'tavern')
@@ -262,4 +266,147 @@ test('worker 结束后释放 pending：登记的 worker.json 不会让锁目录�
  const worker=fileURLToPath(new URL('../tavern-plugin/packages/dsh-tavern/lib/worker.mjs',import.meta.url))
  try { execFileSync(process.execPath,[worker,join(lock,'request.json')],{stdio:'ignore'}) } catch {}
  assert.equal(existsSync(lock),false)
+})
+
+async function postOfflineUpload(route, body) {
+ const { Readable } = await import('node:stream')
+ const req = Readable.from([body])
+ req.method = 'POST'
+ req.headers = { host: '127.0.0.1:3081' }
+ return await new Promise((resolve, reject) => {
+   let statusCode = 0
+   const res = {
+     headersSent: false,
+     writeHead(code) { statusCode = code; this.headersSent = true },
+     end(payload) { resolve({ statusCode, body: JSON.parse(String(payload || '{}')) }) },
+     destroy: reject,
+   }
+   Promise.resolve(route.handler(req, res, { principal: { kind: 'owner' } })).catch(reject)
+ })
+}
+
+test('CLI 启动器离线安装包上传、预检与启动复用 createLazyApplicationUpdater', async t => {
+ const { apply } = await import('../tavern-plugin/packages/dsh-tavern/index.js')
+ const { createLazyApplicationUpdater } = await import('../tavern-plugin/lib/index.js')
+ const home = mkdtempSync(join(tmpdir(), 'tavern-cli-offline-'))
+ t.after(() => rmSync(home, { recursive: true, force: true }))
+ t.mock.property(process, 'env', { ...process.env, DSH_HOME: home, DSH_TAVERN_RUNTIME_HOST: 'cli' })
+ if (typeof process.send === 'function') t.mock.property(process, 'send', undefined)
+ const inspectedFiles = []
+ const startedCalls = []
+ const updater = createLazyApplicationUpdater({
+   dataRoot: join(home, 'profile-data', 'tavern', 'data'),
+   options: {},
+   load: async () => ({
+     createApplicationUpdater: () => ({
+       status: async () => ({ phase: 'idle' }),
+       check: async () => ({ phase: 'up-to-date' }),
+       start: async () => ({ phase: 'running' }),
+       cancel: async () => ({ phase: 'cancelling' }),
+       inspectOffline: async file => {
+         inspectedFiles.push(file)
+         return { version: '3.8.0', revision: '2'.repeat(40), relation: 'upgrade', compatible: true, depsChanged: false }
+       },
+       startOffline: async (file, opts) => {
+         startedCalls.push({ file, opts })
+         return { phase: 'running', latestVersion: '3.8.0' }
+       },
+     }),
+   }),
+ })
+ let handle
+ const routes = []
+ apply({
+   get: key => key === 'tavernApplicationUpdater' ? updater : undefined,
+   connection: { rpc: { handle: (_channel, handler) => { handle = handler } } },
+   webServer: { register: route => routes.push(route) },
+   effect: register => register(),
+ })
+ const uploadRoute = routes.find(route => route.path === '/profile-bridge/offline-update-upload')
+ assert.ok(uploadRoute)
+ const uploaded = await postOfflineUpload(uploadRoute, Buffer.from('PK\x03\x04dummy-offline-zip'))
+ assert.equal(uploaded.statusCode, 200)
+ assert.equal(uploaded.body.ok, true)
+ const uploadId = uploaded.body.uploadId
+
+ const inspected = await handle('inspect-offline-update', { uploadId })
+ assert.equal(inspected.ok, true)
+ assert.equal(inspected.value.uploadId, uploadId)
+ assert.equal(inspected.value.canUpdate, true)
+ assert.equal(inspected.value.inspection.version, '3.8.0')
+ assert.equal(inspectedFiles.length, 1)
+
+ const started = await handle('start-offline-update', { uploadId })
+ assert.equal(started.ok, true)
+ assert.equal(started.value.phase, 'running')
+ assert.equal(started.value.canUpdate, true)
+ assert.equal(startedCalls.length, 1)
+ assert.deepEqual(startedCalls[0].opts, { cleanupArchive: true })
+})
+
+test('Desktop 与 NEXT 启动器离线安装包上传与预检/启动链路可用', async t => {
+ const { apply } = await import('../tavern-plugin/packages/dsh-tavern/index.js')
+ for (const host of ['desktop', 'next']) {
+   const home = mkdtempSync(join(tmpdir(), `tavern-${host}-offline-`))
+   t.after(() => rmSync(home, { recursive: true, force: true }))
+   const app = join(home, 'apps', 'dsh-tavern')
+   const lib = join(app, 'tavern-plugin', 'lib')
+   const profiles = join(home, 'profiles')
+   const tavernDir = join(profiles, 'tavern')
+   for (const dir of [lib, join(home, 'logs'), join(home, 'profile-data', 'tavern', 'data'), tavernDir, join(profiles, 'desktop')]) {
+     mkdirSync(dir, { recursive: true })
+   }
+   const manifest = JSON.stringify({ name: 'dsh-profile-tavern', type: 'module' })
+   writeFileSync(join(app, 'package.json'), manifest)
+   writeFileSync(join(tavernDir, 'package.json'), manifest)
+   writeFileSync(join(app, '.dsh-tavern-local.json'), JSON.stringify({ host, dshHome: home }))
+   writeFileSync(join(home, 'logs', 'tavern-installation.json'), JSON.stringify({ host, dshHome: home, sourceRoot: app }))
+   writeFileSync(join(lib, 'application-updater.js'), `export function createApplicationUpdater() {
+     return {
+       status: async () => ({ phase: 'idle' }),
+       inspectOffline: async () => ({ version: '3.8.0', revision: '${'2'.repeat(40)}', relation: 'upgrade', compatible: ${host === 'desktop'}, compatibilityReason: ${host === 'desktop' ? "''" : "'当前宿主不兼容'"}, depsChanged: false }),
+       startOffline: async (_file, opts) => ({ phase: 'running', latestVersion: '3.8.0', cleanupArchive: Boolean(opts?.cleanupArchive) }),
+     }
+   }`)
+   if (host === 'desktop') {
+     t.mock.property(process, 'env', { ...process.env, DSH_HOME: home, DSH_PROFILE_DIR: '', DSH_TAVERN_RUNTIME_HOST: 'desktop' })
+     t.mock.property(process, 'platform', 'darwin')
+     if (typeof process.send === 'function') t.mock.property(process, 'send', undefined)
+   }
+   const profile = { home, name: 'tavern', dir: tavernDir }
+   let handle
+   const routes = []
+   apply({
+     get: key => host === 'next' ? ({ profileContext: profile, desktopProfiles: { current: profile } })[key] : ({ profileContext: profile })[key],
+     connection: { rpc: { handle: (_channel, handler) => { handle = handler } } },
+     webServer: { register: route => routes.push(route) },
+     effect: register => register(),
+   })
+   const uploadRoute = routes.find(route => route.path === '/profile-bridge/offline-update-upload')
+   const uploaded = await postOfflineUpload(uploadRoute, Buffer.from('PK\x03\x04dummy-offline-zip'))
+   assert.equal(uploaded.statusCode, 200)
+   const inspected = await handle('inspect-offline-update', { uploadId: uploaded.body.uploadId })
+   assert.equal(inspected.ok, true, host)
+   assert.equal(inspected.value.inspection.version, '3.8.0', host)
+   assert.equal(inspected.value.canUpdate, true, host)
+   const started = await handle('start-offline-update', { uploadId: uploaded.body.uploadId })
+   if (host === 'desktop') {
+     assert.equal(started.ok, true)
+     assert.equal(started.value.phase, 'running')
+     assert.equal(started.value.cleanupArchive, true)
+   } else {
+      assert.equal(started.ok, false)
+      assert.equal(started.error.code, 'incompatible')
+    }
+  }
+})
+
+test('酒馆启动器离线安装包预检面板将目标版本作为 React 子节点渲染且在 Git 仓库下禁用导入', async () => {
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync(new URL('../tavern-plugin/packages/dsh-tavern/client.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /renderBuild\([^)]*\)\s*\+\s*['"`]\s*·/)
+  assert.match(source, /renderBuild\(t,\s*offlineReview\.inspection\?\.version,\s*offlineReview\.inspection\?\.revision\),\s*\n\s*' · ',/)
+  assert.match(source, /const offlineGitBlocked = Boolean\(update\?\.gitCheckout\)/)
+  assert.match(source, /const offlineImportAllowed = .*&& !offlineGitBlocked/)
+  assert.match(source, /disabled:\s*!offlineImportAllowed/)
 })

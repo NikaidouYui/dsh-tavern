@@ -2,16 +2,22 @@
 // Rendering only. All state, RPC and rules stay in TavernStatusPanel; this module is
 // included inside the play-controls feature module so it can reuse its components.
 
+const TAVERN_STATUS_TAB_ICON_PATHS = Object.freeze([["settleStatus"]]);
+
 function StatusTabIcon(props) {
     const h = React.createElement;
-    const sessionId = React.useSyncExternalStore(function (fn) { return props.sessions.list.subscribe(fn); }, function () { return props.sessions.list.getSnapshot().current || ""; });
-    const state = useLiveTavernView(sessionId);
+    const sessionId = React.useSyncExternalStore(
+        function (fn) { return props.sessions.list.subscribe(fn); },
+        function () { return typeof tavernMainSessionId === "function" ? tavernMainSessionId(props.sessions) : (props.sessions.list.getSnapshot().current || ""); }
+    );
+    const state = useLiveTavernView(sessionId, undefined, TAVERN_STATUS_TAB_ICON_PATHS);
     const settle = state && state.view && state.view.settleStatus;
     const label = settle === "running" ? (globalThis.__dshTavernT?.("statusPanel.5cbb6857") ?? "正在更新状态") : settle === "error" ? (globalThis.__dshTavernT?.("statusPanel.a61718af") ?? "状态更新失败，请打开酒馆状态重试") : (globalThis.__dshTavernT?.("common.26b6ba8d") ?? "酒馆状态");
+    const GaugeIcon = DshUi && (DshUi.IconGaugeOutlineRegular || DshUi.IconGaugeOutline16);
     return h("span", { className: "fork-status-tab-icon", "data-state": settle || "done", role: "img", "aria-label": label, title: label, style: { width: props.size, height: props.size } },
         settle === "running" ? h(Spinner, { className: "fork-status-tab-spinner" })
             : settle === "error" ? h("span", { className: "fork-status-tab-error", "aria-hidden": true }, "!")
-            : DshUi.IconGaugeOutline16 ? h(DshUi.IconGaugeOutline16, { size: props.size, width: props.size, height: props.size }) : null);
+            : GaugeIcon ? h(GaugeIcon, { size: props.size, width: props.size, height: props.size }) : null);
 }
 
 function StoryGraphStatusSection(props) {
@@ -158,7 +164,6 @@ function StatusPanelView(p) {
 
             h(TavernPluginTasks, { sessionId: p.props.sessionId, activity: view.activity, busy: running || view.activity?.busy || view.activity?.phase === "pending" }),
             h(TavernPluginStatusSections, { sessionId: p.props.sessionId }),
-            TAVERN_PLAY_FEATURES.storyLedger ? h(TavernLedger, { sessionId: p.props.sessionId, ledger: view.ledger, ledgerTask: view.ledgerTask, busy: running || view.activity?.busy, foregroundRunning: running }) : null,
             h(TavernMvuVariables, { sessionId: p.props.sessionId, view: view }),
 
             h("footer", { className: "fork-status-foot" },

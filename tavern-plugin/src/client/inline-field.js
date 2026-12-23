@@ -55,12 +55,7 @@ function ResetButton(props) {
 // A list taller than the room still scrolls, with the edge that has more fading (theme.css 「fork inline edit」).
 // Without a DOM portal (tests, SSR) it stays inline, absolutely positioned.
 function inlinePlace(anchor, size, view, alignEnd) {
-    const gap = 4, edge = 8, below = view.height - anchor.bottom - gap - edge, above = anchor.top - gap - edge, up = size.height > below && above > below;
-    const maxHeight = Math.max(0, Math.floor(up ? above : below)), height = Math.min(size.height, maxHeight);
-    const top = up ? Math.max(edge, anchor.top - gap - height) : Math.max(edge, Math.min(anchor.bottom + gap, view.height - edge - height));
-    const start = alignEnd ? anchor.right - size.width : anchor.left - 6;
-    const left = Math.max(edge, Math.min(start, view.width - edge - size.width));
-    return { top: Math.round(top), left: Math.round(left), maxHeight, up };
+    return placeFloating(anchor, size, view, { mode: "vertical", gap: 4, edge: 8, alignEnd: Boolean(alignEnd), offsetX: -6 });
 }
 function inlineCanPortal() { return typeof ReactDOM !== "undefined" && !!ReactDOM && typeof ReactDOM.createPortal === "function" && typeof document !== "undefined" && !!document.body; }
 // the one popup stack (ui-design §三.16). Every fork popup — dialogs (Modal, CatSheet,
@@ -114,13 +109,14 @@ function useOverlay(open, nodes, close) {
         return overlayPush({ nodes: () => latest.current.nodes() || [], close: reason => latest.current.close(reason) });
     }, [open]);
 }
-// holdWindowFullscreen({onLost, topLayer}) → release — a layer whose backdrop covers the whole window (a dialog scrim, the
-// image viewer, a picker, a plugin's own screen) is shown in full screen on the Windows Desktop while it is held: the native
-// minimise / maximise / close are drawn over the top of the window above any page layer and hidden only in full screen, so
-// the layer's own close is the only one. The holder that entered full screen leaves it on release; one opened over something
-// already full screen (the stage, another dialog) changes nothing. Esc is kept for the page (Keyboard Lock) so it closes the
-// topmost layer as before; `onLost` runs if full screen is left anyway (a held Esc). `topLayer()` returns the popovers the
-// page's full screen would cover, shown again on top of it in order. Plain browsers (no data-windows-titlebar) are untouched.
+// holdWindowFullscreen({onLost, topLayer}) → release — full-bleed media viewers (ImageViewer) enter full screen on the
+// Windows Desktop while held: the native minimise / maximise / close are drawn over the top of the window above any page
+// layer and hidden only in full screen, so the viewer's own close is the only one. Regular dialogs, sheets and full-page
+// overlays stay out of full screen and clear of --fork-safe-top instead. The holder that entered full screen leaves it on
+// release; one opened over something already full screen (the stage, another fullscreen layer) changes nothing. Esc is kept
+// for the page (Keyboard Lock) so it closes the topmost layer as before; `onLost` runs if full screen is left anyway (a held
+// Esc). `topLayer()` returns the popovers the page's full screen would cover, shown again on top of it in order. Plain
+// browsers (no data-windows-titlebar) are untouched.
 // useWindowFullscreen(open, options) holds it while a React layer is open.
 function holdWindowFullscreen(options) {
     const html = typeof document === "undefined" ? null : document.documentElement;

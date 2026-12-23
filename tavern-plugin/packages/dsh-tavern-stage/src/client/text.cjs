@@ -274,7 +274,7 @@ function GalTypewriter(props) {
     // typing, most often on a phone). While revealing, each laid-out line is one unbreakable run with a break
     // opportunity between lines, so the page keeps exactly the typed page's breaks.
     const typeRef = React.useRef(null);
-    const [laid, setLaid] = React.useState(null);
+    const [lineStarts, setLineStarts] = React.useState(null);
     const whole = glyphs.join("");
     React.useLayoutEffect(() => {
         const type = typeRef.current, host = type && type.parentElement;
@@ -283,10 +283,11 @@ function GalTypewriter(props) {
         // leave the text's width and font as they were (its first call, the box growing a line taller) measure nothing.
         let laidFor = null;
         const measure = force => {
-            const style = getComputedStyle(host), key = [host.clientWidth, style.font, style.letterSpacing, style.padding].join('|');
+            const style = getComputedStyle(host), key = [style.width, style.font, style.letterSpacing, style.padding].join('|');
             if (force !== true && key === laidFor) return;
             laidFor = key;
-            const starts = galTypeLineStarts(type, whole, glyphs); setLaid(old => old && old.text === whole && old.starts.join() === starts.join() ? old : { text: whole, starts });
+            const starts = galTypeLineStarts(type, whole, glyphs, style);
+            setLineStarts(old => old && old.join() === starts.join() ? old : starts);
         };
         const fontLoaded = () => measure(true);
         measure(true);
@@ -314,19 +315,21 @@ function GalTypewriter(props) {
         if (to > r || steady) out.push(h("span", { key: "rest", className: "fork-gal-type-rest" }, ...stepRun(Math.min(r, to), to)));
         return out;
     };
-    const lines = !instant && done < glyphs.length && laid && laid.text === whole && laid.starts.length ? [0, ...laid.starts, glyphs.length] : null;
+    // Keep the same line parents (even the first one) while the layout effect measures a new chunk before paint.
+    // Flattening the runs in between remounts fading glyphs and restarts their animation at zero opacity.
+    const lines = !instant && done < glyphs.length && lineStarts ? [0, ...lineStarts.filter(at => at < glyphs.length), glyphs.length] : null;
     return h("span", { ref: typeRef, className: "fork-gal-type" + (instant ? " is-instant" : ""), 'data-skin-reveal':stepped ? reveal.kind : undefined,
             'data-skin-poses':fx?.poses ? fx.poses.length : undefined, 'data-skin-emphasis':fx?.emphasis || undefined },
-        lines ? lines.slice(1).flatMap((end, i) => [i ? h("wbr", { key: "b" + i }) : null, h("span", { key: "l" + i, className: "fork-gal-type-line", style: { whiteSpace: "nowrap" } }, runs(lines[i], end))])
+        lines ? lines.slice(1).flatMap((end, i) => [i ? h("wbr", { key: "b" + i }) : null, h("span", { key: "l" + i, className: "fork-gal-type-line", style: lines.length > 2 ? { whiteSpace: "nowrap" } : undefined }, runs(lines[i], end))])
             : runs(0, glyphs.length));
 }
 // The glyph indexes that start a new line when the page's text is laid out as one run in its text element (a hidden
-// copy of the element, its width and styles, the cue and indicator included, as the pager's measuring clone).
-function galTypeLineStarts(type, text, steps = stageGlyphs(text)) {
+// copy of the element, its width and styles, including the next-page cue if present).
+function galTypeLineStarts(type, text, steps, layout) {
     const host = type.parentElement, probe = host.cloneNode(true), copy = probe.querySelector(".fork-gal-type");
     copy.textContent = text;
     probe.removeAttribute("id"); probe.removeAttribute("aria-live"); probe.setAttribute("aria-hidden", "true");
-    Object.assign(probe.style, { position: "fixed", left: "-100000px", top: "0", width: host.clientWidth + "px", height: "auto", maxHeight: "none", minHeight: "0", boxSizing: "border-box", visibility: "hidden", overflow: "visible", pointerEvents: "none" });
+    Object.assign(probe.style, { position: "fixed", left: "-100000px", top: "0", width: layout.width, height: "auto", maxHeight: "none", minHeight: "0", boxSizing: layout.boxSizing, visibility: "hidden", overflow: "visible", pointerEvents: "none" });
     host.parentNode.appendChild(probe);
     const node = copy.firstChild, range = document.createRange(), starts = [], style = getComputedStyle(copy);
     const half = (parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2) / 2;

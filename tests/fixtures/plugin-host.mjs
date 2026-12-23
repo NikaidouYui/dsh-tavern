@@ -30,19 +30,31 @@ export async function createPluginHost({ withTools = false, composition, config,
       row.hooks.onChange?.()
     },
   }
+  const browserPeer = { principal: { kind: 'owner' }, signal: { aborted: false } }
+  const hasRequestRejection = typeof HostConnectionService.prototype.requestRejection === 'function'
+  const connection = {
+    trustedHosts: [],
+    owner: { get: name => services.get(name) },
+    peers: new Map(),
+    browserPeer,
+    admit: HostConnectionService.prototype.admit,
+    isTrusted: HostConnectionService.prototype.isTrusted,
+    isTrustedRequest: HostConnectionService.prototype.isTrustedRequest,
+    browserAuth: { isAuthenticated: req => req.headers.cookie === 'test-cookie', authenticateApi: () => undefined },
+    authentication: {
+      authenticate: req => req.headers.cookie === 'test-cookie'
+        ? { peer: browserPeer }
+        : { rejection: 401 },
+    },
+    ...(hasRequestRejection
+      ? { requestRejection(req) { return HostConnectionService.prototype.requestRejection.call(this, req) } }
+      : {}),
+  }
   const services = new Map([
     ['settings', settings], ['llm', { listProviders: () => [] }],
     ['tokenMeter', { _foldEvent() {} }], ['skills', { registerProvider() {} }],
     ['agentPresets', { resolvedRoots: [] }], ['agents', Object.assign(new Map(), { list() { return [...this.values()] } })], ['sessions', new Map()],
-    ['connection', { trustedHosts: [], browserAuth: { isAuthenticated: req => req.headers.cookie === 'test-cookie', authenticateApi: () => undefined },
-      authentication: { authenticate: req => req.headers.cookie === 'test-cookie' ? { peer: { principal: { kind: 'owner' }, signal: { aborted: false } } } : { rejection: 401 } },
-      owner: { get: name => services.get(name) }, peers: new Map(), browserPeer: { principal: { kind: 'owner' } },
-      admit: HostConnectionService.prototype.admit,
-      isTrusted: HostConnectionService.prototype.isTrusted,
-      isTrustedRequest: HostConnectionService.prototype.isTrustedRequest,
-      ...(typeof HostConnectionService.prototype.requestRejection === 'function'
-        ? { requestRejection(req) { return HostConnectionService.prototype.requestRejection.call(this, req) } }
-        : {}) }],
+    ['connection', connection],
     ['webServer', { register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path) } }]
   ])
   for (const [name, value] of Object.entries(provide)) services.set(name, value)
@@ -105,27 +117,56 @@ export async function createPluginHost({ withTools = false, composition, config,
           disposers.push(stop)
           return () => { const at = disposers.indexOf(stop); if (at >= 0) { disposers.splice(at, 1); stop() } }
         },
-        on: name => events.add(name),
+        on(name) {
+          events.add(name)
+          return () => events.delete(name)
+        },
         provide(name,value) {services.set(name,value);return () => {if(services.get(name)===value)services.delete(name)}}
       }
       await apply(ctx)
       if(config?.stage !== false) {
         const stage=await import('../../tavern-plugin/packages/dsh-tavern-stage/lib/index.js')
         // Like Cordis: the stage applies on its own fiber.
-        await stage.apply(Object.assign(Object.create(ctx), { fiber: { name: stage.name } }))
+        const stageCtx = Object.assign(Object.create(ctx), { fiber: { name: stage.name } })
+        // Preserve the stage entry's own runtime loader when a fixture supplies controlled service bindings.
+        if (config?.stageFactories) {
+          const control = ctx.get('tavernStageControl')
+          stageCtx.get = name => name !== 'tavernStageControl' ? ctx.get.call(stageCtx, name) : { ...control,
+            install: load => control.install(async () => {
+              const runtime = await load()
+              return { createStageRuntime: core => runtime.createStageRuntime(core, config.stageFactories) }
+            }) }
+        }
+        await stage.apply(stageCtx)
       }
       await new Promise(resolve => setImmediate(resolve))
     }
   } catch (error) { await dispose(); throw error }
+  async function post(route, url, args, headers) {
+    const req = Readable.from([Buffer.from(JSON.stringify(args))])
+    Object.assign(req, { method: 'POST', url, headers: { host: 'localhost:3081', cookie: 'test-cookie', ...headers } })
+    let status, body
+    const peer = !hasRequestRejection && req.headers.cookie === 'test-cookie' ? browserPeer : undefined
+    await routes.get(route)(req, { writeHead(code) { status = code }, end(value) { body = value } }, peer)
+    assert.equal(status, 200, body)
+    return JSON.parse(body)
+  }
   return {
     services, events, registeredTools, dispose, nativeRoutes, disableAssets,
-    async rpc(method, args = {}, headers = {}) {
-      const req = Readable.from([Buffer.from(JSON.stringify(args))])
-      Object.assign(req, { method: 'POST', url: '/api/dsh-tavern/' + method, headers: { host: 'localhost:3081', cookie: 'test-cookie', ...headers } })
+    async readSessionResource(token) {
+      const req = { method: 'GET', url: '/api/dsh-tavern/session-resource?cap=' + encodeURIComponent(token),
+        headers: { host: 'localhost:3081', origin: 'null' } }
       let status, body
       await routes.get('/api/dsh-tavern')(req, { writeHead(code) { status = code }, end(value) { body = value } })
-      assert.equal(status, 200, body)
-      const result = JSON.parse(body)
+      return { status, body }
+    },
+    async compat(sessionId, url, args = {}) {
+      return post(routes.has(url) ? url : url.slice(0, url.lastIndexOf('/')), url, args, {
+        'content-type': 'application/json', 'x-dsh-tavern-session-id': sessionId,
+      })
+    },
+    async rpc(method, args = {}, headers = {}) {
+      const result = await post('/api/dsh-tavern', '/api/dsh-tavern/' + method, args, headers)
       assert.equal(result.ok, true, result.error)
       return result
     }

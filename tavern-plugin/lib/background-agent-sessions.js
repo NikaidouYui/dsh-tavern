@@ -1,4 +1,5 @@
 import { appendSessionEvent, matchesEventType, sessionEvents } from './domain/session-events.js'
+import { resumeGameConversation } from './domain/background-surface.js'
 import { extractBackgroundCarryover, seedRotatedBackgroundSession, shouldRotateBackgroundSession } from './domain/background-session-rotation.js'
 import { LEGACY_BACKGROUND_PROVIDER, STAGE_DIRECTOR_DESCRIPTOR, WRITING_PREPARATION_DESCRIPTOR, WRITING_PREPARATION_PROVIDER, subagentDescriptor } from './domain/background-descriptors.js'
 import { randomUUID } from 'node:crypto'
@@ -42,6 +43,23 @@ function corruptedStoredSession(error) {
   return false
 }
 
+function corruptedWritingToolLog(error) {
+  return error?.name === 'SessionPersistenceCorruptionError' && error.cause?.name === 'SessionFormatError' &&
+    /^(?:tool call id requires a nonempty string|format v4 tool\/result at seq \d+ requires toolCallId matching its tool source)$/.test(error.cause.message)
+}
+
+function hasInvalidWritingToolCall(session) {
+  const events = sessionEvents(session)
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index]
+    if (event.type === 'turn/start') return false
+    if (event.type === 'assistant/message' && event.data?.message?.content?.some(
+      block => block.type === 'tool-call' && (typeof block.id !== 'string' || !block.id.trim())
+    )) return true
+  }
+  return false
+}
+
 export async function executeBackgroundCompaction(agent, signal) {
   const agentCtx = agent && agent.ctx
   const commands = agentCtx !== undefined && typeof agentCtx.get === 'function' ? agentCtx.get('commands') : undefined
@@ -71,6 +89,8 @@ export function createBackgroundAgentSessions(options, task) {
   const agentPreset = str(options.agentPreset)
   const makeId = typeof options.id === 'function' ? options.id : function () { return 'background-' + randomUUID() }
   const abandonedSessions = new Set()
+  // Game member logs closed after a stop or timeout, until their handle has let go of them.
+  const closingSessions = new Map()
   const activeSessions = new Set()
   const requestContexts = new Map()
   const requestSessions = new Map()
@@ -100,6 +120,7 @@ export function createBackgroundAgentSessions(options, task) {
   const conversations = new Map()
   const runs = createBackgroundRunLedger({ now: options.now })
   const queues = new Map()
+  const queueParents = new Map()
   const preparing = new Map()
   // Tasks that run beside the game's background work (the stage director): a game-wide cancel and the
   // game's progress leave them alone; only a cancel naming the task stops them.
@@ -127,16 +148,18 @@ export function createBackgroundAgentSessions(options, task) {
     reapTimer.unref?.()
   }
 
+  function stopSharedWork(state) {
+    state.sharedRequest = null
+    state.sharedAnchor = null
+    if (state.sharedWork) state.progress?.cancel()
+  }
+
   async function releaseResident(id, resident) {
     if (releasing.has(id)) return releasing.get(id)
     const pending = Promise.resolve().then(async () => {
       try {
-        resident.state.sharedRequest = null
-        resident.state.sharedAnchor = null
-        if (resident.state.sharedWork) {
-          resident.state.progress?.cancel()
-          await resident.state.sharedWork.catch(() => {})
-        }
+        stopSharedWork(resident.state)
+        if (resident.state.sharedWork) await resident.state.sharedWork.catch(() => {})
         if (typeof options.flushSession === 'function') await options.flushSession(resident.handle.agent.session)
         await resident.handle.dispose()
         if (residentHandles.get(id) === resident) {
@@ -161,7 +184,7 @@ export function createBackgroundAgentSessions(options, task) {
       const candidates = [...residentHandles.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt)
       for (const [id, resident] of candidates) {
         if (stopped || queues.has(resident.queueKey) || activeSessions.has(id)) continue
-        await enqueue(resident.queueKey, async () => {
+        await enqueue(resident.queueKey, resident.parentSessionId, async () => {
           if (stopped || residentHandles.get(id) !== resident || activeSessions.has(id) || (resident.retryAt || 0) > now()) return
           const superseded = residentSessionByParent.get(resident.key) !== id
           if (superseded || residentHandles.size > maxResidents || now() - resident.lastUsedAt >= idleMs) await releaseResident(id, resident)
@@ -175,14 +198,16 @@ export function createBackgroundAgentSessions(options, task) {
   // names, else its built-in one, else 书记.
   function memberFor(input) {
     if (input.writingPreparation) return 'writing-preparation'
+    if (input.actor) return 'game-mode:' + input.actor.key
     return (pluginMember(input.member) && input.member) || memberOf(input.task) || 'background'
   }
 
   // One queue per member: its tasks share one Session, so they run one at a time.
   function queueKey(input) {
-    const member = memberFor(input)
-    return member === 'background' ? str(input.sessionId) : JSON.stringify([str(input.sessionId), member])
+    return memberQueueKey(str(input.sessionId), memberFor(input))
   }
+
+  const memberQueueKey = (parent, member) => member === 'background' ? parent : JSON.stringify([parent, member])
 
   function residentKey(input) {
     return JSON.stringify([str(input.sessionId), memberFor(input)])
@@ -197,6 +222,7 @@ export function createBackgroundAgentSessions(options, task) {
 
   function descriptorFor(input, persistent) {
     if (input.writingPreparation) return WRITING_PREPARATION_DESCRIPTOR
+    if (input.actor) return subagentDescriptor({ mode: 'continuable', provider: 'dsh-tavern-plugin-member-v1', label: input.actor.title })
     const member = persistent ? pluginMember(input.member) : null
     if (member) return subagentDescriptor({ mode: 'continuable', provider: 'dsh-tavern-plugin-member-v1', label: '插件成员：' + member.name })
     if (input.task === 'polish') return subagentDescriptor({ mode: 'continuable', provider: 'dsh-tavern-polish', label: '正文精修', agentProvider: input.selection.provider, agentModel: input.selection.model, persona: '只审读正文，通过精修工具逐处提交修改。' })
@@ -241,13 +267,18 @@ export function createBackgroundAgentSessions(options, task) {
     runtimeInput.worldbookSkillsEnabled = !['stage-director', 'polish'].includes(input.task) && input.ownPrefix !== true && Boolean(await options.resolveWorldbookSkills?.(input))
     // The game's web search setting, unless the task rules it out (style reference, worldbook
     // filter: paid, slow, and what they look for is not on the open web).
-    if (options.resolveWebSearch && input.task !== 'polish' && input.ownPrefix !== true && input.webSearchEnabled !== false) {
+    const inheritSearch = input.task === 'plugin' && input.inheritWebSearch === true
+    if (options.resolveWebSearch && input.task !== 'polish' && (input.ownPrefix !== true || inheritSearch) && input.webSearchEnabled !== false) {
       runtimeInput.webSearchEnabled = await options.resolveWebSearch(input)
+    } else if (input.ownPrefix === true) {
+      runtimeInput.webSearchEnabled = false
     }
     const persistent = input.persistent === true
     const startOver = input.newSession === true || input.startOverAfterRewindFailure === true
     const requestedSessionId = startOver ? '' : str(persistent && typeof input.resolvePersistentSessionId === 'function'
       ? await input.resolvePersistentSessionId() : input.persistentSessionId)
+    // Only game-mode member conversations supply both a conversation and a V4 node boundary.
+    const gameConversation = input.task === 'plugin' && input.continueOwnConversation && input.rewindFormatVersion === 4 && Number.isSafeInteger(input.rewindTo)
     const key = residentKey(input)
     // Only 书记's Session is bound in the save and may need a fresh one after a rewind.
     const needsSession = persistent && memberFor(input) === 'background' && typeof options.needsNewBackgroundSession === 'function'
@@ -271,17 +302,20 @@ export function createBackgroundAgentSessions(options, task) {
     const conversation = !persistent ? conversations.get(input.conversation) : undefined
     if (input.conversation !== undefined && !persistent && conversation === undefined) throw new Error('后台对话已结束')
     if (conversation?.handle) traceSessionId = conversation.traceSessionId
+    if (activeSessions.has(traceSessionId)) throw new Error('后台 Agent 正在执行任务')
     let resident = persistent ? residentHandles.get(traceSessionId) : conversation?.handle ? conversation : undefined
     if (resident !== undefined && persistent && resident.key !== key) {
       throw new Error('同一个常驻后台 Agent 不能绑定到不同前台会话或任务类型')
     }
     let handle = resident && resident.handle
     let state = resident && resident.state
+    let rebuilt = false
     if (handle === undefined) {
       state = { input: runtimeInput, ctx: null, readCapability }
       try {
         if (!abandoned && (requestedSessionId !== '' || (persistent && residentSessionId !== ''))) {
           if (typeof agents.resume !== 'function') throw new Error('当前 DSH 不支持恢复持久后台 Agent')
+          await closingSessions.get(traceSessionId)
           try {
             handle = await agents.resume({
               resumeSessionId: traceSessionId,
@@ -289,7 +323,7 @@ export function createBackgroundAgentSessions(options, task) {
               setup: task.setup(state, descriptor, false)
             })
           } catch (error) {
-            const corrupted = corruptedStoredSession(error)
+            const corrupted = corruptedStoredSession(error) || (input.writingPreparation && corruptedWritingToolLog(error))
             if (!missingSession(error) && !corrupted) throw error
             if (corrupted) {
               abandonedSessions.add(traceSessionId)
@@ -318,6 +352,9 @@ export function createBackgroundAgentSessions(options, task) {
           }
         }
         if (handle === undefined) {
+          // A game node naming a log this profile does not have (an imported save, a log retired before
+          // stopping kept it) starts the member over instead of locking the game.
+          rebuilt = gameConversation
           // A resumed handle may already have run setup before being discarded.
           // Tool registrations and their cache belong to that handle's context.
           state = { input: runtimeInput, ctx: null, readCapability }
@@ -354,7 +391,27 @@ export function createBackgroundAgentSessions(options, task) {
         residentSessionByParent.set(key, traceSessionId)
       }
     }
+    // A failed preparation can leave the assistant call in the trace before DSH rejects its receipt.
+    // Keep that trace for diagnosis, but never resume its tool batch or send it back to a provider.
+    if (persistent && input.writingPreparation && !startOver && hasInvalidWritingToolCall(handle.agent.session)) {
+      abandonedSessions.add(traceSessionId)
+      residentHandles.delete(traceSessionId)
+      if (residentSessionByParent.get(key) === traceSessionId) residentSessionByParent.delete(key)
+      requestContexts.delete(traceSessionId)
+      requestSessions.delete(traceSessionId)
+      try { await handle.dispose() }
+      catch (error) { console.warn('dsh-tavern: 无法释放有无效工具调用的白手套会话', traceSessionId, error?.message || error) }
+      return execute({ ...input, newSession: true })
+    }
     let taskInput = input
+    // Restore before rotation so carryover comes from the selected branch.
+    if (rebuilt) {
+      if (input.rewindTo >= 0) console.warn('dsh-tavern: 玩法成员对话记录在本机不可用，从头开始', input.member, input.rewindTo)
+      taskInput = { ...input, rewindTo: undefined }
+    } else if (gameConversation && input.rewindTo >= 0) {
+      resumeGameConversation(handle.agent.session, input.rewindTo, handle.agent)
+      taskInput = { ...input, rewindTo: undefined }
+    }
     // 常驻后台轨迹过长或已完成压缩且累积过多旧事件时，物理换轨到全新短 Session，
     // 迁移当前模型可见的有效 Surface 并退休释放旧句柄，避免单条 JSONL 无限增长。
     if (persistent && !startOver && !conversation && input.undoLastTask !== true
@@ -367,7 +424,7 @@ export function createBackgroundAgentSessions(options, task) {
       let nextHandle
       try {
         const carryover = extractBackgroundCarryover(oldSession, {
-          boundary: input.rewindTo,
+          boundary: taskInput.rewindTo,
           formatVersion: input.rewindFormatVersion || 4,
           ...(rotationOptions.maxMessages !== undefined ? { maxMessages: rotationOptions.maxMessages } : {})
         })
@@ -391,18 +448,23 @@ export function createBackgroundAgentSessions(options, task) {
         const nextResident = { handle: nextHandle, state: nextState, parentSessionId: str(input.sessionId), key, queueKey: queueKey(input), lastUsedAt: now() }
         residentHandles.set(nextTraceSessionId, nextResident)
         residentSessionByParent.set(key, nextTraceSessionId)
-        abandonedSessions.add(oldTraceSessionId)
-        residentHandles.delete(oldTraceSessionId)
-        requestContexts.delete(oldTraceSessionId)
-        requestSessions.delete(oldTraceSessionId)
-        try { await options.retirement?.retire(oldTraceSessionId, str(input.sessionId)) }
-        catch (retireError) { console.warn('dsh-tavern: 换轨退休旧后台会话状态保存失败', oldTraceSessionId, retireError) }
-        void Promise.resolve().then(async () => {
-          try { await options.flushSession?.(oldSession) }
-          finally { await oldHandle.dispose() }
-          options.onRetired?.(oldTraceSessionId, str(input.sessionId))
-          await options.retirement?.prune?.(str(input.sessionId))
-        }).catch(disposeError => console.warn('dsh-tavern: 换轨释放旧后台会话失败', oldTraceSessionId, disposeError))
+        if (gameConversation) {
+          // A save or undo node can still name this log. Close its handle without retiring the log.
+          await releaseResident(oldTraceSessionId, resident)
+        } else {
+          abandonedSessions.add(oldTraceSessionId)
+          residentHandles.delete(oldTraceSessionId)
+          requestContexts.delete(oldTraceSessionId)
+          requestSessions.delete(oldTraceSessionId)
+          try { await options.retirement?.retire(oldTraceSessionId, str(input.sessionId)) }
+          catch (retireError) { console.warn('dsh-tavern: 换轨退休旧后台会话状态保存失败', oldTraceSessionId, retireError) }
+          void Promise.resolve().then(async () => {
+            try { await options.flushSession?.(oldSession) }
+            finally { await oldHandle.dispose() }
+            options.onRetired?.(oldTraceSessionId, str(input.sessionId))
+            await options.retirement?.prune?.(str(input.sessionId))
+          }).catch(disposeError => console.warn('dsh-tavern: 换轨释放旧后台会话失败', oldTraceSessionId, disposeError))
+        }
         handle = nextHandle
         state = nextState
         traceSessionId = nextTraceSessionId
@@ -436,10 +498,11 @@ export function createBackgroundAgentSessions(options, task) {
     requestContexts.set(traceSessionId, {
       scope: 'background',
       worldbookSkillsEnabled: runtimeInput.worldbookSkillsEnabled,
-      webSearchEnabled: !['stage-director', 'polish'].includes(input.task) && input.ownPrefix !== true && runtimeInput.webSearchEnabled === true,
+      webSearchEnabled: !['stage-director', 'polish'].includes(input.task) && runtimeInput.webSearchEnabled === true,
       parentSessionId: str(input.sessionId),
       selection: { ...input.selection },
       maxTokens,
+      ...(input.actor ? { gameModeActor: true, compactionPrompt: input.compactionPrompt } : {}),
       operationId: str(input.operationId),
       ...(input.contextPolicy ? { contextPolicy: input.contextPolicy } : {}),
       ...(input.writingPreparation ? { writingPreparation: input.writingPreparation } : {}),
@@ -480,7 +543,19 @@ export function createBackgroundAgentSessions(options, task) {
       state.abandoned = true
     } finally {
       activeSessions.delete(traceSessionId)
-      if (state.abandoned) {
+      if (state.abandoned && gameConversation) {
+        // Stopped or timed out: game nodes still name this log, so it is closed, not retired; the next
+        // action resumes it from disk and cuts it back to its node.
+        residentHandles.delete(traceSessionId)
+        if (residentSessionByParent.get(key) === traceSessionId) residentSessionByParent.delete(key)
+        requestContexts.delete(traceSessionId); requestSessions.delete(traceSessionId)
+        const closing = Promise.resolve().then(async () => {
+          try { await options.flushSession?.(handle.agent.session) }
+          finally { await handle.dispose() }
+        }).catch(error => console.warn('dsh-tavern: 玩法成员对话释放失败', traceSessionId, error))
+          .finally(() => { if (closingSessions.get(traceSessionId) === closing) closingSessions.delete(traceSessionId) })
+        closingSessions.set(traceSessionId, closing)
+      } else if (state.abandoned) {
         // Never reuse a provider consumer that may ignore cancellation.
         abandonedSessions.add(traceSessionId)
         try { if (persistent) await options.retirement?.retire(traceSessionId, str(input.sessionId)) }
@@ -509,12 +584,13 @@ export function createBackgroundAgentSessions(options, task) {
     return execute({ ...input, persistentSessionId: '', resolvePersistentSessionId: undefined, startOverAfterRewindFailure: true })
   }
 
-  function enqueue(key, work) {
+  function enqueue(key, parent, work) {
     const previous = queues.get(key) || Promise.resolve()
     const current = previous.catch(function () {}).then(work)
     queues.set(key, current)
+    queueParents.set(key, parent)
     return current.finally(function () {
-      if (queues.get(key) === current) queues.delete(key)
+      if (queues.get(key) === current) { queues.delete(key); queueParents.delete(key) }
       scheduleReap()
     })
   }
@@ -523,7 +599,7 @@ export function createBackgroundAgentSessions(options, task) {
     if (stopped) return Promise.reject(new Error('后台 Agent 管理器已关闭'))
     const record = runs.begin({ ...input, member: input.persistent === true ? memberFor(input) : '' })
     input = { ...input, runRecord: record, capture: {} }
-    const work = input.persistent !== true ? execute(input) : enqueue(queueKey(input), () => {
+    const work = input.persistent !== true ? execute(input) : enqueue(queueKey(input), str(input.sessionId), () => {
       if (stopped) throw new Error('后台 Agent 管理器已关闭')
       return execute(input)
     })
@@ -531,12 +607,30 @@ export function createBackgroundAgentSessions(options, task) {
     const finished = status => options.onRunFinished?.({ sessionId: str(input.sessionId), task: str(input.task), plugin: str(input.pluginName),
       member: input.persistent === true ? memberFor(input) : '', turn: Math.max(0, Number(input.turn) || 0), status,
       ...(status === 'completed' && input.capture.anchor ? { data: { sharedContext: { anchor: input.capture.anchor } } } : {}) })
-    return work.then(result => { record.finish(); finished('completed'); return result }, error => {
-      const cancelled = input.signal?.aborted === true || error?.name === 'AbortError'
-      record.fail(error, cancelled)
+    function complete(result) {
+      record.finish()
+      finished('completed')
+      return result
+    }
+    function fail(error) {
+      const aborted = input.signal?.aborted === true
+      const cancelled = aborted || error?.name === 'AbortError'
+      const reason = input.validateResult && aborted ? input.signal.reason : error
+      record.fail(reason, cancelled)
       finished(cancelled ? 'cancelled' : 'failed')
-      throw error
-    })
+      throw reason
+    }
+    // `work` includes session cleanup. Commit one decision for both the event and
+    // the returned result, since event listeners can change the state themselves.
+    const finalize = input.validateResult ? async result => {
+      try {
+        input.signal?.throwIfAborted()
+        await input.validateResult()
+        input.signal?.throwIfAborted()
+      } catch (error) { return fail(error) }
+      return complete(result)
+    } : complete
+    return work.then(finalize, fail)
   }
 
   // The resident background session's queue drained, and the anchor of its last captured shared request (or null).
@@ -548,7 +642,7 @@ export function createBackgroundAgentSessions(options, task) {
   }
   async function runSharedTask({ sessionId, anchor, instruction, signal }) {
     if (typeof instruction !== 'string' || !instruction.trim()) throw new TypeError('instruction 必须是非空字符串')
-    return enqueue(str(sessionId), async () => {
+    return enqueue(str(sessionId), str(sessionId), async () => {
       signal?.throwIfAborted()
       if (stopped) throw new Error('后台 Agent 管理器已关闭')
       if (options.allowRun && !await options.allowRun({ sessionId, anchor })) {
@@ -607,28 +701,49 @@ export function createBackgroundAgentSessions(options, task) {
 
   async function compact(input = {}) {
     const sessionId = str(input.sessionId)
-    if (stopped) throw new Error('后台 Agent 管理器已关闭')
-    if (releasing.has(sessionId)) await releasing.get(sessionId)
     if (sessionId === '') throw new Error('缺少后台 Session ID')
     if (compactAgent === null) throw new Error('当前 DSH 没有提供后台压缩能力')
-    if (activeSessions.has(sessionId)) throw new Error('后台 Agent 正在执行任务，请等待完成后再压缩')
     const resident = residentHandles.get(sessionId)
+    // Joint game maintenance names the parent even for a cold clerk. Standalone
+    // commands share the resident queue but keep their own model routing.
+    const parentSessionId = str(input.parentSessionId)
+    const owner = resident?.parentSessionId || parentSessionId
+    const run = () => compactSession(sessionId, parentSessionId, input.signal)
+    return owner ? enqueue(resident?.queueKey || owner, owner, run) : run()
+  }
+
+  async function compactSession(sessionId, parentSessionId, signal = new AbortController().signal) {
+    if (stopped) throw new Error('后台 Agent 管理器已关闭')
+    signal.throwIfAborted()
+    if (activeSessions.has(sessionId)) throw new Error('后台 Agent 正在执行任务，请等待完成后再压缩')
     let handle = null
-    let agent = resident && resident.handle && resident.handle.agent
-    if (agent === undefined) agent = agents.get(sessionId)
-    if (agent === undefined) {
-      if (typeof agents.resume !== 'function') throw new Error('当前 DSH 不支持恢复后台 Agent 进行压缩')
-      handle = await agents.resume({
-        resumeSessionId: sessionId,
-        ...(setupAgent === null ? {} : { setup: setupAgent })
-      })
-      agent = handle.agent
-    }
-    const signal = input.signal || new AbortController().signal
+    let resident
+    // Claim the id before resuming a cold session.
     activeSessions.add(sessionId)
     try {
+      if (abandonedSessions.has(sessionId) || await options.retirement?.isRetired(sessionId)) throw new Error('后台会话已退休，请重试压缩')
+      if (releasing.has(sessionId)) await releasing.get(sessionId)
+      resident = residentHandles.get(sessionId)
+      let agent = resident?.handle?.agent || agents.get(sessionId)
+      if (!agent) {
+        if (typeof agents.resume !== 'function') throw new Error('当前 DSH 不支持恢复后台 Agent 进行压缩')
+        handle = await agents.resume({ resumeSessionId: sessionId, ...(setupAgent === null ? {} : { setup: setupAgent }) })
+        agent = handle.agent
+      }
+      signal.throwIfAborted()
       if (typeof agent.whenIdle === 'function') await agent.whenIdle()
-      return await compactAgent(agent, signal)
+      if (!parentSessionId || !options.resolveModelSelection) return await compactAgent(agent, signal)
+      // Native /compact reads the previous request header. Bind the parent's current
+      // choice only while this queued command runs, not to the resident's next turn.
+      const previous = requestContexts.get(sessionId)
+      const selection = await options.resolveModelSelection({ sessionId: parentSessionId, task: 'compaction' })
+      if (!selection) throw new Error('未找到可用的后台压缩模型')
+      requestContexts.set(sessionId, { scope: 'background', task: 'compaction', parentSessionId, selection })
+      try { return await compactAgent(agent, signal) }
+      finally {
+        if (previous) requestContexts.set(sessionId, previous)
+        else requestContexts.delete(sessionId)
+      }
     } finally {
       try {
         if (handle !== null) await handle.dispose()
@@ -647,11 +762,7 @@ export function createBackgroundAgentSessions(options, task) {
     if (reaping) await reaping
     await Promise.allSettled([...releasing.values()])
     const residents = Array.from(residentHandles.values()).concat([...conversations.values()].filter(entry => entry.handle))
-    for (const resident of residents) {
-      resident.state.sharedRequest = null
-      resident.state.sharedAnchor = null
-      if (resident.state.sharedWork) resident.state.progress?.cancel()
-    }
+    for (const resident of residents) stopSharedWork(resident.state)
     await Promise.allSettled(residents.map(resident => resident.state.sharedWork))
     conversations.clear()
     residentHandles.clear()
@@ -700,10 +811,30 @@ export function createBackgroundAgentSessions(options, task) {
   // A deleted game must not keep resident agents that would write its sessions back to disk.
   async function releaseFor(parentSessionId) {
     const parent = str(parentSessionId)
-    runs.forget(parent)
-    for (const [id, resident] of Array.from(residentHandles)) {
-      if (requestContexts.get(id)?.parentSessionId === parent || JSON.parse(resident.key)[0] === parent) await releaseResident(id, resident)
+    const keys = new Set([parent])
+    for (const [key, owner] of queueParents) if (owner === parent) keys.add(key)
+    for (const resident of residentHandles.values()) {
+      if (resident.parentSessionId !== parent) continue
+      // A shared stream holds this queue until cancelled. Only teardown waits its turn.
+      stopSharedWork(resident.state)
+      keys.add(resident.queueKey)
     }
+    for (const key of residentSessionByParent.keys()) {
+      const [owner, member] = JSON.parse(key)
+      if (owner === parent) keys.add(memberQueueKey(parent, member))
+    }
+    await Promise.all([...keys].map(key => enqueue(key, parent, async () => {
+      for (const [id, resident] of residentHandles) {
+        if (resident.parentSessionId === parent && resident.queueKey === key) await releaseResident(id, resident)
+      }
+      // Idle reaping preserves continuation identity. Explicit release forgets
+      // it, including residents that were already evicted before this call.
+      for (const [residentKey, id] of residentSessionByParent) {
+        const [owner, member] = JSON.parse(residentKey)
+        if (owner === parent && memberQueueKey(parent, member) === key && !residentHandles.has(id)) residentSessionByParent.delete(residentKey)
+      }
+    })))
+    runs.forget(parent)
   }
   return Object.freeze({ progress, runs: gameId => runs.list(gameId), discardRun: target => runs.discard(target), noteLock: event => runs.lock(event), locks: gameId => runs.locks(gameId), run, runSharedTask, idle, sharedAnchor, conversation, owns, requestContext, activeRequestContext: id => activeSessions.has(str(id)) ? requestContext(id) : null, requestSession, compact, cancel, reapIdle, dispose, releaseFor })
 }

@@ -7,11 +7,24 @@
 // `type` is the file's media type for the dialog's filter (default ZIP; a JSON or PNG card export names its own).
 const PACK_ROOT = '/api/dsh-asset-library/v2/';
 function exportFileName(name) { return String(name || '').replace(/[\\/:*?"<>|\r\n]/g, '_').trim() || (globalThis.__dshTavernT?.("common.18889679") ?? "导出"); }
+function hasNativeExportBridge() {
+    if (typeof hasNativeTavernDownload === 'function') return hasNativeTavernDownload();
+    const bridge = typeof window !== 'undefined' ? window.DshNativeDownload : null;
+    if (!bridge) return false;
+    return typeof bridge.downloadUrl === 'function'
+        || (typeof bridge.begin === 'function' && typeof bridge.chunk === 'function' && typeof bridge.finish === 'function');
+}
 async function pickExportTarget({name, many = false, description = (globalThis.__dshTavernT?.("packTransport.73e4452f") ?? "ZIP 压缩包"), extension = '.zip', type = 'application/zip'}) {
+    if (hasNativeExportBridge()) return null;
     if (many ? typeof window.showDirectoryPicker !== 'function' : typeof window.showSaveFilePicker !== 'function') return null;
-    if (many) return {folder:await window.showDirectoryPicker({id:'dsh-export', mode:'readwrite', startIn:'downloads'})};
-    const file = await window.showSaveFilePicker({id:'dsh-export', startIn:'downloads', suggestedName:exportFileName(name) + extension, types:[{description, accept:{[type]:[extension]}}]});
-    return {file, empty:(await file.getFile()).size === 0};
+    try {
+        if (many) return {folder:await window.showDirectoryPicker({id:'dsh-export', mode:'readwrite', startIn:'downloads'})};
+        const file = await window.showSaveFilePicker({id:'dsh-export', startIn:'downloads', suggestedName:exportFileName(name) + extension, types:[{description, accept:{[type]:[extension]}}]});
+        return {file, empty:(await file.getFile()).size === 0};
+    } catch (error) {
+        if (error?.name === 'AbortError') throw error;
+        return null;
+    }
 }
 // saveExportFile(result, {target, name, onProgress, signal}) writes each archive of an export result ({download:{ticket}},
 // {url[, size]} of a GET that streams the file, or {bytes}) to the picked target, streamed to disk with onProgress({loaded,
@@ -113,6 +126,8 @@ async function saveExportFile(result, {target = null, name, onProgress, signal} 
         signal?.throwIfAborted();
         if (blob && typeof downloadTavernBlob === 'function') {
             downloadTavernBlob(blob, filename);
+        } else if (!blob && typeof downloadTavernUrl === 'function') {
+            downloadTavernUrl(source(archive), filename);
         } else {
             const url = blob ? URL.createObjectURL(blob) : source(archive);
             const anchor = document.createElement('a');
@@ -229,11 +244,9 @@ function createPackTransport({fetch: request = fetch, interval = 2000, subscribe
     // an export with onProgress names itself (progressId) and polls exportProgress while the archive is written:
     // onProgress({loaded, total}) in input bytes, the host's own count.
     async function exportWithProgress(method, args, onProgress) {
-        // 兼容非安全上下文（局域网 HTTP）下缺少 crypto.randomUUID 的场景
-        const randomToken = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        const progressId = 'export-' + (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
             ? crypto.randomUUID()
-            : (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
-        const progressId = 'export-' + randomToken;
+            : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
         let running = true;
         const poll = async () => {
             while (running) {

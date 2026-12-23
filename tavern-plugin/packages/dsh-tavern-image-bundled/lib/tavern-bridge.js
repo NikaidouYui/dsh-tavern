@@ -1,6 +1,7 @@
 /** Tavern 官方插件接口适配层（接口版本 2+）：提示词段落、轮次监听、后台任务、挂图与附件持久化。 */
 import { normalizePlannedImageLayout } from './job-limits.js'
 import { editableJobPrompt } from './planner.js'
+import { plannerExtraFor, selectStoryConfig } from './generation-selection.js'
 
 function markerRule(count) {
   const n = Math.max(1, Math.min(8, Number(count) || 3))
@@ -44,7 +45,7 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
   const disposes = []
   const log = msg => { try { logger?.info?.(`dsh-tavern-image[官方桥]: ${msg}`) } catch {} }
   const warn = msg => { try { logger?.warn?.(`dsh-tavern-image[官方桥]: ${msg}`) } catch {} }
-  const running = new Map(), completed = new Map(), manuallyHandledTurns = new Map(), previousReplyReads = new Map(), historyTails = new Map()
+  const running = new Map(), completed = new Map(), manuallyHandledTurns = new Map(), previousReplyReads = new Map(), historyTails = new Map(), turnNotices = new Map()
   let manualRequestId = 0, disposed = false, stopBackgroundTask = null
   let backgroundTaskAvailable = typeof tavern.settlementTask === 'function' && typeof tavern.backgroundModel === 'function'
 
@@ -65,9 +66,44 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
     manuallyHandledTurns.set(key, true)
     trimMap(manuallyHandledTurns, 200)
   }
+  const noticeWrites = new Map()
+  function publishTurnNotices(gameId) {
+    if (disposed || !gameId || typeof tavern.publishState !== 'function') return
+    const map = turnNotices.get(gameId)
+    const data = map && map.size ? { turns: Object.fromEntries(map) } : null
+    // 宿主异步校验会话权限。每局按顺序发布整份快照，避免旧进度晚到覆盖结果。
+    const previous = noticeWrites.get(gameId) ?? Promise.resolve()
+    const write = previous.then(() => tavern.publishState({ gameId, name: 'turn-notice', data })).catch(() => {})
+    noticeWrites.set(gameId, write)
+    void write.then(() => {
+      if (noticeWrites.get(gameId) === write) noticeWrites.delete(gameId)
+    })
+  }
+  function setTurnNotice(gameId, turn, notice) {
+    if (!gameId || !Number.isSafeInteger(Number(turn)) || Number(turn) < 1) return
+    const key = String(Number(turn))
+    if (!notice) {
+      const map = turnNotices.get(gameId)
+      if (!map || !map.delete(key)) return
+      if (!map.size) turnNotices.delete(gameId)
+      publishTurnNotices(gameId)
+      return
+    }
+    let map = turnNotices.get(gameId)
+    if (!map) {
+      map = new Map()
+      turnNotices.set(gameId, map)
+      trimMap(turnNotices, 32)
+    }
+    map.delete(key)
+    map.set(key, notice)
+    trimMap(map, 20)
+    publishTurnNotices(gameId)
+  }
   function clearGameState(gameId, reason, deleteRunning = false) {
     const target = String(gameId ?? '')
     previousReplyReads.delete(gameId)
+    if (turnNotices.delete(gameId)) publishTurnNotices(gameId)
     for (const [key, task] of running) if (task.gameId === gameId) {
       abortTask(task, reason)
       if (deleteRunning) running.delete(key)
@@ -154,13 +190,14 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
     manual = Boolean(manual || instructed)
     const config = getConfig() ?? {}
     if (config.imageEnabled === false) return Promise.reject(new Error('生图插件已关闭'))
+    const story = selectStoryConfig(config, [], { keepTarget: true })
     const settings = {
       smartImageSelection: config.smartImageSelection !== false,
       plannerEnabled: config.plannerEnabled !== false,
       characterAutoUpdate: config.characterAutoUpdate !== false && Number(tavern.apiVersion) >= 2,
       plannerSignature: JSON.stringify([
         config.plannerCount, config.plannerProvider, config.plannerModel, config.plannerTemperature, config.plannerEffort, config.plannerStrategy, config.storyImageAgentEnabled,
-        config.plannerExtra, config.plannerEntries, config.promptMode, config.generationMode, Boolean(backgroundSignal),
+        plannerExtraFor(story.config), config.plannerEntries, config.promptMode, config.generationMode, Boolean(backgroundSignal),
       ]),
     }
     const key = versionKey({ gameId, turn, textVersion, manual, count, settings })
@@ -197,7 +234,7 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
     const read = previousReplyReads.get(gameId)
     const previousText = read?.turn === turn ? read.text : undefined
     if (read?.turn === turn) previousReplyReads.delete(gameId)
-    const task = { gameId, turn, textVersion, paragraphs, previousText, controller: new AbortController(), mounted: new Set(), jobIds: new Set(), manual, count, settings, instruction }
+    const task = { gameId, turn, textVersion, paragraphs, previousText, controller: new AbortController(), mounted: new Set(), jobIds: new Set(), mountErrors: [], manual, count, settings, instruction }
     task.report = report
     task.runAgent = runAgent ?? (manual && typeof tavern.runTask === 'function'
       ? input => tavern.runTask({ ...input, gameId, taskName: 'story-image-manual', title: '正文配图', turn })
@@ -230,21 +267,52 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
     const pending = new Map()
     let existing = []
     let plan
+    let shouldGenerate = task.manual || task.settings.plannerEnabled
+    let planningNotice
+    function showNotice(text, failed = false) {
+      const notice = { turn, textVersion, text: text.slice(0, 240), failed, at: Date.now() }
+      setTurnNotice(gameId, turn, notice)
+      return notice
+    }
+    function showFailure(reason) {
+      showNotice('配图失败：' + errMsg(reason).slice(0, 210) + '。可点击「配图」重试。', true)
+    }
+    function stopPlanning() {
+      // 旧任务退出时只能撤下自己的进度，不能覆盖重试后的结果。
+      if (planningNotice && turnNotices.get(gameId)?.get(String(turn)) === planningNotice) {
+        setTurnNotice(gameId, turn, null)
+      }
+      planningNotice = null
+    }
     try {
       await assertCurrent(task)
+      setTurnNotice(gameId, turn, null)
       if (typeof tavern.list === 'function') existing = (await tavern.list({ gameId, turn }) || []).map(media => structuredClone(media))
+      task.controller.signal.throwIfAborted()
       const cached = task.manual ? null : completed.get(versionKey(task))
       if (cached && cached.jobIds.every(jobId => existing.some(media => media.textVersion === textVersion && media.data?.jobId === jobId && media.status === 'ready' && media.attachment))) {
         plan = { plans: [] }
+        if (cached.result.skipped && cached.result.reason) showNotice('本轮跳过配图：' + cached.result.reason)
         return cached.result
       }
-      const beginImage = item => {
+      // 编辑正文后宿主会把已有可见配图迁移到新的 textVersion；自动配图检测到本轮已有成图时不再重复规划生图（手动配图仍照常重画）。
+      if (!task.manual && existing.some(media => isPluginImage(media) && media.textVersion === textVersion && media.status === 'ready' && media.attachment)) {
+        plan = { plans: [], skipped: true, reason: '这一轮已有配图' }
+        task.report?.('跳过本轮配图：这一轮已有配图。')
+        task.onSubmitted?.(plan)
+        return { attached: 0, total: 0, skipped: true }
+      }
+      const beginImage = (item, reservedMount) => {
         const jobId = String(item?.jobId ?? '')
         if (jobId) task.jobIds.add(jobId)
         if (task.controller.signal.aborted) { cancelActiveJob(jobId); return }
         if (pending.has(jobId)) return
-        pending.set(jobId, mountImage(task, item, existing).catch(error => {
-          if (!task.controller.signal.aborted) warn('挂图失败：' + errMsg(error))
+        stopPlanning()
+        pending.set(jobId, mountImage(task, item, existing, reservedMount).catch(error => {
+          if (!task.controller.signal.aborted) {
+            task.mountErrors.push(errMsg(error))
+            warn('挂图失败：' + errMsg(error))
+          }
           return 0
         }))
       }
@@ -254,7 +322,11 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
       const saveHistory = historyEnabled && !task.instruction
       // 自动配图只在能出图时规划；手动请求照常规划，出图时报出缺什么。
       const ready = task.manual || engine.imageReady?.() !== false
-      const shouldGenerate = config.imageEnabled !== false && (task.manual || config.plannerEnabled !== false && ready)
+      shouldGenerate = config.imageEnabled !== false && (task.manual || config.plannerEnabled !== false && ready)
+      if (shouldGenerate && !task.manual) {
+        planningNotice = showNotice('正在整理画面…')
+        task.controller.signal.addEventListener('abort', stopPlanning, { once: true })
+      }
       const useTavernBackground = Boolean(task.onSubmitted) || (task.manual && backgroundTaskAvailable && config.storyImageInBackground === true)
       const planAndSave = async () => {
         // 可选的宿主口子：宿主这一轮还要先准备好东西（例如刚出场人物的人物库记录）时，规划前等它放行；没有这个口子就照旧。
@@ -286,6 +358,8 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
           instruction: task.instruction,
           report: task.report,
           signal: task.controller.signal, onPlan: beginImage,
+          reserveMount: item => reserveMount(task, item, existing),
+          releaseMount: reserved => releaseMount(task, reserved),
         })
         const snapshot = value?.characterSnapshot
         const changed = snapshot && Object.keys(snapshot.characters ?? {}).length
@@ -308,15 +382,22 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
       if (plan?.historyWarning) warn('角色历史容量限制：' + plan.historyWarning)
       const plans = Array.isArray(plan?.plans) ? plan.plans : []
       for (const item of plans) beginImage(item)
+      task.controller.signal.throwIfAborted()
+      const collectMountErrors = () => [...new Set([...(plan?.mountWarnings ?? []), ...(task.mountErrors ?? [])].map(text => String(text ?? '').trim()).filter(Boolean))]
+      const initialMountErrors = collectMountErrors()
+      if (!task.manual && plans.length && initialMountErrors.length) {
+        showNotice('部分正文配图未挂载：' + initialMountErrors[0])
+      }
       // The host owns planning and submission. Rendering can finish while the story continues.
-      if (plans.length) task.report?.('已提交 ' + plans.length + ' 张图。渲染状态在正文占位或画廊继续更新。')
+      if (plans.length) task.report?.('已提交 ' + plans.length + ' 张图。渲染状态在正文占位或画廊继续更新。' + (initialMountErrors.length ? ' 另有未挂载画面：' + initialMountErrors[0] : ''))
       else if (plan?.skipped) task.report?.('跳过本轮配图' + (plan.reason ? '：' + plan.reason : '。'))
-      else if (plan?.error || shouldGenerate) task.report?.('分镜未提交：' + (plan?.error || '规划没有产出画面'))
+      else if (plan?.error || initialMountErrors.length || shouldGenerate) task.report?.('分镜未提交：' + (plan?.error || initialMountErrors[0] || '规划没有产出画面'))
       task.onSubmitted?.(plan)
       const results = await Promise.all(pending.values())
       await assertCurrent(task)
       const result = { attached: results.reduce((sum, value) => sum + value, 0), total: plans.length }
-      const warnings = [...(plan?.characterWarnings ?? []), plan?.historyWarning].filter(Boolean)
+      const mountErrors = collectMountErrors()
+      const warnings = [...(plan?.characterWarnings ?? []), plan?.historyWarning, ...mountErrors].filter(Boolean)
       if (plan?.requestedCount !== undefined) {
         result.requestedCount = plan.requestedCount
         if (!plan.skipped && result.attached > 0 && result.attached < result.requestedCount) {
@@ -327,10 +408,19 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
         isPluginImage(media) && media.textVersion === textVersion && media.status === 'ready' && !task.removedOld?.has(media.id))) {
         warnings.unshift('有画面未完成，保留了尚未替换的旧图')
       }
-      if (warnings.length) result.warnings = warnings.map(text => String(text).slice(0, 200))
       if (plan?.error) result.error = String(plan.error).slice(0, 500)
       else if (plan?.skipped) { result.skipped = true; result.reason = String(plan.reason ?? '').slice(0, 500) }
+      else if (mountErrors.length && !result.attached) result.error = String(mountErrors[0]).slice(0, 500)
       else if (!plans.length && shouldGenerate) result.error = '规划没有产出画面'
+      const distinctWarnings = [...new Set(warnings.map(text => String(text).slice(0, 200)).filter(text => text && text !== result.error))]
+      if (distinctWarnings.length) result.warnings = distinctWarnings
+      if (shouldGenerate && result.error) {
+        showFailure(result.error)
+      } else if (mountErrors.length && result.attached) {
+        showNotice('部分正文配图未挂载：' + mountErrors[0])
+      } else if (shouldGenerate && !task.manual && result.skipped && result.reason) {
+        showNotice('本轮跳过配图：' + result.reason)
+      }
       if (task.manual && result.total > 0 && result.attached === result.total && !plan?.error && !plan?.partial) {
         // A complete redraw replaces the whole prior batch, including items
         // with changed anchors. Only remove media from the initial scoped list.
@@ -345,7 +435,12 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
         trimMap(completed, 200)
       }
       return result
+    } catch (error) {
+      if (shouldGenerate && !disposed && !task.controller.signal.aborted) showFailure(error)
+      throw error
     } finally {
+      task.controller.signal.removeEventListener('abort', stopPlanning)
+      stopPlanning()
       // 规划失败/卸载时也收束已经启动的等待，取消旧占位但保留已完成的可用图片。
       if (!plan) abortTask(task, '规划任务已停止')
       await Promise.all(pending.values())
@@ -355,43 +450,131 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
     }
   }
 
-  async function mountImage(task, item, existing) {
+  function mountDetails(task, item) {
+    const anchor = String(item?.mount ?? '').slice(0, 500)
+    const anchorPoint = item?.drawing?.anchorPoint
+    const legacyPara = anchorPoint && task.paragraphs?.find(p => p.text.includes(anchor))?.para
+    const sameAnchor = media => media.anchor === anchor && (!anchorPoint || (media.anchorPoint?.para ?? legacyPara) === anchorPoint.para)
+    const caption = String(item?.title ?? '').slice(0, 500)
+    const imageLayout = normalizePlannedImageLayout(item?.imageLayout)
+    return { anchor, anchorPoint, sameAnchor, caption, imageLayout }
+  }
+
+  async function reserveMount(task, item, existing) {
+    const { gameId, turn, textVersion } = task
+    const details = mountDetails(task, item)
+    const { anchor, anchorPoint, sameAnchor, caption, imageLayout } = details
+    const existingJobId = String(item?.existingJobId ?? '')
+    if (existingJobId) {
+      const reused = existing.find(media => isPluginImage(media) && media.textVersion === textVersion && media.data?.jobId === existingJobId)
+      if (reused) return { attached: reused, reused: true, ...details }
+    }
+    await assertCurrent(task)
+    if (!task.manual && typeof tavern.remove === 'function') {
+      task.cleanedFailed ||= new Set()
+      const failed = existing.filter(media => isPluginImage(media) && media.textVersion === textVersion && sameAnchor(media) && media.status === 'failed' && !task.cleanedFailed.has(media.id))
+      for (const media of failed) task.cleanedFailed.add(media.id)
+      if (failed.length) {
+        // 重试新作业时先清理同一画面上一次留下的失败占位，避免占着名额导致新占位失败。
+        await Promise.all(failed.map(media => tavern.remove(media.id).catch(() => {})))
+        await assertCurrent(task)
+      }
+    }
+    let attached
+    try {
+      attached = await tavern.attach({
+        gameId, turn, textVersion,
+        item: {
+          kind: 'dsh-tavern-image/image', status: 'pending', anchor,
+          ...(anchorPoint && { anchorPoint }), caption,
+          data: { ...(imageLayout && { imageLayout }) },
+        },
+      })
+    } catch (error) {
+      if (!task.controller.signal.aborted) {
+        warn('挂占位失败：' + errMsg(error))
+        task.mountErrors.push(errMsg(error))
+      }
+      throw error
+    }
+    if (!attached?.id) {
+      const error = new Error('未创建正文插图占位')
+      warn('挂占位失败：' + error.message)
+      task.mountErrors.push(error.message)
+      throw error
+    }
+    task.mounted.add(attached.id)
+    try { await assertCurrent(task) }
+    catch (error) {
+      await releaseMount(task, { attached, reused: false })
+      throw error
+    }
+    return { attached, reused: false, ...details }
+  }
+
+  async function releaseMount(task, reserved) {
+    const id = reserved?.attached?.id
+    if (!id || reserved?.reused) return
+    task.mounted.delete(id)
+    await tavern.remove?.(id)?.catch(() => {})
+  }
+
+  async function mountImage(task, item, existing, reservedMount) {
       const { gameId, turn, textVersion } = task
       const jobId = String(item?.jobId ?? '')
       const noteAttachment = (state, error) => {
         const job = jobId && engine.getJob?.(jobId)
         if (job) job.attachmentLog = { state, ...(error && { error: String(error?.message ?? error).slice(0, 2000) }) }
       }
-      const anchor = String(item?.mount ?? '').slice(0, 500)
-      const anchorPoint = item?.drawing?.anchorPoint
-      const legacyPara = anchorPoint && task.paragraphs?.find(p => p.text.includes(anchor))?.para
-      const sameAnchor = media => media.anchor === anchor && (!anchorPoint || (media.anchorPoint?.para ?? legacyPara) === anchorPoint.para)
-      const caption = String(item?.title ?? '').slice(0, 500)
-      const imageLayout = normalizePlannedImageLayout(item?.imageLayout)
+      const { anchor, anchorPoint, sameAnchor, caption, imageLayout } = reservedMount || mountDetails(task, item)
       const data = { jobId, ...(imageLayout && { imageLayout }) }
 
-      let attached = existing.find(media => ['dsh-tavern-image/image', 'dsh-tavern-comfy/image'].includes(media.kind) && media.textVersion === textVersion && media.data?.jobId === jobId)
+      let attached = reservedMount?.attached
+        || existing.find(media => isPluginImage(media) && media.textVersion === textVersion && media.data?.jobId === jobId)
       if (attached?.status === 'ready' && attached.attachment) { noteAttachment('ready'); return 1 }
-      const restoreLayout = Boolean(attached && imageLayout && !normalizePlannedImageLayout(attached.data?.imageLayout))
-      try {
-        await assertCurrent(task)
-        if (!attached && !task.manual && typeof tavern.remove === 'function') {
-          // 重试新作业时清理同一画面上一次留下的失败占位。
-          await Promise.all(existing.filter(media => isPluginImage(media) && media.textVersion === textVersion && sameAnchor(media) && media.status === 'failed').map(media => tavern.remove(media.id).catch(() => {})))
-          await assertCurrent(task)
+      const restoreLayout = Boolean(attached && !reservedMount?.attached && imageLayout && !normalizePlannedImageLayout(attached.data?.imageLayout))
+      if (reservedMount?.attached && !reservedMount.reused) {
+        noteAttachment('pending')
+        if (jobId && typeof tavern.update === 'function') {
+          try {
+            await assertCurrent(task)
+            await tavern.update(attached.id, { data })
+            await assertCurrent(task)
+          } catch (error) {
+            noteAttachment(task.controller.signal.aborted || disposed ? 'cancelled' : 'failed', error)
+            if (!task.controller.signal.aborted && !disposed) {
+              warn('绑定占位作业失败：' + errMsg(error))
+              await tavern.update(attached.id, { status: 'failed', error: '绑定生图任务失败，请点重试', actions: [{ id: 'retry', label: '重试' }] }).catch(() => {})
+            }
+            return 0
+          }
         }
-        attached ||= await tavern.attach({
-          gameId, turn, textVersion,
-          item: { kind: 'dsh-tavern-image/image', status: 'pending', anchor, ...(anchorPoint && { anchorPoint }), caption, data },
-        })
-        if (attached?.id) { task.mounted.add(attached.id); noteAttachment('pending') }
-        await assertCurrent(task)
-      } catch (error) {
-        noteAttachment('failed', error)
-        warn('挂占位失败：' + (error?.message ?? error))
+      } else {
+        try {
+          await assertCurrent(task)
+          if (!attached && !task.manual && typeof tavern.remove === 'function') {
+            // 重试新作业时清理同一画面上一次留下的失败占位。
+            await Promise.all(existing.filter(media => isPluginImage(media) && media.textVersion === textVersion && sameAnchor(media) && media.status === 'failed').map(media => tavern.remove(media.id).catch(() => {})))
+            await assertCurrent(task)
+          }
+          attached ||= await tavern.attach({
+            gameId, turn, textVersion,
+            item: { kind: 'dsh-tavern-image/image', status: 'pending', anchor, ...(anchorPoint && { anchorPoint }), caption, data },
+          })
+          if (attached?.id) { task.mounted.add(attached.id); noteAttachment('pending') }
+          await assertCurrent(task)
+        } catch (error) {
+          noteAttachment('failed', error)
+          warn('挂占位失败：' + (error?.message ?? error))
+          task.mountErrors.push(errMsg(error))
+          return 0
+        }
+      }
+      if (!attached?.id) {
+        task.mountErrors.push('未创建正文插图占位')
+        noteAttachment('failed', '未创建正文插图占位')
         return 0
       }
-      if (!attached?.id) { noteAttachment('failed', '未创建正文插图占位'); return 0 }
 
       if (!jobId) { await tavern.update(attached.id, { status: 'failed', error: '没有拿到作业号' }).catch(() => {}); return 0 }
 
@@ -583,6 +766,10 @@ export function installTavernBridge({ tavern, attachments, engine, getConfig, lo
     attachTurn,
     withHistoryLock,
     dispose: () => {
+      for (const gameId of turnNotices.keys()) {
+        turnNotices.delete(gameId)
+        publishTurnNotices(gameId)
+      }
       disposed = true
       syncBackgroundTask()
       previousReplyReads.clear()

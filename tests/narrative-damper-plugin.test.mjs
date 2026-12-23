@@ -7,6 +7,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import { createTavernPluginApi } from '../tavern-plugin/lib/plugin-api.js'
+import { createPluginApiBridge } from '../tavern-plugin/lib/host/plugin-api-bridge.js'
 import { createDamperSettings } from '../tavern-plugin/lib/domain/damper-settings.js'
 import { defaultNarrativeDamperConfig } from '../tavern-plugin/lib/domain/narrative-damper.js'
 import { applyTavernSettingsPatch, presentTavernSettings } from '../tavern-plugin/lib/domain/tavern-settings.js'
@@ -197,7 +198,7 @@ async function loadPanelModule(t) {
   })
 }
 
-test('面板真的会把改动写给宿主：开关、提供方、阈值各走一次调用', async t => {
+test('面板真的会把改动写给宿主：开关、阈值各走一次调用，模型连接归设置页', async t => {
   // react-dom 的浏览器入口在 import 时就看 window/document：必须先立好 DOM 再动态导入，
   // 否则它会以为跑在无 DOM 的环境里，走 IE 事件补丁那条路（attachEvent）。
   const { JSDOM } = await import('jsdom')
@@ -232,6 +233,7 @@ test('面板真的会把改动写给宿主：开关、提供方、阈值各走�
   const ui = {
     apiVersion: 10,
     components: {
+      DecisionModelField: ({slotId}) => React.createElement('span', {'data-slot':slotId}),
       Switch: ({ label, checked, disabled, onChange }) => React.createElement('input', {
         type: 'checkbox', role: 'switch', 'aria-label': label, checked: Boolean(checked), disabled: Boolean(disabled),
         onChange: event => onChange(event.target.checked)
@@ -258,9 +260,10 @@ test('面板真的会把改动写给宿主：开关、提供方、阈值各走�
 
   await act(async () => { root.render(React.createElement(TndPanel, { ui })) })
   assert.match(host.textContent, /叙事阻尼器/)
-  assert.match(host.textContent, /已配置（安全存储）/)
+  assert.match(host.textContent, /设置 → 模型/)
+  assert.doesNotMatch(host.textContent,/API Key|测试连接|决策服务提供方/)
   assert.equal(calls[0][0], 'narrative-damper:read')
-  assert.equal(host.querySelectorAll('select option').length, 6)
+  assert.equal(host.querySelectorAll('select option').length, 0)
 
   const enabled = host.querySelector('button[role="switch"][aria-label="启用叙事阻尼器"]')
   assert.ok(enabled, '顶栏应当有总开关')
@@ -269,74 +272,7 @@ test('面板真的会把改动写给宿主：开关、提供方、阈值各走�
   assert.deepEqual(plain(calls.at(-1)), ['narrative-damper:update', { values: { enabled: true } }])
   assert.equal(enabled.getAttribute('aria-checked'), 'true')
 
-  const provider = host.querySelector('select')
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
-    setter.call(provider, 'openai-compatible')
-    provider.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
-    provider.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
-  })
-  assert.deepEqual(plain(calls.at(-1)), ['narrative-damper:update', { values: { provider: 'openai-compatible', model: 'gpt-6-luna', keyName: 'OPENAI_API_KEY', baseUrl: '' } }])
-
-  // 已开启状态下切换到兼容接口，尚未填写自定义接口地址时不能被校验拦截，且应立刻展示输入框
-  assert.ok([...host.querySelectorAll('.tnd-field-label')].some(node => node.textContent.includes('自定义接口地址')))
-  assert.match(host.textContent, /请填写自定义接口地址/)
-
-  // 切换到 Gemini 兼容接口同样立即展示自定义接口地址，且非空非法地址仍会被拦截、合法地址可保存
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
-    setter.call(provider, 'gemini-compatible')
-    provider.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
-    provider.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
-  })
-  const baseUrlInput = host.querySelector('input[aria-label="自定义接口地址"]')
-  assert.ok(baseUrlInput, 'Gemini 兼容接口下应当出现自定义接口地址输入框')
-  assert.equal(host.querySelector('.tnd-endpoint'), null)
-
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
-    setter.call(baseUrlInput, 'http://example.com')
-    baseUrlInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
-  })
-  await act(async () => {
-    baseUrlInput.dispatchEvent(new dom.window.FocusEvent('blur', { bubbles: false }))
-    baseUrlInput.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
-  })
-  assert.match(host.textContent, /HTTP 仅支持本地回环地址/)
-
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
-    setter.call(baseUrlInput, 'proxy.example.com/gateway/v1/chat/completions')
-    baseUrlInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
-  })
-  await act(async () => {
-    baseUrlInput.dispatchEvent(new dom.window.FocusEvent('blur', { bubbles: false }))
-    baseUrlInput.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
-  })
-  assert.equal(currentConfig().baseUrl, 'https://proxy.example.com/gateway/v1/chat/completions')
-  assert.match(host.querySelector('.tnd-endpoint').textContent, /POST https:\/\/proxy\.example\.com\/gateway\/v1beta\/decisions$/)
-
-  // 切换到 JEV 兼容接口：保留自定义接口地址并映射为 /v1/systemone
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
-    setter.call(provider, 'jev-compatible')
-    provider.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
-    provider.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
-  })
-  assert.deepEqual(plain(calls.at(-1)), ['narrative-damper:update', { values: { provider: 'jev-compatible', model: 'jev-1.13.0', keyName: 'TYPESAFE_API_KEY', baseUrl: 'https://proxy.example.com/gateway/v1/chat/completions' } }])
-  assert.match(host.querySelector('.tnd-endpoint').textContent, /POST https:\/\/proxy\.example\.com\/gateway\/v1\/systemone$/)
-
-  // 切回 OpenAI 兼容接口供后续断言使用
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
-    setter.call(provider, 'openai-compatible')
-    provider.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
-    provider.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
-  })
-  assert.match(host.querySelector('.tnd-endpoint').textContent, /POST https:\/\/proxy\.example\.com\/gateway\/v1\/decisions$/)
-
   // 阈值：填 0.9 后失焦提交，面板先按 0.50–0.95 收紧。
-  // 换提供方会让「自定义接口地址」那一行插进来，行的位置全变，必须重新取节点。
   const threshold = [...host.querySelectorAll('input[type="number"]')][0]
   await act(async () => {
     const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
@@ -349,17 +285,6 @@ test('面板真的会把改动写给宿主：开关、提供方、阈值各走�
   })
   const thresholdCall = calls.filter(([name, args]) => name === 'narrative-damper:update' && args.values.godmodeThreshold !== undefined).at(-1)
   assert.deepEqual(plain(thresholdCall[1]), { values: { godmodeThreshold: 0.9 } })
-
-  // 测试连接：真发一次宿主调用并把结果显示出来
-  const testButton = [...host.querySelectorAll('button')].find(button => button.textContent === '测试连接')
-  await act(async () => { testButton.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
-  const probeCall = plain(calls.at(-1))
-  assert.equal(probeCall[0], 'narrative-damper:test')
-  // 送来的是面板当前这一份配置：前两次保存的改动都在里面
-  assert.equal(probeCall[1].config.godmodeThreshold, 0.9)
-  assert.equal(probeCall[1].config.provider, 'openai-compatible')
-  assert.equal(probeCall[1].config.model, 'gpt-6-luna')
-  assert.match(host.textContent, /连接正常/)
 
   // 命运之骰同款 ? / × 说明气泡：点开变 ×，出现标题栏 + 多段正文 + 右上角「收起」按钮。
   assert.equal(host.querySelectorAll('.tnd-help-pop').length, 0)
@@ -382,9 +307,10 @@ test('面板真的会把改动写给宿主：开关、提供方、阈值各走�
   assert.equal(topHelp.textContent, '?')
   assert.equal(topHelp.getAttribute('aria-expanded'), 'false')
 
-  // 所有主要配置项（含决策服务提供方、决策模型名称、判定阈值）都有独立问号且不触发保存。
+  assert.ok(host.querySelector('[data-slot="damperDecision"]'))
+  // 所有主要配置项（含判定阈值）都有独立问号且不触发保存。
   const callsBeforeHelp = calls.length
-  for (const label of ['查看说明：决策服务提供方', '查看说明：决策模型名称', '查看说明：判定阈值']) {
+  for (const label of ['查看说明：判定阈值']) {
     const btn = [...host.querySelectorAll('button.tnd-help-btn')].find(button => button.getAttribute('aria-label') === label)
     assert.ok(btn, `应当存在 ${label}`)
   }
@@ -395,5 +321,234 @@ test('面板真的会把改动写给宿主：开关、提供方、阈值各走�
   assert.equal(calls.length, callsBeforeHelp)
 
   // 卸载放在这里：全局 window/document 的还原在 t.after 里，晚一步 React 就找不到 window.event。
+  await act(async () => { root.unmount() })
+})
+
+// 这一局自己的开关：存在对局的插件数据里，读写都按 chatId 隔离。
+function memoryPluginData() {
+  const games = new Map()
+  return {
+    games,
+    async readGame({ chatId, owner }) { return games.get(`${owner}:${chatId}`) || null },
+    async saveGame({ chatId, owner, data }) { data === null ? games.delete(`${owner}:${chatId}`) : games.set(`${owner}:${chatId}`, structuredClone(data)) }
+  }
+}
+
+test('设置服务：开关按对局记忆，没记录过的对局跟随全局，模型与裁定参数全档共享', async () => {
+  let doc = applyTavernSettingsPatch({}, { narrativeDamper: { enabled: true, mode: 'balanced' } })
+  const pluginData = memoryPluginData()
+  const { damper } = memoryCredentials({ DSH_TAVERN_DAMPER_GEMINI: 'test-key' })
+  const service = createDamperSettings({
+    readTavernSettings: async () => presentTavernSettings(doc, {}),
+    updateTavernSettings: async patch => { doc = applyTavernSettingsPatch(doc, patch); return presentTavernSettings(doc, {}) },
+    damper, pluginData
+  })
+
+  // 老存档没记录过：跟随全局默认（这里是开）
+  const legacy = await service.read({ chatId: 'chat-old' })
+  assert.equal(legacy.config.enabled, true)
+  assert.equal(legacy.game.values, null)
+  assert.equal(legacy.game.defaultEnabled, true)
+
+  // 在新存档 A 关掉：只写 A 的对局数据，全局不变
+  const off = await service.updateGameConfig('chat-a', { values: { enabled: false } })
+  assert.equal(off.config.enabled, false)
+  assert.deepEqual(off.game.values, { enabled: false })
+  assert.equal(off.credential.configured, true)
+  assert.equal((await readGlobal(doc)).enabled, true)
+  assert.equal((await service.read({ chatId: 'chat-b' })).config.enabled, true)
+
+  // A 里改阻尼模式：不是对局字段，照旧写全局，所有存档共用
+  const strict = await service.updateGameConfig('chat-a', { values: { mode: 'strict' } })
+  assert.equal(strict.config.mode, 'strict')
+  assert.equal(strict.config.enabled, false)
+  assert.equal((await service.read({ chatId: 'chat-b' })).config.mode, 'strict')
+
+  // 同一局的开关按 chatId 隔离：B 打开、A 保持关闭
+  await service.updateGameConfig('chat-b', { values: { enabled: true } })
+  assert.deepEqual(await service.readGame('chat-a'), { enabled: false })
+  assert.deepEqual(await service.readGame('chat-b'), { enabled: true })
+  assert.equal(await service.readGame('chat-none'), null)
+
+  // 恢复跟随全局：记录清掉后回到全局值
+  const reset = await service.updateGameConfig('chat-a', { reset: true })
+  assert.equal(reset.game.values, null)
+  assert.equal(reset.config.enabled, true)
+  assert.equal(await service.readGame('chat-a'), null)
+
+  await assert.rejects(service.updateGameConfig('chat-a', { values: { enabled: 'yes' } }), /本局开关须为布尔值/)
+  await assert.rejects(service.updateGameConfig('chat-a', { values: null }), /本局设置无效/)
+  await assert.rejects(service.updateGameConfig('chat-a', { values: { enabled: false, mode: 'invalid' } }), /阻尼模式无效/)
+  assert.equal(await service.readGame('chat-a'), null)
+  await assert.rejects(service.updateGameConfig('chat-a', { values: { enabled: 'yes', mode: 'balanced' } }), /本局开关须为布尔值/)
+  assert.equal((await readGlobal(doc)).mode, 'strict')
+  async function readGlobal(current) { return presentTavernSettings(current, {}).narrativeDamper }
+})
+
+test('插件接口：本局开关读写当前对局，不动全局，也不动别的对局', async () => {
+  const pluginData = memoryPluginData()
+  let doc = applyTavernSettingsPatch({}, { narrativeDamper: { enabled: false } })
+  const { damper } = memoryCredentials()
+  const service = createDamperSettings({
+    readTavernSettings: async () => presentTavernSettings(doc, {}),
+    updateTavernSettings: async patch => { doc = applyTavernSettingsPatch(doc, patch); return presentTavernSettings(doc, {}) },
+    damper, pluginData
+  })
+  const api = createTavernPluginApi({
+    ctx: {},
+    loaderOrigin: () => 'host',
+    damperSettings: service,
+    resolveGame: async gameId => (gameId === 'g-a' ? { chatId: 'chat-a' } : gameId === 'g-b' ? { chatId: 'chat-b' } : null)
+  })
+  assert.equal(api.capabilities.damperGameConfig, 1)
+
+  // 真实接法：方法要在插件自己的 fiber 里调用，owner 才有名字。
+  const fiber = createPluginFiber(PLUGIN_NAME, api.service)
+  fiber.settle(applyDamperPlugin(fiber.ctx))
+  const tavern = fiber.ctx.tavern
+  await tavern.updateDamperGameConfig({ gameId: 'g-a', values: { enabled: true } })
+  const readA = await tavern.readDamperGameConfig({ gameId: 'g-a' })
+  assert.equal(readA.config.enabled, true)
+  assert.equal((await tavern.readDamperGameConfig({ gameId: 'g-b' })).config.enabled, false)
+  assert.equal((await tavern.readDamperSettings()).config.enabled, false)
+  await assert.rejects(tavern.readDamperGameConfig({ gameId: 'g-none' }), /这一局不存在/)
+  await assert.rejects(tavern.updateDamperGameConfig({ gameId: undefined }), /gameId 必须是非空字符串/)
+})
+
+test('宿主桥把本局设置读写都转给同一对局，保留全局默认', async () => {
+  const service = createDamperSettings({
+    readTavernSettings: async () => ({ narrativeDamper: defaultNarrativeDamperConfig() }),
+    updateTavernSettings: async () => assert.fail('不应写全局设置'), pluginData: memoryPluginData()
+  })
+  const { pluginApi } = createPluginApiBridge({
+    ctx: { get: name => name === 'loader' ? { locate: () => PLUGIN_NAME } : undefined },
+    dataRoot: process.cwd(), backgroundTools: [], presetLibrary: {}, playWorldbooks: {},
+    pluginTurns: { resolveGame: async id => ({ chatId: `chat-${id}` }) }, requireDamperSettings: () => service
+  })
+  assert.equal(pluginApi.capabilities.damperGameConfig, 1)
+  const { tavern } = createPluginFiber(PLUGIN_NAME, pluginApi.service).ctx
+  await tavern.updateDamperGameConfig({ gameId: 'a', values: { enabled: true } })
+  assert.equal((await tavern.readDamperGameConfig({ gameId: 'a' })).config.enabled, true)
+  assert.equal((await tavern.readDamperGameConfig({ gameId: 'b' })).config.enabled, false)
+  assert.equal((await tavern.readDamperSettings()).config.enabled, false)
+})
+
+test('宿主半带着 gameId 时走本局接口，老宿主照旧读写全局', async () => {
+  const calls = []
+  const config = { ...defaultNarrativeDamperConfig(), enabled: false }
+  const view = extra => ({ config, credential: {}, ...extra })
+  const api = createTavernPluginApi({
+    ctx: {},
+    loaderOrigin: () => 'host',
+    damperSettings: {
+      read: async ({ chatId } = {}) => { calls.push([chatId ? 'readGame' : 'read', chatId]); return view(chatId ? { game: { values: { enabled: true }, defaultEnabled: false } } : {}) },
+      update: async patch => { calls.push(['update', patch]); return view({}) },
+      updateGameConfig: async (chatId, input) => { calls.push(['updateGame', chatId, input]); return view({ game: { values: input.values, defaultEnabled: false } }) }
+    },
+    resolveGame: async gameId => (gameId === 'g1' ? { chatId: 'chat-1' } : null)
+  })
+  const fiber = createPluginFiber(PLUGIN_NAME, api.service)
+  fiber.settle(applyDamperPlugin(fiber.ctx))
+
+  const game = await api.callHandler('narrative-damper:read', { gameId: 'g1' })
+  assert.equal(game.game.values.enabled, true)
+  assert.deepEqual(calls.at(-1), ['readGame', 'chat-1'])
+  await api.callHandler('narrative-damper:update', { gameId: 'g1', values: { enabled: false } })
+  assert.deepEqual(calls.at(-1), ['updateGame', 'chat-1', { values: { enabled: false }, reset: false }])
+  await api.callHandler('narrative-damper:update', { gameId: 'g1', reset: true })
+  assert.deepEqual(calls.at(-1), ['updateGame', 'chat-1', { values: undefined, reset: true }])
+
+  // 不是游玩对话（没有这一局）：读写退回全局，面板照常可用
+  await api.callHandler('narrative-damper:read', { gameId: 'g-writing' })
+  assert.deepEqual(calls.at(-1), ['read', undefined])
+  await api.callHandler('narrative-damper:update', { values: { enabled: true } })
+  assert.deepEqual(calls.at(-1), ['update', { enabled: true }])
+  assert.equal((await api.callHandler('narrative-damper:read', {})).game, undefined)
+})
+
+test('面板挂在一局下：开关只写本局，标出与全局默认的关系，可恢复跟随默认', async t => {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://tavern.test/' })
+  const restore = []
+  const install = (name, value) => { restore.push([name, globalThis[name]]); globalThis[name] = value }
+  install('window', dom.window)
+  install('document', dom.window.document)
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  t.after(() => {
+    for (const [name, value] of restore.reverse()) globalThis[name] = value
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT
+    dom.window.close()
+  })
+  const { act } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const exported = await loadPanelModule(t)
+  const calls = []
+  const global = { ...defaultNarrativeDamperConfig(), enabled: true }
+  const games = new Map()
+  const ui = {
+    apiVersion: 10,
+    components: {},
+    async callHost(name, args) {
+      calls.push([name, args])
+      const key = `g:${args.gameId}`
+      if (name === 'narrative-damper:read') return { config: { ...global, ...(games.get(key) || {}) }, credential: {}, game: { values: games.get(key) || null, defaultEnabled: true } }
+      const own = {}
+      for (const [field, value] of Object.entries(args.values || {})) if (field === 'enabled') own[field] = value
+      args.reset ? games.delete(key) : games.set(key, { ...(games.get(key) || {}), ...own })
+      return { config: { ...global, ...(games.get(key) || {}) }, credential: {}, game: { values: games.get(key) || null, defaultEnabled: true } }
+    }
+  }
+  const plain = value => JSON.parse(JSON.stringify(value === undefined ? null : value))
+  const host = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(host)
+  const root = createRoot(host)
+  const switchOf = label => host.querySelector(`[role="switch"][aria-label="${label}"]`)
+
+  await act(async () => { root.render(React.createElement(exported.TndPanel, { ui, gameId: 'g1' })) })
+  assert.deepEqual(plain(calls[0]), ['narrative-damper:read', { gameId: 'g1' }])
+  assert.match(host.textContent, /跟随全局默认（已开启）/)
+  // 老存档跟着全局开着：在 B 这一局关掉，只发给宿主「本局关闭」
+  await act(async () => { switchOf('启用叙事阻尼器').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+  assert.deepEqual(plain(calls.at(-1)), ['narrative-damper:update', { gameId: 'g1', values: { enabled: false } }])
+  assert.equal(switchOf('启用叙事阻尼器').getAttribute('aria-checked'), 'false')
+  assert.match(host.textContent, /仅本局生效 · 全局默认：已开启/)
+  assert.match(host.textContent, /开关只对本局生效/)
+  assert.equal(games.size, 1)
+  assert.equal(global.enabled, true)
+
+  // 切到 A 这一局：A 没记录过，显示跟随全局（开），不带上 B 的状态
+  await act(async () => { root.render(React.createElement(exported.TndPanel, { ui, gameId: 'g2' })) })
+  await act(async () => { root.render(React.createElement(exported.TndPanel, { ui, gameId: 'g2' })) })
+  assert.deepEqual(plain(calls.at(-1)), ['narrative-damper:read', { gameId: 'g2' }])
+  assert.equal(switchOf('启用叙事阻尼器').getAttribute('aria-checked'), 'true')
+  assert.match(host.textContent, /跟随全局默认（已开启）/)
+  assert.doesNotMatch(host.textContent, /仅本局生效/)
+
+  // 回到 B 仍是关闭；点「跟随全局默认」清掉本局记录
+  await act(async () => { root.render(React.createElement(exported.TndPanel, { ui, gameId: 'g1' })) })
+  await act(async () => { root.render(React.createElement(exported.TndPanel, { ui, gameId: 'g1' })) })
+  assert.equal(switchOf('启用叙事阻尼器').getAttribute('aria-checked'), 'false')
+  const resetButton = [...host.querySelectorAll('button')].find(button => button.textContent === '跟随全局默认')
+  assert.ok(resetButton, '单独设置过的对局应当能恢复跟随默认')
+  await act(async () => { resetButton.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+  assert.deepEqual(plain(calls.at(-1)), ['narrative-damper:update', { gameId: 'g1', reset: true }])
+  assert.equal(switchOf('启用叙事阻尼器').getAttribute('aria-checked'), 'true')
+  assert.equal(games.size, 0)
+
+  // 保存和读取都可能在切局后才返回，旧响应不能覆盖当前局，读失败时不能用旧配置继续操作。
+  const save = Promise.withResolvers(), read = Promise.withResolvers()
+  const call = ui.callHost
+  ui.callHost = (name, args) => name === 'narrative-damper:update' ? save.promise
+    : args.gameId === 'slow' ? read.promise : args.gameId === 'error' ? Promise.reject(new Error('读取失败')) : call(name, args)
+  const open = gameId => act(async () => { root.render(React.createElement(exported.TndPanel, { ui, gameId })) })
+  await act(async () => { switchOf('启用叙事阻尼器').click() })
+  await open('slow')
+  await open('g2')
+  for (const pending of [read, save]) {
+    await act(async () => { pending.resolve({ config: { ...global, enabled: false } }) })
+    assert.equal(switchOf('启用叙事阻尼器').getAttribute('aria-checked'), 'true')
+  }
+  await open('error')
+  assert.ok(switchOf('启用叙事阻尼器').disabled)
   await act(async () => { root.unmount() })
 })

@@ -1,3 +1,4 @@
+import {decisionSlotForPlugin} from './decision-slots.js'
 import { createHash } from 'node:crypto'
 import { currentVariableSnapshot } from './read-variables.js'
 
@@ -10,8 +11,8 @@ const clampRange = (value, min, max) => Number.isFinite(value) ? Math.min(max, M
 const judgeModeOf = mode => mode === 'author' ? 'author' : 'roleplay'
 
 export const DAMPER_PROVIDERS = Object.freeze({
-  gemini: Object.freeze({ model: 'gemini-decision-1', keyName: 'GEMINI_API_KEY', protocol: 'gemini' }),
-  'gemini-compatible': Object.freeze({ model: 'gemini-decision-1', keyName: 'GEMINI_API_KEY', protocol: 'gemini' }),
+  gemini: Object.freeze({ model: 'gemini-decision-2', keyName: 'GEMINI_API_KEY', protocol: 'gemini', stageTimeoutMs: 5000, maxQuestions: 1000, maxInputTokens: 262144 }),
+  'gemini-compatible': Object.freeze({ model: 'gemini-decision-2', keyName: 'GEMINI_API_KEY', protocol: 'gemini', stageTimeoutMs: 5000, maxQuestions: 1000, maxInputTokens: 262144 }),
   jev: Object.freeze({ model: 'jev-1.13.0', keyName: 'TYPESAFE_API_KEY', protocol: 'jev' }),
   'jev-compatible': Object.freeze({ model: 'jev-1.13.0', keyName: 'TYPESAFE_API_KEY', protocol: 'jev' }),
   openai: Object.freeze({ model: 'gpt-6-luna', keyName: 'OPENAI_API_KEY', protocol: 'openai' }),
@@ -44,7 +45,7 @@ export const DEFAULT_PLAIN_DAMPER_STATE = Object.freeze({
 export function defaultNarrativeDamperConfig() {
   return {
     enabled: false, showTurnStatus: true, mode: 'balanced', judgeMode: 'roleplay',
-    provider: 'gemini', model: 'gemini-decision-1', baseUrl: '', keyName: 'GEMINI_API_KEY',
+    provider: 'gemini', model: DAMPER_PROVIDERS.gemini.model, baseUrl: '', keyName: DAMPER_PROVIDERS.gemini.keyName,
     godmodeThreshold: 0.72, desensitizeR18: true, clampMvuDelta: true,
     fallbackStateForPlainCards: true, timeoutMs: 2500, preamble: ''
   }
@@ -60,7 +61,7 @@ const FIXED_DAMPER_URLS = {
   jev: 'https://api.typesafe.ai/v1/systemone',
   openai: 'https://api.openai.com/v1/decisions'
 }
-const fixedDamperUrl = provider => FIXED_DAMPER_URLS[provider] || ''
+export const fixedDamperUrl = provider => FIXED_DAMPER_URLS[provider] || ''
 const isDamperLoopback = host => host === 'localhost' || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host)
 
 function parseCustomDamperUrl(rawUrl) {
@@ -82,6 +83,22 @@ function parseCustomDamperUrl(rawUrl) {
   if (url.protocol === 'http:' && !loopback) return { message: 'HTTP 仅支持本地回环地址，其他地址请使用 HTTPS' }
   if (!scheme && loopback) url = new URL('http://' + input)
   return { url }
+}
+
+// 开关按对局记忆（与命运之骰、剧情罗盘一致）：模型连接、密钥和裁定参数全档共享，
+// 只有这里列出的字段可以由某一局单独覆盖；没有记录过的对局跟随全局值。
+export const DAMPER_GAME_OVERRIDE_KEYS = Object.freeze(['enabled'])
+
+export function normalizeDamperGameOverride(value) {
+  const raw = object(value)
+  const out = {}
+  for (const key of DAMPER_GAME_OVERRIDE_KEYS) if (typeof raw[key] === 'boolean') out[key] = raw[key]
+  return out
+}
+
+export function applyDamperGameOverride(config, override) {
+  const values = normalizeDamperGameOverride(override)
+  return Object.keys(values).length ? { ...config, ...values } : config
 }
 
 export function normalizeNarrativeDamperConfig(value) {
@@ -249,7 +266,6 @@ export function resolveDamperActorIdentity({ chat, card } = {}) {
   const cardName = str(card?.name || chat?.cardName).trim().slice(0, 120)
   const macroContext = { playerName, cardName }
   const summaryOf = text => expandDamperIdentityMacros(str(text).trim(), macroContext).replace(/\s+/g, ' ').slice(0, 240)
-  const userProfileSummary = chat?.userProfileEnabled === true ? summaryOf(chat.userProfileContextSnapshot) : ''
   const playerPersonaSummary = !chat?.playerPersona?.builtin && typeof chat?.playerPersona?.description === 'string'
     ? summaryOf(chat.playerPersona.description) : ''
 
@@ -263,7 +279,7 @@ export function resolveDamperActorIdentity({ chat, card } = {}) {
     knownNpcs.push(npcName)
     if (knownNpcs.length >= 20) break
   }
-  return { playerName, isExplicitName, cardName, userProfileSummary, playerPersonaSummary, knownNpcs }
+  return { playerName, isExplicitName, cardName, playerPersonaSummary, knownNpcs }
 }
 
 const stripQuotedSpeech = text => str(text)
@@ -278,13 +294,30 @@ const OTHER_INTERNAL_ASSERTION_RE = /(?:⟨NPC⟩|他|她|他们|她们|对方)(
 const CAUSATIVE_OUTCOME_RE = /(?:让|使|令|害得|弄得|逗得|逼得|迫使)(?:⟨NPC⟩|他|她|他们|她们|对方)[^，,。！？!?；;]{0,12}(?:答应|同意|顺从|服从|屈服|沦陷|爱上|动心|心动|妥协|点头|接受|愿意|乖乖|听话|高潮|绝顶|失神|颤抖|脸红|羞红|发抖|发软|瘫软|求饶|承认|主动|投入|依偎|投怀|跪下|哭出来|落泪|彻底|不由自主|忍不住|无法抗拒|放弃抵抗)/
 const CAUSATIVE_ATTEMPT_PREFIX_RE = /(?:想|想要|试图|尝试|希望|盼望|试着|打算|准备)(?:让|使|令|逼得|迫使)(?:⟨NPC⟩|他|她|他们|她们|对方)/
 
+const actorRegexCache = new WeakMap()
+
+function getCompiledActorRegexes(identity) {
+  if (!identity || typeof identity !== 'object') return null
+  let compiled = actorRegexCache.get(identity)
+  if (compiled) return compiled
+  const playerRe = identity.isExplicitName && identity.playerName
+    ? new RegExp(escapeRegExp(identity.playerName), 'g')
+    : null
+  const npcs = Array.isArray(identity.knownNpcs)
+    ? identity.knownNpcs.filter(Boolean).slice().sort((a, b) => b.length - a.length)
+    : []
+  const npcRe = npcs.length ? new RegExp(npcs.map(escapeRegExp).join('|'), 'g') : null
+  compiled = { playerRe, npcRe }
+  actorRegexCache.set(identity, compiled)
+  return compiled
+}
+
 function normalizeActorsInText(text, identity) {
   let out = stripQuotedSpeech(text)
-  if (identity?.isExplicitName && identity.playerName) {
-    out = out.replace(new RegExp(escapeRegExp(identity.playerName), 'g'), '⟨SELF⟩')
-  }
-  const npcs = Array.isArray(identity?.knownNpcs) ? identity.knownNpcs.filter(Boolean).slice().sort((a, b) => b.length - a.length) : []
-  for (const npc of npcs) out = out.replace(new RegExp(escapeRegExp(npc), 'g'), '⟨NPC⟩')
+  const compiled = getCompiledActorRegexes(identity)
+  if (!compiled) return out
+  if (compiled.playerRe) out = out.replace(compiled.playerRe, '⟨SELF⟩')
+  if (compiled.npcRe) out = out.replace(compiled.npcRe, '⟨NPC⟩')
   return out
 }
 
@@ -416,7 +449,7 @@ export function isExplicitSceneShiftInput(userText) {
   return /^\s*(?:「场景变化」|【场景变化】|\[场景变化\]|\(场景变化\)|（场景变化）)/u.test(str(userText))
 }
 
-export function readDamperStateSnapshot(chat, { excludeAssistantIndex = -1, fallbackForPlain = true } = {}) {
+export function readDamperStateSnapshot(chat, { excludeAssistantIndex = -1, fallbackForPlain = true, defaultForPlain = true } = {}) {
   const messages = Array.isArray(chat?.messages) ? chat.messages : []
   for (let i = messages.length - 1; i >= 0; i--) {
     if (i === excludeAssistantIndex) continue
@@ -441,7 +474,7 @@ export function readDamperStateSnapshot(chat, { excludeAssistantIndex = -1, fall
       }
     }
   }
-  return { kind: 'plain-fallback', data: { ...DEFAULT_PLAIN_DAMPER_STATE } }
+  return defaultForPlain ? { kind: 'plain-fallback', data: { ...DEFAULT_PLAIN_DAMPER_STATE } } : { kind: 'none', data: null }
 }
 
 export function nextPlainDamperState(previous, ruling) {
@@ -864,7 +897,6 @@ function buildRoleplayIdentitySection(identity) {
   const selfRefHint = identity.isExplicitName ? `第一人称（我）、第二人称（你）或第三人称姓名（${identity.playerName}）` : '第一人称（我）、第二人称（你）或第三人称指代主角本人'
   return [
     '【角色身份与操控边界】', actorLine,
-    identity.userProfileSummary ? `玩家偏好与背景摘要：${identity.userProfileSummary}` : '',
     identity.playerPersonaSummary ? `受控角色人设摘要：${identity.playerPersonaSummary}` : '',
     identity.knownNpcs.length ? `已知其他角色（NPC，不受玩家直接操控）：${identity.knownNpcs.join('、')}` : '',
     `操控边界：本轮输入使用${selfRefHint}描写受控角色自身的言行、动作尝试、提问或心理活动均属合法控制，不算越权代笔；仅当替其他角色（NPC）直接指定心理活动、感情归属、服从妥协、答应结果或生理峰值反应时，才构成越权。`
@@ -908,14 +940,15 @@ const PLUGIN_CHOICE_KEY = /^[A-Za-z0-9_.-]{1,64}$/
 const PLUGIN_QUESTION_TYPES = new Set(['noul', 'choice', 'score'])
 
 const judgeProtocolFor = config => DAMPER_PROVIDERS[config?.provider]?.protocol || 'gemini'
-const judgeCapabilitiesForProtocol = protocol => ({ noul: true, choice: protocol === 'gemini', score: protocol === 'gemini' })
-const extractDecisionUsage = body => body?.usage && typeof body.usage === 'object' ? {
+export const judgeCapabilitiesForProtocol = protocol => ({ noul: true, choice: protocol === 'gemini', score: protocol === 'gemini', media: protocol === 'gemini' })
+export const extractDecisionUsage = body => body?.usage && typeof body.usage === 'object' ? {
   inputTokens: Number(body.usage.total_input_tokens ?? body.usage.input_tokens ?? 0),
   outputTokens: Number(body.usage.total_output_tokens ?? body.usage.output_tokens ?? 0)
 } : undefined
 
 // 把插件附加题规范化并按 plg_<idx>_<id> 分配内部键名；单个插件不合法/协议不支持时只跳过该插件
-function normalizeExtraQuestionBatches(extraQuestions, protocol) {
+async function normalizeExtraQuestionBatches(extraQuestions, protocol, config, getConfig, sessionId) {
+  const matching = new Map()
   const batches = []
   if (!Array.isArray(extraQuestions) || !extraQuestions.length) return batches
   let total = 0
@@ -923,6 +956,13 @@ function normalizeExtraQuestionBatches(extraQuestions, protocol) {
     if (batches.length >= MAX_MERGED_PLUGIN_BATCHES || total >= MAX_MERGED_PLUGIN_QUESTIONS) break
     const item = object(raw), owner = str(item.owner).trim()
     if (!owner) continue
+    // Only coalesce questions from plugins using the same saved connection.
+    const slot = decisionSlotForPlugin(owner)
+    if (!matching.has(slot)) {
+      const selected = normalizeNarrativeDamperConfig(await getConfig(slot, sessionId))
+      matching.set(slot, ['provider','model','baseUrl','keyName'].every(key => selected[key] === config[key]))
+    }
+    if (!matching.get(slot)) continue
     let normalized
     try { normalized = normalizePluginQuestions(item.questions, protocol) } catch { continue }
     const picked = normalized.slice(0, MAX_MERGED_PLUGIN_QUESTIONS - total)
@@ -964,14 +1004,14 @@ function buildProviderRequest(config, material, customBinaryQuestions = null, ex
   return encodeDecisionRequest(config, material, { gemini, binary: [...baseBinary, ...extras] })
 }
 
-function buildPluginDecisionRequest(config, material, questions) {
+export function buildPluginDecisionRequest(config, material, questions) {
   return encodeDecisionRequest(config, material, {
     gemini: Object.fromEntries(questions.map(q => [q.id, toGeminiEntry(q)])),
     binary: questions
   })
 }
 
-function answerMapOf(protocol, data) {
+export function answerMapOf(protocol, data) {
   return protocol === 'openai'
     ? Object.fromEntries((Array.isArray(data?.answers) ? data.answers : []).map(item => [item?.name, item]))
     : object(data?.answers)
@@ -1118,23 +1158,7 @@ const DICE_BUDGET_MAP = {
   costly: { breakthrough: 'micro_step', frozen: 'micro_step', backfire: 'micro_step' }
 }
 
-export function createNarrativeDamper({ getConfig, credentials, fetch: send = globalThis.fetch, log = () => {} }) {
-  const decisionCache = new Map()
-  const activeTurnRulings = new Map()
-  // 远端过滤的短时拦截记忆：同一提供方刚被拦过，下一轮风险内容直接降一层送审，避免重复浪费往返。
-  const safetySticky = new Map()
-
-  const stickyKeyOf = config => `${config.provider}:${config.model}:${config.baseUrl}`
-  const isStickyActive = config => (Number(safetySticky.get(stickyKeyOf(config))) || 0) > Date.now()
-  const markSticky = (config, tiers) => { if (tiers?.length) safetySticky.set(stickyKeyOf(config), Date.now() + 90_000) }
-  const nextTierDown = tier => tier === 'full' ? 'skeleton' : 'digest'
-
-  function rememberCache(map, key, value, limit = 80) {
-    if (map.has(key)) map.delete(key)
-    map.set(key, value)
-    while (map.size > limit) map.delete(map.keys().next().value)
-  }
-
+export function createDecisionClient({credentials, fetch: send = globalThis.fetch}) {
   async function resolveCredential(config) {
     const store = credentials?.()
     if (!store?.resolve) return null
@@ -1143,10 +1167,11 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
     return config.keyName ? (await store.resolve(config.keyName))?.value || null : null
   }
 
-  async function sendOnce(request, apiKey, signal) {
+  async function sendOnce(request, apiKey, signal, onHeaders) {
     const response = await send(request.url, {
       method: 'POST', headers: request.authHeader(apiKey), body: request.body, signal, redirect: 'error'
     })
+    onHeaders?.(response.headers)
     let body = null
     try { body = await response.json() } catch { body = null }
     if (!response.ok) {
@@ -1159,6 +1184,62 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
     if (!body || typeof body !== 'object') throw error('DAMPER_INVALID_RESPONSE', '决策模型未返回有效 JSON')
     return body
   }
+
+  return {
+    resolveCredential, sendOnce,
+    async credentialStatus(provider, keyName = '') {
+      if (!Object.hasOwn(DAMPER_KEY_REFS, provider)) throw error('DAMPER_INVALID_CONFIG', '未知提供方')
+      if (typeof keyName !== 'string' || (keyName !== '' && !DAMPER_KEY_NAME.test(keyName))) throw error('DAMPER_INVALID_CONFIG', '环境变量名称无效')
+      const store = credentials?.()
+      const own = await store?.describe?.(DAMPER_KEY_REFS[provider])
+      if (own?.configured) return { configured: true, source: own.source === 'file' ? 'stored' : own.source || 'stored' }
+      const effectiveKeyName = keyName || DAMPER_PROVIDERS[provider].keyName
+      const info = effectiveKeyName ? await store?.describe?.(effectiveKeyName) : null
+      return info?.configured === true
+        ? { configured: true, source: info.source || 'env', keyName: effectiveKeyName }
+        : { configured: false, source: null, keyName: effectiveKeyName }
+    },
+
+    async isReference(value) {
+      return typeof value === 'string' && DAMPER_KEY_NAME.test(value) && (await credentials?.()?.describe?.(value))?.configured === true
+    },
+
+    async setKey(provider, key) {
+      if (!Object.hasOwn(DAMPER_KEY_REFS, provider)) throw error('DAMPER_INVALID_CONFIG', '未知提供方')
+      const store = credentials?.()
+      if (!store?.set) throw error('DAMPER_KEY_STORE_UNAVAILABLE', '当前宿主环境未提供密钥安全存储')
+      await (key === null ? store.unset(DAMPER_KEY_REFS[provider]) : store.set(DAMPER_KEY_REFS[provider], key))
+    },
+
+  }
+}
+
+export function createNarrativeDamper({ getConfig, getConnection, credentials, gameOverride = null, fetch: send = globalThis.fetch, log = () => {} }) {
+  const decisionCache = new Map()
+  const activeTurnRulings = new Map()
+  // 远端过滤的短时拦截记忆：同一提供方刚被拦过，下一轮风险内容直接降一层送审，避免重复浪费往返。
+  const safetySticky = new Map()
+
+  const stickyKeyOf = config => `${config.provider}:${config.model}:${config.baseUrl}`
+  const isStickyActive = config => (Number(safetySticky.get(stickyKeyOf(config))) || 0) > Date.now()
+  const markSticky = (config, tiers) => { if (tiers?.length) safetySticky.set(stickyKeyOf(config), Date.now() + 90_000) }
+  const nextTierDown = tier => tier === 'full' ? 'skeleton' : 'digest'
+
+  // 这一局自己的开关盖在共享配置上：没记录过的对局拿到的就是全局配置。
+  async function configForGame(slot, sessionId, chatId) {
+    const config = normalizeNarrativeDamperConfig(await getConfig(slot, sessionId))
+    if (!gameOverride) return config
+    const override = await gameOverride({ sessionId, chatId }).catch(() => null)
+    return applyDamperGameOverride(config, override)
+  }
+
+  function rememberCache(map, key, value, limit = 80) {
+    if (map.has(key)) map.delete(key)
+    map.set(key, value)
+    while (map.size > limit) map.delete(map.keys().next().value)
+  }
+
+  const {resolveCredential,sendOnce,credentialStatus,isReference,setKey} = createDecisionClient({credentials,fetch:send})
 
   async function sendAttempt(request, apiKey, budgetMs, controller, timeoutMessage = '决策模型响应超时') {
     let timer
@@ -1174,25 +1255,20 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
 
   async function executeEscalatingAttempts({ attempts, buildRequest, apiKey, budgetForIndex, controller, invalidCode }) {
     const blockedTiers = []
-    let judgeTier = attempts[0].tier, body = null
-    try {
-      for (let index = 0; index < attempts.length; index++) {
-        const item = attempts[index]
-        judgeTier = item.tier
-        const request = buildRequest(item, index)
-        if (!request) throw error(invalidCode, '决策接口地址无效')
-        try {
-          body = await sendAttempt(request, apiKey, budgetForIndex(index), controller)
-          break
-        } catch (cause) {
-          if (cause?.code !== 'DAMPER_SAFETY_BLOCKED' || index >= attempts.length - 1 || controller.signal.aborted) throw cause
-          blockedTiers.push(item.tier)
+    // Each tier is a different material projection. Only an explicit safety rejection
+    // advances to the next projection; transport and parsing failures abort immediately.
+    for (const [index,item] of attempts.entries()) {
+      try {
+        const request = buildRequest(item,index)
+        if (!request) throw error(invalidCode,'决策接口地址无效')
+        const body = await sendAttempt(request,apiKey,budgetForIndex(index),controller)
+        return {body,judgeTier:item.tier,blockedTiers}
+      } catch (cause) {
+        if (cause?.code !== 'DAMPER_SAFETY_BLOCKED' || index === attempts.length - 1 || controller.signal.aborted) {
+          throw Object.assign(cause,{_judgeTier:item.tier,_blockedTiers:blockedTiers})
         }
+        blockedTiers.push(item.tier)
       }
-      if (!body) throw error('DAMPER_SAFETY_BLOCKED', '决策请求触发输入敏感词拦截')
-      return { body, judgeTier, blockedTiers }
-    } catch (cause) {
-      throw Object.assign(cause, { _judgeTier: judgeTier, _blockedTiers: blockedTiers })
     }
   }
 
@@ -1227,36 +1303,14 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
   }
 
   return {
-    async enabled() {
-      return normalizeNarrativeDamperConfig(await getConfig()).enabled === true
+    async enabled(sessionId, chatId) {
+      return (await configForGame(undefined, sessionId, chatId)).enabled === true
     },
 
-    async credentialStatus(provider, keyName = '') {
-      if (!Object.hasOwn(DAMPER_KEY_REFS, provider)) throw error('DAMPER_INVALID_CONFIG', '未知提供方')
-      if (typeof keyName !== 'string' || (keyName !== '' && !DAMPER_KEY_NAME.test(keyName))) throw error('DAMPER_INVALID_CONFIG', '环境变量名称无效')
-      const store = credentials?.()
-      const own = await store?.describe?.(DAMPER_KEY_REFS[provider])
-      if (own?.configured) return { configured: true, source: own.source === 'file' ? 'stored' : own.source || 'stored' }
-      const effectiveKeyName = keyName || DAMPER_PROVIDERS[provider].keyName
-      const info = effectiveKeyName ? await store?.describe?.(effectiveKeyName) : null
-      return info?.configured === true
-        ? { configured: true, source: info.source || 'env', keyName: effectiveKeyName }
-        : { configured: false, source: null, keyName: effectiveKeyName }
-    },
-
-    async isReference(value) {
-      return typeof value === 'string' && DAMPER_KEY_NAME.test(value) && (await credentials?.()?.describe?.(value))?.configured === true
-    },
-
-    async setKey(provider, key) {
-      if (!Object.hasOwn(DAMPER_KEY_REFS, provider)) throw error('DAMPER_INVALID_CONFIG', '未知提供方')
-      const store = credentials?.()
-      if (!store?.set) throw error('DAMPER_KEY_STORE_UNAVAILABLE', '当前宿主环境未提供密钥安全存储')
-      await (key === null ? store.unset(DAMPER_KEY_REFS[provider]) : store.set(DAMPER_KEY_REFS[provider], key))
-    },
+    credentialStatus, isReference, setKey,
 
     async test(draftConfig) {
-      const saved = normalizeNarrativeDamperConfig(await getConfig())
+      const saved = normalizeNarrativeDamperConfig(draftConfig && getConnection ? await getConnection(draftConfig.provider) : await getConfig('decision'))
       const config = draftConfig === undefined ? saved : validateNarrativeDamperConfig(draftConfig)
       const url = damperEndpointUrl(config)
       if (!url) return { ok: false, latencyMs: 0, error: { code: 'DAMPER_INVALID_URL', message: '请先填写有效的自定义接口地址' } }
@@ -1288,12 +1342,12 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
     async evaluateTurn({ chat, card, turn, userText, excludeAssistantIndex = -1, extraQuestions = [] }) {
       const activeKey = chat?.id ? `${chat.id}:${Number(turn) || 0}` : ''
       if (activeKey) activeTurnRulings.delete(activeKey)
-      const config = normalizeNarrativeDamperConfig(await getConfig())
+      const config = await configForGame(undefined, chat?.sessionId, chat?.id)
       if (!config.enabled || !chat || !['story', 'script'].includes(chat.mode || 'story')) return null
       const trimmedInput = str(userText).trim()
       if (!trimmedInput) return null
       const protocol = judgeProtocolFor(config), posture = str(chat.posture)
-      const extraBatches = normalizeExtraQuestionBatches(extraQuestions, protocol)
+      const extraBatches = await normalizeExtraQuestionBatches(extraQuestions, protocol, config, getConfig, chat.sessionId)
       const effectiveThreshold = config.mode === 'strict' ? Math.max(0.5, roundTo(config.godmodeThreshold - 0.08, 100)) : config.godmodeThreshold
       const stateSnapshot = readDamperStateSnapshot(chat, { excludeAssistantIndex, fallbackForPlain: config.fallbackStateForPlainCards !== false })
       const rememberActive = payload => { if (activeKey) rememberCache(activeTurnRulings, activeKey, { ...payload, stateSnapshot, posture }) }
@@ -1318,7 +1372,7 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
         chatId: str(chat.id), branchId: str(chat.timeline?.branchId), turn: Number(turn) || 0, posture: str(chat.posture),
         actorIdentity: {
           playerName: actorIdentity.playerName, isExplicitName: actorIdentity.isExplicitName, cardName: actorIdentity.cardName,
-          userProfileSummary: actorIdentity.userProfileSummary, playerPersonaSummary: actorIdentity.playerPersonaSummary, knownNpcs: actorIdentity.knownNpcs
+          playerPersonaSummary: actorIdentity.playerPersonaSummary, knownNpcs: actorIdentity.knownNpcs
         },
         state: stateSnapshot, input: trimmedInput,
         extra: extraBatches.map(b => ({ owner: b.owner, questions: b.questions.map(q => ({ id: q.id, type: q.type, instructions: q.instructions, criteria: q.criteria ?? null })) })),
@@ -1338,7 +1392,6 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
         return { ...cached, stateSnapshot, outcome }
       }
 
-      const material = buildJudgeMaterial({ chat, card, userText: trimmedInput, stateSnapshot, config, excludeAssistantIndex, identity: actorIdentity })
       const inputRisk = damperInputRiskScore(trimmedInput)
       const contextRisk = damperInputRiskScore([str(chat.posture), recentStoryExcerpt(chat, excludeAssistantIndex, { identity: actorIdentity, judgeMode: config.judgeMode })].join('\n'))
       let startTier = damperProjectionTier(inputRisk, { desensitizeR18: config.desensitizeR18 })
@@ -1347,10 +1400,22 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
         if (isStickyActive(config) && (inputRisk >= 1 || contextRisk >= 3)) startTier = nextTierDown(startTier)
       }
       const fallbackArgs = { stateSnapshot: stateSnapshot.data, posture: chat.posture, userText: trimmedInput, config, identity: actorIdentity }
-      const materials = DAMPER_INPUT_TIERS.slice(Math.max(0, DAMPER_INPUT_TIERS.indexOf(startTier))).map(tier => ({
-        tier,
-        material: tier === 'digest' ? digestForSafetyFallback(fallbackArgs) : tier === 'skeleton' ? skeletonizeForSafetyFallback(fallbackArgs) : material
-      }))
+      const materials = DAMPER_INPUT_TIERS.slice(Math.max(0, DAMPER_INPUT_TIERS.indexOf(startTier))).map(tier => {
+        let computed
+        return {
+          tier,
+          get material() {
+            if (computed === undefined) {
+              computed = tier === 'digest'
+                ? digestForSafetyFallback(fallbackArgs)
+                : tier === 'skeleton'
+                  ? skeletonizeForSafetyFallback(fallbackArgs)
+                  : buildJudgeMaterial({ chat, card, userText: trimmedInput, stateSnapshot, config, excludeAssistantIndex, identity: actorIdentity })
+            }
+            return computed
+          }
+        }
+      })
       const queryResult = await runTurnQuery({ materials, config, extraBatches, identity: actorIdentity })
       markSticky(config, queryResult.safetyBlockedTiers)
       if (!queryResult.ok || !queryResult.ruling) {
@@ -1379,7 +1444,11 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
       return { ...entry, stateSnapshot, outcome }
     },
 
-    clearActive() { activeTurnRulings.clear() },
+    // 这一局没跑阻尼器时只丢它自己的在途裁定，别的对局正在进行的裁定不受影响。
+    clearActive(chatId) {
+      if (!chatId) { activeTurnRulings.clear(); return }
+      for (const key of activeTurnRulings.keys()) if (key.startsWith(`${str(chatId)}:`)) activeTurnRulings.delete(key)
+    },
 
     activeRuling(chatId, turn) {
       if (!chatId) return null
@@ -1432,14 +1501,14 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
       }
     },
 
-    async turnPrepStatus() {
-      const config = normalizeNarrativeDamperConfig(await getConfig())
+    async turnPrepStatus(sessionId, chatId) {
+      const config = await configForGame(undefined, sessionId, chatId)
       const protocol = judgeProtocolFor(config)
       return { enabled: config.enabled === true, mode: config.mode, judgeMode: judgeModeOf(config.judgeMode), protocol, capabilities: judgeCapabilitiesForProtocol(protocol) }
     },
 
-    async judgeStatus() {
-      const config = normalizeNarrativeDamperConfig(await getConfig())
+    async judgeStatus(owner, sessionId) {
+      const config = normalizeNarrativeDamperConfig(await getConfig(decisionSlotForPlugin(owner), sessionId))
       const capabilities = judgeCapabilitiesForProtocol(judgeProtocolFor(config))
       const base = { provider: config.provider, model: config.model, capabilities }
       if (!damperEndpointUrl(config)) return { available: false, ...base, reason: 'INVALID_CONFIG' }
@@ -1448,11 +1517,11 @@ export function createNarrativeDamper({ getConfig, credentials, fetch: send = gl
     },
 
     // 供开放插件复用的通用决策判定接口，沿用阻尼器的提供方配置、凭据、R18 分级脱敏与安全拒绝降级重试
-    async judge({ input, questions, desensitize, signal, timeoutMs } = {}) {
+    async judge({ gameId, input, questions, desensitize, signal, timeoutMs } = {}, owner) {
       const rawInput = str(input).trim()
       if (!rawInput || rawInput.length > 24000) throw error('DAMPER_INVALID_INPUT', 'input 必须为 1 至 24000 字符的非空文本')
       if (signal?.aborted) throw error('DAMPER_ABORTED', '决策请求已取消')
-      const config = normalizeNarrativeDamperConfig(await getConfig())
+      const config = normalizeNarrativeDamperConfig(await getConfig(decisionSlotForPlugin(owner), gameId))
       const protocol = judgeProtocolFor(config)
       const normalizedQuestions = normalizePluginQuestions(questions, protocol)
       if (!damperEndpointUrl(config)) throw error('DAMPER_INVALID_CONFIG', '决策模型配置无效')

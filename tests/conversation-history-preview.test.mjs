@@ -101,10 +101,11 @@ test('预览提取：多轮存档按 turn 记轮数，助手多段回复不重�
   assert.equal(preview.openingText, '')
 })
 
-test('等待回复时保留最后一楼已保存的正文', () => {
+test('等待回复时保留最后一楼已保存的正文，并标记末轮为玩家输入', () => {
   const chat = importChat()
   chat.messages.push({ role: 'user', text: '我起身走出旅店。' }, { role: 'assistant', turn: 3, placeholder: true, text: '' })
   const preview = extractChatPreview(chat)
+  assert.equal(preview.lastRole, 'user')
   assert.equal(preview.userText, '我起身走出旅店。')
   assert.match(preview.replyText, /老板抬起头/)
   assert.equal(preview.floorNo, 2)
@@ -190,7 +191,7 @@ test('236 轮的旧存档从首轮预览升级到末轮，只读取小片段', a
 
 test('已经更新为末轮的预览跳过回填', async () => {
   const chat = importChat()
-  const kept = { latest: true, floorNo: 13, turnCount: 12, messageCount: 25, userText: '旧玩家', replyText: '旧角色', openingText: '' }
+  const kept = { latest: true, floorNo: 13, lastRole: 'assistant', turnCount: 12, messageCount: 25, userText: '旧玩家', replyText: '旧角色', openingText: '' }
   const store = memoryStore({
     links: { session: 'chat-import-1', other: 'chat-import-1' },
     index: { chats: [{ id: 'chat-import-1', cardPath: chat.cardPath, cardName: chat.cardName, title: '', mode: 'story', createdAt: 1000, updatedAt: 1000, lastOpenedAt: 1000, preview: kept }] },
@@ -201,6 +202,24 @@ test('已经更新为末轮的预览跳过回填', async () => {
   assert.deepEqual(result.previews, {})
   assert.deepEqual(store.snapshot().index.chats[0].preview, kept)
   assert.equal(store.counts.sliceReads, 0)
+})
+
+test('有楼号但缺少末轮角色标记的旧预览自动回填，识别最新一轮仅玩家输入', async () => {
+  const chat = importChat()
+  chat.messages.push({ role: 'user', text: '我顺手关掉水龙头。' })
+  const stale = { latest: true, floorNo: 2, turnCount: 1, messageCount: 3, userText: '我推门走进旅店。', replyText: '老板抬起头。', openingText: '' }
+  const store = memoryStore({
+    links: { session: 'chat-import-1' },
+    index: { chats: [{ id: 'chat-import-1', cardPath: chat.cardPath, cardName: chat.cardName, title: '', mode: 'story', createdAt: 1000, updatedAt: 1000, lastOpenedAt: 1000, preview: stale }] },
+    chats: { 'chat-import-1': chat }
+  })
+  const registry = createTavernConversationRegistry({ store: store.adapter })
+  const result = await registry.backfillPreviews(['chat-import-1'])
+  const preview = result.previews['chat-import-1']
+  assert.equal(preview.lastRole, 'user')
+  assert.equal(preview.userText, '我顺手关掉水龙头。')
+  assert.equal(preview.floorNo, 2)
+  assert.equal(store.counts.chatReads, 0)
 })
 
 test('局部正文写入、编辑和回退后索引预览跟随，并保留更新的版本', async () => {
@@ -254,7 +273,7 @@ test('SillyTavern 导入的重复角色前缀在分组里折叠，尾部日期�
   assert.equal(ctx.compactTavernHistoryTitle('Storyteller', 'Storyteller'), 'Storyteller')
 })
 
-test('预览只显示正文开头，楼号独立于轮次，只有开场时保留开场白', () => {
+test('预览优先显示最后一轮正文开头，无正文时显示玩家输入，仅开场时保留开场白', () => {
   const ctx = cardListHelpers()
   const dialogue = ctx.formatTavernHistoryPreview({
     floorNo: 11, turnCount: 19, messageCount: 21, userText: '上一条输入',
@@ -264,10 +283,31 @@ test('预览只显示正文开头，楼号独立于轮次，只有开场时保�
   assert.equal(dialogue.isOpeningOnly, false)
   assert.equal(dialogue.compactText, '老板抬起头。 第二段。')
   assert.equal(dialogue.detailText, '老板抬起头。 第二段。 第三段。')
+
+  const inputOnly = ctx.formatTavernHistoryPreview({
+    floorNo: 0, turnCount: 1, messageCount: 1, userText: '我推门走进旅店。\n把外套挂在门口。', replyText: '', openingText: ''
+  })
+  assert.equal(inputOnly.hasPreview, true)
+  assert.equal(inputOnly.isOpeningOnly, false)
+  assert.equal(inputOnly.detailText, '我推门走进旅店。 把外套挂在门口。')
+
+  const inputAfterOpening = ctx.formatTavernHistoryPreview({
+    floorNo: 1, lastRole: 'user', turnCount: 1, messageCount: 2, userText: '我先打量四周。', replyText: '', openingText: '雨声落在窗外。'
+  })
+  assert.equal(inputAfterOpening.hasPreview, true)
+  assert.equal(inputAfterOpening.detailText, '我先打量四周。')
+
+  const pendingAfterPreviousReply = ctx.formatTavernHistoryPreview({
+    floorNo: 4, lastRole: 'user', turnCount: 4, messageCount: 8, userText: '我顺手关掉水龙头。', replyText: '倒数第二轮的正文输出。', openingText: ''
+  })
+  assert.equal(pendingAfterPreviousReply.hasPreview, true)
+  assert.equal(pendingAfterPreviousReply.detailText, '我顺手关掉水龙头。')
+
   const opening = ctx.formatTavernHistoryPreview({ floorNo: 1, turnCount: 0, messageCount: 1, openingText: '雨声落在窗外。' })
   assert.equal(opening.floorBadge, '仅开场')
   assert.equal(opening.isOpeningOnly, true)
   assert.equal(opening.compactText, '雨声落在窗外。')
+  assert.equal(opening.detailText, '雨声落在窗外。')
 })
 
 test('分页存档回填的第 11 楼与聊天正文一致，只读取摘要和最近楼层', async () => {
@@ -308,18 +348,19 @@ test('侧边栏行渲染预览、轮数与展开开关，并挂上宽屏管理�
   assert.match(css, /\.dsh-tavern-history-manager \{/)
 })
 
-test('移动端侧栏整屏铺开，右上角有收回按钮，▾ 仍然在行内', () => {
+test('移动端侧栏整屏铺开，右上角有收回按钮，行内预览默认 1 行展开 3 行', () => {
   assert.match(sidebar, /dsh-tavern-side-collapse/)
   assert.match(sidebar, /togglePreview\(item\); \}/)
+  assert.match(sidebar, /!play \|\| expanded \? h\("div", \{ className: "dsh-tavern-side-row-meta" \}/)
   // 抽屉（frame 的第一个子元素）在手机上铺满整屏，且只在抽屉展开时生效。
   assert.match(css, /\[data-mobile-nav="frame"\]:not\(\[data-sidebar-collapsed\]\) > :first-child:has\(\.dsh-tavern-sidebar\) \{\n    width: 100vw !important;/)
   assert.match(css, /\.dsh-tavern-sidebar:not\(\.collapsed\) \{\n    position: fixed !important; inset: 0 !important;/)
   // 收起状态（.collapsed 的 ＋ 窄条）绝不能被撑成整屏空白。
   assert.doesNotMatch(css, /\.dsh-tavern-sidebar \{\n    position: fixed !important; inset: 0/)
-  // 行内展开按钮在触屏上也照样渲染，不再被 CSS 藏掉。
+  // 行内展开按钮在桌面和触屏上常驻渲染，默认 1 行、展开后共 3 行（额外 2 行）。
   assert.doesNotMatch(css, /\.dsh-tavern-side-row-expand \{ display: none; \}/)
-  assert.match(css, /\.dsh-tavern-side-row-preview \{[^}]*-webkit-line-clamp: 3;/)
-  assert.doesNotMatch(css, /\.dsh-tavern-side-row-preview \{ -webkit-line-clamp: 2; \}/)
+  assert.match(css, /\.dsh-tavern-side-row-preview \{[^}]*-webkit-line-clamp: 1;/)
+  assert.match(css, /\.dsh-tavern-side-row-preview\.expanded \{[^}]*-webkit-line-clamp: 3;/)
 })
 
 test('Windows 酒馆标志紧跟标题栏，收起按钮仍可点击', async t => {
@@ -368,8 +409,7 @@ test('Windows 酒馆标志紧跟标题栏，收起按钮仍可点击', async t =
 })
 
 test('宽屏管理面板在窄屏也能完整显示检索、对话和批量操作', async t => {
-  assert.match(sidebar, /portalOverlay\(historyManagerPanel\)/)
-  assert.match(css, /\.dsh-tavern-picker-overlay \{ position: fixed; z-index: 1450;/)
+  assert.match(sidebar, /historyManagerOpen \? h\(packUi\.Modal,/)
   assert.doesNotMatch(css, /\.dsh-tavern-story-return\b/, '底部悬浮「回到故事」按钮已并入顶栏，不应再悬浮遮挡')
 
   const { chromium } = await import('playwright')
@@ -394,15 +434,15 @@ test('宽屏管理面板在窄屏也能完整显示检索、对话和批量操�
       <div class="host_rightbarCol"><div data-sidebar-right-panel="fullscreen" data-sidebar-right-open="true"></div></div>
     </div>
   </div>
-  <div class="dsh-tavern-picker-overlay dsh-tavern-history-manager-overlay">
-    <div class="dsh-tavern-history-manager" role="dialog" aria-modal="true" aria-label="会话管理">
-      <div class="dsh-tavern-history-manager-head">
+  <div class="ap-ui ap-layer"><div class="ap-modal-scrim">
+    <section class="ap-modal dsh-tavern-history-manager" role="dialog" aria-modal="true" aria-label="会话管理">
+      <header>
         <h2>游玩历史</h2>
-        <button class="dsh-tavern-history-manager-icon" aria-label="关闭">×</button>
-      </div>
+        <button aria-label="关闭">关闭</button>
+      </header>
       <div class="dsh-tavern-history-manager-toolbar">
         <button type="button" role="checkbox" aria-checked="false" class="ap-pack-check dsh-tavern-history-manager-check dsh-tavern-history-manager-select-all"><span class="ap-check-mark" aria-hidden="true"></span>全选</button>
-        <input type="search" class="dsh-tavern-library-search dsh-tavern-history-manager-search" placeholder="搜索对话" />
+        <label class="ap-search dsh-tavern-history-manager-search"><input type="search" placeholder="搜索对话" /></label>
         <div class="dsh-tavern-history-manager-filters">
           <div class="dsh-tavern-history-manager-select"><button class="dsh-tavern-history-card-trigger">全部人物卡</button></div>
           <span class="fork-inline-anchor"><button class="fork-inline-trigger dsh-tavern-history-card-trigger">全部状态</button></span>
@@ -430,14 +470,20 @@ test('宽屏管理面板在窄屏也能完整显示检索、对话和批量操�
         <button class="dsh-tavern-history-manager-bulk">归档所选（1）</button>
         <button class="dsh-tavern-history-manager-bulk danger">彻底删除（1）</button>
       </div>
-    </div>
-  </div>
+    </section>
+  </div></div>
 </body></html>`
 
   const mobileContext = await browser.newContext({ viewport: { width: 386, height: 823 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true })
   const mobile = await mobileContext.newPage()
   await mobile.setContent(html)
   await mobile.addStyleTag({ content: css + '\n' + themeCss + '\n' + paperCss })
+  const overlay = await mobile.locator('.ap-modal-scrim').evaluate(node => {
+    const { position, zIndex } = getComputedStyle(node)
+    return { position, zIndex }
+  })
+  assert.equal(overlay.position, 'fixed')
+  assert.ok(Number(overlay.zIndex) > 1300)
   const m = await mobile.evaluate(() => {
     const dialog = document.querySelector('.dsh-tavern-history-manager')
     const row = document.querySelector('.dsh-tavern-history-manager-row')
@@ -482,6 +528,125 @@ test('宽屏管理面板在窄屏也能完整显示检索、对话和批量操�
   })
   assert.deepEqual(d, { moreOnRight: true, oneToolbarRow: true })
   await desktopContext.close()
+})
+
+test('侧边栏历史行默认单行正文、常驻展开按钮，点击展开显示额外两行且不与更多按钮重叠', async t => {
+  const { chromium } = await import('playwright')
+  const themeCss = readFileSync(new URL('../tavern-plugin/lib/client-assets/theme.css', import.meta.url), 'utf8')
+  const paperCss = readFileSync(new URL('../tavern-plugin/packages/dsh-dream-skin/lib/skins/paper.css', import.meta.url), 'utf8')
+  const browser = await chromium.launch({ headless: true })
+  t.after(() => browser.close())
+
+  const longText = '这是一段足够长的最后一轮正文开头预览文本，用来验证默认状态下严格截断为一行，点击展开按钮后会再额外展示两行内容，总共三行并且多余部分继续省略截断，不会溢出到第四行或者把卡片撑得过高。'
+  const buildHtml = () => `<!doctype html>
+<html><head><meta name="viewport" content="width=device-width, initial-scale=1" /></head>
+<body class="dsh-tavern-shell-active">
+  <div style="width: 248px; height: 600px;">
+  <div class="dsh-tavern-sidebar" style="width: 248px; height: 600px;">
+    <div class="dsh-tavern-side-list">
+      <section class="dsh-tavern-history-group">
+        <div class="dsh-tavern-history-group-items">
+          <div class="dsh-tavern-side-row active has-preview">
+            <button type="button" class="dsh-tavern-side-row-main">
+              <div class="dsh-tavern-side-row-name"><span class="dsh-tavern-side-row-title">11/7 20:25 开局</span></div>
+              <div class="dsh-tavern-side-row-preview" aria-hidden="true">${longText}</div>
+            </button>
+            <button type="button" class="dsh-tavern-side-row-expand" aria-expanded="false" aria-label="展开预览：11/7 20:25 开局" onclick="
+              const main = this.parentElement.querySelector('.dsh-tavern-side-row-main');
+              const preview = main.querySelector('.dsh-tavern-side-row-preview');
+              const next = this.getAttribute('aria-expanded') !== 'true';
+              this.setAttribute('aria-expanded', next ? 'true' : 'false');
+              preview.classList.toggle('expanded', next);
+              const existing = main.querySelector('.dsh-tavern-side-row-meta');
+              if (next && !existing) {
+                const meta = document.createElement('div');
+                meta.className = 'dsh-tavern-side-row-meta';
+                meta.innerHTML = '<span>故事</span><span class=&quot;dsh-tavern-side-row-turns&quot;>4 楼</span><span>12/7 11:46</span>';
+                main.appendChild(meta);
+              } else if (!next && existing) existing.remove();
+            "><span class="dsh-tavern-side-row-expand-icon" aria-hidden="true">▾</span></button>
+            <button type="button" class="dsh-tavern-side-row-more" aria-label="对话操作">⋯</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+  </div>
+</body></html>`
+
+  async function measure(page) {
+    return page.evaluate(() => {
+      const preview = document.querySelector('.dsh-tavern-side-row-preview')
+      const meta = document.querySelector('.dsh-tavern-side-row-meta')
+      const expand = document.querySelector('.dsh-tavern-side-row-expand')
+      const more = document.querySelector('.dsh-tavern-side-row-more')
+      const ps = getComputedStyle(preview)
+      const es = getComputedStyle(expand)
+      const lineHeight = parseFloat(ps.lineHeight)
+      const pr = preview.getBoundingClientRect()
+      const mrMeta = meta ? meta.getBoundingClientRect() : null
+      const er = expand.getBoundingClientRect()
+      const mr = more.getBoundingClientRect()
+      const overlap = !(er.right <= mr.left + 0.5 || mr.right <= er.left + 0.5 || er.bottom <= mr.top + 0.5 || mr.bottom <= er.top + 0.5)
+      return {
+        lines: Math.round(pr.height / lineHeight),
+        height: pr.height,
+        lineHeight,
+        expandOpacity: parseFloat(es.opacity),
+        expandPointerEvents: es.pointerEvents,
+        hasMeta: Boolean(meta),
+        metaBelowPreview: mrMeta ? mrMeta.top >= pr.bottom - 1 : null,
+        overlap
+      }
+    })
+  }
+
+  // 1) 桌面默认主题
+  const desktop = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+  await desktop.setContent(buildHtml())
+  await desktop.addStyleTag({ content: themeCss + '\n' + css })
+  const before = await measure(desktop)
+  assert.equal(before.lines, 1, `默认应只显示 1 行，实测 ${before.lines} 行 (h=${before.height}, lh=${before.lineHeight})`)
+  assert.ok(before.expandOpacity >= 0.5, `展开按钮应默认可见，实测 opacity=${before.expandOpacity}`)
+  assert.equal(before.expandPointerEvents, 'auto')
+  assert.equal(before.overlap, false, '桌面端展开按钮不应与更多按钮重叠')
+  await desktop.locator('.dsh-tavern-side-row-expand').click()
+  const after = await measure(desktop)
+  assert.equal(after.lines, 3, `点击展开后应显示 3 行（额外 2 行），实测 ${after.lines} 行 (h=${after.height}, lh=${after.lineHeight})`)
+  assert.equal(after.hasMeta, true, '桌面端展开后应显示底部楼号/时间元信息')
+  assert.equal(after.metaBelowPreview, true, '桌面端元信息应位于正文预览下方')
+  assert.equal(after.overlap, false, '桌面端展开后两按钮仍不应重叠')
+  await desktop.locator('.dsh-tavern-side-row-expand').click()
+  const collapsed = await measure(desktop)
+  assert.equal(collapsed.lines, 1, '再次点击应收起回 1 行')
+  assert.equal(collapsed.hasMeta, false, '收起后底部元信息应隐藏')
+
+  // 2) 纸感主题下也保持 1 行 → 3 行且不重叠
+  await desktop.addStyleTag({ content: paperCss })
+  const paperBefore = await measure(desktop)
+  assert.equal(paperBefore.lines, 1, `纸感主题默认应为 1 行，实测 ${paperBefore.lines}`)
+  assert.equal(paperBefore.overlap, false, '纸感主题展开按钮不应与更多按钮重叠')
+  await desktop.locator('.dsh-tavern-side-row-expand').click()
+  const paperAfter = await measure(desktop)
+  assert.equal(paperAfter.lines, 3, `纸感主题展开应为 3 行，实测 ${paperAfter.lines}`)
+  assert.equal(paperAfter.metaBelowPreview, true, '纸感主题展开后元信息应位于正文预览下方')
+  assert.equal(paperAfter.overlap, false, '纸感主题展开后两按钮仍不应重叠')
+  await desktop.close()
+
+  // 3) 移动端触屏视口
+  const mobileCtx = await browser.newContext({ viewport: { width: 386, height: 823 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true })
+  const mobile = await mobileCtx.newPage()
+  await mobile.setContent(buildHtml())
+  await mobile.addStyleTag({ content: themeCss + '\n' + css })
+  const mBefore = await measure(mobile)
+  assert.equal(mBefore.lines, 1, `移动端默认应为 1 行，实测 ${mBefore.lines}`)
+  assert.equal(mBefore.overlap, false, '移动端展开按钮不应与更多按钮重叠')
+  await mobile.locator('.dsh-tavern-side-row-expand').click()
+  const mAfter = await measure(mobile)
+  assert.equal(mAfter.lines, 3, `移动端展开应为 3 行，实测 ${mAfter.lines}`)
+  assert.equal(mAfter.metaBelowPreview, true, '移动端展开后元信息应位于正文预览下方')
+  assert.equal(mAfter.overlap, false)
+  await mobileCtx.close()
 })
 
 

@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import { projectReplyLayers } from './reply-presentation.js'
 import { renderTavernMacros } from './tavern-macro-engine.js'
 import { applyTavernRegexText } from './tavern-regex-display.js'
-import { renderWorldbookRandom } from './worldbook-random.js'
 import { encodeOpeningIdentity, replaceOpeningIdentities } from './opening-identity.js'
 
 function str(value) {
@@ -10,10 +9,12 @@ function str(value) {
 }
 
 function macroSnapshot(value = {}) {
+  const custom = Object.assign({}, value.custom && typeof value.custom === 'object' ? value.custom : {})
   return {
     userName: str(value.userName) || '你',
     local: Object.assign({}, value.local && typeof value.local === 'object' ? value.local : {}),
-    global: Object.assign({}, value.global && typeof value.global === 'object' ? value.global : {})
+    global: Object.assign({}, value.global && typeof value.global === 'object' ? value.global : {}),
+    ...(Object.keys(custom).length ? { custom } : {})
   }
 }
 
@@ -22,9 +23,28 @@ function macroProjection(value, options = {}) {
   const rendered = renderTavernMacros(str(value), {
     charName: str(options.charName),
     userName: state.userName,
+    userAvatar: options.userAvatar ?? options.userAvatarPath ?? state.userAvatar,
+    charAvatar: options.charAvatar ?? options.characterAvatar ?? options.charAvatarPath ?? state.charAvatar,
     lastUserMessage: str(options.lastUserMessage),
+    volatileMode: options.volatileMode,
+    now: options.now,
+    randomSeed: options.randomSeed,
+    random: options.random,
+    messages: options.messages,
+    messageContext: options.messageContext,
+    currentInput: options.currentInput,
+    card: options.card,
+    persona: options.persona,
+    group: options.group,
+    model: options.model,
+    maxPrompt: options.maxPrompt,
+    lastGenerationType: options.lastGenerationType,
+    isMobile: options.isMobile,
+    original: options.original,
+    chatId: options.chatId,
     localVariables: state.local,
-    globalVariables: state.global
+    globalVariables: state.global,
+    customMacros: state.custom
   })
   return {
     text: rendered.text,
@@ -32,7 +52,8 @@ function macroProjection(value, options = {}) {
     macroState: {
       userName: state.userName,
       local: rendered.localVariables,
-      global: rendered.globalVariables
+      global: rendered.globalVariables,
+      ...(state.custom && Object.keys(state.custom).length ? { custom: state.custom } : {})
     }
   }
 }
@@ -64,13 +85,15 @@ function openingMacroProjection(value, options) {
 }
 
 function contentProjection(value, options, { opening = false, preview = false } = {}) {
-  const rendered = opening ? openingMacroProjection(value, options) : macroProjection(value, options)
-  // Dice/random macros left after per-turn worldbook rendering (e.g. keyword entries)
-  // still roll like SillyTavern instead of reaching the model as "roll: d8".
-  // The host marks Tavern prompt sections literal at assembly time.
-  const renderedText = preview ? rendered.text : renderWorldbookRandom(rendered.text, Math.random)
+  const macroOptions = preview
+    ? { ...options, volatileMode: options?.volatileMode ?? 'no-random' }
+    : options
+  const rendered = opening ? openingMacroProjection(value, macroOptions) : macroProjection(value, macroOptions)
+  const renderedText = rendered.text
   const layers = projectReplyLayers(renderedText, {
     charName: options && options.charName,
+    userAvatar: options && (options.userAvatar ?? options.userAvatarPath),
+    charAvatar: options && (options.charAvatar ?? options.characterAvatar ?? options.charAvatarPath),
     macroState: options && options.macroState,
     regexScripts: options && options.regexScripts,
     placement: options && options.regexPlacement,
@@ -142,6 +165,14 @@ export function projectRuntimeReply(value, options = {}) {
 }
 
 /** Apply compatibility regexes to ephemeral background input. */
-export function projectBackgroundInput(value, scripts, placement = 1) {
-  return applyTavernRegexText(value, scripts, { placement, isMarkdown: false, isEdit: false, depth: 0 })
+export function projectBackgroundInput(value, scripts, placement = 1, options = {}) {
+  return applyTavernRegexText(value, scripts, {
+    placement,
+    isMarkdown: false,
+    isEdit: false,
+    depth: options.depth ?? 0,
+    ...(options.charName !== undefined ? { charName: options.charName } : {}),
+    ...(options.userName !== undefined ? { userName: options.userName } : {}),
+    ...(options.macroState !== undefined ? { macroState: options.macroState } : {})
+  })
 }

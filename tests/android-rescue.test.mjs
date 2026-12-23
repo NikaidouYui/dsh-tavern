@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto'
+import { createPluginMedia } from '../tavern-plugin/lib/domain/plugin-media.js'
+import { computeSceneTarget } from '../tavern-plugin/lib/domain/scene-illustration.js'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -123,7 +126,7 @@ async function seedFixture() {
   await mkdir(path.join(dataRoot, 'chats'), { recursive: true })
   await writeFile(path.join(dataRoot, 'chats', 'chat-broken1.json'), '{"id":"chat-broken1","sessionId":', 'utf8')
 
-  return { root, dshHome, dataRoot }
+  return { root, dshHome, dataRoot, goodChat }
 }
 
 test('exportRescueBundle 离线导出标准 .dshtransfer，不含敏感字段且跳过损坏项', async () => {
@@ -281,9 +284,11 @@ test('exportRescueBundle 同包带世界书/预设时不在对话存档里重复
     })
     const chatPersistence = createChatPersistence({ store: chatJournalStore, normalize: c => c, now: Date.now })
     const chat = await chatPersistence.read('chat-good1')
-    chat.openingWorldbookSnapshot = { name: '江南风物志', entries: [{ uid: 0, content: '很大的一本世界书' }] }
+    chat.openingWorldbookSnapshot = { version: 1, source: { kind: 'standalone', path: books[0] },
+      document: JSON.parse(await fileResources.readText(books[0])) }
     chat.runtimePresetPath = presets[0]
-    chat.runtimePresetSnapshot = { prompts: [{ identifier: 'main', content: '预设快照' }] }
+    chat.runtimePresetSnapshot = { presetPath: presets[0],
+      presetRevision: createHash('sha256').update(await fileResources.readText(presets[0])).digest('hex') }
     await chatPersistence.write(chat)
 
     // 同时选 chats + worldbooks + presets → 对话存档应省去重复的世界书和预设快照
@@ -313,6 +318,16 @@ test('exportRescueBundle 同包带世界书/预设时不在对话存档里重复
     const soloSave = readGameSave(soloBundle.files.get(soloChatEntry))
     assert.ok(soloSave.chat.openingWorldbookSnapshot, '只导对话时应保留开局世界书快照')
     assert.ok(soloSave.chat.runtimePresetSnapshot, '只导对话时应保留预设快照')
+
+    chat.openingWorldbookSnapshot.document.name = '本局改动'
+    chat.runtimePresetSnapshot.presetRevision = 'old'
+    await chatPersistence.write(chat)
+    await exportRescueBundle({ dshHome: fixture.dshHome, sourceRoot: REPO_ROOT, outFile: dedupOut,
+      selection: { chats: ['chat-good1'], worldbooks: ['*'], presets: ['*'] } })
+    const changed = readTransferBundle(await readFile(dedupOut))
+    const changedSave = readGameSave(changed.files.get(dedupChatEntry))
+    assert.equal(changedSave.chat.openingWorldbookSnapshot.document.name, '本局改动')
+    assert.equal(changedSave.chat.runtimePresetSnapshot.presetRevision, 'old')
   } finally {
     await rm(fixture.root, { recursive: true, force: true })
   }
@@ -389,4 +404,32 @@ test('listRescueParts API 返回分组、板块与条目元数据', async () => 
   } finally {
     await rm(fixture.root, { recursive: true, force: true })
   }
+})
+
+
+test('rescue packs legacy media bytes without writing to the media directory; corruption is reported', async t => {
+  const {root,dshHome,dataRoot,goodChat} = await seedFixture()
+  t.after(() => rm(root,{recursive:true,force:true}))
+  const media = createPluginMedia({dataRoot,store:createProfileDataStore({dataRoot})})
+  const relative = media.pathFor(goodChat.id), file = path.join(dataRoot,relative)
+  const bytes = Buffer.from('test-image')
+  const hash = createHash('sha256').update(bytes).digest('hex')
+  const object = path.join(dshHome,'attachments','v1','objects',hash.slice(0,2),hash)
+  await mkdir(path.dirname(object),{recursive:true})
+  await writeFile(object,bytes)
+  await mkdir(path.dirname(file),{recursive:true})
+  const item = {id:'saved',owner:'art',turn:1,key:computeSceneTarget(goodChat,1).key,attachment:{attachmentId:'sha256:'+hash,mediaType:'image/png'}}
+  const json = JSON.stringify({version:1,issued:{},items:[item]})
+  await writeFile(file,json)
+  const rescue = () => exportRescueBundle({ dshHome,sourceRoot:REPO_ROOT,outFile:path.join(root,'test.dshtransfer'),selection:{chats:[goodChat.id]} })
+  await rescue()
+  const bundle = readTransferBundle(await readFile(path.join(root,'test.dshtransfer')))
+  const entry = bundle.manifest.parts.find(p=>p.kind==='chats').items[0].entry
+  const {plugins} = readGameSave(bundle.files.get(entry))
+  assert.deepEqual(plugins.media.items,[item])
+  assert.deepEqual(plugins.attachments[0].data,bytes)
+  assert.deepEqual(await readdir(path.dirname(file)),[path.basename(file)])
+  assert.equal(await readFile(file,'utf8'),json)
+  await writeFile(file,'{')
+  await assert.rejects(rescue(),/失败/)
 })

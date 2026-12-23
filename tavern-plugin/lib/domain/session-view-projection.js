@@ -9,12 +9,10 @@ import { createIncrementalReplyView } from './incremental-reply-view.js'
 import { sessionOpeningDescriptor } from './session-opening.js'
 import { composeTavernRegexScripts } from './card-extension-reading.js'
 import { applyRegexOverrides } from './regex-manager.js'
-import { readLedger } from './story-ledger.js'
-import playFeatures from '../../shared/play-features.cjs'
 import { TAVERN_COMPATIBILITY_CAPABILITIES } from './tavern-compatibility-diagnostics.js'
 import { assistantResultForTurn } from './session-turn-result.js'
 import { forkTurnsByMessageId as forkTargetsFromSession, forkTurnsByMessageIdFromChat } from './conversation-fork-targets.js'
-import { projectTavernHelperContext, HELPER_MESSAGE_COLD_WINDOW } from './tavern-helper-context.js'
+import { projectTavernHelperContext, projectTavernHelperWindow, HELPER_MESSAGE_COLD_WINDOW } from './tavern-helper-context.js'
 import { projectTavernHelperWorldbook } from './tavern-helper-worldbook.js'
 import { projectTavernHelperScripts, hasTavernScriptRuntime } from './tavern-helper-scripts.js'
 import { OFFICIAL_MVU_VERSION } from './official-mvu-assets.js'
@@ -22,6 +20,7 @@ import { projectRuntimeReply } from './runtime-content-projection.js'
 import { userInputEditsOf } from './input-floor.js'
 import { inputEventForTurn, inputKind, isFailedTurnEnd, isNewTurnInput } from './session-turn-input.js'
 import { sessionEvents } from './session-events.js'
+import { normalizeAvatarUrl } from './avatar-macros.js'
 
 // Read inputs for the status/body/Helper projection, not director or playback archives.
 // Keep authored Helper plugin data and variables intact; scripts consume those verbatim.
@@ -54,11 +53,13 @@ export function createSessionViewProjection({
   readChanges, scheduleTemplateSync, warmCandidates, requestPerformance, readTavernSettings, readScript,
   scriptContinuity, groupOfMode, tavernExtensionSettings, readCardExtensions, tavernRemoteAssets,
   liveCardUpdate, activityOf, cardUpdateStatus, agentRegistry, str, sessionResources, worldBooks,
-  sessionDebugEvidence, cardViewOf, readCardImageProjection, projectLedgerTask, projectPhoneChat,
+  sessionDebugEvidence, cardViewOf, readCardImageProjection, projectPhoneChat,
   readPromptTemplateGlobalVariables, sessionStore, readChatCard, workspaceViewOf, helperHistoryAccess,
   readLiveCardStage = async () => null, stageReadScope = () => false, readStageChat,
   readCardStageMode = async () => NO_STAGE, readCardResourceVersions = async () => null,
-  readSettingsVersion = async () => '', readGlobalVariablesVersion = async () => ''
+  readSettingsVersion = async () => '', readGlobalVariablesVersion = async () => '',
+  readChatModel = null,
+  hasCardImage = async () => false
 }) {
   const inputFieldsProjection = createInputFieldsProjection()
   const incrementalReplyView = createIncrementalReplyView({ readChanges })
@@ -81,6 +82,9 @@ export function createSessionViewProjection({
     if (!key) return
     if (visibility && typeof visibility === 'object' && Object.keys(visibility).length) mvuVisibilityByCardPath.set(key, visibility)
     else mvuVisibilityByCardPath.delete(key)
+  }
+  function visibilityOf(chat) {
+    return mvuVisibilityByCardPath.get(str(chat?.cardPath)) || chat?.mvuVisibility || chat?.mvu?.visibility || null
   }
   const replyExtensionsPending = new Map()
   async function replyExtensions(chat, settings) {
@@ -126,17 +130,27 @@ export function createSessionViewProjection({
     }
     return result
   }
-  async function replyDisplayForChat(chat, card, persisted, extensions, { storyTranscript = false } = {}) {
+  async function resolveSessionAvatars(chat, card) {
+    const userAvatar = normalizeAvatarUrl(chat?.playerPersona?.avatarUrl || chat?.playerPersona?.avatar || '')
+    const cardPath = str(card?.path || chat?.cardPath)
+    const characterAvatar = cardPath && await hasCardImage(cardPath).catch(() => false)
+      ? '/api/dsh-tavern/card-image?path=' + encodeURIComponent(cardPath)
+      : ''
+    return { userAvatar, characterAvatar }
+  }
+  async function replyDisplayForChat(chat, card, persisted, extensions, { storyTranscript = false, avatars = null } = {}) {
     if (!['story','script'].includes(chat.mode || 'story')) return {projections:replyProjectionsOf(chat),presentation:null,latestSourceBacked:false}
     extensions ||= await replyExtensions(chat)
     // Authored live EJS may inspect arbitrary history; only that consumer requests the full view.
     if (stageReadScope(chat) && liveCardUpdate.needsHistory(chat,extensions)) chat = await readStageChat(chat.sessionId)
     const preset = groupOfMode(chat.mode) === 'play' ? chat.runtimePresetSnapshot : null
     const presetRegexScripts = Array.isArray(preset?.regexScripts) ? preset.regexScripts : []
+    const resolvedAvatars = avatars || await resolveSessionAvatars(chat, card)
     let display = await requestPerformance.stage('historyProjection', () => incrementalReplyView.project(persisted ? chat : {...chat,_storageRevision:undefined}, {
       charName:chat.cardName, macroState:chat.macroState,
+      userAvatar:resolvedAvatars.userAvatar, charAvatar:resolvedAvatars.characterAvatar,
       regexScripts:composeTavernRegexScripts(extensions,presetRegexScripts,chat.regexOverrides&&chat.regexOverrides.preset), placement:2, isMarkdown:true, isEdit:false, depth:0
-    }, {charName:chat.cardName,macroState:chat.macroState,regexScripts:extensions.regexScripts}, {shared:true}))
+    }, {charName:chat.cardName,macroState:chat.macroState,userAvatar:resolvedAvatars.userAvatar,charAvatar:resolvedAvatars.characterAvatar,regexScripts:extensions.regexScripts}, {shared:true}))
     display = await liveCardUpdate.project(chat,card,display,{charName:chat.cardName,macroState:chat.macroState,regexScripts:extensions.regexScripts})
     display.projections = withLegacyPresentationProjection(chat,display.projections).map(projection => {
       if (storyTranscript) return compactStoryReplyProjection(projection)
@@ -185,79 +199,92 @@ export function createSessionViewProjection({
     const deferResources = options.deferResources === true && chat.mode !== 'card'
       && Number.isSafeInteger(resourceRevision) && !!chat.cardDefinitionSnapshot
       && chat.openingWorldbookSnapshot?.version === 1
-    // Decide presentation before starting work that may use the card's stage services.
-    const stageMode = ['story', 'script'].includes(chat.mode || 'story') && str(chat.cardPath) !== ''
-      ? await requestPerformance.stage('cardStageMode', () => readCardStageMode(chat.cardPath)) : NO_STAGE
-
+    const mode = chat.mode || 'story'
+    const isStoryOrScript = mode === 'story' || mode === 'script'
     if (!options.openingWindow) scheduleTemplateSync(chat)
     else void warmCandidates(chat.sessionId)
-    const runtimeSettings = await requestPerformance.stage('settings', () => readTavernSettings())
+    const [stageMode, runtimeSettings, extensionSettings, script] = await Promise.all([
+      isStoryOrScript && str(chat.cardPath) !== ''
+        ? requestPerformance.stage('cardStageMode', () => readCardStageMode(chat.cardPath)) : NO_STAGE,
+      requestPerformance.stage('settings', () => readTavernSettings()),
+      isStoryOrScript ? tavernExtensionSettings.read() : {},
+      mode === 'script' ? readScript(chat.cardPath) : undefined
+    ])
     let scriptProgress = null
-    if ((chat.mode || 'story') === 'script') {
-      const script = await readScript(chat.cardPath)
-      if (script !== undefined && Array.isArray(script.chunks)) {
-        scriptProgress = scriptContinuity.inspect({ script: script, state: chat.scriptState, request: { kind: 'progress' } })
-      }
+    if (mode === 'script' && script !== undefined && Array.isArray(script.chunks)) {
+      scriptProgress = scriptContinuity.inspect({ script: script, state: chat.scriptState, request: { kind: 'progress' } })
     }
     const activePresetSnapshot = groupOfMode(chat.mode) === 'play' && chat.runtimePresetSnapshot && typeof chat.runtimePresetSnapshot === 'object'
       ? chat.runtimePresetSnapshot
       : null
     const storyTranscriptRead = options.storyTranscript === true
-    let replyDisplay = { projections: replyProjectionsOf(chat), presentation: null, latestSourceBacked: false }
-    let extensionSettings = {}
-    let cardExtensions = { regexScripts: [], helperScripts: [] }
-    if ((chat.mode || 'story') === 'story' || (chat.mode || 'story') === 'script') {
-      extensionSettings = await tavernExtensionSettings.read()
-      cardExtensions = await replyExtensions(chat, extensionSettings)
-      replyDisplay = await replyDisplayForChat(chat,card,persistedProjection,cardExtensions,{storyTranscript:storyTranscriptRead})
-    }
+    // A disabled stage has no stage HTML to project. In particular, do not reread and
+    // parse the whole card merely to discover markup that cannot be displayed.
+    const [cardExtensions, cardStage] = await Promise.all([
+      isStoryOrScript ? replyExtensions(chat, extensionSettings) : { regexScripts: [], helperScripts: [] },
+      (stageMode.dialogue === true || stageMode.stage === true) && str(chat.cardPath) !== ''
+        ? requestPerformance.stage('cardStage', () => readLiveCardStage(chat.cardPath)) : null
+    ])
     const activity = activityOf(chat)
     const { debugTurns, latestAssistantTurn: latestStoryTurn, latestAssistantMessageId, displayRoundOrder, polishedTurns, autoPolishedTurns } = latestTurnFields(chat, !storyTranscriptRead)
     const forkTurnsByMessageId = storyTranscriptRead ? {} : forkTurnsForChat(chat)
     const {inputSources,inputTemplateDisplays}=inputFieldsProjection.project(persistedProjection ? chat : {...chat,_storageRevision:undefined}, options.inputChanges)
-    const cardUpdate = ['story', 'script'].includes(chat.mode || 'story') && chat.requestMode !== 'sillytavern'
-      ? await cardUpdateStatus(chat, { card, fresh: options.freshSnapshot === true, busy: activity.busy || ['pending', 'running', 'waiting-runtime'].includes(chat.settleStatus)
-        || (!storyTranscriptRead && agentRegistry.get(chat.sessionId)?.phase?.kind === 'running'), settings: runtimeSettings })
-      : { available: false }
-    // A disabled stage has no stage HTML to project. In particular, do not reread and
-    // parse the whole card merely to discover markup that cannot be displayed.
-    const cardStage = (stageMode.dialogue === true || stageMode.stage === true) && str(chat.cardPath) !== ''
-      ? await requestPerformance.stage('cardStage', () => readLiveCardStage(chat.cardPath)) : null
     const openingHost = sessionOpeningDescriptor(chat, card)
-    const helperEnabled = openingHost !== null || hasTavernScriptRuntime(chat, cardExtensions.helperScripts) || (cardStage !== null && cardStage.html !== '')
+    const hasCharacterRegex = Array.isArray(cardExtensions.characterRegexScripts)
+      && cardExtensions.characterRegexScripts.some(item => item && item.enabled !== false)
+    const stCompatNeeded = chat.requestMode === 'sillytavern'
+      || hasTavernScriptRuntime(chat, cardExtensions.helperScripts, cardExtensions)
+      || hasCharacterRegex
+    const helperEnabled = openingHost !== null || hasTavernScriptRuntime(chat, cardExtensions.helperScripts, cardExtensions) || (cardStage !== null && cardStage.html !== '')
     const cardResourceAccess = (deferResources || helperEnabled) && card && Number.isSafeInteger(resourceRevision)
       ? sessionResources?.issue(chat.id, resourceRevision, 'card') : undefined
     const helperRuntime = helperEnabled
       ? projectTavernHelperScripts(cardExtensions.helperScripts, chat.tavernHelperScriptVariables)
       : { scripts: [], diagnostics: [] }
     helperRuntime.diagnostics.push(...(Array.isArray(cardExtensions.remoteAssetDiagnostics) ? cardExtensions.remoteAssetDiagnostics : []))
-    let helperWorldbook = null
-    if (helperEnabled && str(chat.cardPath) !== '') {
-      try {
-        if (deferResources) {
-          const document = chat.openingWorldbookSnapshot.document
-          helperWorldbook = document === null ? null : {
-            name: worldBookDisplayName(document), resourceAccess: sessionResources.issue(chat.id, resourceRevision, 'worldbook')
-          }
-        } else if (options.worldBook !== undefined) {
-          // The start path already holds this projection; re-resolving the same
-          // document here would copy and inspect it again for nothing.
-          helperWorldbook = options.worldBook === null ? null : projectTavernHelperWorldbook(options.worldBook.view)
-        } else {
-          const record = await worldBooks.bound(chat.cardPath, card, chat)
-          if (record !== null) helperWorldbook = projectTavernHelperWorldbook(record.view)
-        }
-      } catch (error) {
-        helperRuntime.diagnostics.push({ scriptId: '', name: '世界书', status: 'unavailable', message: str(error && error.message || error) })
-      }
-    }
     const messageCount = Array.isArray(chat.messages) ? chat.messages.length : 0
     const skeletonUntil = options.skeletonUntil === true
       ? Math.max(0, messageCount - HELPER_MESSAGE_COLD_WINDOW)
       : (Number.isSafeInteger(options.skeletonUntil) ? Math.max(0, options.skeletonUntil) : 0)
-    const helperContext = helperEnabled
-      ? await requestPerformance.stage('helperMessagesProjection', () => projectTavernHelperContext(chat, { skeletonUntil, indexed:true }))
-      : null
+    const sessionAvatars = await resolveSessionAvatars(chat, card)
+  const [replyDisplay, cardUpdate, helperWorldbook, helperContext, cardView, globalVariables] = await Promise.all([
+      isStoryOrScript
+        ? replyDisplayForChat(chat, card, persistedProjection, cardExtensions, { storyTranscript: storyTranscriptRead, avatars: sessionAvatars })
+        : { projections: replyProjectionsOf(chat), presentation: null, latestSourceBacked: false },
+      isStoryOrScript && chat.requestMode !== 'sillytavern'
+        ? cardUpdateStatus(chat, { card, fresh: options.freshSnapshot === true, busy: activity.busy || ['pending', 'running', 'waiting-runtime'].includes(chat.settleStatus)
+          || (!storyTranscriptRead && agentRegistry.get(chat.sessionId)?.phase?.kind === 'running'), settings: runtimeSettings })
+        : { available: false },
+      (async () => {
+        if (!helperEnabled || str(chat.cardPath) === '') return null
+        try {
+          if (deferResources) {
+            const document = chat.openingWorldbookSnapshot.document
+            return document === null ? null : {
+              name: worldBookDisplayName(document), resourceAccess: sessionResources.issue(chat.id, resourceRevision, 'worldbook')
+            }
+          }
+          if (options.worldBook !== undefined) {
+            // The start path already holds this projection; re-resolving the same
+            // document here would copy and inspect it again for nothing.
+            return options.worldBook === null ? null : projectTavernHelperWorldbook(options.worldBook.view)
+          }
+          const record = await worldBooks.bound(chat.cardPath, card, chat)
+          return record !== null ? projectTavernHelperWorldbook(record.view) : null
+        } catch (error) {
+          helperRuntime.diagnostics.push({ scriptId: '', name: '世界书', status: 'unavailable', message: str(error && error.message || error) })
+          return null
+        }
+      })(),
+      helperEnabled
+        ? requestPerformance.stage('helperMessagesProjection', () => projectTavernHelperContext(chat, { skeletonUntil, indexed: true }))
+        : null,
+      deferResources ? { path: str(card.path || chat.cardPath), name: card.name, tags: card.tags || [] } : cardViewOf(card, chat),
+      helperEnabled ? readPromptTemplateGlobalVariables() : null
+    ])
+    const liveHelperContext = helperContext && cardExtensions.xiaobaixTasks !== undefined && helperContext.xiaobaixTasks === undefined
+      ? { ...helperContext, xiaobaixTasks: structuredClone(cardExtensions.xiaobaixTasks) }
+      : helperContext
     // Story history has its own read path. It must stay renderable while the native
     // session is cold and must never fold the native event log just to choose rows.
     const storyTranscript = options.storyTranscript === true
@@ -267,6 +294,10 @@ export function createSessionViewProjection({
     const transcriptPlan = (storyTranscript || playChat)
       ? { transcriptTurns: null, transcriptFrom: null }
       : await requestPerformance.stage('transcriptRowPlan', async () => transcriptPlanFields(chat, rollbackEvidence, rollbackFields.replacingDshTurns, rollbackFields.keptInputTurns))
+    const reasoningRegexScripts = isStoryOrScript
+      ? composeTavernRegexScripts(cardExtensions, activePresetSnapshot?.regexScripts || [], chat.regexOverrides && chat.regexOverrides.preset)
+        .filter(script => script && script.enabled !== false && script.disabled !== true && Array.isArray(script.placement) && script.placement.map(Number).includes(6))
+      : []
     return {
       chatId: chat.id,
       
@@ -275,13 +306,9 @@ export function createSessionViewProjection({
       requestMode: chat.requestMode === 'sillytavern' ? 'sillytavern' : 'dsh',
       playerName: str(chat.macroState && chat.macroState.userName).trim() || '你',
       playerPersona: chat.playerPersona || null,
-      userProfile: {
-        enabled: false,
-        revision: Math.max(0, Number(chat.userProfileRevision) || 0)
-      },
       bypassPlan: null,
       runtimePreset: activePresetSnapshot === null ? null : { id: activePresetSnapshot.presetPath, name: activePresetSnapshot.presetName },
-      card: deferResources ? {path: str(card.path || chat.cardPath), name: card.name, tags: card.tags || []} : await cardViewOf(card, chat),
+      card: cardView,
       ...(deferResources ? { cardResourceAccess } : {}),
       // The workbench card a tool wrote during a native turn; plugins tell a saved card
       // from a plain question by its turn. Null for play chats.
@@ -290,8 +317,6 @@ export function createSessionViewProjection({
       // The automatic card reload, shown until the next turn.
       cardAutoReload: chat.cardAutoReload && Number(chat.cardAutoReload.turn) === latestStoryTurn ? { at: chat.cardAutoReload.at } : null,
       statusBarPlacement: runtimeSettings.defaultPlaySettings?.statusBarPlacement === 'body' ? 'body' : 'sidebar',
-      ledger: playFeatures.storyLedger ? readLedger(chat.ledger) : null,
-      ledgerTask: playFeatures.storyLedger ? projectLedgerTask(chat) : null,
       guides: Array.isArray(chat.guides) ? chat.guides : [],
       debugTurns,
       // Stable round ids in save-floor order. Clients derive display ordinals and
@@ -323,7 +348,7 @@ export function createSessionViewProjection({
       // automatic ones (body.polish, they keep polishedFrom) are told apart in its title.
       polishedTurns,
       autoPolishedTurns,
-      tavernHelper: helperContext ? { ...helperContext, mvuVisibility: cardExtensions.mvuVisibility || null, frameStorageScope: { cardPath: chat.cardPath, sessionId: chat.sessionId }, playerName: str(chat.macroState?.userName).trim() || '你', characterName: str(card?.name || chat.cardName), character: {name:str(card?.name || chat.cardName), path:str(chat.cardPath)}, characterResourceAccess: cardResourceAccess, openingHost, worldbook: helperWorldbook, globalVariables: await readPromptTemplateGlobalVariables(), characterVariables: cardExtensions.variables || {}, compatibilityCapabilities: TAVERN_COMPATIBILITY_CAPABILITIES, extensionSettings, regexScripts: { global: cardExtensions.globalRegexScripts || [], preset: applyRegexOverrides(activePresetSnapshot?.regexScripts || [], chat.regexOverrides && chat.regexOverrides.preset, 'preset'), character: cardExtensions.characterRegexScripts || [] } } : null,
+      tavernHelper: liveHelperContext ? { ...liveHelperContext, stCompat: stCompatNeeded, chatCompletionModel: str(typeof readChatModel === 'function' ? readChatModel(chat.sessionId) : ((sessionStore?.get?.(chat.sessionId) || agentRegistry?.get?.(chat.sessionId)?.session)?.requestHeader?.()?.config?.model || chat.model?.model || (typeof chat.model === 'string' ? chat.model : ''))), mvuVisibility: cardExtensions.mvuVisibility || null, frameStorageScope: { cardPath: chat.cardPath, sessionId: chat.sessionId }, playerName: str(chat.macroState?.userName).trim() || '你', userAvatar: sessionAvatars.userAvatar, characterAvatar: sessionAvatars.characterAvatar, characterName: str(card?.name || chat.cardName), character: {name:str(card?.name || chat.cardName), path:str(chat.cardPath), ...(sessionAvatars.characterAvatar ? { avatarUrl: sessionAvatars.characterAvatar } : {})}, characterResourceAccess: cardResourceAccess, characterScriptAccess: cardResourceAccess && sessionResources.issue(chat.id, resourceRevision, 'card-script-trees'), openingHost, worldbook: helperWorldbook, globalVariables, characterVariables: cardExtensions.variables || {}, compatibilityCapabilities: TAVERN_COMPATIBILITY_CAPABILITIES, extensionSettings, regexScripts: { global: cardExtensions.globalRegexScripts || [], preset: applyRegexOverrides(activePresetSnapshot?.regexScripts || [], chat.regexOverrides && chat.regexOverrides.preset, 'preset'), character: cardExtensions.characterRegexScripts || [] } } : null,
       tavernMvuRuntime: chat.mvu && chat.mvu.enabled === true ? {
         owner: chat.mvu.owner === 'official' ? 'official' : 'legacy',
         commit: OFFICIAL_MVU_VERSION.commit,
@@ -333,7 +358,8 @@ export function createSessionViewProjection({
       tavernHelperScriptDiagnostics: helperRuntime.diagnostics,
       tavernRemoteAssetPins: Array.isArray(cardExtensions.remoteAssetPins) ? cardExtensions.remoteAssetPins : [],
       tavernHelperWorldbook: helperWorldbook,
-      tavernRuntimePolicy: { trustedCardMode: runtimeSettings.trustedCardMode, frameSizing: cardExtensions.frameSizing },
+      reasoningRegexScripts,
+      tavernRuntimePolicy: { trustedCardMode: runtimeSettings.trustedCardMode !== false, frameSizing: cardExtensions.frameSizing, stCompat: stCompatNeeded },
       presentationWarnings: (Array.isArray(chat.presentationWarnings) ? chat.presentationWarnings : []).concat(
         chat.importHistory?.rescue ? [rescueHistoryNotice(chat.importHistory.rescue)] : [],
         chat.importHistory?.contextPreparation?.status === 'trimmed'
@@ -443,7 +469,7 @@ export function createSessionViewProjection({
     activity: chat => activityOf(chat),
     evidence: sessionId => sessionDebugEvidence(sessionId, true),
     foregroundRunning: sessionId => agentRegistry.get(sessionId)?.phase?.kind === 'running',
-    visibility: chat => mvuVisibilityByCardPath.get(str(chat?.cardPath)) || chat?.mvuVisibility || chat?.mvu?.visibility || null
+    visibility: visibilityOf
   })
   function mvuReceiptsOf(chat, changes) { return sessionStateView.receipts(chat, changes) }
   function rollbackViewFields(chat, evidence, changes) { return sessionStateView.rollback(chat, evidence, changes) }
@@ -599,22 +625,25 @@ export function createSessionViewProjection({
     })
   }
   async function projectDirtySessionView(chat, previous, dirtyMessageIndices, activity, {baseRevision,layoutChanged,layoutFrom,changedHeaderFields,runtimeInputChanges} = {}) {
-    const card = await readChatCard(chat)
     const mode = chat.mode || 'story'
+    const isStoryOrScript = mode === 'story' || mode === 'script'
     const previousMessages = previous.tavernHelper?.messages || []
     const changes = {baseRevision:baseRevision ?? previous.tavernHelper?.stateRevision,indices:[...dirtyMessageIndices],layoutChanged,changedHeaderFields}
-    const next = Object.assign({}, previous, await volatileSessionViewFields(chat, activity, changes), {
+    const [card, volatileFields, scriptProgress, cardExtensionsResult] = await Promise.all([
+      readChatCard(chat),
+      volatileSessionViewFields(chat, activity, changes),
+      mode === 'script' ? scriptProgressOf(chat) : undefined,
+      isStoryOrScript ? Promise.resolve().then(() => readCardExtensions(chat.cardPath, chat)).catch(() => null) : null
+    ])
+    const next = Object.assign({}, previous, volatileFields, {
       playerName: str(chat.macroState?.userName).trim() || '你',
       playerPersona: chat.playerPersona || null,
       guides: Array.isArray(chat.guides) ? chat.guides : [],
-      // Header state a background task rewrites without touching any message.
-      ledger: playFeatures.storyLedger ? readLedger(chat.ledger) : null,
-      ledgerTask: playFeatures.storyLedger ? projectLedgerTask(chat) : null,
       ...latestTurnFields(chat)
     })
     // The banner lasts until the next turn: recompute it from the new latest turn.
     next.cardAutoReload = chat.cardAutoReload && Number(chat.cardAutoReload.turn) === next.latestAssistantTurn ? { at: chat.cardAutoReload.at } : null
-    if (mode === 'script') next.scriptProgress = await scriptProgressOf(chat)
+    if (mode === 'script') next.scriptProgress = scriptProgress
     Object.assign(next,inputFieldsProjection.project(chat,{baseRevision:changes.baseRevision,indices:dirtyMessageIndices,changedHeaderFields,runtimeInputChanges}))
     if (previous.tavernHelper) {
       const cardResourceAccess = card && Number.isSafeInteger(chat._storageRevision)
@@ -624,10 +653,14 @@ export function createSessionViewProjection({
         previousMessages, previousContext:previous.tavernHelper, indexed:true, layoutChanged, layoutFrom,
         dirtyIndices: dirtyMessageIndices
       }))
+      const sessionAvatars = await resolveSessionAvatars(chat, card)
       next.tavernHelper = Object.assign({}, previous.tavernHelper, helperCore, {
         playerName: next.playerName,
+        userAvatar: sessionAvatars.userAvatar,
+        characterAvatar: sessionAvatars.characterAvatar,
         openingHost: sessionOpeningDescriptor(chat, card),
         characterResourceAccess: cardResourceAccess,
+        characterScriptAccess: cardResourceAccess && sessionResources.issue(chat.id, cardResourceAccess.revision, 'card-script-trees'),
         worldbook: previous.tavernHelper.worldbook,
         globalVariables: previous.tavernHelper.globalVariables,
         characterVariables: previous.tavernHelper.characterVariables,
@@ -641,13 +674,17 @@ export function createSessionViewProjection({
       })
       delete next.tavernHelper.messagesPending
     } else next.tavernHelper = null
-    if (mode === 'story' || mode === 'script') {
-      let cardExtensions = { regexScripts: [], helperScripts: [] }
-      try { cardExtensions = await readCardExtensions(chat.cardPath, chat) || cardExtensions } catch (_error) { cardExtensions = { regexScripts: [], helperScripts: [] } }
+    if (isStoryOrScript) {
+      const cardExtensions = cardExtensionsResult || { regexScripts: [], helperScripts: [] }
+      if (next.tavernHelper && cardExtensions.xiaobaixTasks !== undefined) {
+        next.tavernHelper.xiaobaixTasks = structuredClone(cardExtensions.xiaobaixTasks)
+      }
       const activePresetSnapshot = groupOfMode(chat.mode) === 'play' && chat.runtimePresetSnapshot && typeof chat.runtimePresetSnapshot === 'object'
         ? chat.runtimePresetSnapshot : null
       next.runtimePreset = activePresetSnapshot === null ? null : { id: activePresetSnapshot.presetPath, name: activePresetSnapshot.presetName }
       const presetRegexScripts = Array.isArray(activePresetSnapshot && activePresetSnapshot.regexScripts) ? activePresetSnapshot.regexScripts : []
+      const activeRegexScripts = composeTavernRegexScripts(cardExtensions, presetRegexScripts, chat.regexOverrides && chat.regexOverrides.preset)
+      next.reasoningRegexScripts = activeRegexScripts.filter(script => script && script.enabled !== false && script.disabled !== true && Array.isArray(script.placement) && script.placement.map(Number).includes(6))
       // Rebuild the helper-visible regex list from fresh sources so resetting a
       // conversation override cannot leave the previous (overridden) copy behind.
       if (next.tavernHelper) next.tavernHelper.regexScripts = {
@@ -655,11 +692,13 @@ export function createSessionViewProjection({
         preset: applyRegexOverrides(presetRegexScripts, chat.regexOverrides && chat.regexOverrides.preset, 'preset'),
         character: cardExtensions.characterRegexScripts || []
       }
+      const dirtyAvatars = await resolveSessionAvatars(chat, card)
       let replyDisplay = await requestPerformance.stage('historyProjection', () => incrementalReplyView.project(chat, {
         charName: chat.cardName, macroState: chat.macroState,
-        regexScripts: composeTavernRegexScripts(cardExtensions, presetRegexScripts, chat.regexOverrides && chat.regexOverrides.preset),
+        userAvatar: dirtyAvatars.userAvatar, charAvatar: dirtyAvatars.characterAvatar,
+        regexScripts: activeRegexScripts,
         placement: 2, isMarkdown: true, isEdit: false, depth: 0
-      }, { charName: chat.cardName, macroState: chat.macroState, regexScripts: cardExtensions.regexScripts }, {shared:true}))
+      }, { charName: chat.cardName, macroState: chat.macroState, userAvatar: dirtyAvatars.userAvatar, charAvatar: dirtyAvatars.characterAvatar, regexScripts: cardExtensions.regexScripts }, {shared:true}))
       const helperMessages = next.tavernHelper?.messages || []
       const renderChat = {...chat,messages:createScopedMessages(chat.messages.length,[],index=>{const message=chat.messages[index];return message.variables ? message : {...message,variables:helperMessages[index]?.swipes_data || []}})}
       replyDisplay = await liveCardUpdate.project(renderChat, card, replyDisplay, {charName:chat.cardName,macroState:chat.macroState,regexScripts:cardExtensions.regexScripts})
@@ -667,6 +706,8 @@ export function createSessionViewProjection({
       const projected = await projectReplyImages(chat.cardPath, replyDisplay)
       next.replyProjections = projected.projections
       next.tavernStatusViews = projected.statusViews || []
+    } else {
+      next.reasoningRegexScripts = []
     }
     return next
   }
@@ -700,57 +741,67 @@ export function createSessionViewProjection({
       const helper=result.tavernHelper
       // Transport only loaded rows; the client adapts absolute ids at the
       // legacy synchronous Helper boundary without sending N placeholders.
-      const messages=helper.messages.map((row,index)=>({...row,message_id:window.from+index}))
-      result.tavernHelper={...helper,stateRevision:window.revision,messages,
-        turnMessageIds:Object.fromEntries(Object.entries(helper.turnMessageIds).map(([turn,index])=>[turn,window.from+index])),
-        historyAccess:helperHistoryAccess.issue({chatId:chat.id,revision:window.revision,messageCount:window.messageCount})}
+      result.tavernHelper = projectTavernHelperWindow(helper, window, helperHistoryAccess.issue)
     }
     return result
   }
 
   async function projectOpeningHelperContext(window) {
     const chat = { ...window.chat, _storageRevision: undefined, windowRevision: window.revision }
-    const card = await readChatCard(chat)
     const resourceRevision = window.revision
-    const stageMode = ['story', 'script'].includes(chat.mode || 'story') && str(chat.cardPath) !== ''
-      ? await requestPerformance.stage('cardStageMode', () => readCardStageMode(chat.cardPath)) : NO_STAGE
-    let extensionSettings = {}
-    let cardExtensions = { regexScripts: [], helperScripts: [] }
-    if ((chat.mode || 'story') === 'story' || (chat.mode || 'story') === 'script') {
-      extensionSettings = await tavernExtensionSettings.read()
-      cardExtensions = await replyExtensions(chat, extensionSettings)
-    }
-    const cardStage = (stageMode.dialogue === true || stageMode.stage === true) && str(chat.cardPath) !== ''
-      ? await requestPerformance.stage('cardStage', () => readLiveCardStage(chat.cardPath)) : null
+    const mode = chat.mode || 'story'
+    const isStoryOrScript = mode === 'story' || mode === 'script'
+    const [card, stageMode, extensionSettings] = await Promise.all([
+      readChatCard(chat),
+      isStoryOrScript && str(chat.cardPath) !== ''
+        ? requestPerformance.stage('cardStageMode', () => readCardStageMode(chat.cardPath)) : NO_STAGE,
+      isStoryOrScript ? tavernExtensionSettings.read() : {}
+    ])
+    const [cardExtensions, cardStage] = await Promise.all([
+      isStoryOrScript ? replyExtensions(chat, extensionSettings) : { regexScripts: [], helperScripts: [] },
+      (stageMode.dialogue === true || stageMode.stage === true) && str(chat.cardPath) !== ''
+        ? requestPerformance.stage('cardStage', () => readLiveCardStage(chat.cardPath)) : null
+    ])
     const openingHost = sessionOpeningDescriptor(chat, card)
-    const helperEnabled = openingHost !== null || hasTavernScriptRuntime(chat, cardExtensions.helperScripts) || (cardStage !== null && cardStage.html !== '')
+    const hasCharacterRegex = Array.isArray(cardExtensions.characterRegexScripts)
+      && cardExtensions.characterRegexScripts.some(item => item && item.enabled !== false)
+    const stCompatNeeded = chat.requestMode === 'sillytavern'
+      || hasTavernScriptRuntime(chat, cardExtensions.helperScripts, cardExtensions)
+      || hasCharacterRegex
+    const helperEnabled = openingHost !== null || hasTavernScriptRuntime(chat, cardExtensions.helperScripts, cardExtensions) || (cardStage !== null && cardStage.html !== '')
     const historyWindow = { onDemand: true, from: window.from, to: window.to, messageCount: window.messageCount, revision: window.revision }
     if (!helperEnabled) return { historyWindow, tavernHelper: null }
     const cardResourceAccess = card && Number.isSafeInteger(resourceRevision)
       ? sessionResources?.issue(chat.id, resourceRevision, 'card') : undefined
-    let helperWorldbook = null
-    if (str(chat.cardPath) !== '') {
-      try {
-        const record = await worldBooks.bound(chat.cardPath, card, chat)
-        if (record !== null) helperWorldbook = projectTavernHelperWorldbook(record.view)
-      } catch (_error) {
-        helperWorldbook = null
-      }
-    }
-    const helperCore = await requestPerformance.stage('helperMessagesProjection', () => projectTavernHelperContext(chat, { skeletonUntil: 0, indexed: true }))
+    const [helperWorldbook, helperCore, globalVariables] = await Promise.all([
+      (async () => {
+        if (str(chat.cardPath) === '') return null
+        try {
+          const record = await worldBooks.bound(chat.cardPath, card, chat)
+          return record !== null ? projectTavernHelperWorldbook(record.view) : null
+        } catch (_error) {
+          return null
+        }
+      })(),
+      requestPerformance.stage('helperMessagesProjection', () => projectTavernHelperContext(chat, { skeletonUntil: 0, indexed: true })),
+      readPromptTemplateGlobalVariables()
+    ])
     const activePresetSnapshot = groupOfMode(chat.mode) === 'play' && chat.runtimePresetSnapshot && typeof chat.runtimePresetSnapshot === 'object'
       ? chat.runtimePresetSnapshot : null
     const helper = {
       ...helperCore,
+      stCompat: stCompatNeeded,
+      chatCompletionModel: str(typeof readChatModel === 'function' ? readChatModel(chat.sessionId) : ((sessionStore?.get?.(chat.sessionId) || agentRegistry?.get?.(chat.sessionId)?.session)?.requestHeader?.()?.config?.model || chat.model?.model || (typeof chat.model === 'string' ? chat.model : ''))),
       mvuVisibility: cardExtensions.mvuVisibility || null,
       frameStorageScope: { cardPath: chat.cardPath, sessionId: chat.sessionId },
       playerName: str(chat.macroState?.userName).trim() || '你',
       characterName: str(card?.name || chat.cardName),
       character: { name: str(card?.name || chat.cardName), path: str(chat.cardPath) },
       characterResourceAccess: cardResourceAccess,
+      characterScriptAccess: cardResourceAccess && sessionResources.issue(chat.id, resourceRevision, 'card-script-trees'),
       openingHost,
       worldbook: helperWorldbook,
-      globalVariables: await readPromptTemplateGlobalVariables(),
+      globalVariables,
       characterVariables: cardExtensions.variables || {},
       compatibilityCapabilities: TAVERN_COMPATIBILITY_CAPABILITIES,
       extensionSettings,
@@ -760,20 +811,13 @@ export function createSessionViewProjection({
         character: cardExtensions.characterRegexScripts || []
       }
     }
-    const messages = helper.messages.map((row, index) => ({ ...row, message_id: window.from + index }))
     return {
       historyWindow,
-      tavernHelper: {
-        ...helper,
-        stateRevision: window.revision,
-        messages,
-        turnMessageIds: Object.fromEntries(Object.entries(helper.turnMessageIds).map(([turn, index]) => [turn, window.from + index])),
-        historyAccess: helperHistoryAccess.issue({ chatId: chat.id, revision: window.revision, messageCount: window.messageCount })
-      }
+      tavernHelper: projectTavernHelperWindow(helper, window, helperHistoryAccess.issue)
     }
   }
 
-  return Object.freeze({ view, replyDisplay: replyDisplayForChat, status: chat => sessionStateView.status(chat), stats: () => incrementalReplyView.stats(),
+  return Object.freeze({ view, replyDisplay: replyDisplayForChat, status: chat => sessionStateView.status(chat), visibility: visibilityOf, stats: () => incrementalReplyView.stats(),
     project: Object.freeze({ full: projectFullSessionView, cached: projectCachedSessionView, dirty: projectDirtySessionView, opening: projectOpeningWindow,
       openingHelper: projectOpeningHelperContext,
       story: (window, options = {}) => projectOpeningWindow(window, { ...options, storyTranscript: true }), storyVersion }) })

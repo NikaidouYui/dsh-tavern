@@ -32,8 +32,8 @@
 			const pendingMutationSessions = new Map();
 			const closedEventIds = new Set();
 			const closedEventOrder = [];
-			const structuralMutationMethods = new Set(["updateTavernHelperPrompts", "updateTavernHelperMessages", "createTavernHelperMessages", "replaceTavernHelperWorldbook", "patchTavernHelperWorldbook", "saveTavernExtensionSettings", "saveTavernWorldInfo", "saveTavernChatData"]);
-			const allowedMethods = new Set(["getTavernHelperContext", "generateTavernHelper", "generateTavernHelperRaw", "stopTavernHelperGeneration", "stopAllTavernHelperGeneration", "updateTavernHelperPrompts", "updateTavernHelperVariables", "updateTavernHelperMessages", "createTavernHelperMessages", "getTavernHelperWorldbook", "replaceTavernHelperWorldbook", "patchTavernHelperWorldbook", "saveTavernExtensionSettings", "loadTavernWorldInfo", "saveTavernWorldInfo", "saveTavernChatData"]);
+			const structuralMutationMethods = new Set(["updateTavernHelperPrompts", "updateTavernHelperMessages", "createTavernHelperMessages", "deleteTavernHelperMessages", "replaceTavernHelperWorldbook", "patchTavernHelperWorldbook", "createTavernHelperWorldbook", "rebindTavernHelperWorldbooks", "saveTavernExtensionSettings", "saveTavernWorldInfo", "saveTavernChatData"]);
+			const allowedMethods = new Set(["getTavernHelperContext", "generateTavernHelper", "generateTavernHelperRaw", "stopTavernHelperGeneration", "stopAllTavernHelperGeneration", "updateTavernHelperPrompts", "updateTavernHelperVariables", "updateTavernHelperMessages", "createTavernHelperMessages", "deleteTavernHelperMessages", "getTavernHelperWorldbook", "replaceTavernHelperWorldbook", "patchTavernHelperWorldbook", "createTavernHelperWorldbook", "rebindTavernHelperWorldbooks", "saveTavernExtensionSettings", "loadTavernWorldInfo", "saveTavernWorldInfo", "saveTavernChatData", "syncTavernCustomMacros"]);
 			let activeSessionId = "";
 			let root = null;
 			let previous = null;
@@ -153,26 +153,30 @@
 				(hostDocument.body || hostDocument.documentElement).appendChild(root);
 				return root;
 			}
-			function decorateHelperContext(value, fallback) {
-				const context = clone(value && typeof value === "object" ? value : {});
+			function decorateHelperContext(value, fallback, alreadyCloned) {
+                const api = applyTavernVariableReceipt.indexApi;
+                if (api.info(value?.messages)) value = packHelperContext(value);
+				const context = alreadyCloned && value && typeof value === "object"
+					? value
+					: clone(value && typeof value === "object" ? value : {});
 				const previous = fallback && typeof fallback === "object" ? fallback : {};
-				for (const key of ["character", "characterResourceAccess", "characterVariables", "chatId", "playerName", "characterName", "worldbook"]) {
+				for (const key of ["character", "characterResourceAccess", "characterScriptAccess", "characterVariables", "chatId", "playerName", "characterName", "worldbook"]) {
 					if (context[key] === undefined && previous[key] !== undefined) context[key] = clone(previous[key]);
 				}
 				if (!context.scriptVariables || typeof context.scriptVariables !== "object") context.scriptVariables = clone(previous.scriptVariables || {});
 				context.playerName = String(context.playerName || (globalThis.__dshTavernT?.("common.5630b886") ?? "你"));
 				context.characterName = String(context.characterName || context.character && context.character.name || (globalThis.__dshTavernT?.("common.6b26695e") ?? "角色"));
 				for (const message of Array.isArray(context.messages) ? context.messages : []) {
+                    if (!message) continue;
 					message.is_user = message.role === "user";
 					message.is_system = message.role === "system";
 					if (!message.name) message.name = message.is_user ? context.playerName : context.characterName;
 					message.mes = String(message.message || "");
 				}
-                context.messages = applyTavernVariableReceipt.indexApi.from(context.messages || []);
-				return context;
+                return indexTavernHelperMessages(context, api);
 			}
 			function helperContext(view, scripts) {
-				const context = clone(view && view.tavernHelper || {});
+				const context = clone(view?.historyWindow?.onDemand ? tavernHelperWindowContext(view) : view?.tavernHelper || {});
 				if (!context.scriptVariables || typeof context.scriptVariables !== "object") context.scriptVariables = {};
 				for (const script of scripts) if (!Object.prototype.hasOwnProperty.call(context.scriptVariables, script.id)) context.scriptVariables[script.id] = clone(script.data || {});
 				const character = clone(view && view.card || null);
@@ -183,12 +187,18 @@
 				context.playerName = String(view && view.playerName || (globalThis.__dshTavernT?.("common.5630b886") ?? "你"));
 				context.characterName = String(character && character.name || (globalThis.__dshTavernT?.("common.6b26695e") ?? "角色"));
 				if (!Object.prototype.hasOwnProperty.call(context, "worldbook")) context.worldbook = clone(view && view.tavernHelperWorldbook || null);
-				return decorateHelperContext(context);
+				return decorateHelperContext(context, undefined, true);
 			}
+            function packHelperContext(context) {
+                const api = applyTavernVariableReceipt.indexApi;
+                if (!context.historyAccess) return {...context, messages: Array.from(context.messages)};
+                return {...context, messageWindowLength: context.messages.length,
+                    messages: Array.from(api.entries(context.messages), ([, row]) => row)};
+            }
 			function post(record, message) {
 				if (records.get(record.id) !== record || !record.loaded || record.reloading || !record.frame.contentWindow) return;
 				if (message.context && applyTavernVariableReceipt.indexApi.info(message.context.messages)) {
-                    message = {...message, context:{...message.context, messages:Array.from(message.context.messages)}};
+                    message = {...message, context:packHelperContext(message.context)};
                 }
                 record.frame.contentWindow.postMessage(Object.assign({ token: record.token }, message), "*");
 			}
@@ -314,7 +324,7 @@
 					onMvuLoadState(record.mvuLoadState);
 				}
 			}
-			async function emitToRecord(record, name, args, context, diagnostics, hostEventId) {
+			async function emitToRecord(record, name, args, context, diagnostics, hostEventId, chatActivation) {
 				const initializationError = mvuInitializationError(record);
 				if (initializationError) {
 					if (diagnostics) diagnostics.push({ kind: "initialization", name: name, level: "error", ready: false, initializationFailed: true, scriptId: "__dsh_official_mvu__", message: initializationError });
@@ -324,12 +334,7 @@
 				if (!record.loaded || record.reloading || !record.subscriptionsReady || record.initializationFailed) return Promise.resolve(args);
 				const documentToken = record.token;
 				if (context && typeof context === "object" && context.contextWindow) {
-                    // A bounded event context: recent rows at their absolute ids; older
-                    // rows stay stubs that the history lease reads on demand.
-                    const range = context.contextWindow.historyWindow, helper = context.contextWindow.tavernHelper || {};
-                    const messages = Array.from({ length: Number(range && range.messageCount) || 0 }, function (_, message_id) { return { message_id: message_id, stub: true }; });
-                    for (const row of Array.isArray(helper.messages) ? helper.messages : []) messages[row.message_id] = row;
-                    context = Object.assign({}, helper, { messages: messages });
+                    context = tavernHelperWindowContext(context.contextWindow);
                 }
 				if (context && typeof context === "object") {
                     if (context.contextDelta) {
@@ -352,7 +357,7 @@
 				const eventId = String(hostEventId || "") || "host-event-" + (++eventSequence);
 				const startedAt = now();
 				return new Promise(function (resolve, reject) {
-                    const envelope = { type: "dsh-tavern-helper-event", eventId: eventId, name: name, args: clone(args) };
+                    const envelope = { type: "dsh-tavern-helper-event", eventId: eventId, name: name, args: clone(args), chatActivation: chatActivation };
                     const probeIntervalMs = Math.min(1000, eventTimeoutMs / 3);
                     const timer = hostWindow.setTimeout(function check() {
                         const pending = pendingEvents.get(eventId);
@@ -394,9 +399,9 @@
 				}
 			}
 			if (typeof hostWindow.addEventListener === "function") hostWindow.addEventListener("dsh-tavern-message-rendered", onMessageRendered);
-			async function emit(name, args, context, diagnostics, hostEventId) {
+			async function emit(name, args, context, diagnostics, hostEventId, chatActivation) {
 				let current = clone(Array.isArray(args) ? args : []);
-				for (const record of records.values()) current = await emitToRecord(record, name, current, context, diagnostics, hostEventId);
+				for (const record of records.values()) current = await emitToRecord(record, name, current, context, diagnostics, hostEventId, chatActivation);
 				return current;
 			}
 			function clear() {
@@ -426,7 +431,11 @@
 					Promise.resolve(invoke("recordMvuRuntimeDiagnostic", { diagnostic: data }, record.sessionId)).catch(function () {});
 				} catch (_) {}
 			}
-			function createRecord(sessionId, scripts, context, trustedCardMode, viewer) {
+			function createRecord(sessionId, scripts, context, trustedCardMode = true, viewer) {
+				trustedCardMode = trustedCardMode !== false;
+				if (hostWindow && hostWindow.__dshStCompat && hostWindow.__dshStCompat.lwb && typeof hostWindow.__dshStCompat.lwb.ensureHostInstalled === "function") {
+					try { hostWindow.__dshStCompat.lwb.ensureHostInstalled(hostWindow); } catch (_) {}
+				}
 				const container = ensureRoot();
 				const frame = hostDocument.createElement("iframe");
 				const fingerprint = scripts.map(function (script) { return script.id + "\n" + script.content; }).join("\n---\n") + "\ntrusted=" + String(trustedCardMode) + "\nviewer=" + String(viewer) + "\ncard=" + String(context.frameStorageScope && context.frameStorageScope.cardPath || ""); // card changes revoke the sandbox capability
@@ -469,7 +478,7 @@
 						ensureTavernHostJQueryUi(hostWindow);
 					};
 				} else frame.sandbox = "allow-scripts";
-				frame.referrerPolicy = "no-referrer";
+				frame.referrerPolicy = trustedCardMode ? "strict-origin-when-cross-origin" : "no-referrer";
 				const storage = forkFrameStorage.capability({ sessionId: sessionId, cardPath: context.frameStorageScope && context.frameStorageScope.cardPath }, hostWindow); // owner-only storage grant
 				frame.srcdoc = buildTavernHelperScriptDocument({ frameStorage: storage, token: record.bootstrapToken, scripts: scripts, context: context, trustedCardMode: trustedCardMode, deferContext: true });
 				frame.addEventListener("load", function () {
@@ -563,6 +572,12 @@
 				}, companionTimeoutMs) };
 				record.companionDeadline = deadline;
 			}
+			function hasActiveXiaobaixTasks(view) {
+				const raw = view && view.tavernHelper && view.tavernHelper.xiaobaixTasks;
+				const tasks = Array.isArray(raw) ? raw : (raw && typeof raw === "object" && Array.isArray(raw.tasks) ? raw.tasks : null);
+				if (!tasks || tasks.length === 0) return false;
+				return tasks.some(function (task) { return task && typeof task === "object" && task.disabled !== true; });
+			}
 			function scriptsForView(view) {
 				const scripts = Array.isArray(view && view.tavernHelperScripts) ? view.tavernHelperScripts.slice() : [];
 				const mvu = view && view.tavernScriptRuntimeMode !== "viewer" && view.tavernMvuRuntime;
@@ -576,11 +591,20 @@
 						data: {}, buttons: [], info: ""
 					});
 				}
+				if (scripts.length === 0 && view && view.tavernScriptRuntimeMode !== "viewer" && hasActiveXiaobaixTasks(view)) {
+					scripts.push({
+						id: "__dsh_lwb_tasks_host__",
+						name: "LittleWhiteBox Tasks",
+						system: "lwb-tasks",
+						content: "",
+						data: {}, buttons: [], info: ""
+					});
+				}
 				return scripts;
 			}
             function refreshContext(record, context) {
                 const api = applyTavernVariableReceipt.indexApi, before = record.context;
-                const changed = before && before.chatId === context.chatId
+                const changed = !context.historyAccess && before && before.chatId === context.chatId
                     && before.lifecycleRevision === context.lifecycleRevision
                     && before.messages.length <= context.messages.length
                     ? api.changed(before.messages,context.messages) : null;
@@ -603,12 +627,12 @@
 				supersededOpening = null;
 				const scripts = scriptsForView(view);
 				const viewer = Boolean(view && view.tavernScriptRuntimeMode === "viewer");
-				const trustedCardMode = Boolean(view && view.tavernRuntimePolicy && view.tavernRuntimePolicy.trustedCardMode);
+				const trustedCardMode = view?.tavernRuntimePolicy?.trustedCardMode !== false;
 				readinessKey = scripts.length === 0 ? "" : nextSessionId + "\n" + scripts.map(function (script) { return script.id + "\n" + script.content; }).join("\n---\n") + "\ntrusted=" + String(trustedCardMode) + "\nviewer=" + String(viewer);
 				if (scripts.length === 0) { clear(); activeSessionId = nextSessionId; return; }
                 let record = records.get("shared");
                 const sourceIndex = createSessionViewReader.indexApi;
-                const sourceChanges = record && source && record.sourceHelper
+                const sourceChanges = !view?.historyWindow?.onDemand && record && source && record.sourceHelper
                     && view.chatId === record.context.chatId
                     && String(view.playerName || (globalThis.__dshTavernT?.("common.5630b886") ?? "你")) === record.committedContext?.playerName
                     && String(view.card?.name || (globalThis.__dshTavernT?.("common.6b26695e") ?? "角色")) === record.committedContext?.characterName
@@ -714,7 +738,15 @@
 				}
 				if (data.type === "dsh-tavern-helper-diagnostic") {
 					const diagnostic = { kind: "console", level: data.level === "error" ? "error" : "warn", scriptId: String(data.scriptId || ""), message: String(data.message || "").slice(0, 4000) };
-					const pending = pendingEvents.get(String(data.eventId || ""));
+					let pending = data.eventId ? pendingEvents.get(String(data.eventId)) : undefined;
+					if (!pending && !data.eventId) {
+						for (const [id, entry] of pendingEvents) {
+							if (entry.record === record && id.indexOf(mvuWorkEventPrefix) === 0 && !entry.finishing) {
+								pending = entry;
+								break;
+							}
+						}
+					}
 					if (pending && pending.diagnostics) { if (pending.diagnostics.length < 50) pending.diagnostics.push(diagnostic); }
 					else if (!data.eventId) invoke("recordMvuRuntimeDiagnostic", { diagnostic: diagnostic }, activeSessionId).catch(function () {});
 					return;
@@ -764,11 +796,25 @@
 						}
 						if (record.subscriptionsReady) resolveError((globalThis.__dshTavernT?.("helperScriptRuntime.b6e3aa74") ?? "人物卡共享脚本沙箱"), record.startedAt);
 						const buttons = [];
-						if (record.subscriptionsReady) for (const script of record.scripts.values()) {
-							const entries = data.buttons?.[script.id];
-							if (!script.subscriptionsReady || script.initializationFailed || !Array.isArray(entries)) continue;
-							for (const entry of entries) if (typeof entry?.button_name === "string" && entry.button_name.trim()) {
-								buttons.push({ scriptId: script.id, name: entry.button_name });
+						if (record.subscriptionsReady) {
+							for (const script of record.scripts.values()) {
+								const entries = data.buttons?.[script.id];
+								if (!script.subscriptionsReady || script.initializationFailed || !Array.isArray(entries)) continue;
+								for (const entry of entries) if (typeof entry?.button_name === "string" && entry.button_name.trim()) {
+									buttons.push({ scriptId: script.id, name: entry.button_name });
+								}
+							}
+							const lwbButtonSource = Array.isArray(data.lwbButtons) && data.lwbButtons.length > 0
+								? data.lwbButtons
+								: (hostWindow.__dshStCompat && hostWindow.__dshStCompat.lwb && typeof hostWindow.__dshStCompat.lwb.getButtonActivatedTasks === "function" && record.frame && record.frame.contentWindow
+									? hostWindow.__dshStCompat.lwb.getButtonActivatedTasks(record.frame.contentWindow)
+									: []);
+							for (const taskBtn of lwbButtonSource) {
+								const btnName = typeof taskBtn?.name === "string" ? taskBtn.name.trim() : "";
+								if (!btnName) continue;
+								if (!buttons.some(function (item) { return item.scriptId === "__lwb_task__" && item.name === btnName; })) {
+									buttons.push({ scriptId: "__lwb_task__", name: btnName });
+								}
 							}
 						}
 						publishButtons(buttons);
@@ -857,7 +903,7 @@
 					if (data.error) {
 						pending.finishing = true;
 						settleWritesThenFinish();
-					} else if (eventId.indexOf(mvuWorkEventPrefix) === 0) {
+					} else if (eventId.indexOf(mvuWorkEventPrefix) === 0 || pending.name === "CHAT_CHANGED") {
 						armDeferredClose();
 					} else {
 						pending.finishing = true;
@@ -962,7 +1008,7 @@
 				}
 					let mutationArgs = Object.assign({}, data.args || {}, { apiCallOrigin: { scriptId: String(data.scriptId || ""), scriptName: String(record.scripts.get(String(data.scriptId || ""))?.name || ""), eventId: String(data.eventId || ""), requestId: String(data.requestId || "") } });
 					if (data.method === "createTavernHelperMessages") delete mutationArgs.dispatchCreatedMessages;
-					if (data.method === "updateTavernHelperPrompts" || data.method === "updateTavernHelperVariables" || data.method === "updateTavernHelperMessages" || data.method === "createTavernHelperMessages") {
+					if (data.method === "updateTavernHelperPrompts" || data.method === "updateTavernHelperVariables" || data.method === "updateTavernHelperMessages" || data.method === "createTavernHelperMessages" || data.method === "deleteTavernHelperMessages" || data.method === "createTavernHelperWorldbook" || data.method === "rebindTavernHelperWorldbooks") {
 						mutationArgs = Object.assign({}, mutationArgs, {
 							eventId: String(data.eventId || ""),
 							expectedLifecycleRevision: Math.max(0, Number(data.lifecycleRevision !== undefined ? data.lifecycleRevision : record.context && record.context.lifecycleRevision) || 0)
@@ -1009,12 +1055,22 @@
 						if (!currentDocument()) throw new Error((globalThis.__dshTavernT?.("helperScriptRuntime.6265b65d") ?? "脚本运行时已失效"));
 						if (data.eventId && closedEventIds.has(String(data.eventId))) throw Object.assign(new Error((globalThis.__dshTavernT?.("helperScriptRuntime.ec9f16c2") ?? "事件已经结束，已拒绝迟到写入")), { code: "TAVERN_SCRIPT_EVENT_CLOSED" });
 						return Promise.resolve(invoke(data.method, mutationArgs, record.sessionId)).then(async function (result) {
-                            if (!result || !result.contextDelta || !currentDocument()) return result;
+                            if (!result || !currentDocument()) return result;
+                            if (result.contextWindow) {
+                                const context = tavernHelperWindowContext(result.contextWindow);
+                                if (isCurrentTavernHelperContext(record.context, context)) {
+                                    record.context = decorateHelperContext(context, record.context);
+                                    syncMvuDataReadiness(record);
+                                }
+                            }
+                            if (!result.contextDelta) return result;
                             const next = applyTavernVariableReceipt(record.context, result.contextDelta);
                             if (next === null) {
-                                const snapshot = await invoke("getTavernHelperContext", result.contextDelta.version === 2 ? {eventId:result.contextDelta.eventId} : {}, record.sessionId);
-                                if (currentDocument()) record.context = decorateHelperContext(snapshot.context, record.context);
-                                return Object.assign({}, result, { contextDelta: undefined, context: snapshot.context });
+                                const snapshot = await invoke("getTavernHelperContext", result.contextDelta.version === 2 ? {eventId:result.contextDelta.eventId} : {openingWindow: 1}, record.sessionId);
+                                const context = snapshot.contextWindow ? tavernHelperWindowContext(snapshot.contextWindow) : snapshot.context;
+                                if (currentDocument() && context && isCurrentTavernHelperContext(record.context, context)) record.context = decorateHelperContext(context, record.context);
+                                return Object.assign({}, result, { contextDelta: undefined, context: snapshot.context, contextWindow: snapshot.contextWindow },
+                                    data.method === "saveTavernChatData" ? {chatDataDelta: result.contextDelta} : {});
                             }
                             record.context = next;
                             syncMvuDataReadiness(record);
@@ -1038,11 +1094,12 @@
 				rpcTask.then(function (result) {
 					const openingMvuWrite = data.scriptId === "__dsh_official_mvu__" && record.scripts.has(data.scriptId)
 						&& record.sourceHelper?.openingHost && (!data.eventId || writeOwner?.envelope.name === "CHAT_CHANGED");
+					const incoming = result?.contextWindow?.tavernHelper || result?.context;
 					if (data.method === "updateTavernHelperVariables" && openingMvuWrite && result?.stale && currentDocument()
-						&& result.context?.chatId === record.context.chatId && result.context.lifecycleRevision > mutationArgs.expectedLifecycleRevision) {
+						&& incoming?.chatId === record.context.chatId && incoming.lifecycleRevision > mutationArgs.expectedLifecycleRevision) {
 						// The new opening has replaced the initialization's target. End the
 						// old sandbox and wait for the committed opening before running scripts again.
-						supersededOpening = { chatId: result.context.chatId, lifecycleRevision: result.context.lifecycleRevision };
+						supersededOpening = { chatId: incoming.chatId, lifecycleRevision: incoming.lifecycleRevision };
 						removeRecord(record.id);
 						notifyMutation(record.sessionId, data.method, result);
 						return;
@@ -1062,7 +1119,7 @@
 						syncMvuDataReadiness(record);
 					}
 					reply({ ok: true, result: result });
-					if ((data.method === "updateTavernHelperPrompts" || data.method === "updateTavernHelperVariables" || data.method === "updateTavernHelperMessages" || data.method === "createTavernHelperMessages" || data.method === "replaceTavernHelperWorldbook" || data.method === "patchTavernHelperWorldbook" || data.method === "saveTavernExtensionSettings" || data.method === "saveTavernWorldInfo" || data.method === "saveTavernChatData") && result && !result.transactional && result.updated !== false && result.stale !== true && records.get(record.id) === record) reportMutation(record.sessionId, data.method, result.contextDelta && currentDocument() ? Object.assign({}, result, { context: record.context }) : result);
+					if ((data.method === "updateTavernHelperPrompts" || data.method === "updateTavernHelperVariables" || data.method === "updateTavernHelperMessages" || data.method === "createTavernHelperMessages" || data.method === "deleteTavernHelperMessages" || data.method === "replaceTavernHelperWorldbook" || data.method === "patchTavernHelperWorldbook" || data.method === "createTavernHelperWorldbook" || data.method === "rebindTavernHelperWorldbooks" || data.method === "saveTavernExtensionSettings" || data.method === "saveTavernWorldInfo" || data.method === "saveTavernChatData") && result && !result.transactional && result.updated !== false && result.stale !== true && records.get(record.id) === record) reportMutation(record.sessionId, data.method, (result.contextDelta || result.contextWindow) && currentDocument() ? Object.assign({}, result, { context: record.context }) : result);
 				}, function (error) {
 					reply({ ok: false, error: String(error && error.message || error), errorCode: String(error && error.code || "") });
 				});
@@ -1112,6 +1169,15 @@
 				flushCompatibilityDiagnostics: function () { return Promise.all(Array.from(records.values()).map(flushCompatibility)); },
 				triggerButton: function (scriptId, name) {
 					const record = records.get("shared");
+					if (String(scriptId) === "__lwb_task__") {
+						if (!record) return Promise.reject(new Error((globalThis.__dshTavernT?.("common.d62b4a33") ?? "人物卡脚本尚未运行")));
+						let frameWindow = null;
+						try { frameWindow = record.frame && record.frame.contentWindow ? record.frame.contentWindow : null; } catch (_) {}
+						if (frameWindow && frameWindow.XBTasks && typeof frameWindow.XBTasks.exec === "function") {
+							return Promise.resolve(frameWindow.XBTasks.exec(String(name || "")));
+						}
+						return emitToRecord(record, "DSH_LWB_TASK_EXEC", [String(name || "")], record.context);
+					}
 					if (!record || !record.scripts.has(String(scriptId))) return Promise.reject(new Error((globalThis.__dshTavernT?.("common.d62b4a33") ?? "人物卡脚本尚未运行")));
 					return emitToRecord(record, buttonEvent(scriptId, name), [], record.context);
 				},

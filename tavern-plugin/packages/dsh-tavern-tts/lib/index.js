@@ -2,20 +2,19 @@ import { join } from 'node:path'
 import { credentialRef } from './providers/params.js'
 import { createMusicGeneration } from './music.js'
 import { installSettingsSection, settingsSectionProvider } from './shared/native-settings.js'
-import { installTtsSettingsMigration } from './settings-config.js'
 export { Config } from './settings-config.js'
 import { createModelEndpoints } from './model-endpoints.js'
 import { createReadingPresetStore } from './reading-presets.js'
 import { createTts } from './service.js'
 import { createCache } from './cache.js'
 import { createSampleCache } from './sample-cache.js'
-import { Settings, validateSettings, createServiceSettings, readingOf, patchReading } from './settings.js'
+import { Settings, validateSettings, createServiceSettings, readingOf, patchReading, agentPlanParams } from './settings.js'
 import { registerRoutes, registerEnabledRoute } from './routes.js'
 import { fail, hash, id, canonical } from './core.js'
 export const name = 'dsh-tavern-tts'
 export function apply(ctx, config = {}) {
-  const settingsReady = installTtsSettingsMigration(ctx)
-  let ready = !ctx.get('settings') || typeof ctx.get('settings').installSection === 'function'
+  const settingsReady = Promise.resolve(true)
+  let ready = true
   const entry = Settings(config.settings || {})
   let source = () => entry, generation = 0
   // named reading presets, one active; synthesis reads the active one.
@@ -35,7 +34,7 @@ export function apply(ctx, config = {}) {
   }
   const samples = config.dataDir ? createSampleCache({dataDir:config.dataDir}) : undefined
   // Pilot files and its cumulative budget follow the host's stable plugin data directory.
-  const modelEndpoints = createModelEndpoints({credentials:() => ctx.get('credentials'), settings:() => ctx.get('settings')})
+  const modelEndpoints = createModelEndpoints({ credentials: () => ctx.get('credentials'), settings: () => ctx.get('settings'), llm: () => ctx.get('llm') })
   const services = createServiceSettings({ tts, samples, localModels:url => ctx.get('localSpeechModels')?.list(url), pilotBudgetRoot:config.dataDir, get:() => source(), changed:() => tts.servicesChanged(), credentials:() => ctx.get('credentials'), warn:message => ctx.logger.warn(message),
     replace: async value => { const settings = settingsSectionProvider(ctx, 'tts'); if (!settings) fail('SETTINGS_UNAVAILABLE'); await settings.replace('tts',validateSettings(value),settings.describe().find(row => row.ns === 'tts')?.revision) },
   })
@@ -49,8 +48,9 @@ export function apply(ctx, config = {}) {
     await settings.replace('tts',validateSettings({...source(),reading:next}),settings.describe().find(row => row.ns === 'tts')?.revision); syncReading()
     return readingOf(source())
   }
-  Object.assign(tts, { listVoiceServices:services.voiceServices, listRecommendedFishVoices:services.listRecommendedFishVoices, saveService:services.save, deleteService:services.delete, testService:services.test, importVoicePresets:services.importVoicePresets,
-    legacyServiceModels:services.legacyServiceModels, dropLegacyServiceModels:services.dropLegacyServiceModels })
+  Object.assign(tts, { listVoiceServices:services.voiceServices, warmCastVoices:services.warmCastVoices, searchCastVoices:services.searchCastVoices, listRecommendedFishVoices:services.listRecommendedFishVoices, saveService:services.save, deleteService:services.delete, testService:services.test, importVoicePresets:services.importVoicePresets,
+    legacyServiceModels:services.legacyServiceModels, dropLegacyServiceModels:services.dropLegacyServiceModels,
+    agentPlanServices:services.agentPlanServices, moveAgentPlanServices:services.moveAgentPlanServices, agentPlanParams })
   // Status is stale-while-revalidate: concurrent panels share one bounded probe per provider.
   const statuses = new Map()
   tts.subscribe(event => {

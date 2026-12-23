@@ -7,10 +7,12 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import { openTavernSettings } from './fixtures/tavern-settings-browser.mjs'
 import { createTransferHandlers } from '../tavern-plugin/lib/rpc/transfer.js'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const builtClientPath = path.join(root, 'tavern-plugin/lib/client.js')
+const spinnerSourcePath = path.join(root, 'tavern-plugin/src/client/spinner.js')
+const transferSourcePath = path.join(root, 'tavern-plugin/src/client/features/transfer.js')
 const SEARCH_ROOTS = [path.join(root, 'tavern-plugin/node_modules'), path.join(root, 'node_modules')]
 
 function loadPackage(name) {
@@ -45,26 +47,23 @@ function deferred() {
 }
 
 function loadTransferPanelComponent(env) {
-  const clientCode = readFileSync(builtClientPath, 'utf8')
-  const spinnerStart = clientCode.indexOf('const SPINNER_DELAY_MS = 150;')
-  const spinnerEnd = clientCode.indexOf('return h("span", { className: "fork-spinner"', spinnerStart)
-  const spinnerClose = clientCode.indexOf('\n\t\t}\n', spinnerEnd)
-  assert.ok(spinnerStart > 0 && spinnerClose > spinnerStart, '无法在构建产物中定位 Spinner')
-  const spinnerSource = clientCode.slice(spinnerStart, spinnerClose + 4)
-
-  const modStart = clientCode.indexOf('function createTransferFeatureModule() {')
-  const modEnd = clientCode.indexOf('const transferFeature = createTransferFeatureModule()', modStart)
-  assert.ok(modStart > 0 && modEnd > modStart, '无法在构建产物中定位 createTransferFeatureModule')
-  const transferSource = clientCode.slice(modStart, modEnd)
+  const spinnerSource = readFileSync(spinnerSourcePath, 'utf8')
+  const rawTransferSource = readFileSync(transferSourcePath, 'utf8')
+  const modEnd = rawTransferSource.lastIndexOf('const transferFeature = createTransferFeatureModule()')
+  assert.ok(modEnd > 0, '无法在源码中定位 createTransferFeatureModule')
+  const transferSource = rawTransferSource.slice(0, modEnd)
 
   let registeredTab = null
   const factory = new Function(
+    'openTavernSidebarTab',
     'React',
     'rpc',
     'usePersistentError',
     'useVisibleDataRefresh',
     'tavernDataChangeAffects',
     'downloadTavernBlob',
+    'downloadTavernUrl',
+    'hasNativeTavernDownload',
     'notifyTavernDataChanged',
     'InlineField',
     'Switch',
@@ -72,6 +71,7 @@ function loadTransferPanelComponent(env) {
   )
 
   const feature = factory(
+    env.openTab,
     React,
     env.rpc,
     function usePersistentErrorStub() { return React.useState('') },
@@ -80,6 +80,8 @@ function loadTransferPanelComponent(env) {
     function downloadTavernBlobStub(blob, filename) {
       if (env.onDownload) env.onDownload(blob, filename)
     },
+    env.downloadTavernUrl,
+    env.hasNativeTavernDownload,
     function notifyTavernDataChangedStub() {},
     function InlineFieldStub(props) {
       return React.createElement('select', {
@@ -112,6 +114,7 @@ function loadTransferPanelComponent(env) {
     }
   })
   assert.ok(registeredTab && typeof registeredTab.component === 'function', '应成功注册 dsh-tavern:transfer 面板')
+  if (env.openTab) env.openImport = feature.openImport
   return registeredTab.component
 }
 
@@ -143,7 +146,6 @@ test('createTransferExport 支持 exportId 实时上报板块与条目进度，�
     worldBooks: { async catalog() { return { standalone: [] } }, async characterBookForCard() { return null }, async remove() {} },
     presetLibrary: { async catalog() { return { presets: [] } } },
     promptDocuments: { export() { return { name: '默认提示词', prompts: {} } } },
-    userPreferenceProfile: { async read() { return { profiles: [] } } },
     regexManager: { async read() { return { global: [] } } },
     readTavernSettings: () => ({ promptSets: { sets: [] } }),
     updateTavernSettings: async () => ({}),
@@ -368,6 +370,12 @@ test('迁移面板未获得目录数据前显示加载提示而非空白，失�
           importable: true,
           conflicts: 0,
           items: [{ key: 'cards/a.json', title: '爱丽丝', bytes: 64, usable: true }]
+        }, {
+          kind: 'chats', label: '聊天记录', importable: true, conflicts: 0,
+          items: [
+            { key: 'chat-a', title: '旧城', usable: true, warnings: ['裁剪 3 条早期消息', '当前候选缺少有效 MVU 快照'] },
+            { key: 'chat-b', title: '重复记录', usable: true, duplicate: true, warnings: ['裁剪 5 条早期消息'] }
+          ]
         }]
       }
     })
@@ -377,7 +385,359 @@ test('迁移面板未获得目录数据前显示加载提示而非空白，失�
   assert.match(host.textContent, /迁移测试包/)
   assert.match(host.textContent, /人物卡/)
   assert.match(host.textContent, /确认导入/)
+  assert.match(host.textContent, /旧城.*裁剪 3 条早期消息.*当前候选缺少有效 MVU 快照/)
+  assert.doesNotMatch(host.textContent, /裁剪 5 条早期消息/)
   const expandCardsBtn = host.querySelector('button[aria-label="展开人物卡"]')
   await act(async () => { clickElement(expandCardsBtn) })
   assert.match(host.textContent, /爱丽丝/)
+})
+
+test('大包导出（>16 MiB 返回 downloadUrl）在原生 APK 桥接下走 downloadTavernUrl 且渲染按钮而非 <a> 链接', async t => {
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  const reactRoot = createRoot(host)
+  t.after(async () => {
+    await act(async () => { reactRoot.unmount() })
+    host.remove()
+  })
+
+  const urlDownloads = []
+  const Panel = loadTransferPanelComponent({
+    hasNativeTavernDownload: () => true,
+    downloadTavernUrl: (url, filename) => {
+      urlDownloads.push({ url, filename })
+      return Promise.resolve(true)
+    },
+    rpc(method) {
+      if (method === 'getTransferCatalog') {
+        return Promise.resolve({
+          groups: [{ id: 'story', title: '故事与记录' }],
+          parts: [{
+            kind: 'chats',
+            group: 'story',
+            label: '对话与存档',
+            unit: '局',
+            supported: true,
+            items: [{ key: 'chat-big', title: '长篇存档', meta: '32 MB', bytes: 32 * 1024 * 1024 }]
+          }]
+        })
+      }
+      if (method === 'createTransferExport') {
+        return Promise.resolve({
+          filename: 'DSH酒馆备份-20261210-180128.dshtransfer',
+          name: 'DSH酒馆备份-20261210-180128',
+          downloadUrl: '/api/dsh-tavern/transfer-export/DSH%E9%85%92%E9%A6%86%E5%A4%87%E4%BB%BD-20261210-180128.dshtransfer?token=tok-big',
+          bytes: 31974168,
+          totals: { items: 1, bytes: 31974168 },
+          parts: [{ kind: 'chats', label: '对话与存档', items: 1, bytes: 31974168 }]
+        })
+      }
+      return Promise.resolve({ running: false })
+    }
+  })
+
+  await act(async () => {
+    reactRoot.render(React.createElement(Panel, { scope: { sessionId: 'sess-big' }, visible: true }))
+  })
+  await flushMicrotasks()
+
+  const selectAllChip = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent === '全部')
+  await act(async () => { clickElement(selectAllChip) })
+  const exportBtn = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent === '生成导出包')
+  await act(async () => { clickElement(exportBtn) })
+  await flushMicrotasks()
+
+  assert.equal(urlDownloads.length, 1, '导出完成后应自动走 downloadTavernUrl 保存')
+  assert.equal(urlDownloads[0].filename, 'DSH酒馆备份-20261210-180128.dshtransfer')
+  assert.match(urlDownloads[0].url, /^\/api\/dsh-tavern\/transfer-export\/.+\?token=tok-big$/)
+  assert.equal(host.querySelector('a.dsh-tavern-transfer-save'), null, '存在原生下载桥接时不应渲染 <a href="/api/...">')
+
+  const saveBtn = Array.from(host.querySelectorAll('.dsh-tavern-transfer-exported button')).find(btn => btn.textContent === '保存到手机')
+  assert.ok(saveBtn, '应渲染「保存到手机」按钮')
+  await act(async () => { clickElement(saveBtn) })
+  await flushMicrotasks()
+  assert.equal(urlDownloads.length, 2, '再次点击「保存到手机」应再次调用 downloadTavernUrl')
+})
+
+test('大包导出（>16 MiB 返回 downloadUrl）在普通浏览器下保留 <a> 真链接以支持长按复制', async t => {
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  const reactRoot = createRoot(host)
+  t.after(async () => {
+    await act(async () => { reactRoot.unmount() })
+    host.remove()
+  })
+
+  const urlDownloads = []
+  const Panel = loadTransferPanelComponent({
+    hasNativeTavernDownload: () => false,
+    downloadTavernUrl: (url, filename) => {
+      urlDownloads.push({ url, filename })
+      return true
+    },
+    rpc(method) {
+      if (method === 'getTransferCatalog') {
+        return Promise.resolve({
+          groups: [{ id: 'story', title: '故事与记录' }],
+          parts: [{
+            kind: 'chats',
+            group: 'story',
+            label: '对话与存档',
+            unit: '局',
+            supported: true,
+            items: [{ key: 'chat-big', title: '长篇存档', meta: '32 MB', bytes: 32 * 1024 * 1024 }]
+          }]
+        })
+      }
+      if (method === 'createTransferExport') {
+        return Promise.resolve({
+          filename: 'DSH酒馆备份-20261210-180128.dshtransfer',
+          name: 'DSH酒馆备份-20261210-180128',
+          downloadUrl: '/api/dsh-tavern/transfer-export/DSH%E9%85%92%E9%A6%86%E5%A4%87%E4%BB%BD-20261210-180128.dshtransfer?token=tok-web',
+          bytes: 31974168,
+          totals: { items: 1, bytes: 31974168 },
+          parts: [{ kind: 'chats', label: '对话与存档', items: 1, bytes: 31974168 }]
+        })
+      }
+      return Promise.resolve({ running: false })
+    }
+  })
+
+  await act(async () => {
+    reactRoot.render(React.createElement(Panel, { scope: { sessionId: 'sess-web' }, visible: true }))
+  })
+  await flushMicrotasks()
+
+  const selectAllChip = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent === '全部')
+  await act(async () => { clickElement(selectAllChip) })
+  const exportBtn = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent === '生成导出包')
+  await act(async () => { clickElement(exportBtn) })
+  await flushMicrotasks()
+
+  assert.equal(urlDownloads.length, 1)
+  const saveLink = host.querySelector('a.dsh-tavern-transfer-save')
+  assert.ok(saveLink, '普通浏览器应保留 <a href> 真链接')
+  assert.equal(saveLink.getAttribute('href'), '/api/dsh-tavern/transfer-export/DSH%E9%85%92%E9%A6%86%E5%A4%87%E4%BB%BD-20261210-180128.dshtransfer?token=tok-web')
+  assert.equal(saveLink.getAttribute('download'), 'DSH酒馆备份-20261210-180128.dshtransfer')
+})
+
+test('导入界面准确传递空选择、如实提示覆盖/合并、展示撤销按钮，且刷新导出目录会清理失效选择', async t => {
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  const reactRoot = createRoot(host)
+  t.after(async () => {
+    await act(async () => { reactRoot.unmount() })
+    host.remove()
+  })
+
+  const calls = []
+  let catalogVersion = 0
+  const undoGate = deferred()
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async () => ({ ok: true, status: 200, async json() { return { ok: true, uploadId: 'up-regression' } } })
+  t.after(() => { globalThis.fetch = previousFetch })
+
+  const Panel = loadTransferPanelComponent({
+    rpc(method, args) {
+      calls.push({ method, args })
+      if (method === 'getTransferCatalog') {
+        catalogVersion += 1
+        return Promise.resolve({
+          groups: [{ id: 'story', title: '故事与记录' }],
+          parts: [{
+            kind: 'chats',
+            group: 'story',
+            label: '对话与存档',
+            unit: '局',
+            supported: true,
+            items: catalogVersion === 1
+              ? [{ key: 'chat-1', title: '对话 1', bytes: 100 }, { key: 'chat-2', title: '对话 2', bytes: 100 }]
+              : [{ key: 'chat-1', title: '对话 1', bytes: 100 }]
+          }]
+        })
+      }
+      if (method === 'createTransferExport') {
+        return Promise.resolve({
+          filename: 'export.dshtransfer',
+          name: 'export',
+          base64: Buffer.from('PK\x05\x06' + '\x00'.repeat(18)).toString('base64'),
+          bytes: 22,
+          totals: { items: 1, bytes: 22 },
+          parts: []
+        })
+      }
+      if (method === 'previewTransferBundle') {
+        return Promise.resolve({
+          token: 'tok-regression',
+          bundle: {
+            name: '迁移回归包',
+            bytes: 256,
+            parts: [
+              {
+                kind: 'cards',
+                label: '人物卡',
+                importable: true,
+                conflicts: 0,
+                items: [{ key: 'cards/a.json', title: '爱丽丝', bytes: 64, usable: true }]
+              },
+              {
+                kind: 'plugin-data',
+                label: '插件数据',
+                importable: true,
+                conflicts: 1,
+                overwriteAllowed: true,
+                items: [{ key: 'alpha', title: 'Alpha 插件', bytes: 64, usable: true, conflict: true }]
+              }
+            ]
+          }
+        })
+      }
+      if (method === 'applyTransferBundle') {
+        return Promise.resolve({
+          results: [
+            { kind: 'cards', label: '人物卡', added: 1, skipped: 0, overwritten: 0, failed: [], created: [{ kind: 'cards', path: 'cards/a.json' }] },
+            { kind: 'plugin-data', label: '插件数据', added: 0, skipped: 1, overwritten: 0, failed: [], created: [] }
+          ],
+          undoToken: 'undo-tok-1'
+        })
+      }
+      if (method === 'undoTransferImport') {
+        return undoGate.promise
+      }
+      return Promise.resolve({})
+    }
+  })
+
+  await act(async () => {
+    reactRoot.render(React.createElement(Panel, { scope: { sessionId: 'sess-reg' }, visible: true }))
+  })
+  await flushMicrotasks()
+
+  // 问题 8：选中 2 个对话后刷新目录（其中一个已删除），应自动清除失效选择并只导出剩余 1 个
+  const selectAllChip = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent === '全部')
+  await act(async () => { clickElement(selectAllChip) })
+  assert.match(host.textContent, /2 项/)
+
+  const refreshBtn = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent === '刷新')
+  await act(async () => { clickElement(refreshBtn) })
+  await flushMicrotasks()
+  assert.match(host.textContent, /1 项/)
+
+  const exportBtn = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent === '生成导出包')
+  await act(async () => { clickElement(exportBtn) })
+  await flushMicrotasks()
+  const exportCall = calls.find(entry => entry.method === 'createTransferExport')
+  assert.deepEqual(exportCall.args.selection, { chats: ['chat-1'] })
+
+  // 问题 5（上传区文案）：不应承诺永不覆盖
+  const importTabBtn = Array.from(host.querySelectorAll('.dsh-tavern-transfer-mode')).find(btn => btn.textContent === '导入')
+  await act(async () => { clickElement(importTabBtn) })
+  assert.doesNotMatch(host.textContent, /导入只新增，不会覆盖现有内容/)
+  assert.match(host.textContent, /同名插件数据会覆盖/)
+
+  const fileInput = host.querySelector('input[type="file"]')
+  const fakeFile = new dom.window.File(['dummy'], 'reg.dshtransfer', { type: 'application/octet-stream' })
+  Object.defineProperty(fileInput, 'files', { value: [fakeFile], configurable: true })
+  await act(async () => { fileInput.dispatchEvent(new dom.window.Event('change', { bubbles: true })) })
+  await flushMicrotasks()
+
+  // 问题 5（预览提示与按钮可用性）：插件数据应提示覆盖而非“加副本”；仅勾选插件数据时确认按钮仍可用
+  assert.doesNotMatch(host.textContent, /同名会加副本/)
+  assert.match(host.textContent, /其中 1 项同名插件数据会被覆盖/)
+  assert.match(host.textContent, /覆盖 1 项/)
+
+  const toggleCards = host.querySelector('button[aria-label="选择人物卡"]')
+  const togglePluginData = host.querySelector('button[aria-label="选择插件数据"]')
+  await act(async () => { clickElement(toggleCards) })
+  const confirmBtn = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent === '确认导入')
+  assert.equal(confirmBtn.disabled, false, '仅勾选覆盖类的插件数据时确认导入按钮应保持可用')
+
+  // 问题 1：改回只选人物卡、取消勾选插件数据，请求必须显式传 'plugin-data': []
+  await act(async () => { clickElement(toggleCards) })
+  await act(async () => { clickElement(togglePluginData) })
+  await act(async () => { clickElement(confirmBtn) })
+  await flushMicrotasks()
+
+  const applyCall = calls.find(entry => entry.method === 'applyTransferBundle')
+  assert.deepEqual(applyCall.args.selection, { cards: ['cards/a.json'], 'plugin-data': [] })
+
+  // 问题 6：导入完成后显示撤销按钮，点击后调用 undoTransferImport
+  const undoBtn = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent === '撤销本次导入')
+  assert.ok(undoBtn, '返回 undoToken 时应渲染撤销本次导入按钮')
+  await act(async () => { clickElement(undoBtn) })
+  await flushMicrotasks()
+
+  const undoCall = calls.find(entry => entry.method === 'undoTransferImport')
+  assert.deepEqual(undoCall.args, { token: 'undo-tok-1' })
+  const again = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent === '再导入一个包')
+  assert.equal(again.disabled, true)
+  await act(async () => { undoGate.resolve({ removed: [{ path: 'cards/a.json', title: '爱丽丝' }], skipped: [] }) })
+  assert.match(host.textContent, /已撤销 1 项/)
+  assert.equal(again.disabled, false)
+  await act(async () => { clickElement(again) })
+  assert.ok(host.querySelector('.dsh-tavern-transfer-drop'))
+})
+
+test('聊天导入菜单允许切回只导最新进度，并提交 latest 策略', async t => {
+  const { page, calls } = await openTavernSettings(t, {
+    section: 'dsh-tavern: transfer tab',
+    contextOptions: { locale: 'zh-CN' },
+    respond(method) {
+      if (method === 'getTransferCatalog') return { parts: [] }
+      if (method === 'cardPluginScopes') return { scopes: {} }
+      if (method === 'card-upload') return { uploadId: 'upload-chat' }
+      if (method === 'previewTransferBundle') return {
+        token: 'preview-chat', bundle: { parts: [{ kind: 'chats', label: '对话与存档', importable: true,
+          items: [{ key: 'chat-old', title: '第三章', usable: true }] }] }
+      }
+      if (method === 'applyTransferBundle') return { results: [], totals: { added: 1, skipped: 0 } }
+      if (method === 'getTransferImportProgress') return {}
+    }
+  })
+  await page.getByRole('button', { name: '导入', exact: true }).click()
+  await page.locator('input[type=file]').setInputFiles({ name: 'chat.dshtransfer', mimeType: 'application/octet-stream', buffer: Buffer.from('{}') })
+  const policy = page.getByRole('button', { name: /^对话与存档 的导入方式/ })
+  await policy.click()
+  assert.equal(await page.getByRole('menuitemradio', { name: '只导最新进度（快）', exact: true }).getAttribute('aria-checked'), 'true')
+  await page.getByRole('menuitemradio', { name: '新建副本', exact: true }).click()
+  await policy.click()
+  await page.getByRole('menuitemradio', { name: '只导最新进度（快）', exact: true }).click()
+  await page.getByRole('button', { name: '确认导入', exact: true }).click()
+  await page.getByRole('button', { name: '再导入一个包', exact: true }).waitFor()
+  assert.equal(calls.find(call => call.method === 'applyTransferBundle').args.policies.chats, 'latest')
+})
+
+test('存档入口转交的备份包在导入页只预览一次，等待用户确认', async t => {
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()) })
+  const file = new dom.window.File(['zip'], '存档.dshtransfer')
+  const uploads = [], calls = []
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    uploads.push(options.body)
+    return { json: async () => ({ ok: true, uploadId: 'backup' }) }
+  })
+  let tab
+  const env = {
+    openTab(_, seed) { tab = seed; return true },
+    async rpc(method, args) {
+      if (method === 'getTransferCatalog') return { parts: [] }
+      calls.push([method, args])
+      return { token: 'preview', bundle: { name: '备份', parts: [] } }
+    }
+  }
+  const Panel = loadTransferPanelComponent(env)
+  const render = visible => act(async () => {
+    root.render(React.createElement(Panel, { tab, visible, scope: { sessionId: 'game' } }))
+  })
+  await render(true)
+  await env.openImport({}, 'game', file)
+  assert.equal(tab.type, 'dsh-tavern:transfer')
+  await render(true)
+  await render(false)
+  await render(true)
+  assert.equal(host.querySelector('.dsh-tavern-transfer-mode.is-on').textContent, '导入')
+  assert.match(host.textContent, /确认导入/)
+  assert.deepEqual(uploads, [file])
+  assert.deepEqual(calls, [['previewTransferBundle', { uploadId: 'backup' }]])
 })

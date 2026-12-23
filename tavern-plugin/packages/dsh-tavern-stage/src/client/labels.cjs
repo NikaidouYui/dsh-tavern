@@ -91,6 +91,8 @@ function GalNamePlate(props) {
                 const end = parseFloat(getComputedStyle(plate).translate) < 0;
                 let left = end ? Math.max(gap, edge.left) : gap, right = Math.min(document.defaultView.innerWidth - gap, edge.right), start = r.left;
                 for (const face of box.querySelectorAll(":scope > .fork-gal-side.is-on")) {
+                    // a face square stepped aside for a bust portrait (data-fk-portrait-bust: kept, unseen) leaves the name its room
+                    if (getComputedStyle(face).visibility === "hidden") continue;
                     const f = face.getBoundingClientRect();
                     if (f.width <= 0 || f.bottom <= p.top || f.top >= p.bottom) continue;
                     if (end) { if (f.right <= r.right) left = Math.max(left, f.right + gap); }
@@ -180,7 +182,9 @@ function GalNamePlate(props) {
     const parts = props.parts ? props.parts.map((text, index) => text ? h("i", { key: index, "data-np": ["lead", "rest", "given-lead", "given-rest"][index] }, text) : null) : props.name;
     // art.nameplate.latin (bauhaus C01): the speaker's Latin alias as a decorative layer (theme.css «art name latin»); none without one.
     const latin = props.latin ? h("i", { className: "fork-gal-name-latin", "aria-hidden": true }, props.latin) : null;
-    return h("div", { ref: plateRef, className: "fork-gal-name", "data-figure-plate": "4.5" }, h("i", { className: "fork-gal-name-gem", "aria-hidden": true }), h("b", { ref: nameRef, "data-figure-ink": "4.5", "data-text": props.name }, parts), voice, props.mood ? h("span", { "data-figure-plate": "4.5", "data-figure-ink": "4.5" }, props.mood) : null,
+    // a game line's badge (lines[].badge: a seat number) in front of the name, in the skin's drawn slot when it has one (theme.css «name badge»)
+    const badge = props.badge ? h("i", { className: "fork-gal-name-badge" }, props.badge) : null;
+    return h("div", { ref: plateRef, className: "fork-gal-name" + (badge ? " has-badge" : ""), "data-figure-plate": "4.5" }, badge || h("i", { className: "fork-gal-name-gem", "aria-hidden": true }), h("b", { ref: nameRef, "data-figure-ink": "4.5", "data-text": props.name }, parts), voice, props.mood ? h("span", { className: "fork-gal-name-mood", "data-figure-plate": "4.5", "data-figure-ink": "4.5" }, props.mood) : null,
         // a game lease line's tag (lines[].tag: 「狼队密谈」「遗言」), after the mood
         props.tag ? h("span", { className: "fork-gal-name-tag" }, props.tag) : null, latin);
 }

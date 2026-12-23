@@ -9,8 +9,11 @@ import { sessionEventAt, sessionEvents, sessionScanState } from './session-event
 import { sessionStablePrefixSections, stableSectionBody } from './session-stable-prefix.js'
 import { inputKind, isTurnInput } from './session-turn-input.js'
 import { STORY_SUMMARY_NOTE, storySummaryVolumes } from './story-compaction.js'
+import { formatForegroundToolResultsBlock } from './foreground-tool-results.js'
+import { formatWorldbookHistoryBlock } from './worldbook-auto-injection.js'
 import { isWithdrawnEntryText } from './worldbook-virtual-state.js'
 import { hasUnloadedMessages, isUnloadedMessage } from './scoped-messages.js'
+import { stripInitVarBlocks } from './reply-presentation.js'
 
 export { hasUnloadedMessages as hasUnloadedChatRows, isUnloadedMessage as isUnloadedChatRow }
 
@@ -81,14 +84,33 @@ function isTransientTombstone(message) {
  * 读取历史楼层冻结的模型视角正文，不重新执行历史宏或正则。
  * 优先使用写入时已经过提示词正则（promptOnly）投影的 row.text（开场白与普通回合语义一致）；
  * 仅在缺失 text 时回退到 projectionText / swipes / sourceText。
+ * 无论来源是新存档还是旧存档，统一剥离 MVU `<initvar>...</initvar>` 初始化块。
  */
 export function frozenHistoryProse(row) {
   if (!row || typeof row !== 'object') return ''
-  if (typeof row.text === 'string') return row.text
-  if (typeof row.projectionText === 'string') return row.projectionText
+  if (typeof row.text === 'string') return stripInitVarBlocks(row.text)
+  if (typeof row.projectionText === 'string') return stripInitVarBlocks(row.projectionText)
   const selected = Math.max(0, Number(row.swipeId) || 0)
   const source = row.swipes?.[selected] ?? row.sourceText
-  return typeof source === 'string' ? source : ''
+  return typeof source === 'string' ? stripInitVarBlocks(source) : ''
+}
+
+function stripInitVarFromMessage(message) {
+  if (!message || message.role !== 'assistant') return message
+  if (typeof message.content === 'string') {
+    const cleaned = stripInitVarBlocks(message.content)
+    return cleaned === message.content ? message : { ...message, content: cleaned }
+  }
+  if (!Array.isArray(message.content)) return message
+  let modified = false
+  const nextContent = message.content.map(block => {
+    if (block?.type !== 'text' || typeof block.text !== 'string') return block
+    const cleaned = stripInitVarBlocks(block.text)
+    if (cleaned === block.text) return block
+    modified = true
+    return { ...block, text: cleaned }
+  })
+  return modified ? { ...message, content: nextContent } : message
 }
 
 function rowUidOf(row, index) {
@@ -130,6 +152,22 @@ function findAssistantIndexByTurn(messages, turn) {
     if (row.role === 'assistant' && storyTurnOf(row) === turn) return i
   }
   return -1
+}
+
+function findCompactionCutoffIndexByTurn(messages, throughTurn) {
+  if (!Number.isSafeInteger(throughTurn) || throughTurn <= 0) return -1
+  let lastCoveredIndex = -1
+  for (let i = 0; i < messages.length; i += 1) {
+    const row = messages[i]
+    if (isUnloadedMessage(row)) return -1
+    if (isHiddenRow(row) || row.placeholder === true || row.regenerationDiscarded === true) continue
+    if (row.role !== 'user' && row.role !== 'assistant') continue
+    const turn = storyTurnOf(row)
+    if (turn === null) continue
+    if (turn > throughTurn) break
+    lastCoveredIndex = i
+  }
+  return lastCoveredIndex
 }
 
 function findRowIndexByUid(messages, uid) {
@@ -182,9 +220,17 @@ export function resolveHistoryCompactionBoundary({ chat, session } = {}) {
   // 1. 权威 Chat 压缩记录
   const authoritative = chat?.compaction
   if (authoritative?.version === 1 && Array.isArray(authoritative.volumes) && authoritative.volumes.length > 0) {
+    const throughTurn = Number.isSafeInteger(authoritative.throughTurn) && authoritative.throughTurn > 0
+      ? authoritative.throughTurn
+      : (Number.isSafeInteger(authoritative.volumes.at(-1)?.throughTurn) && authoritative.volumes.at(-1).throughTurn > 0
+          ? authoritative.volumes.at(-1).throughTurn
+          : null)
     let cutIndex = findRowIndexByUid(messages, authoritative.throughMessageUid)
-    if (cutIndex < 0 && Number.isSafeInteger(authoritative.throughTurn) && authoritative.throughTurn > 0) {
-      cutIndex = findAssistantIndexByTurn(messages, authoritative.throughTurn)
+    if (cutIndex < 0 && throughTurn !== null) {
+      cutIndex = findAssistantIndexByTurn(messages, throughTurn)
+    }
+    if (cutIndex < 0 && throughTurn !== null && !hasUnloadedMessages(messages, 0)) {
+      cutIndex = findCompactionCutoffIndexByTurn(messages, throughTurn)
     }
     const summaryMessage = buildVolumeSummaryMessage(
       authoritative.volumes,
@@ -195,7 +241,7 @@ export function resolveHistoryCompactionBoundary({ chat, session } = {}) {
       summaryMessage,
       startIndex: cutIndex >= 0 ? cutIndex + 1 : 0,
       cutIndex,
-      throughTurn: Number.isSafeInteger(authoritative.throughTurn) ? authoritative.throughTurn : null
+      throughTurn
     }
   }
 
@@ -410,6 +456,30 @@ export function projectChatHistoryMessages({
       })
     } else {
       if (!text.trim()) continue
+      const worldbookText = formatWorldbookHistoryBlock(row.worldbookEntries)
+      if (worldbookText) {
+        projected.push({
+          id: `${stableId}:worldbook-entries`,
+          role: 'user',
+          content: [{ type: 'text', text: worldbookText }],
+          source: {
+            kind: 'plugin:dsh-tavern',
+            form: 'turn-worldbook-entries'
+          }
+        })
+      }
+      const toolResultsText = formatForegroundToolResultsBlock(row.foregroundToolResults)
+      if (toolResultsText) {
+        projected.push({
+          id: `${stableId}:tool-results`,
+          role: 'user',
+          content: [{ type: 'text', text: toolResultsText }],
+          source: {
+            kind: 'plugin:dsh-tavern',
+            form: 'turn-tool-results'
+          }
+        })
+      }
       projected.push({
         id: stableId,
         role: 'assistant',
@@ -426,26 +496,74 @@ export function projectChatHistoryMessages({
   return projected
 }
 
+function normalizeWorldbookText(value) {
+  return str(value).replace(/\r\n?/g, '\n').trim()
+}
+
+function isParagraphBoundaryBefore(text, index) {
+  if (index === 0) return true
+  let cursor = index - 1
+  while (cursor >= 0 && (text[cursor] === ' ' || text[cursor] === '\t')) cursor -= 1
+  if (cursor < 0) return true
+  if (text[cursor] !== '\n') return false
+  cursor -= 1
+  while (cursor >= 0 && (text[cursor] === ' ' || text[cursor] === '\t')) cursor -= 1
+  if (cursor < 0) return true
+  return text[cursor] === '\n'
+}
+
+function isParagraphBoundaryAfter(text, endIndex) {
+  if (endIndex >= text.length) return true
+  let cursor = endIndex
+  while (cursor < text.length && (text[cursor] === ' ' || text[cursor] === '\t')) cursor += 1
+  if (cursor >= text.length) return true
+  if (text[cursor] !== '\n') return false
+  cursor += 1
+  while (cursor < text.length && (text[cursor] === ' ' || text[cursor] === '\t')) cursor += 1
+  if (cursor >= text.length) return true
+  return text[cursor] === '\n'
+}
+
+function containsWorldbookSegment(block, segment) {
+  if (!block || !segment) return false
+  if (block === segment) return true
+  if (segment.length > block.length) return false
+  let from = 0
+  while (from <= block.length - segment.length) {
+    const idx = block.indexOf(segment, from)
+    if (idx < 0) return false
+    if (isParagraphBoundaryBefore(block, idx) && isParagraphBoundaryAfter(block, idx + segment.length)) {
+      return true
+    }
+    from = idx + 1
+  }
+  return false
+}
+
 /**
  * 从当前轮的 frame 构建全量、自包含的生效世界书条目列表（不依赖历史轮次的 worldbook-snapshot）。
+ * 同时保留结构化的有序 entries，供 Antigravity 等有状态会话适配器按条目做水印去重。
  */
-function buildSelfContainedWorldbookText(frame) {
-  if (!frame || frame.kind !== 'foreground') return ''
+function buildSelfContainedWorldbook(frame) {
+  if (!frame || frame.kind !== 'foreground') return { text: '', entries: [] }
   const seenRefs = new Set()
   const seenTexts = new Set()
-  const bodies = []
+  const mergedBlocks = []
+  const entries = []
 
-  const addEntry = (ref, rawText) => {
+  const addEntry = (ref, rawText, { isMergedBlock = false } = {}) => {
     const body = str(rawText).trim()
-    if (!body || isWithdrawnEntryText(body)) return
+    const normalized = normalizeWorldbookText(body)
+    if (!normalized || isWithdrawnEntryText(normalized)) return
     if (ref && seenRefs.has(ref)) return
-    if (seenTexts.has(body)) {
+    if (seenTexts.has(normalized) || mergedBlocks.some(block => containsWorldbookSegment(block, normalized))) {
       if (ref) seenRefs.add(ref)
       return
     }
     if (ref) seenRefs.add(ref)
-    seenTexts.add(body)
-    bodies.push(body)
+    seenTexts.add(normalized)
+    if (isMergedBlock) mergedBlocks.push(normalized)
+    entries.push({ ref: ref || '', text: body })
   }
 
   // 1. 优先保留 contributions 中 activeWorldbook 的精确顺序（含插件世界书段落）
@@ -456,8 +574,9 @@ function buildSelfContainedWorldbookText(frame) {
         addEntry(str(entry?.ref), entry?.text)
       }
     } else {
-      const unwrapped = promptSectionBody('lorebook_activated', promptSectionBody('lorebook_constant', str(item.text)))
-      addEntry('', unwrapped)
+      const normalizedItemText = normalizeWorldbookText(item.text)
+      const unwrapped = promptSectionBody('lorebook_activated', promptSectionBody('lorebook_constant', normalizedItemText))
+      addEntry('', unwrapped, { isMergedBlock: true })
     }
   }
 
@@ -469,8 +588,11 @@ function buildSelfContainedWorldbookText(frame) {
     }
   }
 
-  if (bodies.length === 0) return ''
-  return promptSection('lorebook_activated', bodies.join('\n\n'))
+  if (entries.length === 0) return { text: '', entries: [] }
+  return {
+    text: promptSection('lorebook_activated', entries.map(entry => entry.text).join('\n\n')),
+    entries
+  }
 }
 
 /**
@@ -502,7 +624,8 @@ export function projectSelfContainedTurnContext({ frame, session, systemMessages
     return contentText(message).includes(fixedCardPromptText)
   })
 
-  const fullWorldbookText = buildSelfContainedWorldbookText(frame)
+  const fullWorldbook = buildSelfContainedWorldbook(frame)
+  const fullWorldbookText = fullWorldbook.text
 
   for (const message of cleaned) {
     const source = message.source
@@ -517,7 +640,11 @@ export function projectSelfContainedTurnContext({ frame, session, systemMessages
       if (fullWorldbookText) {
         result.push({
           ...message,
-          content: [{ type: 'text', text: fullWorldbookText }]
+          content: [{ type: 'text', text: fullWorldbookText }],
+          source: {
+            ...source,
+            ...(fullWorldbook.entries.length > 0 ? { worldbookEntries: fullWorldbook.entries } : {})
+          }
         })
       }
       continue
@@ -550,6 +677,7 @@ export function projectSelfContainedTurnContext({ frame, session, systemMessages
       source: {
         kind: 'plugin:dsh-tavern',
         form: 'worldbook-snapshot',
+        ...(fullWorldbook.entries.length > 0 ? { worldbookEntries: fullWorldbook.entries } : {}),
         trace: { frameId: frame.frameId, turn: frame.turn, operationId: frame.operationId }
       }
     })
@@ -706,6 +834,143 @@ export function projectChatBackedPlayMessages({
   }
 
   return [...prefixMessages, ...split.activeToolLoop]
+}
+
+/**
+ * 权威投影不可用（如稀疏分页读失败或无 chat 覆盖）而回落到原生 DSH surface 时，
+ * 对历史消息做兜底净洗：剔除历史瞬态帧、墓碑、残留重生成标记，以及在已知 chat
+ * 中已被隐藏、丢弃、抑制/重生成覆盖的旧楼层，防止旧记录经回落分支泄漏给模型。
+ */
+export function sanitizeFallbackPlayMessages(messages = [], chat = null) {
+  const list = Array.isArray(messages) ? messages : []
+  if (list.length === 0) return list
+
+  let cutoff = list.length
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (isTurnInput(list[i])) {
+      cutoff = i
+      break
+    }
+  }
+
+  const chatRows = Array.isArray(chat?.messages) ? chat.messages : []
+  const hiddenUids = new Set()
+  const hiddenAssistantTurns = new Set()
+  const hiddenUserTexts = new Set()
+  const hiddenAssistantTexts = new Set()
+  const visibleUserTexts = new Set()
+  const visibleAssistantTexts = new Set()
+  const visibleAssistantTurns = new Set()
+  let hasUnloaded = false
+
+  for (let i = 0; i < chatRows.length; i += 1) {
+    const row = chatRows[i]
+    if (isUnloadedMessage(row)) {
+      hasUnloaded = true
+      continue
+    }
+    const role = roleOfRow(row)
+    if (!role) continue
+    const hiddenOrDiscarded = isHiddenRow(row) || row.placeholder === true || row.regenerationDiscarded === true
+    const uid = rowUidOf(row, i)
+    const turn = storyTurnOf(row)
+    const prose = frozenHistoryProse(row).trim()
+    const rawText = str(row.text).trim()
+    if (hiddenOrDiscarded) {
+      if (uid) hiddenUids.add(uid)
+      if (role === 'assistant') {
+        if (turn !== null) hiddenAssistantTurns.add(turn)
+        if (prose) hiddenAssistantTexts.add(prose)
+        if (rawText) hiddenAssistantTexts.add(rawText)
+      } else if (role === 'user') {
+        if (prose) hiddenUserTexts.add(prose)
+        if (rawText) hiddenUserTexts.add(rawText)
+      }
+    } else {
+      if (role === 'assistant') {
+        if (turn !== null) visibleAssistantTurns.add(turn)
+        if (prose) visibleAssistantTexts.add(prose)
+        if (rawText) visibleAssistantTexts.add(rawText)
+      } else if (role === 'user') {
+        if (prose) visibleUserTexts.add(prose)
+        if (rawText) visibleUserTexts.add(rawText)
+      }
+    }
+  }
+
+  // 若同一文本同时出现在可见楼层与隐藏楼层（如短指令「继续」），不按文本误删可见楼层。
+  for (const text of visibleUserTexts) hiddenUserTexts.delete(text)
+  for (const text of visibleAssistantTexts) hiddenAssistantTexts.delete(text)
+  for (const turn of visibleAssistantTurns) hiddenAssistantTurns.delete(turn)
+
+  const suppressedAssistantTurns = new Set()
+  for (const listField of [chat?.suppressedDshTurns, chat?.regeneratedDshTurns, chat?.hiddenDshErrorTurns]) {
+    if (!Array.isArray(listField)) continue
+    for (const rawTurn of listField) {
+      const turn = Number(rawTurn)
+      if (Number.isSafeInteger(turn) && turn > 0 && !visibleAssistantTurns.has(turn)) {
+        suppressedAssistantTurns.add(turn)
+      }
+    }
+  }
+
+  const hasAuthoritativeVisibleAssistants = chatRows.length > 0 && !hasUnloaded
+  const result = []
+  let changed = false
+
+  for (let i = 0; i < list.length; i += 1) {
+    const message = list[i]
+    if (!message || isTransientTombstone(message)) {
+      changed = true
+      continue
+    }
+    if (i < cutoff) {
+      const source = message.source
+      const producer = sourceProducerName(source)
+      if (producer === 'dsh-tavern-regen') {
+        changed = true
+        continue
+      }
+      if (message.role === 'assistant' || message.role === 'user') {
+        const msgId = str(message.id).trim()
+        if (msgId && hiddenUids.has(msgId)) {
+          changed = true
+          continue
+        }
+        const msgText = contentText(message)
+        if (message.role === 'assistant') {
+          const msgTurn = Number(source?.tavernStoryTurn || message.turn)
+          const hasValidTurn = Number.isSafeInteger(msgTurn) && msgTurn > 0
+          if (hasValidTurn && (hiddenAssistantTurns.has(msgTurn) || suppressedAssistantTurns.has(msgTurn))) {
+            changed = true
+            continue
+          }
+          if (msgText && hiddenAssistantTexts.has(msgText)) {
+            changed = true
+            continue
+          }
+          if (hasAuthoritativeVisibleAssistants && hasValidTurn && !str(message.id).startsWith('tavern-opening:') && !visibleAssistantTurns.has(msgTurn)) {
+            changed = true
+            continue
+          }
+          const cleaned = stripInitVarFromMessage(message)
+          if (cleaned !== message) {
+            changed = true
+            if (contentText(cleaned)) result.push(cleaned)
+            continue
+          }
+        } else if (message.role === 'user') {
+          if (msgText && hiddenUserTexts.has(msgText)) {
+            changed = true
+            continue
+          }
+        }
+      }
+    }
+    result.push(message)
+  }
+
+  return changed ? result : list
 }
 
 /**

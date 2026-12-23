@@ -30,7 +30,7 @@ function script() {
   }
 }
 
-function harness({ mode = 'story', taskProjection = false, outputs, initialCandidates, initialCandidateAgent, initialSettleStatus, messages, initialScriptCursor = 0, scriptData, cardData, macroState, waitUntilSettled, writeChatHook, modelSelection, planHook, worldBookContext, expandedCandidates, guideSections, allowLateBinding = false }) {
+function harness({ mode = 'story', taskProjection = false, outputs, initialCandidates, initialCandidateAgent, initialSettleStatus, messages, initialScriptCursor = 0, scriptData, cardData, macroState, waitUntilSettled, writeChatHook, modelSelection, planHook, worldBookContext, expandedCandidates, guideSections, allowLateBinding = false, sessionFor }) {
   const continuity = createScriptContinuity()
   const activeScript = scriptData || script()
   let hasBinding = mode === 'script'
@@ -128,7 +128,7 @@ function harness({ mode = 'story', taskProjection = false, outputs, initialCandi
     readCard: current => store.readCard(current.cardPath, current), readSettings: async () => ({}),
     scripts: continuity, isBusy: () => false }) : null
   const candidates = createCandidateGenerator({
-    store, model, planner, prompt, scripts: continuity, worldBookContext, tasks, expandedCandidates,
+    store, model, planner, prompt, scripts: continuity, worldBookContext, tasks, expandedCandidates, sessionFor,
     followScriptBinding: activation?.followForCandidates,
     async stableWorldBookContext(currentChat, currentCard) {
       assert.equal(currentChat.id, chat.id)
@@ -603,6 +603,38 @@ test('前台生成候选项：提示词门控与正文尾部 <story_choices> 提
   })
 })
 
+test('少量候选只有前台旧分组可以提交三条行动和一条场景', async () => {
+  const actions = ['追踪足迹', '翻开账册', '询问掌柜']
+  const scene = '次日清晨的集市'
+  const grouped = { actors: [{ name: '掌柜', actions }], event: '窗外传来敲击声', scene }
+  const replies = []
+  const run = harness({ outputs: [async options => {
+    for (const args of [grouped, { actions, scene }, { actions: [...actions, '检查窗沿'], scene }]) {
+      replies.push(JSON.parse(await options.onToolCall({ name: 'candidate_submit_choices', arguments: args })))
+    }
+    return ''
+  }] })
+  const reply = await run.candidates.generate({ sessionId: 'session-1', messageId: 'compact-reply' })
+  assert.match(replies[0].error, /少量候选请提交 actions/)
+  assert.match(replies[1].error, /至少 4 个行动候选/)
+  assert.deepEqual(replies[2], { ok: true, accepted: 5 })
+  assert.equal(reply.choices.length, 5)
+
+  for (const [args, reason] of [
+    [{ actions, scene }, 'insufficient-actions'],
+    [{ ...grouped, actors: [{ name: '掌柜', actions: actions.slice(0, 2) }] }, 'insufficient-actions'],
+    [{ ...grouped, scene: undefined }, 'missing-scene']
+  ]) {
+    const warnings = []
+    const extracted = extractForegroundStoryChoices('正文。\n<story_choices>' + JSON.stringify(args) + '</story_choices>', {
+      expanded: false,
+      logger: { warn: message => warnings.push(message) }
+    })
+    assert.deepEqual(extracted, { proseText: '正文。', choices: null, hadTag: true })
+    assert.deepEqual(warnings, [`dsh-tavern: 前台候选项提取失败 (compact, ${reason})`])
+  }
+})
+
 test('自由故事支持按焦点角色优先的多主体分组 + 全局突发事件与场景切换 + AI 融合精选，并完整持久化', async () => {
   const errors = []
   const run = harness({
@@ -781,4 +813,35 @@ test('concurrent candidate request with a different requestId still fails fast w
   } finally {
     await running.commit({ stateChanged: false })
   }
+})
+
+test('chatBackedPlay 重生成后，find 通过 regeneratedDshTurns 兼容旧 tavern-regen ID 且不误匹配真实旧楼层', async () => {
+  const session = {
+    events: [
+      { seq: 1, type: 'assistant/message', data: { turn: 109, step: 1, message: { id: 'old-turn-109', role: 'assistant', content: [{ type: 'text', text: '旧正文' }] } } },
+      { seq: 2, type: 'assistant/message', data: { turn: 124, step: 1, message: { id: 'tavern-tool-reply:turn-124', role: 'assistant', content: [{ type: 'text', text: '新正文' }] } } }
+    ]
+  }
+  const run = harness({
+    sessionFor: () => session,
+    initialCandidates: {
+      messageId: 'tavern-regen:legacy-op',
+      operationId: 'body-op-109',
+      choices: storyChoices
+    }
+  })
+  run.mutateChat(chat => {
+    chat.regeneratedDshTurns = { '109': 124 }
+    chat.timeline = {
+      schemaVersion: 1, branchId: 'main', revision: 12,
+      operations: { 'body-op-109': { id: 'body-op-109', kind: 'body', turn: 109, status: 'committed' } }
+    }
+  })
+
+  // 遗留的 tavern-regen:* 不在 sessionEvents 中，按 regeneratedDshTurns[109] === 124 匹配到新回复
+  const matched = await run.candidates.find({ sessionId: 'session-1', messageId: 'tavern-tool-reply:turn-124', latest: true })
+  assert.equal(matched?.choices?.length, 5)
+  // 若候选属于真实存在于 sessionEvents 的旧楼层消息，则不得误匹配到重生成后的新轮次
+  run.mutateChat(chat => { chat.candidates.messageId = 'old-turn-109' })
+  assert.equal(await run.candidates.find({ sessionId: 'session-1', messageId: 'tavern-tool-reply:turn-124', latest: true }), null)
 })

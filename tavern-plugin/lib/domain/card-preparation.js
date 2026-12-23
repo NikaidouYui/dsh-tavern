@@ -8,6 +8,25 @@ import { validateOpeningSetupSpec } from './opening-setup.js'
 import { cardInitialPage, cardOpeningPage, validateCardPages } from './card-status-panel.js'
 import { cardOpeningChoices } from './card-openings.js'
 
+// The card's own DSH extension (extensions.dsh_tavern) is checked here and only here: on every card write (validateOptInAssets)
+// and by the static card check (card-validation.js validateCardText), so a card the check passes is a card a save accepts.
+// A rejection names the card field as a JSON Pointer in its message and keeps code and path ($.dsh_tavern…), so the writer —
+// the player's page or an Agent tool, which only sees the message — can say and fix which field it is.
+export function validateCardExtension(raw, previousRaw) {
+  try { validateOptInAssets(raw, previousRaw) } catch (error) {
+    const pointer = cardExtensionPointer(raw, error?.path)
+    if (pointer && !String(error.message).startsWith('人物卡字段 ')) error.message = '人物卡字段 ' + pointer + ' 不合格：' + error.message
+    throw error
+  }
+}
+
+// $.dsh_tavern.stage.switches → /data/extensions/dsh_tavern/stage/switches (or /extensions/… for a card without data).
+export function cardExtensionPointer(raw, path) {
+  if (typeof path !== 'string' || !/^\$\.dsh_tavern(?:\.|$)/.test(path)) return ''
+  const base = rawData(raw) === raw ? '/extensions' : '/data/extensions'
+  return base + '/' + path.slice(2).split('.').map(part => part.replace(/~/g, '~0').replace(/\//g, '~1')).join('/')
+}
+
 function validateOptInAssets(raw, previousRaw) {
   const extension = rawData(raw).extensions?.dsh_tavern
   const previous = previousRaw && rawData(previousRaw).extensions?.dsh_tavern
@@ -63,7 +82,7 @@ export function rawData(raw) {
 
 function makeWorkspace(raw, meta = {}) {
   if (!object(raw)) throw new Error('人物卡格式错误')
-  validateOptInAssets(raw)
+  validateCardExtension(raw)
   return {
     kind: WORKSPACE_KIND,
     version: WORKSPACE_VERSION,
@@ -288,7 +307,7 @@ function projectedCard(value) {
 }
 
 function legacyRaw(working) {
-  const source = object(working) ? clone(working) : {}
+  const source = object(working) ? clone(object(working.raw) ? working.raw : working) : {}
   for (const field of ['id', 'path', 'importedAt', 'updatedAt', 'revision_history']) delete source[field]
   if ((source.spec === 'chara_card_v2' || source.spec === 'chara_card_v3') && !object(source.data)) {
     const data = {}
@@ -541,7 +560,7 @@ export function createCardPreparation(options = {}) {
         if (field !== 'character_book' && CARD_FIELDS.has(field) && Object.prototype.hasOwnProperty.call(workspace.raw, field)) workspace.raw[field] = clone(data[field])
       }
     }
-    validateOptInAssets(workspace.raw, previousRaw)
+    validateCardExtension(workspace.raw, previousRaw)
     if (changedFields.length > 0) {
       workspace.meta.updatedAt = now()
       if (request.revision !== undefined && request.revision !== null) {
@@ -565,10 +584,10 @@ export function createCardPreparation(options = {}) {
       const text = serialized === undefined ? 'null' : serialized
       return { pointer, ...readTextPage(text, request) }
     }
+    if (request.as === 'card-extensions') return inspectCardExtensions(request.card)
     const card = project(request.card)
     if (request.as === 'world-book-overview') return worldBookOverview(card)
     if (request.as === 'world-book-window') return worldBookWindow(card, request)
-    if (request.as === 'card-extensions') return inspectCardExtensions(request.card)
     const editable = {}
     for (const field of TEXT_FIELDS) editable[field] = card[field] || ''
     editable.tags = clone(card.tags || [])

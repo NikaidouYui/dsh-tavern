@@ -1,6 +1,7 @@
 import { sceneSaveKeyMap } from './scene-save.js'
 import { computeSceneTarget } from './scene-illustration.js'
 import { rebindImportedStage } from './stage-import-rebind.js'
+import { checkpointCompletionRevisions } from './story-checkpoint-revisions.js'
 
 export function assertImportableSave(save) {
   const states = [save.chat, ...save.revisions.map(item => item.state)]
@@ -46,7 +47,8 @@ export function createGameSaveImportContent(save, { chatId, sessionId, cardPath,
     const next = renameJson(state)
     next.id = chatId; next.sessionId = sessionId; next.cardPath = cardPath
     // Background agents, candidates and undo points name the source install's sessions.
-    for (const key of ['forkedFrom', 'regenRecovery', 'regenInProgress', 'rollbackUndo', 'backgroundHistoryIds', 'candidateAgent']) delete next[key]
+    for (const key of ['forkedFrom', 'regenRecovery', 'regenInProgress', 'rollbackUndo', 'backgroundHistoryIds', 'candidateAgent',
+      'retiredForegroundSessionIds', 'retiredForegroundOwner', 'contextCompaction']) delete next[key]
     if (['pending', 'running', 'waiting-runtime'].includes(next.settleStatus)) next.settleStatus = 'idle'
     const scrub = value => {
       if (Array.isArray(value)) { value.forEach(scrub); return }
@@ -55,9 +57,26 @@ export function createGameSaveImportContent(save, { chatId, sessionId, cardPath,
       Object.values(value).forEach(scrub)
     }
     scrub(next)
-    next.timeline = { ...(next.timeline || {}), participants: { background }, operations: {} }
-    next.timeline.checkpoints = (next.timeline.checkpoints || []).filter(checkpoint => revisionMap.has(Number(checkpoint.beforeRevision)))
-      .map(checkpoint => ({ ...checkpoint, beforeRevision: revisionMap.get(Number(checkpoint.beforeRevision)), ...(checkpoint.participants ? { participants: { background } } : {}) }))
+    // Operations belong to the original sessions. Keep their settled fork target
+    // on the checkpoint itself, falling back to the foreground completion.
+    const checkpoints = []
+    // A completion may point at this very state. Import owns the new chat and
+    // writes one revision at a time, so the state being prepared is next.
+    const sourceRevision = revision ?? state._storageRevision
+    const forkRevision = target => {
+      return target === sourceRevision ? latestRevision + 1 : revisionMap.get(target)
+    }
+    for (const checkpoint of next.timeline?.checkpoints || []) {
+      const beforeRevision = revisionMap.get(Number(checkpoint.beforeRevision))
+      if (beforeRevision === undefined) continue
+      const afterRevision = checkpointCompletionRevisions(next.timeline, checkpoint).map(forkRevision).find(value => value !== undefined)
+      const mapped = { ...checkpoint, beforeRevision }
+      if (afterRevision === undefined) delete mapped.afterRevision
+      else mapped.afterRevision = afterRevision
+      if (mapped.participants) mapped.participants = { background }
+      checkpoints.push(mapped)
+    }
+    next.timeline = { ...(next.timeline || {}), checkpoints, participants: { background }, operations: {} }
     // 卡上下文快照是缓存：读的时候 play-card-snapshots.ensure() 会按当前卡重新生成。
     // 一局状态文档里它一家占了 86%（实测 23.3 KB / 27 KB），导进来纯属白写。
     next.cardContextSnapshot = ''

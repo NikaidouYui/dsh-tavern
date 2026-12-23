@@ -26,7 +26,6 @@ test('getTransferCatalog 服务端 single-flight 合并并发请求并共享单�
     worldBooks: { async catalog() { return { standalone: [] } } },
     presetLibrary: { async catalog() { return { presets: [] } } },
     promptDocuments: { export: () => ({ name: '默认', prompts: {} }) },
-    userPreferenceProfile: { async read() { return { profiles: [] } } },
     regexManager: { async read() { return { global: [] } } },
     async readTavernSettings() { return {} },
     async listTavernSessions() {
@@ -138,7 +137,6 @@ test('开启「对话按最新回复排序」时，导出列表（诊断日志�
     worldBooks: { async catalog() { return { standalone: [] } } },
     presetLibrary: { async catalog() { return { presets: [] } } },
     promptDocuments: { export: () => ({ name: '默认', prompts: {} }) },
-    userPreferenceProfile: { async read() { return { profiles: [] } } },
     regexManager: { async read() { return { global: [] } } },
     async readTavernSettings() { return { recentReplyFirst } },
     async listTavernSessions() { return sessions },
@@ -168,7 +166,8 @@ test('开启「对话按最新回复排序」时，导出列表（诊断日志�
   // 关闭时保持创建时间顺序
   const createdCatalog = await handlers.getTransferCatalog()
   const createdExpected = ['12/3 分支', '11/22 同更晚开', '11/22 同更早开', '11/22 刚回复']
-  assert.deepEqual(createdCatalog.parts.find(p => p.kind === 'logs').items.map(i => i.title), createdExpected)
+  // 诊断日志板块额外带一条不按局区分的「运行诊断」条目，固定排在按局条目之后
+  assert.deepEqual(createdCatalog.parts.find(p => p.kind === 'logs').items.map(i => i.title), createdExpected.concat(['运行诊断（不含剧情，跨局汇总）']))
   assert.deepEqual(createdCatalog.parts.find(p => p.kind === 'chats').items.map(i => i.title), createdExpected)
   assert.deepEqual(createdCatalog.parts.find(p => p.kind === 'memory').items.map(i => i.title), createdExpected)
 
@@ -176,7 +175,7 @@ test('开启「对话按最新回复排序」时，导出列表（诊断日志�
   recentReplyFirst = true
   const recentCatalog = await handlers.getTransferCatalog()
   const recentExpected = ['11/22 刚回复', '11/22 同更晚开', '11/22 同更早开', '12/3 分支']
-  assert.deepEqual(recentCatalog.parts.find(p => p.kind === 'logs').items.map(i => i.title), recentExpected)
+  assert.deepEqual(recentCatalog.parts.find(p => p.kind === 'logs').items.map(i => i.title), recentExpected.concat(['运行诊断（不含剧情，跨局汇总）']))
   assert.deepEqual(recentCatalog.parts.find(p => p.kind === 'chats').items.map(i => i.title), recentExpected)
   assert.deepEqual(recentCatalog.parts.find(p => p.kind === 'memory').items.map(i => i.title), recentExpected)
 })

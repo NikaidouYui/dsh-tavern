@@ -1,19 +1,89 @@
+import { readClientSource } from './helpers/runtime-artifacts.mjs'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createPluginHandlers } from '../tavern-plugin/lib/rpc/plugins.js'
+import { createPluginDataStore } from '../tavern-plugin/lib/domain/plugin-data-store.js'
 import test from 'node:test'
 import vm from './fixtures/client-vm.mjs'
 
-const source = await readFile(new URL('../tavern-plugin/lib/client.js', import.meta.url), 'utf8')
-const start = source.indexOf('function createTavernUiExtensions()')
-const factory = source.slice(start, source.indexOf('const tavernUiExtensions = createTavernUiExtensions()', start))
+const source = await readClientSource()
+const extensions = await readFile(new URL('../tavern-plugin/src/client/features/plugin-extensions.js', import.meta.url), 'utf8')
+const start = extensions.indexOf('function createTavernUiExtensions()')
+const factory = extensions.slice(start, extensions.indexOf('const tavernUiExtensions = createTavernUiExtensions()', start))
 
 function load(extra = {}) {
   const context = {
-    React: { createElement: (type, props, ...children) => ({ type, props, children }) },
+    React: { useMemo: fn => fn(), createElement: (type, props, ...children) => ({ type, props, children }) },
     tavernPluginBoundary: () => 'Boundary', tavernPluginAllowed: () => true, DshUi: { IconPuzzleOutlineRegular: 'PluginIcon' }, ...extra
   }
   return vm.runInNewContext(factory + '; createTavernUiExtensions()', context)
 }
+
+test('only a live action reference supplies a payload and the surrounding text keeps its order', async () => {
+  const file = await readFile(new URL('../tavern-plugin/src/client/features/player-action-draft.js', import.meta.url), 'utf8')
+  const build = vm.runInNewContext(file.slice(0, file.indexOf('const tavernPlayerActionDrafts')) + ';createPlayerActionDrafts', { crypto })
+  const sent = [], notices = []
+  let fail = true, normal = 0, composing = false
+  const drafts = build(async (gameId, args) => {
+    sent.push({ gameId, args })
+    if (fail) throw Error('报价已变化')
+    return { ok: true }
+  }, () => true)
+  let state = { draft: '先走过去。怎么煮面？', occurrences: [], draftRev: 1, phase: 'plain', attachmentIds: [] }
+  const editor = { isComposing: () => composing, getRootElement: () => ({ isContentEditable: true }) }
+  const input = {
+    editor, canInsertReferences: () => true, caretSpan: () => ({ end: 5 }), focus() {},
+    notify: (_, text) => notices.push(text),
+    state: { getSnapshot: () => state },
+    setDraft: draft => {
+      const draftRev = state.draftRev + 1
+      const occurrences = typeof draft === 'string' ? [] : draft.references.map(ref => ({ ...ref, occurrenceId: draftRev }))
+      state = { ...state, draft: typeof draft === 'string' ? draft : draft.text, occurrences, draftRev }
+    },
+    submit: () => normal++,
+    draftEditor: {
+      editor, get projection() { return { occurrences: state.occurrences, quotes: [] } },
+      insertReference({ start }, ref) {
+        state = { ...state, draft: state.draft.slice(0, start) + ref.label + state.draft.slice(start),
+          occurrences: [{ ...ref, offset: start, length: ref.label.length, occurrenceId: state.draftRev }],
+          draftRev: state.draftRev + 1 }
+        return true
+      },
+      clearHistory() {},
+    },
+  }
+  const stage = () => drafts.stage('own-game', input, 'plugin', { name: 'trade', payload: { price: 3 }, requestId: 'r', label: '买入' })
+  const detach = drafts.bind('own-game', input)
+  stage()
+  assert.equal(state.draft, '先走过去。买入怎么煮面？')
+  assert.equal(sent.length, 0)
+  // Pasting the same visible text makes an ordinary draft.
+  input.setDraft(state.draft)
+  input.submit('queue', 'click')
+  assert.equal(normal, 1)
+  stage()
+  composing = true
+  input.submit('queue', 'enter')
+  assert.equal(sent.length, 0)
+  composing = false
+  input.submit('queue', 'click')
+  input.submit('queue', 'enter')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].args.message, '先走过去。买入怎么煮面？')
+  assert.equal(sent[0].args.actionOffset, 5)
+  assert.deepEqual(notices, ['报价已变化'])
+  fail = false
+  input.submit('queue', 'enter')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(sent[1].args.requestId, 'r')
+  assert.equal(state.draft, '')
+  detach()
+  input.submit()
+  assert.equal(normal, 2)
+})
 
 test('插件面板：注册为当前游戏的侧栏页，卸载时移除；没有打开游戏时给出提示', () => {
   const ui = load()
@@ -29,7 +99,7 @@ test('插件面板：注册为当前游戏的侧栏页，卸载时移除；没�
   const disposeKeep = plugin.registerPanel({ id: 'sticky', title: '常驻', keepMounted: true, render: () => 'sticky' })
   assert.equal(tabs.get('tavern-plugin:memory-plugin:sticky').keepMounted, true, '显式声明 keepMounted: true 时透传保留')
   disposeKeep()
-  assert.equal(ui.service.apiVersion, 11)
+  assert.equal(ui.service.apiVersion, 13)
   const rendered = tab.component({ scope: { sessionId: 'game-1' } })
   assert.equal(rendered.type, 'Boundary')
   assert.equal(seen.length, 0, '渲染回调由边界内的子组件执行')
@@ -49,7 +119,7 @@ test('插件面板：订阅卡插件作用域与当前卡路径，作用域未�
   const ui = load({
     React: {
       createElement: (type, props, ...children) => ({ type, props, children }),
-      useCallback: fn => fn,
+      useMemo: fn => fn(), useCallback: fn => fn,
       useSyncExternalStore: (subscribe, getSnapshot) => {
         const stop = subscribe(() => {})
         subscribed.push({ stop, value: getSnapshot() })
@@ -111,6 +181,71 @@ test('舞台专用面板无需侧栏，保留全屏尺寸并在卸载时移除',
   }
 })
 
+test('plugin assets on a panel and a game view use the registering plugin, with the original sync and async results', async () => {
+  const ui = load({tavernPluginAssetUrl: (owner, file) => owner + '/' + file,
+    tavernCardPluginScopes: {get: () => ({travel: ['card']})},
+    rpc: async (method, args) => { assert.equal(method, 'pluginPackAsset'); return {url: args.plugin + '/' + args.ref.path} }})
+  let tab
+  ui.attachHost({betterSidebar: {registerTab(value) { tab = value; return () => {} }}})
+  const plugin = Object.assign(Object.create(ui.service), {ctx: {fiber: {name: 'travel'}}})
+  plugin.registerPanel({id: 'map', title: '地图', stage: true, render() {}})
+  plugin.registerGameModeView({name: 'walk', render() {}})
+  const sidebar = tab.component({scope: {sessionId: 'g'}}).children[0].props.capabilities
+  assert.equal(sidebar.toast, undefined)
+  const ref = {packId: 'p', assetId: 'other', path: 'map/file.png'}
+  for (const {assets} of [sidebar, ui.stagePanel('g', 'travel', 'map').capabilities, ui.gameModeView('travel:walk').capabilities]) {
+    assert.equal(assets.pluginUrl('map.png'), plugin.assetUrl('map.png'))
+    assert.equal(await assets.packUrl(ref), await plugin.packAssetUrl(ref))
+    assert.equal(assets.get, undefined, 'not the document blob resolver')
+  }
+})
+
+test('HUD 与面板的小设置跟注册插件走：跨局共享，与旧插件数据及宿主读写互通', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-panel-data-'))
+  t.after(() => rm(root, {recursive: true, force: true}))
+  const backend = createPluginDataStore({dataRoot: root})
+  const handlers = createPluginHandlers({pluginDataStore: backend, str: String})
+  const ui = load({tavernCardPluginScopes: {get: () => ({travel: ['card']})}, rpc: (method, args) => handlers[method](args)})
+  let tab
+  ui.attachHost({betterSidebar: {registerTab(value) { tab = value }}})
+  const plugin = name => Object.assign(Object.create(ui.service), {ctx: {fiber: {name}}})
+  const travel = plugin('travel'), neighbor = plugin('neighbor')
+  travel.registerPanel({id: 'map', title: '地图', stage: true, render() {}})
+  travel.registerGameModeView({name: 'walk', render() {}})
+  const sidebar = tab.component({scope: {sessionId: 'one'}}).children[0].props.capabilities.store
+  const panel = ui.stagePanel('two', 'travel', 'map').capabilities.store
+  const hud = ui.gameModeView('travel:walk').capabilities.store
+  assert.equal(sidebar.get, undefined, '不是卡页按局存储')
+  await neighbor.savePluginData({scale: 2})
+  assert.equal(await hud.readPlugin(), null)
+  assert.equal(await travel.savePluginData({scale: 1}), undefined)
+  assert.deepEqual(await panel.readPlugin(), {scale: 1})
+  assert.equal(await sidebar.savePlugin({scale: 3}), undefined)
+  assert.deepEqual(await backend.read('travel'), {scale: 3})
+  assert.deepEqual(await hud.readPlugin(), await travel.readPluginData())
+  await assert.rejects(hud.savePlugin(), /savePluginData 需要 data/)
+  await assert.rejects(travel.savePluginData(), /savePluginData 需要 data/)
+  await panel.savePlugin(null)
+  assert.equal(await travel.readPluginData(), null)
+  assert.deepEqual(await neighbor.readPluginData(), {scale: 2})
+})
+
+test('侧栏导航沿用旧 openPanel 的插件归属、返回值和错误，只用当前局', async () => {
+  const ui = load(), opened = []
+  let tab
+  ui.attachHost({betterSidebar: {registerTab(value) { tab = value }}})
+  ui.attachPanelOpener((id, gameId, meta) => { opened.push([id, gameId, meta.page]); return true })
+  const plugin = Object.assign(Object.create(ui.service), {ctx: {fiber: {name: 'travel'}}})
+  plugin.registerPanel({id: 'map', title: '地图', render() {}})
+  for (const gameId of ['one', 'two']) {
+    const {navigation} = tab.component({scope: {sessionId: gameId}}).children[0].props.capabilities
+    assert.equal(navigation.openStagePanel, undefined)
+    assert.equal(await navigation.openSidebarPanel('map', {page: 2}), await plugin.openPanel('map', gameId, {page: 2}))
+    assert.deepEqual(opened.splice(0), Array(2).fill(['tavern-plugin:travel:map', gameId, 2]))
+    await assert.rejects(navigation.openSidebarPanel('map', 'bad'), /meta/)
+  }
+})
+
 test('插件面板拒绝拼错尺寸和未开放舞台的选项', () => {
   const ui = load({TypeError})
   const plugin = Object.assign(Object.create(ui.service), {ctx:{fiber:{name:'table-plugin'}}})
@@ -155,15 +290,18 @@ test('人物卡旧视图注册 API 保持兼容，但不再接管统一宫格', 
 })
 
 function loadCardGrid() {
-  const start = source.indexOf('function tavernCardListViewCard(card)')
+  const start = source.indexOf('function tavernCardListViewCard(')
   const end = source.indexOf('\n\t\t}\n', source.indexOf('function TavernCardList(props)', start)) + 4
   assert.ok(start >= 0 && end > start)
   const stored = new Map()
   const h = (type, props, ...children) => ({ type, props, children: children.flat() })
   const shown = []
   const loaded = vm.runInNewContext(source.slice(start, end) + '; ({ TavernCardList, useTavernCardGridColumns })', {
-    React: { createElement: h, Fragment: 'Fragment', useState: init => [typeof init === 'function' ? init() : init, () => {}] },
+    React: { createElement: h, Fragment: 'Fragment', useState: init => [typeof init === 'function' ? init() : init, () => {}], useRef: current => ({ current }), useLayoutEffect() {}, useEffect() {}, useCallback: fn => fn },
     Switch: 'Switch', EmptyState: 'EmptyState',
+    // card-organization.js: the native tag, icon and icon button the gallery tiles use
+    dshCardTag: (props, ...children) => h('span', props, ...children), dshCardIcon: name => 'icon:' + name,
+    dshCardIconButton: props => h('button', props),
     // main.js: the cover address (a cover changed on this page adds its revision; none here)
     tavernCardImageUrl: path => '/api/dsh-tavern/card-image?path=' + encodeURIComponent(path),
     packUi: { Glyph: 'Glyph', useContextMenu: ({ content }) => ({ target: content ? { 'data-hold-menu': true } : {}, trigger: {}, layer: content ? 'layer' : null, show: el => shown.push(el) }) },
@@ -232,26 +370,49 @@ test('人物卡宫格保留列数、封面、名称、标签、收藏、菜单�
   const cards = [{ path: '甲.png', name: '甲', hasImage: true, script: { title: '剧本一' }, tags: ['同人', '待玩'], starred: true }, { path: '乙.json', name: '乙', readError: '坏了' }]
   const props = place => ({ place, cards, columns: 4, open() {}, menu: card => close => 'menu:' + card.name, mention: card => '@' + card.name })
   const viewOf = (place, extra) => { const element = List({ ...props(place), ...extra }); return element.type(element.props) }
-  const tiles = view => view.children[0].children.map(item => item.type(item.props))
+  // masonry: the grid holds columns, each column its tiles
+  const tiles = view => view.children[0].children.flatMap(column => column.children).map(item => item.type(item.props))
   const grid = viewOf('library').children[0]
-  assert.equal(grid.props.className, 'dsh-tavern-card-grid')
+  assert.equal(grid.props.className, 'dsh-tavern-card-grid dsh-tavern-card-masonry')
   assert.equal(grid.props.style['--dsh-tavern-card-grid-cols'], '4')
+  assert.equal(grid.children.length, 4)
   const [first, second] = tiles(viewOf('library'))
   assert.equal(first.props.className, 'dsh-tavern-card-grid-item has-corner starred')
   assert.equal(first.props['data-hold-menu'], true, '右键和长按在整张卡上打开菜单')
   assert.equal(first.children[0].props.title, '甲\n文件：甲.png\n剧本：剧本一\n标签：同人、待玩\n已收藏')
   assert.equal(second.children[0].props.title, '坏了')
+  // the foot of the cover: the whole name, then the script; no tags under the name
+  const overlay = first.children[0].children[1]
+  assert.equal(overlay.children[0].children[0], '甲')
+  assert.equal(second.children[0].children[1].children[0].children[0], '乙', '没有封面的卡也显示整个卡名')
+  assert.equal(overlay.children[1].children[1].children[0], '剧本一')
+  assert.equal(overlay.children.length, 2, '标签不在卡名下面')
+  // the band over the cover's top-left edge: the star, then the tags in one line
   const band = first.children[1]
-  assert.deepEqual(band.children[0].children.map(tag => tag.children[0]), ['同人', '待玩'])
-  // @ and ⋯: the bottom-right corner, not the top band
-  assert.equal(band.children.length, 1)
+  assert.equal(band.props.className, 'dsh-tavern-card-grid-band')
+  assert.equal(band.children[0].props.className, 'dsh-tavern-card-star-badge', '收藏的卡在左上角有星标')
+  const line = band.children[1].type(band.children[1].props)
+  assert.deepEqual(line.children.map(tag => [tag.children[0], tag.props.className]), [['同人', 'dsh-tavern-card-grid-tag'], ['待玩', 'dsh-tavern-card-grid-tag'],
+    ['+1', 'dsh-tavern-card-grid-tag dsh-tavern-card-grid-tag-more is-folded']], '一行放得下时 +N 收起')
+  assert.equal(second.children[1], null, '没有星标和标签时左上角不放那一条')
+  // The library passes the tags its list order puts first and leaves out the ones every visible card has; the tooltip keeps them all.
+  const ordered = tiles(viewOf('library', { cardTags: () => ({ all: ['待玩', '同人'], shown: ['同人'] }) }))[0]
+  assert.equal(ordered.children[0].props.title, '甲\n文件：甲.png\n剧本：剧本一\n标签：待玩、同人\n已收藏')
+  assert.deepEqual(ordered.children[1].children[1].props.tags, ['同人'])
+  // star, @ and ⋯: the top-right corner shown on hover
   assert.equal(first.children[2], null, '不在多选时没有勾')
   const corner = first.children[3]
-  assert.equal(corner.children[0], '@甲')
-  corner.children[1].props.onClick({ stopPropagation() {}, currentTarget: 'more-button' })
+  assert.equal(corner.children[0], null, '没有收藏操作时角上不放星')
+  assert.equal(corner.children[1], '@甲')
+  corner.children[2].props.onClick({ stopPropagation() {}, currentTarget: 'more-button' })
   assert.deepEqual(shown, ['more-button'])
   assert.equal(first.children[4], 'layer')
-  assert.equal(viewOf('play', { columns: 5 }).children[0].props.className, 'dsh-tavern-card-grid dense')
+  const starred = []
+  const star = tiles(viewOf('library', { toggleStar: card => starred.push(card.path) }))[0].children[3].children[0]
+  assert.equal(star.props.label, '取消收藏')
+  star.props.onClick({ stopPropagation() {} })
+  assert.deepEqual(starred, ['甲.png'])
+  assert.equal(viewOf('play', { columns: 5 }).children[0].props.className, 'dsh-tavern-card-grid dsh-tavern-card-masonry dense')
   assert.equal(tiles(viewOf('play'))[1].children[0].props.disabled, true)
   assert.equal(tiles(viewOf('workbench'))[1].children[0].props.disabled, false, '坏卡仍可进入工作台修复')
   assert.ok(tiles(viewOf('library', { busy: true })).every(card => card.children[0].props.disabled))
@@ -281,7 +442,7 @@ test('人物卡库的重名显示后缀不改变打开、菜单和提及操作�
   assert.equal(card.name, '同名角色')
 })
 
-test('工作台修改、温和改写和 MVU 转换使用筛选后的共享宫格并保留各自操作', async () => {
+test('工作台修改和 MVU 转换使用筛选后的共享宫格并保留各自操作', async () => {
   const sidebar = await readFile(new URL('../tavern-plugin/src/client/features/sidebar.js', import.meta.url), 'utf8')
   const library = await readFile(new URL('../tavern-plugin/src/client/features/card-library.js', import.meta.url), 'utf8')
   assert.doesNotMatch(sidebar + library, /TavernCardListContent|builtin: function|organization\.renderCards/)
@@ -290,7 +451,7 @@ test('工作台修改、温和改写和 MVU 转换使用筛选后的共享宫格
   const end = sidebar.indexOf('const chosenInitialResources', start)
   const selected = { path: 'selected.json', name: '选择的卡片' }
   const cards = [selected, { path: 'filtered-out.json' }]
-  for (const [cardEntry, title] of [['edit', '修改人物卡'], ['gentle', '人物卡温和改写'], ['mvu', '把人物卡转成 MVU 版']]) {
+  for (const [cardEntry, title] of [['edit', '修改人物卡'], ['mvu', '把人物卡转成 MVU 版']]) {
     const calls = []
     const result = vm.runInNewContext(sidebar.slice(start, end) + '; workbenchCards', {
       h: (type, props, ...children) => ({ type, props, children }), React: { Fragment: 'Fragment' },
@@ -299,7 +460,7 @@ test('工作台修改、温和改写和 MVU 转换使用筛选后的共享宫格
       newCardConversation: (...args) => calls.push(args)
     })
     assert.equal(result.children[0], 'search-and-filter')
-    const grid = result.children[1]
+    const grid = result.children[1].children[0]
     assert.equal(grid.type, 'SharedGrid')
     assert.equal(grid.props.place, 'workbench')
     assert.deepEqual(grid.props.cards, [selected])
@@ -313,22 +474,25 @@ test('人物卡封面加载失败时保持宫格尺寸并显示整个卡名，�
   const end = source.indexOf('function TavernCardGrid(props)', start)
   let failed = false
   const Cover = vm.runInNewContext(source.slice(start, end) + '; TavernCardGridCover', {
-    React: {
-      createElement: (type, props, ...children) => ({ type, props, children }),
-      useState: () => [failed, value => { failed = value }]
-    }
+    React: { createElement: (type, props, ...children) => ({ type, props, children }) },
+    tavernCardAspectCache: { get: () => 0, set: () => false }
   })
   const card = { name: '✨甲', imageUrl: '/missing-cover.png' }
-  let tree = Cover({ card })
-  assert.equal(tree.type, 'img')
-  assert.equal(tree.props.src, card.imageUrl)
-  tree.props.onError()
-  tree = Cover({ card })
-  assert.equal(tree.type, 'span')
-  assert.equal(tree.props.className, 'dsh-tavern-card-grid-cover placeholder')
-  assert.equal(tree.children[0], '✨甲')
-  assert.equal(Cover({ card: { name: '乙：卷土重来', imageUrl: '' } }).children[0], '乙：卷土重来')
-  assert.equal(Cover({ card: { name: '', imageUrl: '' } }).children[0], '?')
+  const onFailed = () => { failed = true }
+  let tree = Cover({ card, failed, onFailed })
+  assert.equal(tree.props.className, 'dsh-tavern-card-media')
+  const img = tree.children[0]
+  assert.equal(img.type, 'img')
+  assert.equal(img.props.src, card.imageUrl)
+  img.props.onError()
+  tree = Cover({ card, failed, onFailed })
+  // the placeholder keeps the media box; the tile's overlay shows the whole name (tested above)
+  assert.equal(tree.props.className, 'dsh-tavern-card-media is-placeholder')
+  const glyph = cover => cover.children[0].children[0].children[0]
+  assert.equal(tree.children[0].props.className, 'dsh-tavern-card-grid-cover placeholder')
+  assert.equal(glyph(tree), '✨')
+  assert.equal(glyph(Cover({ card: { name: '乙：卷土重来', imageUrl: '' } })), '乙')
+  assert.equal(glyph(Cover({ card: { name: '', imageUrl: '' } })), '?')
 })
 
  test('回合订阅忽略迟到的旧响应，卸载后不再通知', async () => {
@@ -453,7 +617,7 @@ test('状态分节与正文视图：注册校验；正文视图拿到 Tavern 自
   const h = (type, props, ...children) => ({ type, props, children: children.flat() })
   const stored = new Map()
   const view = vm.runInNewContext(code + '; ({ useTavernTurnView, tavernTurnViewElement, TavernPluginStatusSections })', {
-    React: { createElement: h, Fragment: 'Fragment', useState: init => [typeof init === 'function' ? init() : init, () => {}] },
+    React: { createElement: h, Fragment: 'Fragment', useState: init => [typeof init === 'function' ? init() : init, () => {}], useRef: current => ({ current }), useLayoutEffect() {} },
     useTavernUiExtensions() {}, useTavernCardPluginScopes() { return {} }, tavernPluginAllowed: () => true, tavernUiExtensions: ui, tavernPluginBoundary: () => 'Boundary',
     window: { localStorage: { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) } }
   })
@@ -583,11 +747,12 @@ test('内置插件专属图标表与 registerPanel({ icon })：9 个内置插件
     'dsh-tavern-achievements',
     'dsh-tavern-STcontext',
     'dsh-tavern-style-recall',
-    'dsh-tavern-image'
+    'dsh-tavern-image',
+    'dsh-tavern-memory-book'
   ]
   const paths = expectedBuiltins.map(name => icons.builtinPluginIconPath(name))
-  assert.ok(paths.every(p => typeof p === 'string' && p.length > 10), '9 个内置插件都应有非空专属 SVG path')
-  assert.equal(new Set(paths).size, expectedBuiltins.length, '9 个内置插件图标 path 必须互不重复')
+  assert.ok(paths.every(p => typeof p === 'string' && p.length > 10), '10 个内置插件都应有非空专属 SVG path')
+  assert.equal(new Set(paths).size, expectedBuiltins.length, '10 个内置插件图标 path 必须互不重复')
   assert.equal(icons.builtinPluginIconPath('dsh-tavern-adventure-medal'), icons.builtinPluginIconPath('dsh-tavern-achievements'), '成就旧包名应映射到成就图标')
   assert.equal(icons.builtinPluginIconPath('dsh-tavern-comfy'), icons.builtinPluginIconPath('dsh-tavern-image'), '配图旧包名应映射到配图图标')
   assert.notEqual(

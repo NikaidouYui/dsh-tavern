@@ -5,10 +5,10 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { chromium } from 'playwright'
+import { readClientSource } from './helpers/runtime-artifacts.mjs'
 
 const cssAsset = name => readFile(new URL('../tavern-plugin/lib/client-assets/' + name, import.meta.url), 'utf8')
 const paperSkinCss = () => readFile(new URL('../tavern-plugin/packages/dsh-dream-skin/lib/skins/paper.css', import.meta.url), 'utf8')
-const clientSource = () => readFile(new URL('../tavern-plugin/lib/client.js', import.meta.url), 'utf8')
 
 const localRequire = createRequire(import.meta.url)
 const reactDomFile = localRequire.resolve('react-dom/client')
@@ -56,7 +56,7 @@ test('移动端展开/收起按钮控制 dsh-tavern-dock-actions 显隐、保持
     cssAsset('tavern.css'),
     cssAsset('theme.css'),
     paperSkinCss(),
-    clientSource(),
+    readClientSource(),
     buildReactPrelude(),
   ])
 
@@ -122,11 +122,15 @@ test('移动端展开/收起按钮控制 dsh-tavern-dock-actions 显隐、保持
     const latestTavernAssistantMessageId = () => 'msg-1';
     const useLiveTavernView = () => ({ view: { latestAssistantTurn: 1, canClearIncompleteReply: false } });
     const useCompactionState = () => ({ running: false });
+    const useCompactionState2 = useCompactionState;
     const CandidateAction = () => React.createElement(React.Fragment, null,
       React.createElement('button', { type: 'button', className: 'dsh-tavern-choice-trigger dsh-tavern-candidate-entry', 'data-fork-action': 'open-choices' }, '行动 ⌃'),
       React.createElement('button', { type: 'button', className: 'dsh-tavern-choice-trigger', 'data-fork-action': 'choices-again' }, '重新生成候选项')
     );
     const TavernPluginComposerActions = () => React.createElement('button', { type: 'button', className: 'dsh-tavern-choice-trigger', 'data-fork-action': 'regen' }, '重新生成正文');
+    const TavernScriptButtonMenu = () => React.createElement('div', { className: 'dsh-tavern-script-buttons' },
+      React.createElement('div', { className: 'ap-popover-anchor dsh-tavern-script-menu' },
+        React.createElement('button', { type: 'button', className: 'dsh-tavern-choice-trigger', 'data-fork-action': 'script-buttons' }, '脚本按钮')));
     const TavernMoreActions = () => React.createElement('div', { className: 'dsh-tavern-more-actions' }, React.createElement('button', { type: 'button', className: 'dsh-tavern-choice-trigger', 'data-fork-action': 'more' }, '更多 ▾'));
     const TavernCompactionAction = () => null;
     const TavernStopBackgroundAction = () => null;

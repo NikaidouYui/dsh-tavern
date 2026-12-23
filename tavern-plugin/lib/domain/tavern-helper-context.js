@@ -5,9 +5,12 @@ const helperTurns = createImmutableTurnFields()
 const helperIndex = createIndexedArrayApi({valid: row => Boolean(row && !row.stub)})
 import { assertPluginJson } from './tavern-chat-plugin-data.js'
 import { projectAgentContent, projectOpeningCommit } from './runtime-content-projection.js'
-import { projectProcessedReply } from './reply-presentation.js'
+import { projectPluginReply } from './reply-presentation.js'
 import { plainReplyProse, writeReplyProse } from './reply-prose.js'
 import { hasUnloadedMessages } from './scoped-messages.js'
+import { ensureMessageUid } from './message-uid.js'
+import { trimChatCompactionForTurn } from './chat-compaction.js'
+import { advanceStoryRevision } from './story-timeline.js'
 
 function str(value) {
   return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value))
@@ -18,12 +21,14 @@ function clone(value, memo = null, preserveImmutable = false) {
 }
 
 function selectedSwipe(message) {
-  const count = Math.max(
+  return boundedTavernSwipeId(message?.swipeId,
     Array.isArray(message && message.swipes) ? message.swipes.length : 0,
-    Array.isArray(message && message.variables) ? message.variables.length : 0,
-    1
+    Array.isArray(message && message.variables) ? message.variables.length : 0
   )
-  return Math.max(0, Math.min(count - 1, Number(message && message.swipeId) || 0))
+}
+
+export function boundedTavernSwipeId(swipeId, swipeCount, variableCount) {
+  return Math.max(0, Math.min(Math.max(swipeCount, variableCount, 1) - 1, Number(swipeId) || 0))
 }
 
 export function normalizeMessageId(messages, value) {
@@ -35,7 +40,7 @@ export function normalizeMessageId(messages, value) {
   return messageId
 }
 
-function hasMvuSnapshot(value) {
+export function hasMvuSnapshot(value) {
   return value?.stat_data !== undefined && value?.schema !== undefined
 }
 
@@ -59,6 +64,10 @@ export function tavernMessageVariableSnapshot(message) {
   // often carry private UI data unrelated to the game's variable snapshot.
   if (message.role === 'tavern-helper' && (message.tavernRole !== 'user' || !hasMvuSnapshot(variables))) return undefined
   return { swipe, variables }
+}
+
+export function hasTavernMvuBaseline(message) {
+  return !isExcludedVariableRow(message) && hasMvuSnapshot(tavernMessageVariableSnapshot(message)?.variables)
 }
 
 export function latestTavernMessageVariableSnapshot(messages, { before, statData = false, settled = false, includeHidden = false, includePlaceholder = false } = {}) {
@@ -91,6 +100,11 @@ export function tavernPromptMessageVariables(chat) {
 
 /** How many trailing Helper floors keep full bodies on a cold getSession. */
 export const HELPER_MESSAGE_COLD_WINDOW = 48
+export const STORY_OPENING_WINDOW = 10
+export const HELPER_MESSAGE_FIELDS = Object.freeze([
+  'role', 'tavernRole', 'tavernHidden', 'name', 'turn', 'greeting', 'swipeId',
+  'swipes', 'projectionText', 'sourceText', 'text', 'variables', 'tavernPluginData'
+])
 
 function tavernHelperRole(source) {
   return source.role === 'tavern-helper'
@@ -152,6 +166,42 @@ function rememberAssistantTurn(turnMessageIds, source, messageId, role) {
   if (role !== 'assistant') return
   const turn = Math.max(0, Number(source.turn) || (source.greeting === true ? 1 : 0))
   if (turn > 0) turnMessageIds[String(turn)] = messageId
+}
+
+function extractXiaobaixTasks(chat) {
+  if (!chat || typeof chat !== 'object') return undefined
+  const extensionSources = [
+    chat.cardDefinitionSnapshot?.extensions,
+    chat.cardDefinitionSnapshot?.data?.extensions,
+    chat.cardDefinitionSnapshot?.raw?.data?.extensions,
+    chat.cardDefinitionSnapshot?.raw?.extensions,
+    chat.card?.data?.extensions,
+    chat.card?.extensions,
+    chat.extensions
+  ]
+  for (let i = 0; i < extensionSources.length; i++) {
+    const ext = extensionSources[i]
+    if (ext && typeof ext === 'object' && ext['xiaobaix-tasks'] !== undefined) {
+      return ext['xiaobaix-tasks']
+    }
+  }
+  const otherLists = [
+    chat.cardDefinitionSnapshot?.otherExtensions,
+    chat.cardDefinitionSnapshot?.raw?.otherExtensions,
+    chat.card?.otherExtensions
+  ]
+  for (let i = 0; i < otherLists.length; i++) {
+    const list = otherLists[i]
+    if (!Array.isArray(list)) continue
+    for (let j = 0; j < list.length; j++) {
+      const entry = list[j]
+      if (!entry || typeof entry !== 'object' || str(entry.name) !== 'xiaobaix-tasks') continue
+      if (typeof entry.text === 'string' && entry.text.trim() !== '') {
+        try { return JSON.parse(entry.text) } catch { return undefined }
+      }
+    }
+  }
+  return undefined
 }
 
 /** Project authoritative Chat state into the synchronous Tavern Helper read API. */
@@ -230,10 +280,24 @@ export function projectTavernHelperContext(chat, options = {}) {
     chatVariables: clone(chat && chat.variables && typeof chat.variables === 'object' ? chat.variables : {}),
     scriptVariables: clone(chat && chat.tavernHelperScriptVariables && typeof chat.tavernHelperScriptVariables === 'object' ? chat.tavernHelperScriptVariables : {})
   }
+  if (chat?.sessionId) result.hostWorldbookBridge = true
+  if (chat?.chatWorldbook !== undefined) result.chatWorldbook = chat.chatWorldbook ? str(chat.chatWorldbook) : null
+  const xiaobaixTasks = extractXiaobaixTasks(chat)
+  if (xiaobaixTasks !== undefined) result.xiaobaixTasks = clone(xiaobaixTasks)
   if (skeletonUntil > 0 && messages.length > skeletonUntil) {
     result.messagesPending = { from: 0, to: skeletonUntil - 1 }
   }
   return result
+}
+
+/** Window rows travel with absolute floor IDs and an immutable history capability. */
+export function projectTavernHelperWindow(helper, { from, revision, messageCount }, issueHistory) {
+  return {
+    ...helper, stateRevision: revision,
+    messages: helper.messages.map((row, index) => ({ ...row, message_id: from + index })),
+    turnMessageIds: Object.fromEntries(Object.entries(helper.turnMessageIds).map(([turn, index]) => [turn, from + index])),
+    historyAccess: issueHistory({ chatId: helper.chatId, revision, messageCount })
+  }
 }
 
 /** Complete one immutable cold projection only with its entire advertised range. */
@@ -390,8 +454,10 @@ export function replaceTavernHelperMessages(chat, patches, { regexScripts = [] }
     if ((writesText || swipeId !== previousSwipeId) && Array.isArray(message.swipes) && message.swipes[swipeId] !== undefined) {
       const sourceText = message.swipes[swipeId]
       const project = message.greeting ? projectOpeningCommit : projectAgentContent
-      const projection = message.bodyRegenerationProcessed === true ? projectProcessedReply(sourceText) : project(sourceText, { charName: chat.cardName, macroState: chat.macroState,
-        regexScripts, regexPlacement: 2, isEdit: false, depth: 0 })
+      const identity = { charName: chat.cardName, macroState: chat.macroState, regexScripts }
+      const projection = message.bodyRegenerationProcessed === true
+        ? projectPluginReply(sourceText, { ...identity, hostRegex: message.bodyHostRegexApplied === true })
+        : project(sourceText, { ...identity, regexPlacement: 2, isEdit: false, depth: 0 })
       writeReplyProse(message, sourceText, projection)
       delete message.displayRuntime
       if (message.bodyRegenerationProcessed !== true) chat.macroState = projection.macroState
@@ -399,6 +465,71 @@ export function replaceTavernHelperMessages(chat, patches, { regexScripts = [] }
     updated.push({ messageId, swipeId })
   }
   return updated
+}
+
+export function deleteTavernHelperMessages(chat, messageIds) {
+  const messages = Array.isArray(chat?.messages) ? chat.messages : []
+  if (!messages.length || !Array.isArray(messageIds) || !messageIds.length) {
+    return { deleted: [], worldSelection: null }
+  }
+  const removed = new Set()
+  for (const raw of messageIds) {
+    const num = Number(raw)
+    if (!Number.isInteger(num)) continue
+    const id = num < 0 ? messages.length + num : num
+    if (id >= 0 && id < messages.length) removed.add(id)
+  }
+  if (!removed.size) return { deleted: [], worldSelection: null }
+  if (chat.timeline?.schemaVersion === 1 && [...removed].some(index => ['user', 'assistant'].includes(messages[index]?.role))) {
+    // A Helper-only floor still advances the Helper lifecycle, while deleting
+    // a story floor also invalidates background work prepared from that story.
+    chat.timeline = { ...chat.timeline }
+    advanceStoryRevision(chat.timeline)
+  }
+
+  // Preserve the active MVU world when structural deletion removes the floor holding it.
+  let activeWorld = { position: null, swipe: 0, messageUid: null, world: { variables: {}, ...(chat.posture !== undefined ? { posture: chat.posture } : {}) } }
+  for (let pos = messages.length - 1; pos >= 0; pos -= 1) {
+    const row = messages[pos]
+    const swipe = Math.max(0, Number(row?.swipeId) || 0)
+    const vars = row?.variables?.[swipe]
+    if (vars && typeof vars === 'object' && !Array.isArray(vars)) {
+      activeWorld = {
+        position: pos,
+        swipe,
+        messageUid: str(row.messageUid) || null,
+        world: clone({ variables: vars, ...(chat.posture !== undefined ? { posture: chat.posture } : {}) })
+      }
+      break
+    }
+  }
+  const selectedWorld = activeWorld.position === null
+    ? clone(activeWorld)
+    : {
+      position: removed.has(activeWorld.position)
+        ? null
+        : activeWorld.position - [...removed].filter(index => index < activeWorld.position).length,
+      swipe: activeWorld.swipe,
+      messageUid: activeWorld.messageUid ?? null,
+      world: clone(activeWorld.world)
+    }
+  const worldSelection = { old: activeWorld, selected: selectedWorld, preserveWorld: true }
+
+  for (let index = 0; index < messages.length; index += 1) ensureMessageUid(messages[index], index)
+  if (chat.candidates && typeof chat.candidates === 'object') {
+    const candidateId = str(chat.candidates.messageId)
+    if (candidateId !== '' && [...removed].some(i => str(messages[i]?.id) === candidateId || str(messages[i]?.messageUid) === candidateId)) {
+      chat.candidates = null
+    }
+  }
+  chat.messages = messages.filter((_, index) => !removed.has(index))
+  if (chat.compaction) {
+    const trimmed = trimChatCompactionForTurn(chat.compaction, null, chat.messages)
+    if (trimmed) chat.compaction = trimmed
+    else delete chat.compaction
+  }
+  chat.tavernHelperLifecycleRevision = Math.max(0, Number(chat.tavernHelperLifecycleRevision) || 0) + 1
+  return { deleted: [...removed].sort((a, b) => a - b), worldSelection }
 }
 
 // Indexed production projections have a cached completeness aggregate.

@@ -1,3 +1,4 @@
+import { geminiCatalogue } from './gemini-catalogue.js'
 import { readLimited } from './http/read-limited.js'
 import { inflateRawSync } from 'node:zlib'
 import { existsSync, readFileSync } from 'node:fs'
@@ -7,12 +8,13 @@ import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { combineStructuredPrompt } from './prompt-presets.js'
+import { generateAgy, probeAgy } from './agy-image.js'
 import { effectiveImageProvider, imageReferenceLimit, openaiCompatibleFormat, supportsImageReferences, supportsImageTaskResume } from './image-provider-capabilities.js'
 export { effectiveImageProvider, supportsImageReferences, supportsImageTaskResume }
 
 const DEFAULT_MAX = 32 * 1024 * 1024
 const DEFAULT_TIMEOUT = 300_000
-import { IMAGE_PROVIDERS, PROVIDER_DEFAULTS as PROVIDERS } from './provider-definitions.js'
+import { PROVIDER_DEFAULTS as PROVIDERS } from './provider-definitions.js'
 export { IMAGE_PROVIDERS } from './provider-definitions.js'
 
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
@@ -21,19 +23,24 @@ const openaiImageModeration = new Set(['auto', 'low'])
 const secretValues = channel => [channel?.apiKey, channel?.password,
   channel?.authMode === 'basic' && (channel.username || channel.password) ? `${channel.username || ''}:${channel.password || ''}` : '',
 ].filter(Boolean).map(String)
+const apiPath = /\/(?:v\d+(?:beta)?\/)?(?:images\/(?:generations|edits)|chat\/completions|responses|interactions|models)/i
+const apiSuffix = new RegExp(apiPath.source + '$', 'i')
+const absolutePath = new RegExp(String.raw`(^|[\s("'])(?:(${apiPath.source})(?:[?#][^\s"'<>]*)?(?=$|[\s"'<>，。)])|/(?!/)[^\r\n"'<>]+)`, 'gi')
+const imageProtocolHint = '建议在自定义渠道的「API 协议」选择「OpenAI 图片 API」。'
+const imageAdvice = /(?:请使用|请改用|\bplease use|\bmust use|^use)\s*[:：]?\s*[`"']?(?:POST\s+)?\/(?:v1\/)?images\/(generations|edits)(?=$|[\s`"'，。,!！)]|\.$)/i
+
 function redact(text, channel) {
   let out = String(text ?? '').replace(/\r\n?|\n|\t/g, ' ')
   const secrets = secretValues(channel).flatMap(secret => [secret, encodeURIComponent(secret), Buffer.from(secret).toString('base64')])
   for (const secret of secrets) if (secret) out = out.split(secret).join('[redacted]')
-  // Provider/network errors can echo signed URLs, URL userinfo or local file
-  // names. None are needed to explain an API failure, and they must not reach
-  // the job log/UI. Decode JSON slash escaping before removing entire URLs.
+  // Keep public API suffixes, never the relay host, signed query or private path prefix.
   out = out.replace(/\\\//g, '/')
     .replace(/data:[^\s,]+,[a-z\d+/=_\s-]+/gi, '[redacted-image]')
-    .replace(/\b(?:https?|file)(?::\/\/|%3a%2f%2f)[^\s"'<>]+/gi, '[redacted-url]')
+    .replace(/\b(?:https?|file)(?::\/\/|%3a%2f%2f)[^\s"'<>]+/gi, url =>
+      '[redacted-url]' + (/^https?:\/\//i.test(url) ? url.split(/[?#]/)[0].match(apiSuffix)?.[0] || '' : ''))
     .replace(/\b[a-z]:[\\/][^\r\n"'<>]*/gi, '[redacted-path]')
     .replace(/\\\\[^\r\n"'<>]+/g, '[redacted-path]')
-    .replace(/(^|[\s("'])\/(?!\/)[^\r\n"'<>]+/g, '$1[redacted-path]')
+    .replace(absolutePath, (_, prefix, api) => prefix + (api || '[redacted-path]'))
   return out.slice(0, 500)
 }
 function validateBase(channel) {
@@ -102,7 +109,9 @@ function abortScope(signal, timeoutMs = DEFAULT_TIMEOUT) {
 function parseHttpError(bytes, status, channel, parseJson = true) {
   let message = bytes.toString('utf8')
   if (parseJson) { try { const j = JSON.parse(message); message = j.error?.message || j.message || j.detail || message } catch {} }
-  return new Error(`生图服务 HTTP ${status}${message ? `：${redact(message, channel)}` : ''}`)
+  const advised = status === 400 && String(message).match(imageAdvice)?.[1]?.toLowerCase()
+  const hint = advised ? imageProtocolHint : ''
+  return Object.assign(new Error(`生图服务 HTTP ${status}：${hint}${redact(message, channel)}`), { advised })
 }
 async function fetchBytes(fetchImpl, url, init, max, signal, channel) {
   const response = await fetchImpl(url, { ...init, redirect: 'error', signal })
@@ -340,7 +349,7 @@ async function generateNovelai(channel, request, ctx) {
 }
 
 async function generateOpenai(channel, request, ctx, provider) {
-  const { base, fetchImpl, signal, max, channel: ch, jsonLimit } = ctx
+  const { max, channel: ch } = ctx
   const { width, height } = requestedDims(ch, request)
   const path = endpointFromOption(ch, 'generatePath', '/images/generations')
   const orientationSize = width > height * 1.15 ? '1536x1024' : height > width * 1.15 ? '1024x1536' : '1024x1024'
@@ -362,9 +371,10 @@ async function generateOpenai(channel, request, ctx, provider) {
   }
   if (editFormat === 'siliconflowJson') return generateSiliconFlow(ctx, path, payload, request, { width, height, editing })
   if (provider === 'openai') {
-    const quality = openaiImageQualities.has(request.quality) ? request.quality : ch.options?.quality
+    // The channel decides whether quality is sent at all: left at the server default it never is, whatever the caller asked.
+    const channelQuality = ch.options?.quality
     const moderation = ch.options?.moderation
-    if (openaiImageQualities.has(quality)) payload.quality = quality
+    if (openaiImageQualities.has(channelQuality)) payload.quality = openaiImageQualities.has(request.quality) ? request.quality : channelQuality
     if (openaiImageModeration.has(moderation)) payload.moderation = moderation
     if (payload.model.startsWith('gpt-image-')) {
       payload.output_format = request.background === 'transparent' ? 'png' : option(ch, 'outputFormat', 'png')
@@ -512,7 +522,7 @@ async function generateGemini(channel, request, ctx) {
   }
   const parts = [...refs.map(ref => ({ inlineData: { mimeType: ref.mediaType, data: ref.bytes.toString('base64') } })), { text }]
   const data = await postJson(ctx, 'gemini', `/models/${encodeURIComponent(model)}:generateContent`, {
-    contents: [{ parts }], generationConfig: { responseModalities: ['IMAGE'], responseFormat: { image: { aspectRatio: ratio, imageSize } } },
+    contents: [{ parts }], generationConfig: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: ratio, imageSize } },
   })
   for (const part of data.candidates?.flatMap(candidate => candidate.content?.parts || []) || []) {
     const blob = part.inlineData || part.inline_data
@@ -569,12 +579,31 @@ function requestedDims(channel, request) {
   }
   return { width, height }
 }
+// Learn only after a successful Images request; never follow a provider-supplied URL.
+const imageRelays = new Set()
 async function generateGeminiChat(channel, request, ctx) {
   const { fetchImpl, signal, max, channel: ch } = ctx
   const prompt = combinedPrompt(request, ch)
   const content = [...referenceFiles(request.references, max).map(ref => ({ type: 'image_url', image_url: { url: imageDataUrl(ref) } })), { type: 'text', text: prompt }]
   const payload = { model: ch.model || PROVIDERS['gemini-chat'][2], messages: [{ role: 'user', content: request.references?.length ? content : prompt }], n: 1 }
-  const data = await postJson(ctx, 'gemini-chat', endpointFromOption(ch, 'generatePath', '/chat/completions'), payload)
+  const path = endpointFromOption(ch, 'generatePath', '/chat/completions')
+  const key = JSON.stringify([ch.id, ctx.base, path, payload.model])
+  const images = () => {
+    const relay = { ...ch, provider: 'openai', model: payload.model, options: { editFormat: 'multipart' } }
+    return generateOpenai(relay, request, { ...ctx, channel: relay }, 'openai')
+  }
+  if (imageRelays.has(key)) return images()
+  let data
+  try {
+    data = await postJson(ctx, 'gemini-chat', path, payload)
+  } catch (error) {
+    if (error.advised !== (request.references?.length ? 'edits' : 'generations')) throw error
+    const result = await images().catch(failure => {
+      throw new Error(`按服务提示改用 /images/${error.advised} 后仍失败。${imageProtocolHint}${failure.message}`, { cause: failure })
+    })
+    imageRelays.add(key)
+    return result
+  }
   const message = data.choices?.[0]?.message || data
   const contents = [message.content, ...(Array.isArray(message.images) ? message.images.map(x => x.image_url?.url || x.url || x) : [])]
   for (const item of contents) {
@@ -1002,16 +1031,30 @@ async function generateSdwebui(channel, request, ctx) {
   return decodeBase64(String(data.images[0]).replace(/^data:image\/[^;]+;base64,/i, ''), max)
 }
 
+const AGY_RATIOS = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:8', '8:1', '1:4', '4:1']
+
+async function generateAgyImage(channel, request, ctx) {
+  const { width, height } = requestedDims(channel, request)
+  const bytes = await generateAgy({
+    ...ctx,
+    prompt: combinedPrompt(request, channel),
+    references: referenceFiles(request.references, ctx.max),
+    aspectRatio: closestRatio(width, height, AGY_RATIOS),
+  })
+  return { bytes, mediaType: imageType(bytes) }
+}
+
 const PROVIDER_GENERATORS = {
   novelai: generateNovelai, openai: generateOpenai, grok: generateOpenai, seedream: generateOpenai,
   zhipu: generateZhipu, gemini: generateGemini, 'gemini-chat': generateGeminiChat, qwen: generateQwen,
-  atlascloud: generateAtlascloud, anima: generateAnima, sdwebui: generateSdwebui,
+  atlascloud: generateAtlascloud, anima: generateAnima, sdwebui: generateSdwebui, 'dsh-agy': generateAgyImage,
 }
 
 /**
  * request.references?: Array<{ data: Uint8Array | Buffer, mediaType: string, name?: string }>
  * request.exactSize / background ('transparent') / quality: Tavern stage-asset requests; they win
- * over the channel's own size and quality options.
+ * over the channel's own size and quality options. quality only applies on a channel that sends one;
+ * a channel left at the server default sends no quality for any caller.
  * Callers load local bytes; no path/URL fetching happens here. Array order is
  * the image-number order used by the prompt.
  * onGenerationSubmit is awaited immediately before the first billable POST for
@@ -1040,10 +1083,11 @@ export async function generateImage(channel, request = {}, { signal, fetchImpl =
   try {
     if (!channel || !PROVIDERS[channel.provider]) throw new Error('不支持的生图渠道')
     const provider = effectiveImageProvider(channel)
-    if (typeof fetchImpl !== 'function') throw new Error('当前环境没有可用的网络请求功能')
+    if (provider !== 'dsh-agy' && typeof fetchImpl !== 'function') throw new Error('当前环境没有可用的网络请求功能')
     if (channel.provider === 'custom' && !String(channel.baseUrl || '').trim()) throw new Error('请填写自定义渠道地址')
     if (channel.provider === 'custom' && !String(channel.model || '').trim() && !resumeTaskId) throw new Error('请填写自定义渠道模型')
-    const base = validateBase(channel), max = bounded(maxImageBytes, 1024, 128 * 1024 * 1024)
+    const base = provider === 'dsh-agy' ? '' : validateBase(channel)
+    const max = bounded(maxImageBytes, 1024, 128 * 1024 * 1024)
     const jsonLimit = Math.min(192 * 1024 * 1024, max * 2 + 1024 * 1024)
     if (resumeTaskId !== undefined && (!supportsImageTaskResume(channel) || !validTaskId(resumeTaskId))) throw new Error('无效的平台任务编号')
     // A recovered task needs no local image files. Never upload or POST again.
@@ -1067,7 +1111,7 @@ export async function generateImage(channel, request = {}, { signal, fetchImpl =
         generationSubmitNotified = true
         scope.signal.throwIfAborted()
       }
-      if (generation) sentGeneration = true
+      if (generation) { sentGeneration = true; generationStatus = null }
       const response = await fetchImpl(url, init)
       if (generation) generationStatus = response.status
       return response
@@ -1101,6 +1145,7 @@ export async function generateImage(channel, request = {}, { signal, fetchImpl =
 export async function testImageChannel(channel, { signal, fetchImpl = globalThis.fetch } = {}) {
   if (!channel || !PROVIDERS[channel.provider]) throw new Error('不支持的生图渠道')
   const provider = effectiveImageProvider(channel)
+  if (provider === 'dsh-agy') return probeAgy({ signal })
   // Anima is reachable only through curl, so its probe must not go through fetchImpl.
   if (provider === 'anima') return testAnimaChannel(channel, { signal })
   const resolvedBase = validateBase(channel)
@@ -1120,6 +1165,13 @@ export async function testImageChannel(channel, { signal, fetchImpl = globalThis
     const bytes = await readLimited(response, 2 * 1024 * 1024)
     let parsed = null; try { parsed = JSON.parse(bytes.toString('utf8')) } catch {}
     if (!parsed) return { ok: false, status: 'reachable', message: '服务已响应，但返回内容不是有效 JSON。' }
+    if (provider === 'gemini' && Array.isArray(parsed.models)) {
+      const endpoint = joinUrl(base, path)
+      const catalogue = await geminiCatalogue(endpoint, url =>
+        fetchJson(fetchImpl, url, { method: 'GET', headers }, 2 * 1024 * 1024, scope.signal, channel),
+        id => /(?:^|-)(?:image|nano-banana)(?:-|$)/i.test(id), parsed)
+      return { ok: true, status: 'reachable', message: '连接正常。', models: catalogue.map(row => row.id) }
+    }
     if (provider === 'atlascloud') {
       if ((parsed.code !== undefined && ![0, 200].includes(Number(parsed.code))) || !Array.isArray(parsed.data?.items)) {
         return { ok: false, status: 'reachable', message: redact(parsed.message || parsed.msg || '任务查询未返回有效结果；请检查 API 根地址、密钥及查询权限。', channel) }

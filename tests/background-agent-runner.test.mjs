@@ -9,6 +9,53 @@ function completeSystem(sections) {
 }
 
 import { createBackgroundAgentRunner } from '../tavern-plugin/lib/background-agent-runner.js'
+import { createBackgroundAgentSessions } from '../tavern-plugin/lib/background-agent-sessions.js'
+
+test('background compaction, pending runs and explicit release share the resident queue', async t => {
+  let id = 0
+  const calls = []
+  const compactStarted = Promise.withResolvers(), compactDone = Promise.withResolvers()
+  const running = Promise.withResolvers(), runDone = Promise.withResolvers()
+  const runner = createBackgroundAgentSessions({
+    id: () => 'resident-' + ++id,
+    agents: {
+      get: key => key === 'parent' ? { id: 'parent', session: { header: {} } } : undefined,
+      async create({ sessionId, meta }) {
+        const session = { id: sessionId, header: meta, events: [], append(type, data) { this.events.push({ type, data }) } }
+        return { agent: { session }, async dispose() { calls.push('dispose:' + sessionId) } }
+      },
+      async resume() { assert.fail('explicit release must forget the implicit resident binding') }
+    },
+    async compactAgent(agent) {
+      calls.push('compact:' + agent.session.id)
+      compactStarted.resolve()
+      await compactDone.promise
+    }
+  }, {
+    setup() {},
+    async execute({ traceSessionId }, { turn }) {
+      calls.push('run:' + turn)
+      if (turn === 2) { running.resolve(); await runDone.promise }
+      return { traceSessionId }
+    }
+  })
+  t.after(async () => { compactDone.resolve(); runDone.resolve(); await runner.dispose() })
+  const run = turn => runner.run({ sessionId: 'parent', task: 'candidate', persistent: true, turn, selection: {} })
+  const first = await run(1)
+  const compacting = runner.compact({ sessionId: first.traceSessionId, parentSessionId: 'parent' })
+  await compactStarted.promise
+  const pending = run(2)
+  const releasing = runner.releaseFor('parent')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, ['run:1', 'compact:resident-1'])
+  compactDone.resolve()
+  await running.promise
+  assert.deepEqual(calls, ['run:1', 'compact:resident-1', 'run:2'])
+  runDone.resolve()
+  await Promise.all([compacting, pending, releasing])
+  assert.deepEqual(calls, ['run:1', 'compact:resident-1', 'run:2', 'dispose:resident-1'])
+  assert.equal((await run(3)).traceSessionId, 'resident-2')
+})
 
 test('White Glove finishes with an ordinary reply after the last lookup uses the budget', async () => {
   const registered = new Map()
@@ -68,6 +115,103 @@ test('settlement: with the lookup budget spent the variable submission still goe
       onToolCall: async call => { calls.push(call.name); if (call.name === 'mvu_submit_update') submitted = true; return JSON.stringify({ ok: true }) } })
     assert.match(results[3], /查询已用完/)
     assert.deepEqual(calls, ['tavern_check', 'tavern_check', 'tavern_check', 'mvu_submit_update'])
+  } finally { await runner.dispose() }
+})
+
+test('后台 Agent 白名单防御 DSH 宿主注入（PTC/CUA/未来未知插件的 system section 与 messages）', async () => {
+  const { readFileSync } = await import('node:fs')
+  const patchText = readFileSync(new URL('../tavern-plugin/cordis.patch.yml', import.meta.url), 'utf8')
+  assert.match(patchText, /- id: ui-cua\s+disabled: true/)
+  assert.match(patchText, /- id: cua-runtime\s+disabled: true/)
+
+  const preStepHooks = []
+  let assembleHook
+  let llmStreamHook
+  let forwardedRequest
+  const session = { id: 'bg-ptc-filter', events: [], append(type, data) { this.events.push({ type, data }) } }
+  let work
+  const runner = createBackgroundAgentRunner({ id: () => session.id, agents: {
+    get: () => ({ session: { header: {} } }),
+    async create(options) {
+      await options.setup({
+        systemPrompt: { section() {}, suppressRuntimeContext() {} },
+        llm: { stream(req) { forwardedRequest = req; return (async function * () {})() } },
+        on(event, handler, opts) {
+          if (event === 'agent/pre-step') { if (opts?.prepend) preStepHooks.unshift(handler); else preStepHooks.push(handler) }
+          if (event === 'system-prompt/assemble') assembleHook = handler
+          if (event === 'llm/stream') llmStreamHook = handler
+        },
+        tools: { restrict() {}, register() { return () => {} } }
+      })
+      return { agent: { session, followup() { work = Promise.resolve().then(() => {
+        session.append('assistant/message', { message: { content: [{ type: 'text', text: 'ok' }] } })
+      }) }, async whenIdle() { await work } }, async dispose() {} }
+    }
+  } })
+  try {
+    await runner.run({ task: 'plugin', sessionId: 'parent', selection: { provider: 'fixture', model: 'fixture' },
+      ownPrefix: true, system: '系统提示', taskText: '执行后台任务' })
+    assert.ok(preStepHooks.length > 0)
+    assert.equal(typeof assembleHook, 'function')
+    assert.equal(typeof llmStreamHook, 'function')
+
+    // 1. system-prompt/assemble 白名单：拦掉 PTC/CUA/working-directory:current/未来未知宿主段，保留 deployment:persona 与 tavern:*
+    const assembled = await assembleHook({}, {}, async () => ({
+      sections: [
+        { name: 'deployment:persona', text: '后台系统提示' },
+        { name: 'tavern:system-append', text: '酒馆附加指令' },
+        { name: 'tools:ptc-only', text: 'run_code is the only tool you can call directly' },
+        { name: 'tools:sdk', text: 'declare function cua_run_code()' },
+        { name: 'future-dsh-feature:guide', text: 'Some future DSH feature prompt' },
+        { name: 'tool:cua_run_code', text: 'CUA tool prompt' }
+      ],
+      contexts: [
+        { name: 'working-directory:current', text: 'Current working directory: "/tmp/resources".' },
+        { name: 'tavern:custom-context', text: '酒馆自定义上下文' }
+      ],
+      tools: [{ name: 'cua_run_code' }]
+    }))
+    assert.deepEqual(assembled.sections.map(s => s.name), ['deployment:persona', 'tavern:system-append'])
+    assert.deepEqual(assembled.contexts.map(c => c.name), ['tavern:custom-context'])
+    assert.deepEqual(assembled.tools, [])
+
+    // 2. agent/pre-step 白名单：拦掉 PTC reminder、未知宿主 user/developer 注入，保留酒馆任务与玩家消息
+    const ptcReminder = {
+      role: 'user',
+      content: [{ type: 'text', text: '<system-reminder>\nThis session has a fresh persistent PTC environment for `cua_run_code`.\n</system-reminder>' }]
+    }
+    const unknownHostInjection = {
+      role: 'user',
+      source: { kind: 'plugin:@deepseek-ai/dsh-future-feature' },
+      content: [{ type: 'text', text: 'New host mode instructions without system-reminder tag' }]
+    }
+    const devInjection = {
+      role: 'developer',
+      content: [{ type: 'text', text: 'Host developer notice' }]
+    }
+    const tavernTask = {
+      role: 'user',
+      source: { kind: 'plugin:dsh-tavern', task: 'plugin' },
+      content: [{ type: 'text', text: '执行后台任务' }]
+    }
+    const filtered = await preStepHooks[0]({}, async () => ({
+      kind: 'enter',
+      messages: [ptcReminder, unknownHostInjection, devInjection, tavernTask]
+    }))
+    assert.deepEqual(filtered.messages, [tavernTask])
+
+    // 3. llm/stream 模型边界兜底：旧常驻后台会话里已残留的 PTC reminder 与 working-directory:current 快照同样会被剥离
+    const legacyWorkingDirSnapshot = {
+      role: 'system',
+      source: {
+        kind: 'system-prompt',
+        sections: [{ name: 'working-directory:current', text: 'Current working directory: "/tmp/resources".' }]
+      },
+      content: [{ type: 'text', text: 'Current working directory: "/tmp/resources".' }]
+    }
+    forwardedRequest = null
+    await llmStreamHook({ sessionId: session.id, messages: [legacyWorkingDirSnapshot, ptcReminder, unknownHostInjection, tavernTask] }, () => {})
+    assert.deepEqual(forwardedRequest?.messages, [tavernTask])
   } finally { await runner.dispose() }
 })
 
@@ -509,14 +653,30 @@ test('stage-director isolates native tools/persona and preserves correction hist
   }
 })
 
-test('插件结算工具：随后台会话固定注册，只在结算任务里可调用，说明附在本轮任务后', async () => {
+test('host pressure compaction bypasses director but still configures candidate', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const source = await readFile(new URL('../tavern-plugin/lib/host/compaction.js', import.meta.url), 'utf8')
+  const start = source.indexOf("  ctx.on('agent/pre-step', async (payload, next) => {\n    const id = payload.agent.session.id\n    const background = backgroundAgentRunner.requestContext(id)")
+  const end = source.indexOf("  }, { prepend: true })", start)
+  assert.ok(start > 0 && end > start)
+  let configured = 0, compactions = 0
+  for (const task of ['stage-director', 'candidate']) {
+    const host = { on(_event, callback) { this.callback = callback } }
+    const engine = { async compactIfNeeded() { compactions++ } }
+    new Function('ctx', 'backgroundAgentRunner', 'configureAgentCompaction', 'pendingCompactionMessages', 'checkedCompactionPressure', source.slice(start, end) + '  })')(host,
+      { requestContext: () => ({ task }) }, async () => { configured++; return engine }, new Map(), new Set())
+    assert.equal(await host.callback({ agent: { session: { id: task } }, messages: [], signal: new AbortController().signal }, () => 'entered'), 'entered')
+    assert.equal(configured, task === 'stage-director' ? 0 : 1)
+    assert.equal(compactions, task === 'stage-director' ? 0 : 1)
+  }
+})
+
+test('插件结算工具只在当前结算任务注册，说明附在本轮任务后', async () => {
   const registered = new Map(), texts = [], results = []
-  const pluginCalls = []
+  const pluginCalls = [], toolGames = []
   let work = Promise.resolve(), script = async () => {}
   const pluginSettlement = {
-    tools: () => [{ name: 'anchor_submit', description: '提交锚点', parameters: { type: 'object' }, countsTowardLimit: false }],
-    has: name => name === 'anchor_submit',
-    toolNames: async () => ({ available: ['anchor_submit'], unavailable: ['old_tool'] }),
+    tools: async ({ gameId }) => { toolGames.push(gameId); return [{ name: 'anchor_submit', description: '提交锚点', parameters: { type: 'object' }, countsTowardLimit: false }] },
     sections: async ({ gameId, turn }) => [{ text: gameId + ' 第 ' + turn + ' 轮记录锚点' }],
     calls: context => async (name, args) => { pluginCalls.push([context, name, args]); return JSON.stringify({ ok: true }) }
   }
@@ -550,16 +710,16 @@ test('插件结算工具：随后台会话固定注册，只在结算任务里�
       messages: [], tools: [{ name: 'posture_submit', parameters: { type: 'object' } }],
       stopToolsWhen: () => submitted, acceptWithoutText: () => submitted,
       onToolCall: async call => { if (call.name === 'posture_submit') submitted = true; return JSON.stringify({ ok: true }) } })
-    assert.ok(registered.has('anchor_submit'), 'plugin tools sit in the fixed tool list')
+    assert.ok(!registered.has('anchor_submit'), 'plugin tools are removed at the end of settlement')
+    assert.deepEqual(toolGames, ['parent'], 'the list is resolved once for this settlement')
     assert.deepEqual(pluginCalls, [[{ gameId: 'parent', turn: 4 }, 'anchor_submit', { text: '门' }]])
     assert.match(results[2], /提交结算之前/, 'after the final submission a plugin tool is refused')
     assert.match(texts[0], /<plugin_settlement>[\s\S]*Plugin tools available this turn: anchor_submit\. This list is current[\s\S]*parent 第 4 轮记录锚点/)
-    assert.doesNotMatch(texts[0], /old_tool/)
 
-    script = async () => { results.push(await registered.get('anchor_submit').execute({ text: '候选里' })) }
+    script = async () => { assert.ok(!registered.has('anchor_submit'), 'candidate cannot call a settlement tool') }
     await runner.run({ sessionId: 'parent', persistent: true, task: 'candidate', selection: { provider: 'test', model: 'test' },
       messages: [], tools: [{ name: 'candidate_submit', parameters: { type: 'object' } }], onToolCall: async () => '{}' })
-    assert.match(results.at(-1), /不允许调用 anchor_submit/)
+    assert.deepEqual(toolGames, ['parent'], 'candidate does not resolve settlement tools')
     assert.equal(pluginCalls.length, 1)
     assert.doesNotMatch(texts[1], /<plugin_settlement>/)
     assert.match(texts[1], /<plugin_task>\n<plugin_choice_requirements>\nparent 候选多给探索选项/)
@@ -612,4 +772,263 @@ test('插件后台任务：独立的一次性会话，插件工具注册在这�
     assert.match(results[3], /多次调用了当前任务不允许的工具，本轮结束/)
     assert.ok(concluded >= 1)
   } finally { await runner.dispose() }
+})
+
+test('插件结算工具 required 收卷控制：无必交立刻收卷、同轮交齐零多余开销、先交主结算后补交、未交齐返回缺失列表 (#1899)', async () => {
+  const { createSettlementItems } = await import('../tavern-plugin/lib/domain/background-pipeline.js')
+  const registered = new Map()
+  const texts = []
+  let script = async () => {}
+  let anchorRequired = false
+  let anchorHandler = async () => JSON.stringify({ ok: true })
+  const pluginGroup = {
+    tools: async () => [
+      { name: 'narrative_anchor_read', description: '读取锚点', parameters: { type: 'object' }, countsTowardLimit: false, required: false },
+      { name: 'narrative_anchor_submit', description: '提交锚点', parameters: { type: 'object' }, countsTowardLimit: false, required: anchorRequired }
+    ],
+    sections: async () => [{ text: '本轮请记录叙事锚点' }],
+    calls() {
+      return async (name, args) => {
+        if (name === 'narrative_anchor_read') return JSON.stringify({ ok: true, turn: 12 })
+        return anchorHandler(args)
+      }
+    }
+  }
+  const settlementItems = createSettlementItems({ plugins: () => pluginGroup })
+  const runner = createBackgroundAgentRunner({
+    id: () => 'req-settle-session',
+    backgroundTools: [{ name: 'mvu_submit_update', description: '提交变量', parameters: { type: 'object' }, countsTowardLimit: false }],
+    settlementItems: () => settlementItems,
+    agents: {
+      get: () => ({ id: 'parent', session: { header: {} } }),
+      async create(options) {
+        let work = Promise.resolve()
+        await options.setup({
+          systemPrompt: { section() {}, suppressRuntimeContext() {} }, on() {},
+          tools: { restrict() {}, register(tool) { registered.set(tool.name, tool); return () => registered.delete(tool.name) } }
+        })
+        const session = { id: 'req-settle-session', events: [], append(type, data) { this.events.push({ type, data }) } }
+        return { agent: { session,
+          followup(message) { texts.push(message.content[0].text); work = (async () => { await script(); session.append('assistant/message', { message: { content: [{ type: 'text', text: '' }] } }) })() },
+          async whenIdle() { await work } }, async dispose() {} }
+      }
+    }
+  })
+  const runSettlement = async (onSubmit) => {
+    let settled = false
+    return runner.run({
+      sessionId: 'parent', persistent: true, task: 'settlement', turn: 12,
+      selection: { provider: 'test', model: 'test' }, system: '变量结算', messages: [],
+      tools: [{ name: 'mvu_submit_update', description: '提交变量', parameters: { type: 'object' }, countsTowardLimit: false }],
+      stopToolsWhen: () => settled,
+      acceptWithoutText: () => settled,
+      onToolCall: async call => {
+        if (call.name === 'mvu_submit_update') { settled = true; return onSubmit ? onSubmit(call) : JSON.stringify({ ok: true }) }
+        return JSON.stringify({ ok: false })
+      }
+    })
+  }
+  try {
+    // 1. 无 required 工具：mvu_submit_update 成功后立刻 concludeTurn
+    anchorRequired = false
+    let concluded = 0
+    let mvuOut = ''
+    script = async () => {
+      mvuOut = await registered.get('mvu_submit_update').execute({ operations: [] }, { concludeTurn() { concluded++ } })
+    }
+    const r1 = await runSettlement()
+    assert.equal(concluded, 1, '无必交工具时主结算提交后应立刻 concludeTurn')
+    assert.equal(r1.missingRequiredTools, undefined)
+    assert.equal(JSON.parse(mvuOut).pendingRequiredTools, undefined)
+    assert.doesNotMatch(texts.at(-1), /Required this turn:/)
+
+    // An additional tool step after acceptance must also end the turn.
+    concluded = 0
+    let commits = 0
+    script = async () => {
+      const tool = registered.get('mvu_submit_update')
+      await tool.execute({ operations: [] }, { concludeTurn() {} })
+      const duplicate = await tool.execute({ operations: [] }, { concludeTurn() { concluded++ } })
+      assert.equal(JSON.parse(duplicate).retryable, false)
+    }
+    await runSettlement(() => { commits++; return JSON.stringify({ ok: true }) })
+    assert.equal(commits, 1)
+    assert.equal(concluded, 1, '重复提交已完成的结算时应结束后续工具步')
+
+    // 2. 有 required 工具且同轮交齐（顺序 A：先 mvu 后 anchor）-> 立刻 concludeTurn，零多余步数
+    anchorRequired = true
+    concluded = 0
+    script = async () => {
+      await registered.get('mvu_submit_update').execute({ operations: [] }, { concludeTurn() { concluded++ } })
+      assert.equal(concluded, 0, '同批中主结算先跑完但必交工具未完成时不得提前 concludeTurn')
+      await registered.get('narrative_anchor_submit').execute({ text: '锚点' }, { concludeTurn() { concluded++ } })
+    }
+    const r2a = await runSettlement()
+    assert.equal(concluded, 1, '同轮交齐后立即 concludeTurn')
+    assert.equal(r2a.missingRequiredTools, undefined)
+    assert.match(texts.at(-1), /Required this turn: narrative_anchor_submit/)
+
+    // 2b. 有 required 工具且同轮交齐（顺序 B：先 anchor 后 mvu）-> 立刻 concludeTurn
+    concluded = 0
+    script = async () => {
+      await registered.get('narrative_anchor_submit').execute({ text: '锚点' }, { concludeTurn() { concluded++ } })
+      assert.equal(concluded, 0)
+      await registered.get('mvu_submit_update').execute({ operations: [] }, { concludeTurn() { concluded++ } })
+    }
+    const r2b = await runSettlement()
+    assert.equal(concluded, 1)
+    assert.equal(r2b.missingRequiredTools, undefined)
+
+    // 3. 先交 mvu_submit_update，下一轮先读再补交（首次失败不收卷，重试成功立刻收卷）
+    concluded = 0
+    let failOnce = true
+    anchorHandler = async () => {
+      if (failOnce) { failOnce = false; return JSON.stringify({ ok: false, error: '临时校验失败' }) }
+      return JSON.stringify({ ok: true })
+    }
+    let dupMvu = '', readRes = '', failAnchor = '', okAnchor = ''
+    script = async () => {
+      mvuOut = await registered.get('mvu_submit_update').execute({ operations: [] }, { concludeTurn() { concluded++ } })
+      assert.equal(concluded, 0)
+      dupMvu = await registered.get('mvu_submit_update').execute({ operations: [] }, { concludeTurn() { concluded++ } })
+      readRes = await registered.get('narrative_anchor_read').execute({}, { concludeTurn() { concluded++ } })
+      failAnchor = await registered.get('narrative_anchor_submit').execute({ text: 'bad' }, { concludeTurn() { concluded++ } })
+      assert.equal(concluded, 0, '必交工具失败不算完成，不得提前 concludeTurn')
+      okAnchor = await registered.get('narrative_anchor_submit').execute({ text: 'ok' }, { concludeTurn() { concluded++ } })
+    }
+    const r3 = await runSettlement()
+    assert.deepEqual(JSON.parse(mvuOut).pendingRequiredTools, ['narrative_anchor_submit'])
+    assert.match(JSON.parse(mvuOut).nextAction, /narrative_anchor_submit/)
+    assert.match(JSON.parse(dupMvu).message, /narrative_anchor_submit/)
+    assert.equal(JSON.parse(readRes).ok, true, '必交工具未完成前仍允许调用只读插件工具')
+    assert.equal(JSON.parse(failAnchor).ok, false)
+    assert.equal(JSON.parse(okAnchor).ok, true)
+    assert.equal(concluded, 1, '补交成功后立即 concludeTurn')
+    assert.equal(r3.missingRequiredTools, undefined)
+
+    // 4. required 工具最终未调用或仅失败 -> 返回 missingRequiredTools
+    concluded = 0
+    anchorHandler = async () => JSON.stringify({ ok: false, error: '写入失败' })
+    script = async () => {
+      await registered.get('mvu_submit_update').execute({ operations: [] }, { concludeTurn() { concluded++ } })
+      await registered.get('narrative_anchor_submit').execute({ text: 'bad' }, { concludeTurn() { concluded++ } })
+    }
+    const r4 = await runSettlement()
+    assert.equal(concluded, 0)
+    assert.deepEqual(r4.missingRequiredTools, ['narrative_anchor_submit'])
+  } finally { await runner.dispose() }
+})
+
+test('玩法成员按 checkpoint 回退时不依赖 Session.fromRestore', async () => {
+  const parent = { id: 'parent-session', session: { header: { cwd: '/tmp/tavern', delegationDepth: 0 } } }
+  const source = { kind: 'model', provider: 'test', model: 'scripted' }
+
+  function createSplitLayoutSession(initialEvents) {
+    const events = initialEvents.map(event => structuredClone(event))
+    const nodes = []
+    for (const event of events) {
+      if (event.surfaceOp === 'append') nodes.push(event.seq)
+      else if (event.surfaceOp?.op === 'replace') {
+        const start = event.surfaceOp.startSeq ?? event.surfaceOp.start
+        const end = event.surfaceOp.endSeq ?? event.surfaceOp.end
+        const first = nodes.indexOf(start), last = nodes.indexOf(end)
+        nodes.splice(first, last - first + 1, event.seq)
+      }
+    }
+    class SplitSession {
+      constructor() {
+        this.id = 'actor-session'
+        this.header = { version: 4, cwd: '/tmp/tavern' }
+        this.events = events
+        this.surface = { get nodes() { return nodes } }
+      }
+      eventAt(seq) { return events[seq] }
+      append(type, data, intent) {
+        const seq = events.length
+        const event = { seq, type, data, ...(intent || {}) }
+        events.push(event)
+        if (intent?.surfaceOp === 'append') nodes.push(seq)
+        else if (intent?.surfaceOp?.op === 'replace') {
+          const start = intent.surfaceOp.startSeq ?? intent.surfaceOp.start
+          const end = intent.surfaceOp.endSeq ?? intent.surfaceOp.end
+          const first = nodes.indexOf(start), last = nodes.indexOf(end)
+          nodes.splice(first, last - first + 1, seq)
+        }
+        return event
+      }
+    }
+    assert.equal(typeof SplitSession.fromRestore, 'undefined')
+    return new SplitSession()
+  }
+
+  for (const withLaterSummary of [false, true]) {
+    const baseEvents = [
+      { seq: 0, type: 'turn/start', data: { turn: 1 } },
+      { seq: 1, type: 'step/start', data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', surfaceOp: 'append', data: { id: 'u1', role: 'user', content: [{ type: 'text', text: '第一夜' }], source: { kind: 'user' } } },
+      { seq: 3, type: 'assistant/message', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'a1', role: 'assistant', source, content: [{ type: 'text', text: '第一夜发言' }] } } },
+      { seq: 4, type: 'step/end', data: { turn: 1, step: 1 } },
+      { seq: 5, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      { seq: 6, type: 'turn/start', data: { turn: 2 } },
+      { seq: 7, type: 'step/start', data: { turn: 2, step: 1 } },
+      { seq: 8, type: 'user/message', surfaceOp: 'append', data: { id: 'u2', role: 'user', content: [{ type: 'text', text: '第二夜（未来分支）' }], source: { kind: 'user' } } },
+      { seq: 9, type: 'assistant/message', surfaceOp: 'append', data: { turn: 2, step: 1, message: { id: 'a2', role: 'assistant', source, content: [{ type: 'text', text: '第二夜发言' }] } } },
+      ...(withLaterSummary ? [{
+        seq: 10, type: 'user/message', surfaceOp: { op: 'replace', startSeq: 2, endSeq: 9 }, sourceEventSeqs: [2, 3, 8, 9],
+        data: { id: 'summary-1', role: 'user', content: [{ type: 'text', text: '包含未来秘密的摘要' }], source: { kind: 'compact-checkpoint', compactionId: 'c1' } }
+      }] : []),
+      { seq: withLaterSummary ? 11 : 10, type: 'step/end', data: { turn: 2, step: 1 } },
+      { seq: withLaterSummary ? 12 : 11, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+    ]
+    const session = createSplitLayoutSession(baseEvents)
+    let work = Promise.resolve()
+    const agents = {
+      get(id) { return id === parent.id ? parent : undefined },
+      async resume(options) {
+        await options.setup({ systemPrompt: { section() {}, variable() {}, suppressRuntimeContext() {} }, tools: { restrict() {}, register() {} }, on() {} })
+        return {
+          agent: {
+            session,
+            phase: { kind: 'idle', lastTurn: 2 },
+            followup() {
+              work = Promise.resolve().then(() => {
+                session.append('turn/start', { turn: 4 })
+                session.append('step/start', { turn: 4, step: 1 })
+                session.append('assistant/message', { turn: 4, step: 1, message: { id: 'a3', role: 'assistant', source, content: [{ type: 'text', text: '回退后的新发言' }] } }, { surfaceOp: 'append' })
+                session.append('step/end', { turn: 4, step: 1 })
+                session.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
+              })
+            },
+            async whenIdle() { await work }
+          },
+          async dispose() {}
+        }
+      },
+      async create() { throw new Error('不应重建会话') }
+    }
+    const runner = createBackgroundAgentRunner({ agents, id: () => 'unused' })
+    const result = await runner.run({
+      sessionId: parent.id,
+      task: 'actor',
+      actor: { title: '狼人1号' },
+      selection: { provider: 'test', model: 'scripted' },
+      system: '狼人杀角色',
+      messages: [{ role: 'user', content: [{ type: 'text', text: '重试当前行动' }] }],
+      tools: [],
+      persistent: true,
+      persistentSessionId: 'actor-session',
+      checkpoint: { traceSessionId: 'actor-session', traceBoundary: 5 }
+    })
+    assert.equal(result.text, '回退后的新发言')
+    const visibleTexts = session.surface.nodes
+      .map(seq => session.eventAt(seq))
+      .flatMap(event => event?.data?.message?.content ?? event?.data?.content ?? [])
+      .map(block => block?.text)
+      .filter(Boolean)
+    assert.ok(visibleTexts.includes('第一夜'), '应保留边界内的历史消息')
+    assert.ok(visibleTexts.includes('第一夜发言'), '应保留边界内的历史回复')
+    assert.ok(!visibleTexts.includes('第二夜（未来分支）'), '不应残留未来分支消息')
+    assert.ok(!visibleTexts.includes('包含未来秘密的摘要'), '不应残留覆盖旧历史的未来摘要')
+    assert.ok(visibleTexts.includes('回退后的新发言'))
+  }
 })

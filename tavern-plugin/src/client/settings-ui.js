@@ -50,6 +50,8 @@ const ICON_PATHS = {
     clip: "M5 4.5h14A1.5 1.5 0 0 1 20.5 6v12a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18V6A1.5 1.5 0 0 1 5 4.5zM7.5 4.5v15M16.5 4.5v15M3.5 9.5h4M3.5 14.5h4M16.5 9.5h4M16.5 14.5h4",
     folder: "M3.5 7A1.5 1.5 0 0 1 5 5.5h4l2 2h8A1.5 1.5 0 0 1 20.5 9v8.5A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z",
     clock: "M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17zM12 7.5V12l3 2",
+    // a timetable / calendar sheet (a card page's top-bar button, card-status-panel.js CARD_PAGE_ICONS)
+    calendar: "M5 5.5h14A1.5 1.5 0 0 1 20.5 7v12a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 19V7A1.5 1.5 0 0 1 5 5.5zM3.5 10h17M8 3.5v4M16 3.5v4M7.5 13.5h2M11 13.5h2M14.5 13.5h2M7.5 17h2M11 17h2",
     turn: "M7 4.5H5.5v15H7M17 4.5h1.5v15H17M9.5 9h5M9.5 12h5M9.5 15h3",
     recent: "M4.5 6.5h9M4.5 11h9M4.5 15.5h6M18 5.5v12.5M15 15l3 3 3-3",
     "to-end": "M12 4.5v11M8 11.5l4 4 4-4M6 19.5h12",
@@ -60,6 +62,7 @@ const ICON_PATHS = {
     monitor: "M4.5 4.5h15A1.5 1.5 0 0 1 21 6v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 15V6a1.5 1.5 0 0 1 1.5-1.5zM12 16.5v3M8 19.5h8",
     message: "M3 4h18v13H9l-6 4V4z",
     widget: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+    star: "M12 3.5l2.6 5.3 5.9.8-4.3 4.2 1 5.9-5.2-2.8-5.2 2.8 1-5.9-4.3-4.2 5.9-.8z",
     "die-covered": "M6 3.5h12A2.5 2.5 0 0 1 20.5 6v12a2.5 2.5 0 0 1-2.5 2.5H6A2.5 2.5 0 0 1 3.5 18V6A2.5 2.5 0 0 1 6 3.5zM9.8 9.6a2.3 2.3 0 1 1 3.4 2c-.8.5-1.2 1-1.2 1.9M12 16.4h.01"
 };
 function Icon(props) {
@@ -93,7 +96,7 @@ function useFold(key, initialOpen) {
 // flipped and then clamped so they never leave the viewport or, inside a modal, its content area (the
 // left nav would clip them otherwise). Pure; tests/fork-bubble-modes.test.mjs.
 // anchor { left, top, right, bottom }, size { width, height } (natural), viewport { width, height },
-// options { bounds { left, right }, gap, margin, minWidth, align } → { left, top, width, maxHeight, up }.
+// options { bounds { left, right }, gap, margin, minWidth, align, prefer } → { left, top, width, maxHeight, up }.
 function floatingPanelPlace(anchor, size, viewport, options) {
     const o = options || {};
     const gap = o.gap == null ? 6 : o.gap, margin = o.margin == null ? 8 : o.margin;
@@ -110,7 +113,8 @@ function floatingPanelPlace(anchor, size, viewport, options) {
     if (left < lo || left + width > hi) { const flipped = o.align === "end" ? start : end; if (flipped >= lo && flipped + width <= hi) left = flipped; }
     left = Math.min(Math.max(left, lo), hi - width);
     const below = viewport.height - margin - (anchor.bottom + gap), above = anchor.top - gap - margin;
-    const up = size.height > below && above > below;
+    // prefer "up": above whenever it fits (or has more room), so a tip never covers the buttons below its trigger.
+    const up = o.prefer === "up" ? size.height <= above || above > below : size.height > below && above > below;
     const maxHeight = Math.max(0, up ? above : below);
     const height = Math.min(size.height || 0, maxHeight);
     return { left: Math.round(left), top: Math.round(up ? anchor.top - gap - height : anchor.bottom + gap), width: Math.round(width), maxHeight: Math.floor(maxHeight), up };
@@ -122,7 +126,7 @@ function floatingPanelPlace(anchor, size, viewport, options) {
 // props: anchor, className, style, align, minWidth, gap, popRef, children, and any DOM attributes.
 function FloatingPanel(props) {
     const h = React.createElement;
-    const { anchor, className, style, align, minWidth, gap, popRef, children, ...rest } = props;
+    const { anchor, className, style, align, minWidth, gap, prefer, popRef, children, ...rest } = props;
     const node = React.useRef(null);
     const useLayout = React.useLayoutEffect || React.useEffect;
     function place() {
@@ -134,7 +138,7 @@ function FloatingPanel(props) {
         const natural = menu.getBoundingClientRect();
         const area = trigger.closest ? trigger.closest(".fork-modal-body") : null;
         const at = floatingPanelPlace(trigger.getBoundingClientRect(), { width: Math.ceil(natural.width), height: Math.ceil(natural.height) },
-            { width: window.innerWidth, height: window.innerHeight }, { bounds: area ? area.getBoundingClientRect() : null, align, minWidth, gap });
+            { width: window.innerWidth, height: window.innerHeight }, { bounds: area ? area.getBoundingClientRect() : null, align, minWidth, gap, prefer });
         Object.assign(menu.style, { left: at.left + "px", top: at.top + "px", width: at.width + "px", maxHeight: at.maxHeight + "px" });
         menu.setAttribute("data-placed", at.up ? "up" : "down");
         menu.scrollTop = scrolled;
@@ -157,7 +161,7 @@ function FloatingPanel(props) {
 // `interactive` lets the text hold links (a licence page) — the body takes the
 // pointer and stays while the pointer crosses to it, Tab from「?」enters it and leaves it again, Esc closes it first.
 // `face` replaces the「?」with a visible label of its own (a badge such as「主书」) whose meaning the text explains;
-// `faceClassName` styles it.
+// `faceClassName` styles it. `prefer: "up"` opens it above the trigger when it fits (a tip over the last row must not cover the buttons below).
 function HelpTip(props) {
     const h = React.createElement;
     const id = React.useId();
@@ -195,6 +199,6 @@ function HelpTip(props) {
             onFocus: event => { if (!quiet.current && keyboard(event.target)) setOpen(true); },
             onBlur: interactive ? undefined : close }, props.face || "?"),
         h("span", { id: id, className: "fork-help-tip-text", inert: interactive || undefined }, props.children),
-        open ? h(FloatingPanel, { anchor: button, popRef: pop, className: "fork-help-tip-body" + (interactive ? " is-interactive" : ""), gap: 6,
+        open ? h(FloatingPanel, { anchor: button, popRef: pop, className: "fork-help-tip-body" + (interactive ? " is-interactive" : ""), gap: 6, prefer: props.prefer,
             ...(interactive ? { role: "group", "aria-label": props.label || (globalThis.__dshTavernT?.("common.26670dda") ?? "说明") } : { role: "tooltip", "aria-hidden": true }) }, props.children) : null);
 }

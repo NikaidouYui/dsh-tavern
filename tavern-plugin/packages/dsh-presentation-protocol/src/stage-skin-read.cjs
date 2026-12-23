@@ -43,11 +43,11 @@ function stageSkinAppearance(value, level = value.levels?.default) {
 function stageSkinScreenFiles(art) {
     const placed=item => item ? [item.image,item.focus] : [], b=art?.backlog, c=art?.config, m=art?.menu, k=art?.confirm, g=art?.gallery;
     return [...new Set([...(m ? [m.sheet,m.frame?.image,...Object.values(m.rows?.images || {}),m.rows?.cursor?.image,...['title','info','keys'].flatMap(key => [m[key]?.image,m[key]?.rule?.image]),
-            ...Object.values(m.tiles?.art || {}).flatMap(tile => [tile.image,tile.focus]),m.tiles?.plain,m.tiles?.plainFocus,m.tiles?.hover?.image,m.signal?.image,m.signal?.alert,
+            ...Object.values(m.tiles?.art || {}).flatMap(tile => [tile.image,tile.focus]),m.tiles?.plain,m.tiles?.plainFocus,m.tiles?.hover?.image,m.tiles?.groups?.plate,m.tiles?.groups?.rule,m.tiles?.groups?.card?.image,m.tiles?.panel?.image,m.signal?.image,m.signal?.alert,
             m.narrow?.sheet,...Object.values(m.narrow?.rows?.images || {}),...Object.values(m.narrow?.rows?.icons || {})] : []),
         ...(k ? [k.band,k.top,k.bottom,k.button.plain,k.button.focus,k.button.primary?.plain,k.button.primary?.focus,k.button.cancel?.plain,k.button.cancel?.focus,k.label?.image] : []),
         ...(g ? [g.ground,g.panel?.image,g.head?.image,g.cell?.plain,g.cell?.focus,g.close?.plain,g.close?.focus] : []),
-        ...(b ? [b.sheet,b.hover?.image,...placed(b.title),...placed(b.close),...(b.clip ? [...placed(b.clip),b.clip.on] : []),...placed(b.help),...(b.decor || []).map(item => item.image),...placed(b.name?.frame),...placed(b.name?.rule),b.scrollbar?.track,b.scrollbar?.thumb,...Object.values(b.badges || {}),
+        ...(b ? [b.sheet,b.hover?.image,...placed(b.title),...placed(b.close),...(b.clip ? [...placed(b.clip),b.clip.on] : []),...placed(b.help),...(b.hidden ? [...placed(b.hidden),b.hidden.on] : []),...(b.latest ? placed(b.latest) : []),...(b.decor || []).map(item => item.image),...placed(b.name?.frame),...placed(b.name?.rule),b.scrollbar?.track,b.scrollbar?.thumb,...Object.values(b.badges || {}),
             ...Object.values(b.plates || {}).flatMap(plate => plate.images.map(item => item.image)),b.avatar?.mask,b.avatar?.frame,b.avatar?.placeholder?.image,b.roll?.image] : []),
         ...(c ? [c.sheet,...placed(c.title),...placed(c.close),c.tabs?.images.plain,c.tabs?.images.on,c.focus,...Object.values(c.slider || {}),...Object.values(c.toggle || {}),c.select?.plain,c.select?.focus] : []),
         ...Object.values(art?.voice || {}),...(art?.voice?.waves || [])].filter(value => typeof value === 'string'))];

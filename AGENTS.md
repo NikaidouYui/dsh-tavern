@@ -1,8 +1,24 @@
 # DSH Tavern
 
-DSH Tavern 的长期目标是在现有酒馆内容生态上，发挥 Agent 能力，建立相对于酒馆的局部优势。
+DSH Tavern 面向已有酒馆内容生态。发挥 Agent 理解上下文、使用工具和检查结果的能力，让玩家能直接完成想做的事，让作者能复用已有内容。
 
-直接回答用户问的问题。不要说“不能确定”，“不能证明”，“不等于”之类的套话。
+## 从用户要做的事开始
+
+遇到体验割裂、配置过多或多轮修改仍不顺手的问题，先放下旧方案，从一个真实任务重新推演。假如今天第一次设计这个功能，用户需要告诉你什么，哪些事可以由模型或程序完成，用户最终要看到、带走或下次继续用的是什么？
+
+沿真实操作从入口走到结果，再回来改一次。对照屏幕上的选择、保存的数据和执行时读到的内容。找出用户在哪一步需要记住内部状态、重复表达同一个意图，或猜测修改影响谁。用代码和实际行为校验判断，历史方案和过往结论都可以重新审视。
+
+## 给模型判断空间
+
+把目标、上下文、可用工具和完成标准交给模型。让模型自己决定怎样理解场景、组织内容、选用资料和检查结果。程序负责权限、数据一致性、协议适配、执行与恢复。遇到失败，先看模型收到的上下文、可选动作和反馈，针对实际失败修正原因。
+
+做减法时，可以合并概念、删去重复入口，甚至重写现有流程。能从已有选择推导的值由程序推导，偶尔才需要的操作在相关位置出现。值得让用户做的选择，应该有清楚的效果和作用范围。为旧数据保留读取和恢复能力，允许界面采用更简单的表达。
+
+例如，玩家想用站台插图第二版的笔触，画同一个人今天换好衣服走出书店。画面应保留那一版的笔触和人物特征，衣服与场景取自今天的正文。让玩家决定哪些选择值得保存。具体实现由接手者独立判断。
+
+## 协作方式
+
+直接回答用户的问题，用具体行为解释取舍。对可逆的实现主动决策并验证。用户要求从头思考时，给新会话提供原始目标、现实约束和复现入口，留出独立提出方案的空间。用户最新的本地检查、提交和推送要求优先。
 
 ## Issue 与 PR
 
@@ -28,7 +44,15 @@ DSH Tavern 的长期目标是在现有酒馆内容生态上，发挥 Agent 能�
 
 - 测试开发中的新功能时，先同步到本机 CLI，再在 CLI 上验证功能。用户说“同步到 CLI”时也直接执行。
 - 在仓库根目录运行 `node bin/dev-sync-cli.mjs`，将本地运行时改动同步到已安装的 CLI，报错时按错误排查。
-- 同步完成后，用常驻守护方式运行 `dsh-tavern restart` 重启服务（避免单次命令退出时顺带回收 DSH 后台进程），再通过 `dsh-tavern status` 确认服务进程存活且端口可达。
+- **严禁直接由 Orca / Agent 子进程（含 `IsDaemon: true` 托管任务）拉起 `dsh-tavern start/restart`**：否则进程会归属到 Agent/Orca 生命周期内，在会话空闲、结束或服务重启时被自动回收。必须通过系统服务管理器脱离调用者进程树启动：
+  - **macOS（`launchd`）**：先清理旧任务再由 `launchd` 直接执行（传 `PATH` 和 `HOME` 以保留 nvm / Node 路径）：
+    ```bash
+    launchctl remove com.dsh-tavern.cli-restart 2>/dev/null || true
+    launchctl submit -l com.dsh-tavern.cli-restart -- /usr/bin/env PATH="$PATH" HOME="$HOME" dsh-tavern restart
+    ```
+  - **Linux（`systemd`）**：`systemd-run --user --unit=dsh-tavern-cli-restart --collect --setenv=PATH="$PATH" -- dsh-tavern restart`（无 systemd 时改用 `setsid -f dsh-tavern restart </dev/null >/dev/null 2>&1`）。
+  - **Windows**：通过独立于调用者 Job Object 的方式（如 `Start-Process` 或计划任务）启动，避免随 Agent 终端退出被回收。
+- 触发重启后，稍等几秒再运行 `dsh-tavern status`（及必要时 `ps -o pid,ppid,pgid -p <PID>` 确认 `PPID=1`）验证服务进程存活、已脱离 Agent 进程树且端口可达；确认就绪后可清理一次性 label（如 `launchctl remove com.dsh-tavern.cli-restart 2>/dev/null || true`）。
 
 ## 发布与 CDN
 

@@ -99,7 +99,7 @@ jobs:
             gh issue close "$issue_num" --comment "上游最新提交 \`${UPSTREAM_SHA}\` 已同步至主分支，自动关闭本冲突提醒。"
           fi
 
-      - name: Notify conflict tracking issue and abort
+      - name: Notify conflict tracking issue and pause auto-merge
         if: steps.sync.outputs.status == 'conflict'
         shell: bash
         env:
@@ -148,10 +148,14 @@ jobs:
             --jq "map(select(.title == \"$issue_title\")) | .[0].number // empty" || true)
           if [[ -n "$issue_num" ]]; then
             gh issue edit "$issue_num" --body-file "$body_file"
+            echo "::warning::检测到上游合并冲突，已更新跟踪 Issue #${issue_num}，跳过本次自动合入。"
           else
-            gh issue create --title "$issue_title" --body-file "$body_file" || echo "::warning::未能自动创建冲突跟踪 Issue，请检查 Actions Issues 写权限。"
+            if gh issue create --title "$issue_title" --body-file "$body_file"; then
+              echo "::warning::检测到上游合并冲突，已创建跟踪 Issue，跳过本次自动合入。"
+            else
+              echo "::warning::未能自动创建冲突跟踪 Issue，请检查 Actions Issues 写权限。"
+            fi
           fi
-          exit 1
 
       - name: Run Fork verification gate on sync branch
         id: gate

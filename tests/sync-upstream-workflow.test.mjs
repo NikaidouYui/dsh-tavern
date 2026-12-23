@@ -80,6 +80,10 @@ test('Fork 与上游工作流配置隔离、引用脚本存在且职责边界清
   assert.match(syncWorkflow, /GH_REPO:\s*\$\{\{\s*github\.repository\s*\}\}/)
   assert.match(syncWorkflow, /uses:\s*\.\/\.github\/workflows\/fork-release\.yml/)
   assert.match(syncWorkflow, /github\.repository\s*!=\s*'flizzywine\/dsh-tavern'/)
+  // 冲突通知步骤应仅创建/更新跟踪 Issue 并正常退出，避免定时任务每 6 小时重复触发失败邮件
+  const conflictStepMatch = syncWorkflow.match(/- name: Notify conflict tracking issue[\s\S]*?(?=\n\s+- name: )/)
+  assert.ok(conflictStepMatch, '应包含冲突跟踪 Issue 通知步骤')
+  assert.doesNotMatch(conflictStepMatch[0], /\bexit\s+1\b/, '冲突通知步骤不应以 exit 1 强制失败')
 
   const releaseWorkflow = await readFile(path.join(REPO_ROOT, '.github/workflows/fork-release.yml'), 'utf8')
   assert.match(releaseWorkflow, /workflow_call:/)

@@ -144,11 +144,11 @@ test('endpoints 默认从分发分支的 GitHub raw 读取运行清单', () => {
   try {
     assert.equal(
       endpoints({ branch: 'main' }).githubMetadataUrl,
-      'https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json',
+      'https://raw.githubusercontent.com/NikaidouYui/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json',
     )
     assert.equal(
       endpoints({ branch: 'stable' }).githubMetadataUrl,
-      'https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-stable/dsh-tavern-runtime.json',
+      'https://raw.githubusercontent.com/NikaidouYui/dsh-tavern/runtime-archive-stable/dsh-tavern-runtime.json',
     )
   } finally {
     if (prevCdn === undefined) delete process.env.DSH_TAVERN_CDN_METADATA_URL
@@ -172,7 +172,7 @@ test('清单主源优先读 GitHub raw，成功时不碰 jsDelivr；失败时回
   // 1) GitHub raw 成功：直接采用，不调用 CDN 兜底
   let cdnCalled = 0
   const ok = await readLatestManifest(
-    { githubMetadataUrl: 'https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json', metadataUrl: 'https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json', exact: false },
+    { githubMetadataUrl: 'https://raw.githubusercontent.com/NikaidouYui/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json', metadataUrl: 'https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json', exact: false },
     {
       fetch: async () => new Response(JSON.stringify(sample(revNew, 1961)), { status: 200 }),
       readCdnManifest: async () => { cdnCalled++; return sample(revOld, 1944) },
@@ -185,7 +185,7 @@ test('清单主源优先读 GitHub raw，成功时不碰 jsDelivr；失败时回
 
   // 2) GitHub raw 失败：自动回退到 jsDelivr，标记 checkSource=jsdelivr
   const fallback = await readLatestManifest(
-    { githubMetadataUrl: 'https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json', metadataUrl: 'https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json', exact: false },
+    { githubMetadataUrl: 'https://raw.githubusercontent.com/NikaidouYui/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json', metadataUrl: 'https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json', exact: false },
     {
       fetch: async () => { throw new Error('timeout') },
       readCdnManifest: async () => { cdnCalled++; return sample(revOld, 1944) },
@@ -212,7 +212,7 @@ test('清单主源优先读 GitHub raw，成功时不碰 jsDelivr；失败时回
   // 4) 两者都失败：错误信息同时包含 GitHub 与备用源原因
   await assert.rejects(
     readLatestManifest(
-      { githubMetadataUrl: 'https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json', metadataUrl: 'https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json', exact: false },
+      { githubMetadataUrl: 'https://raw.githubusercontent.com/NikaidouYui/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json', metadataUrl: 'https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json', exact: false },
       {
         fetch: async () => new Response('down', { status: 503 }),
         readCdnManifest: async () => { throw new Error('cdn down') },
@@ -518,8 +518,8 @@ test('readLatestManifest 支持 updateSource=github（不回退 CDN）与 update
   const rev = '7'.repeat(40)
   const manifest = { schemaVersion: 2, version: '3.7.0', revision: rev, releaseSequence: 12, files: [{ path: 'package.json', sha256: 'a'.repeat(64) }] }
   const urls = {
-    githubMetadataUrl: 'https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json',
-    metadataUrl: 'https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json',
+    githubMetadataUrl: 'https://raw.githubusercontent.com/NikaidouYui/dsh-tavern/runtime-archive-main/dsh-tavern-runtime.json',
+    metadataUrl: 'https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@runtime-archive-main/dsh-tavern-runtime.json',
     exact: false,
   }
   let cdnCalled = false

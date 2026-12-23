@@ -144,9 +144,9 @@ export function endpoints(current) {
     // 主源直接读分发分支 runtime-archive-<branch> 的 GitHub raw 清单：与 runtime.zip 同批原子发布，
     // 不受源码分支清单回写竞态或 jsDelivr 分支别名缓存滞后的影响；失败时再回退到 jsDelivr。
     // 若调用方只显式覆盖了 CDN 清单（本地冒烟测试），则只用该地址。
-    githubMetadataUrl: customGithub || (customCdn ? '' : `https://raw.githubusercontent.com/flizzywine/dsh-tavern/runtime-archive-${branch}/dsh-tavern-runtime.json`),
-    metadataUrl: customCdn || `https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern@runtime-archive-${branch}/dsh-tavern-runtime.json`,
-    rootUrl: (process.env.DSH_TAVERN_CDN_ROOT_URL || 'https://cdn.jsdelivr.net/gh/flizzywine/dsh-tavern').replace(/\/+$/, ''),
+    githubMetadataUrl: customGithub || (customCdn ? '' : `https://raw.githubusercontent.com/NikaidouYui/dsh-tavern/runtime-archive-${branch}/dsh-tavern-runtime.json`),
+    metadataUrl: customCdn || `https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern@runtime-archive-${branch}/dsh-tavern-runtime.json`,
+    rootUrl: (process.env.DSH_TAVERN_CDN_ROOT_URL || 'https://cdn.jsdelivr.net/gh/NikaidouYui/dsh-tavern').replace(/\/+$/, ''),
     exact: Boolean(customCdn),
     // 原生版安装包随酒馆版本一起发布：资产放在仓库「最新 Release」（如 v3.4）里。
     apkFeed: process.env.DSH_NATIVE_APK_FEED || 'https://github.com/flizzywine/dsh-tavern/releases/latest/download/dsh-tavern-native.json',

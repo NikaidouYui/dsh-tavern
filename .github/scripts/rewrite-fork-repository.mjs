@@ -12,6 +12,7 @@ export const TARGET_FILES = [
   'install.sh',
   'README.md',
   'android/setup.sh',
+  'android/native/shims/source-update.mjs',
   'bin/application-update.mjs',
   'bin/install-next-plugin.ps1',
   'bin/launcher-environment.mjs',
@@ -23,7 +24,9 @@ export const TARGET_FILES = [
   'tavern-plugin/packages/dsh-tavern/lib/state.mjs',
   'tavern-plugin/packages/dsh-tavern/client.js',
   'tavern-plugin/packages/dsh-tavern/README.md',
+  'tests/android-native-source-update.test.mjs',
   'tests/desktop-profile-installation.test.mjs',
+  'tests/install-channel.test.mjs',
   'tests/profile-bridge-installation.test.mjs',
   'tests/profile-bridge-page.test.mjs',
 ]
